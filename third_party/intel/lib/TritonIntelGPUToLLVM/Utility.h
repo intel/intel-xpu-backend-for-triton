@@ -187,6 +187,10 @@ Value createLazyFp8Operand(OpBuilder &b, Location loc, Type type, Value llSrc);
 /// The cast created by createLazyFp8Operand that defines `lowered`, if any.
 UnrealizedConversionCastOp getLazyFp8Cast(Value lowered);
 
+void printTensor(StringRef msg, Value tensor, Type tensorTy,
+                 ConversionPatternRewriter &rewriter,
+                 const TargetInfoBase &targetInfo);
+
 } // namespace mlir::triton::intel
 
 #endif // TRITON_CONVERSION_TRITONINTELGPU_TO_LLVM_UTILITY_H
