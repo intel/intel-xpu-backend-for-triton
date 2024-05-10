@@ -12,7 +12,8 @@ namespace fma_details {
 template <typename OpTy>
 LogicalResult convertDPAS(OpTy op, typename OpTy::Adaptor adaptor,
                           TritonIntelGPUToLLVMTypeConverter *typeConverter,
-                          ConversionPatternRewriter &rewriter);
+                          ConversionPatternRewriter &rewriter,
+                          const TargetInfoBase &targetInfo);
 LogicalResult convertIntegerFMADot(triton::DotOp op,
                                    triton::DotOp::Adaptor adaptor,
                                    const LLVMTypeConverter *typeConverter,
@@ -21,9 +22,12 @@ LogicalResult convertIntegerFMADot(triton::DotOp op,
 
 namespace {
 struct DotOpConversion : public ConvertTritonGPUOpToLLVMPattern<triton::DotOp> {
-  using ConvertTritonGPUOpToLLVMPattern<
-      triton::DotOp>::ConvertTritonGPUOpToLLVMPattern;
+  DotOpConversion(LLVMTypeConverter &converter,
+                  const TargetInfoBase &targetInfo, PatternBenefit benefit)
+      : ConvertTritonGPUOpToLLVMPattern<triton::DotOp>(converter, benefit),
+        targetInfo(targetInfo) {}
 
+  const TargetInfoBase &targetInfo;
   LogicalResult
   matchAndRewrite(triton::DotOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -47,7 +51,7 @@ struct DotOpConversion : public ConvertTritonGPUOpToLLVMPattern<triton::DotOp> {
 
     if (!isOuter && isa<DpasEncodingAttr>(DTensorTy.getEncoding())) {
       return fma_details::convertDPAS(op, adaptor, getTypeConverter(),
-                                      rewriter);
+                                      rewriter, targetInfo);
     }
 
     if (isa<BlockedEncodingAttr>(DTensorTy.getEncoding())) {
@@ -70,8 +74,14 @@ struct DotOpConversion : public ConvertTritonGPUOpToLLVMPattern<triton::DotOp> {
 
 struct DotScaledOpConversion
     : public ConvertTritonGPUOpToLLVMPattern<triton::DotScaledOp> {
-  using ConvertTritonGPUOpToLLVMPattern<
-      triton::DotScaledOp>::ConvertTritonGPUOpToLLVMPattern;
+  DotScaledOpConversion(LLVMTypeConverter &converter,
+                        const TargetInfoBase &targetInfo,
+                        PatternBenefit benefit)
+      : ConvertTritonGPUOpToLLVMPattern<triton::DotScaledOp>(converter,
+                                                             benefit),
+        targetInfo(targetInfo) {}
+
+  const TargetInfoBase &targetInfo;
 
   LogicalResult
   matchAndRewrite(triton::DotScaledOp op, OpAdaptor adaptor,
@@ -79,8 +89,8 @@ struct DotScaledOpConversion
     Value D = op.getResult();
     if (isa<DpasEncodingAttr>(
             cast<RankedTensorType>(D.getType()).getEncoding())) {
-      return fma_details::convertDPAS(op, adaptor, getTypeConverter(),
-                                      rewriter);
+      return fma_details::convertDPAS(op, adaptor, getTypeConverter(), rewriter,
+                                      targetInfo);
     }
 
     llvm::report_fatal_error(
@@ -90,7 +100,8 @@ struct DotScaledOpConversion
 } // namespace
 
 void mlir::triton::intel::populateDotOpToLLVMPatterns(
-    LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit) {
-  patterns.add<DotOpConversion, DotScaledOpConversion>(typeConverter, benefit);
+    LLVMTypeConverter &typeConverter, const TargetInfoBase &targetInfo,
+    RewritePatternSet &patterns, PatternBenefit benefit) {
+  patterns.add<DotOpConversion, DotScaledOpConversion>(typeConverter,
+                                                       targetInfo, benefit);
 }
