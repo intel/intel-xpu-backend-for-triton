@@ -378,8 +378,12 @@ private:
         broadcastLaneIdMask |= 1u << bit;
       }
     }
-    if (reduceLaneIdMask != 0)
-      warpReduce(op, reduceLaneIdMask, broadcastLaneIdMask, accs, rewriter);
+    if (reduceLaneIdMask != 0) {
+      if (!targetInfo.warpBatchReduce(rewriter, op.getLoc(), accs, op,
+                                      reduceLaneIdMask)) {
+        warpReduce(op, reduceLaneIdMask, broadcastLaneIdMask, accs, rewriter);
+      }
+    }
 
     // Reorder even when the reduction-axis coordinate is broadcast across
     // lanes, so the warp and block bases along it are renumbered as in
