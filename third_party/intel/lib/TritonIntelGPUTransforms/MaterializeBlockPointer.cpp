@@ -448,9 +448,11 @@ private:
       }
     }
 
-    if (!satisfies2DBlockReadAlignment(op, axisInfoAnalysis)) {
-      LDBG("Alignment checks failed for: " << *op);
-      return;
+    if constexpr (!std::is_same_v<OpType, tt::DescriptorGatherOp>) {
+      if (!satisfies2DBlockReadAlignment(op, axisInfoAnalysis)) {
+        LDBG("Alignment checks failed for: " << *op);
+        return;
+      }
     }
 
     unsigned elementWidth =

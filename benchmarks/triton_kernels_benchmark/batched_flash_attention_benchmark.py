@@ -480,7 +480,8 @@ def get_benchmark(providers_filter: Optional[List[str]] = None):
         else:
             raise NotImplementedError(f"Unsupported provider {provider}")
 
-        lengths = segments[1:] - segments[:-1]
+        lengths = (segments[1:] - segments[:-1]).to(torch.int64)
+        # Each segment contributes a triangular number of valid q/k pairs.
         total_pairs = int(((lengths * (lengths + 1)) // 2).sum().item())
         tflops = lambda ms: (2 * total_pairs * H_Q * (D_HEAD_QK + D_HEAD_V) * 1e-12) / (ms * 1e-3)
         moved_bytes = ((q.numel() + k.numel() + v.numel()) * q.element_size() +

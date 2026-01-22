@@ -18,7 +18,6 @@ add_triton_library(TritonIntelGPUTransforms
   ReduceDataDuplication.cpp
   ReduceVariableLiveness.cpp
   RemoveLayoutConversions.cpp
-  RewriteDescriptorGatherScatter.cpp
   RewriteStackPtr.cpp
   StageLargeFMADotsViaSLM.cpp
   Utility.cpp

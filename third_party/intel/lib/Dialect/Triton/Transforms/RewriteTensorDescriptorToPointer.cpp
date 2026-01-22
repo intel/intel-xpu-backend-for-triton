@@ -1731,8 +1731,6 @@ public:
               .Case<triton::MakeTensorDescOp>([&](auto op) {
                 return candidateMakeTensorDescOps.contains(op);
               })
-              .Case<triton::DescriptorGatherOp>(
-                  [&](auto op) { return !rewriteGather; })
               .Default([&](auto *op) { return allDescValuesAreCandidate(op); });
         });
     // Unconditional: a signature descriptor expands whether or not its maker
@@ -1791,9 +1789,6 @@ public:
     patterns.add<RewriteMakeTensorDesc, RewriteLoadPattern, RewriteStorePattern,
                  /*RewriteGatherPattern,*/ RewriteScatterPattern,
                  RewriteReducePattern>(converter, &getContext());
-    if (rewriteGather) {
-      patterns.add<RewriteGatherPattern>(converter, &getContext());
-    }
 
     ConversionConfig config;
     config.buildMaterializations = false;
