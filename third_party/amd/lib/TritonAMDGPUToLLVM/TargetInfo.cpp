@@ -692,6 +692,13 @@ bool TargetInfo::warpReduce(RewriterBase &rewriter, Location loc,
   return true;
 }
 
+bool TargetInfo::warpBatchReduce(RewriterBase &rewriter, Location loc,
+                                 SmallVector<SmallVector<Value>> &acc,
+                                 triton::ReduceOp op,
+                                 unsigned reduceLaneIdMask) const {
+  return false;
+}
+
 void TargetInfo::printfImpl(Value formatStrStart, int formatStrByteCount,
                             ValueRange args, ArrayRef<bool> isSigned,
                             RewriterBase &rewriter, bool useStdErr) const {

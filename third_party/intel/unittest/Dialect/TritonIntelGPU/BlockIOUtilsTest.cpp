@@ -452,6 +452,7 @@ TEST_F(BlockIOUtilsTest, InnerRowDimOnly_Rank3Blocked) {
   EXPECT_TRUE(validate2DBlockLoadTile(ll, /*memContiguousDim=*/2,
                                       /*elemSizeInBits=*/16, tensorType,
                                       /*oneMatrixPerLoadForBT=*/false,
+                                      /*ptrAxisInfo=*/nullptr,
                                       /*maskAxisInfo=*/nullptr,
                                       /*innerRowDimOnly=*/true));
 }

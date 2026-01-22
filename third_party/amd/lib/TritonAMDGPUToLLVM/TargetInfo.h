@@ -125,9 +125,7 @@ public:
   bool warpBatchReduce(RewriterBase &rewriter, Location loc,
                        SmallVector<SmallVector<Value>> &acc,
                        triton::ReduceOp op,
-                       unsigned reduceLaneIdMask) const override {
-    return false;
-  };
+                       unsigned reduceLaneIdMask) const override;
 
   void printf(RewriterBase &rewriter, Value formatStrStart,
               int formatStrByteCount, ValueRange args,

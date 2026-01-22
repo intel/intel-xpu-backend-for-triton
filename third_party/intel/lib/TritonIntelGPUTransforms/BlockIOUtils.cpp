@@ -166,6 +166,9 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                    : std::numeric_limits<unsigned>::max();
   bool transpose = fastChangeDim != memContiguousDim;
 
+#ifdef PRINT_DEBUG
+  llvm::outs() << "layout: " << ll << "\n";
+#endif
   // Register bases drive both the tile geometry and the ordered list of packed
   // register indices (regPackBases) that downstream lowering turns into the
   // register mapping. Rather than assuming the bases are listed in canonical
@@ -251,6 +254,26 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
       (numElemPerPackedVal * elemSizeInBits) != MAX_BITS)
     return BlockIOTileSizeInfo::unknown();
 
+#ifdef PRINT_DEBUG
+  auto printTile = [&](const std::vector<unsigned> &vec) {
+    llvm::outs() << " tile shape: [";
+    for (const auto &base : vec) {
+      llvm::outs() << base << " ";
+    }
+    llvm::outs() << "]\n";
+  };
+  auto printRegBases = [&](const SetVector<unsigned> &regBases) {
+    llvm::outs() << " reg packed bases: {";
+    for (const auto &base : regBases) {
+      llvm::outs() << base << " ";
+    }
+    llvm::outs() << "}\n";
+  };
+  llvm::outs() << "johnlu the packed value";
+  printTile(tileShape);
+  printRegBases(regPackBases);
+#endif
+
   // We already get the basic tile shape in packing values.
   // To increase the tile shape along each lane dimension.
   bool vnni = false;
@@ -288,6 +311,11 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
     }
     tileShape[dim] <<= 1;
   }
+
+#ifdef PRINT_DEBUG
+  llvm::outs() << "johnlu the lane ";
+  printTile(tileShape);
+#endif
 
   const unsigned numLanes = 1 << basesOfLane.size();
   // Density check: every lane must own exactly one packed value.  This
@@ -367,6 +395,11 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
       regPackBases.insert(1 << *regBaseIter);
     }
   }
+
+#ifdef PRINT_DEBUG
+  llvm::outs() << "johnlu increased the tile width ";
+  printTile(tileShape);
+#endif
 
   // Note: we only walk thru register packing order by increasing the
   // tileHeight and vBlocks for simplicity. This may cause low efficiency in
@@ -484,6 +517,11 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
       return BlockIOTileSizeInfo::unknown();
   }
 
+#ifdef PRINT_DEBUG
+  llvm::outs() << "johnlu increased the tile height ";
+  printTile(tileShape);
+#endif
+
   if (rowDim < 0) {
     int lastDim = static_cast<int>(rank - 1);
     rowDim = (fastChangeDim != lastDim) ? lastDim : lastDim - 1;
@@ -509,6 +547,11 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
     vBlocks <<= 1;
     regPackBases.insert(1 << *regBaseIter);
   }
+
+#ifdef PRINT_DEBUG
+  llvm::outs() << "johnlu the vBlocks ";
+  printTile(tileShape);
+#endif
   for (unsigned regBaseIter = 0; regBaseIter < basesOfRegister.size();
        ++regBaseIter) {
     if (regPackBases.contains(1 << regBaseIter))
@@ -516,7 +559,19 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
     // insert the remaining register base.
     regPackBases.insert(1 << regBaseIter);
   }
-
+#ifdef PRINT_DEBUG
+  llvm::outs() << "johnlu the rowDim " << rowDim << "\n";
+  llvm::outs() << "johnlu the colDim " << fastChangeDim << "\n";
+  llvm::outs() << "johnlu the vBlocks " << rowDim << "\n";
+  llvm::outs() << "johnlu the transpose " << transpose << "\n";
+  llvm::outs() << "johnlu the numElemPerPackedVal " << numElemPerPackedVal
+               << "\n";
+  llvm::outs() << "johnlu the register index: [";
+  for (auto &it : regPackBases) {
+    llvm::outs() << it << " ";
+  }
+  llvm::outs() << "]\n";
+#endif
   // VNNI packing doesn't impact the tileWidth and tileHeight which
   // is transparent to HW.
   unsigned packedValueNumber = vnni ? 1 : numElemPerPackedVal;
@@ -538,7 +593,7 @@ getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE = 8 * 4 * 8; // 8xd32. (and 4xd64)
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
-          ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+          ll, memContiguousDim, elemSizeInBits, nullptr, maskAxisInfo,
           oneMatrixPerLoadForBT, innerRowDimOnly);
 
   // Cap vBlocks for loads based on HW constraints.
@@ -579,7 +634,7 @@ BlockIOTileSizeInfo getBlockIOStoreTileSize(const LinearLayout &ll,
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE =
       8 * 4 * 8; // the transpose store is not supported. This is a dummy input
   return getBlockIOTileSize<MAX_TILE_HEIGHT_STORE, MAX_BITS_WIDTH_TRANSPOSE>(
-      ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+      ll, memContiguousDim, elemSizeInBits, nullptr, maskAxisInfo,
       /*oneMatrixPerLoadForBT=*/false, /*innerRowDimOnly=*/false);
 }
 
@@ -593,7 +648,7 @@ BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &ll,
       64 * 8; // for prefetching, still 64 bytes for transpose case.
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
-          ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+          ll, memContiguousDim, elemSizeInBits, nullptr, maskAxisInfo,
           /*oneMatrixPerLoadForBT=*/false, /*innerRowDimOnly=*/false);
 
   // Cap vBlocks for prefetches based on HW constraints.
@@ -847,10 +902,8 @@ FailureOr<LinearLayout> computeTransposeShuffleMapping(
 bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
                              unsigned elemSizeInBits,
                              RankedTensorType tensorType,
-                             bool oneMatrixPerLoadForBT,
-                             AxisInfo *ptrAxisInfo,
-                             AxisInfo *maskAxisInfo,
-                             bool innerRowDimOnly) {
+                             bool oneMatrixPerLoadForBT, AxisInfo *ptrAxisInfo,
+                             AxisInfo *maskAxisInfo, bool innerRowDimOnly) {
   auto sizeInfo =
       getBlockIOLoadTileSize(ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
                              oneMatrixPerLoadForBT, innerRowDimOnly);
@@ -949,8 +1002,7 @@ static bool foldColumnBlockIntoRow(const LinearLayout &ll,
 bool validate2DBlockStoreTile(const LinearLayout &ll, unsigned memContiguousDim,
                               unsigned elemSizeInBits,
                               RankedTensorType tensorType,
-                              AxisInfo *ptrAxisInfo,
-                              AxisInfo *maskAxisInfo,
+                              AxisInfo *ptrAxisInfo, AxisInfo *maskAxisInfo,
                               BlockIOTileSizeInfo &sizeInfoOut,
                               bool &foldedColumnBlockOut,
                               bool allowColumnBlockFold) {
@@ -1114,7 +1166,7 @@ bool isDescriptorLoadLowerableTo2DBlock(
   }
   LinearLayout llEncoding = encoding.toLinearLayout(tensorTy.getShape());
   if (!validate2DBlockLoadTile(llEncoding, contiguousDim, elemSizeInBits,
-                               tensorTy, oneMatrixPerLoadForBT,
+                               tensorTy, oneMatrixPerLoadForBT, nullptr,
                                /*maskAxisInfo=*/nullptr,
                                /*innerRowDimOnly=*/true)) {
     LDBG("Tile validation failed for descriptor load: " << *op);
