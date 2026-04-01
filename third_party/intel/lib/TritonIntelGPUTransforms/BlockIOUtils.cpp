@@ -179,8 +179,9 @@ std::optional<unsigned> getLaneFastChangeDim(const LinearLayout &ll,
 template <unsigned MAX_TILE_HEIGHT, unsigned MAX_BITS_WIDTH_TRANSPOSE>
 BlockIOTileSizeInfo
 getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
-                   unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
-                   bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
+                   unsigned elemSizeInBits, AxisInfo *ptrAxisInfo,
+                   AxisInfo *maskAxisInfo, bool oneMatrixPerLoadForBT,
+                   bool innerRowDimOnly) {
   if (elemSizeInBits > 64)
     return BlockIOTileSizeInfo::unknown();
 
@@ -407,17 +408,20 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   fastChangeDimLimit =
       std::min(fastChangeDimLimit, maskConstancyFastChangeDimLimit);
 
-  unsigned maskConstancyRowDimLimit = std::numeric_limits<unsigned>::max();
   if (rowDim >= 0) {
     // The mask constancy has to be power of 2 for block IO.
     if (maskAxisInfo &&
         !llvm::isPowerOf2_64(maskAxisInfo->getConstancy(rowDim)))
       return BlockIOTileSizeInfo::unknown();
-    if (maskAxisInfo)
-      maskConstancyRowDimLimit = maskAxisInfo->getConstancy(rowDim);
+    if (maskAxisInfo) {
+      unsigned maskConstancyRowDimLimit = maskAxisInfo->getConstancy(rowDim);
+      rowDimLimit = std::min(rowDimLimit, maskConstancyRowDimLimit);
+    }
+    if (ptrAxisInfo) {
+      unsigned ptrContiguityRowDimLimit = ptrAxisInfo->getContiguity(rowDim);
+      rowDimLimit = std::min(rowDimLimit, ptrContiguityRowDimLimit);
+    }
   }
-
-  rowDimLimit = std::min(rowDimLimit, maskConstancyRowDimLimit);
 
   if (tileShape[fastChangeDim] > fastChangeDimLimit)
     return BlockIOTileSizeInfo::unknown();
@@ -519,8 +523,14 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
       if (maskAxisInfo &&
           !llvm::isPowerOf2_64(maskAxisInfo->getConstancy(rowDim)))
         return BlockIOTileSizeInfo::unknown();
-      if (maskAxisInfo)
-        maskConstancyRowDimLimit = maskAxisInfo->getConstancy(rowDim);
+      if (maskAxisInfo) {
+        unsigned maskConstancyRowDimLimit = maskAxisInfo->getConstancy(rowDim);
+        rowDimLimit = std::min(rowDimLimit, maskConstancyRowDimLimit);
+      }
+      if (ptrAxisInfo) {
+        unsigned ptrContiguityRowDimLimit = ptrAxisInfo->getContiguity(rowDim);
+        rowDimLimit = std::min(rowDimLimit, ptrContiguityRowDimLimit);
+      }
     }
   }
   if (rowDim >= 0) {
@@ -534,7 +544,7 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
           break; // The row is the width.
       }
       // The size should not exceed the mask constancy limit.
-      if ((tileShape[rowDim] << 1) > maskConstancyRowDimLimit)
+      if ((tileShape[rowDim] << 1) > rowDimLimit)
         break;
       tileShape[rowDim] <<= 1;
       regPackBases.insert(1 << *regBaseIter);
@@ -900,7 +910,9 @@ FailureOr<LinearLayout> computeTransposeShuffleMapping(
 bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
                              unsigned elemSizeInBits,
                              RankedTensorType tensorType,
-                             bool oneMatrixPerLoadForBT, AxisInfo *maskAxisInfo,
+                             bool oneMatrixPerLoadForBT,
+                             AxisInfo *ptrAxisInfo,
+                             AxisInfo *maskAxisInfo,
                              bool innerRowDimOnly) {
   auto sizeInfo =
       getBlockIOLoadTileSize(ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
@@ -1000,6 +1012,7 @@ static bool foldColumnBlockIntoRow(const LinearLayout &ll,
 bool validate2DBlockStoreTile(const LinearLayout &ll, unsigned memContiguousDim,
                               unsigned elemSizeInBits,
                               RankedTensorType tensorType,
+                              AxisInfo *ptrAxisInfo,
                               AxisInfo *maskAxisInfo,
                               BlockIOTileSizeInfo &sizeInfoOut,
                               bool &foldedColumnBlockOut,
@@ -1314,7 +1327,7 @@ unsigned estimateLoadHWCost(RankedTensorType type, Operation *loadOp) {
   bool innerRowDimOnly = isa<triton::DescriptorLoadOp>(loadOp);
 
   if (!validate2DBlockLoadTile(ll, contiguousDim, elemSizeInBits, type,
-                               oneMatrixPerLoadForBT,
+                               oneMatrixPerLoadForBT, nullptr,
                                /*maskAxisInfo=*/nullptr, innerRowDimOnly))
     return estimateGatherCost(type);
 
