@@ -94,6 +94,7 @@ bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
                              unsigned elemSizeInBits,
                              RankedTensorType tensorType,
                              bool oneMatrixPerLoadForBT = false,
+                             AxisInfo *ptrAxisInfo = nullptr,
                              AxisInfo *maskAxisInfo = nullptr);
 
 /// Validate that a store with the given encoding and element size can be
@@ -113,6 +114,7 @@ bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
 bool validate2DBlockStoreTile(const LinearLayout &ll, unsigned memContiguousDim,
                               unsigned elemSizeInBits,
                               RankedTensorType tensorType,
+                              AxisInfo *ptrAxisInfo,
                               AxisInfo *maskAxisInfo,
                               BlockIOTileSizeInfo &sizeInfoOut,
                               bool &foldedColumnBlockOut,
