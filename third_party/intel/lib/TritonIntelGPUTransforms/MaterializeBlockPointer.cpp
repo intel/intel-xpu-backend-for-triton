@@ -584,6 +584,7 @@ private:
                                   ttgi::stringifyBlockIOMode(
                                       ttgi::BlockIOMode::ColumnMajor)));
 
+
     // Drop tt.flatten on the loop defining a runtime pitch for a nested load,
     // or fusion moves the stride into an scf.if and loses the pitch (#8687).
     // A volatile or .cv load never becomes a 2D block load, and a row too
@@ -604,6 +605,14 @@ private:
                                           /*hasRuntimeStride=*/true, rowBytes))
             outer->removeAttr("tt.flatten");
         }
+
+    if (!isRowMajor && !isColMajor) {
+      if (contiguousDim >= 0) {
+        op->setAttr(
+            blockIOAttrName,
+            StringAttr::get(op.getContext(), std::to_string(contiguousDimVal)));
+      }
+    }
   }
 
   /// A 2D block message carries a single predicate for the whole tile, so
