@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s
+// RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=ALIGNED
 
 // COM: ttig.descriptor_scatter stores each row run that getScatterBlockWriteRuns finds with one
 // COM: sub-group block write under a uniform warp, row and window predicate, and stores a run the
@@ -77,7 +78,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
     %c0_i32 = arith.constant 0 : i32
     %c1_i64 = arith.constant 1 : i64
     %c4096_i32 = arith.constant 4096 : i32
-    %c128_i32 = arith.constant 128 : i32
+    %c128_i32 = arith.constant 120 : i32
     %c128_i64 = arith.constant 128 : i64
     %desc = tt.make_tensor_descriptor %arg0, [%c4096_i32, %c128_i32], [%c128_i64, %c1_i64] : <bf16>, <1x64xbf16>
     ttig.descriptor_scatter %desc[%arg1, %c0_i32], %arg2 : !tt.tensordesc<1x64xbf16>, tensor<16xi32, #x>, i32, tensor<16x64xbf16, #dpas>
@@ -106,13 +107,49 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
   // CHECK:       %[[C0:.*]] = llvm.add %[[Y64]], %{{.*}} : i64
   // CHECK:       llvm.icmp "sle" %[[C0]], %{{.*}} : i64
   // CHECK-NOT:   llvm.zext %arg2
-  tt.func public @window_signed(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<16xi32, #x>, %arg2: i32 {tt.divisibility = 16 : i32}, %arg3: tensor<16x64xbf16, #dpas>) {
+  tt.func public @window_signed(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<16xi32, #x>, %arg2: i32 {tt.divisibility = 8 : i32}, %arg3: tensor<16x64xbf16, #dpas>) {
     %c1_i64 = arith.constant 1 : i64
     %c4096_i32 = arith.constant 4096 : i32
     %c128_i32 = arith.constant 128 : i32
     %c128_i64 = arith.constant 128 : i64
     %desc = tt.make_tensor_descriptor %arg0, [%c4096_i32, %c128_i32], [%c128_i64, %c1_i64] : <bf16>, <1x64xbf16>
     ttig.descriptor_scatter %desc[%arg1, %arg2], %arg3 : !tt.tensordesc<1x64xbf16>, tensor<16xi32, #x>, i32, tensor<16x64xbf16, #dpas>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @aligned_width_16
+  // ALIGNED-LABEL: llvm.func spir_kernelcc @aligned_width_16
+  // ALIGNED-NOT: triton_gen.predicated_store
+  // ALIGNED: llvm.return
+  // CHECK: llvm.icmp "ult"
+  // CHECK: llvm.icmp "sge"
+  // CHECK: llvm.icmp "slt"
+  // CHECK: llvm.cond_br
+  // CHECK-COUNT-16: triton_gen.sub_group_block_write %{{.*}}, %{{.*}} : !llvm.ptr<1>, i16
+  // CHECK-NOT: triton_gen.predicated_store
+  // CHECK: llvm.return
+  tt.func public @aligned_width_16(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<16xi32, #x>, %arg2: tensor<16x64xbf16, #dpas>, %width: i32 {tt.divisibility = 16 : i32}, %y: i32 {tt.divisibility = 16 : i32}) {
+    %c1_i64 = arith.constant 1 : i64
+    %c4096_i32 = arith.constant 4096 : i32
+    %c128_i64 = arith.constant 128 : i64
+    %desc = tt.make_tensor_descriptor %arg0, [%c4096_i32, %width], [%c128_i64, %c1_i64] : <bf16>, <1x64xbf16>
+    ttig.descriptor_scatter %desc[%arg1, %y], %arg2 : !tt.tensordesc<1x64xbf16>, tensor<16xi32, #x>, i32, tensor<16x64xbf16, #dpas>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @aligned_width_32
+  // ALIGNED-LABEL: llvm.func spir_kernelcc @aligned_width_32
+  // ALIGNED-NOT: triton_gen.predicated_store
+  // ALIGNED: llvm.return
+  // CHECK-COUNT-8: triton_gen.sub_group_block_write %{{.*}}, %{{.*}} : !llvm.ptr<1>, vector<2xi16>
+  // CHECK-NOT: triton_gen.predicated_store
+  // CHECK: llvm.return
+  tt.func public @aligned_width_32(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<16xi32, #x>, %arg2: tensor<16x64xbf16, #dpas>, %width: i32 {tt.divisibility = 32 : i32}, %y: i32 {tt.divisibility = 32 : i32}) {
+    %c1_i64 = arith.constant 1 : i64
+    %c4096_i32 = arith.constant 4096 : i32
+    %c128_i64 = arith.constant 128 : i64
+    %desc = tt.make_tensor_descriptor %arg0, [%c4096_i32, %width], [%c128_i64, %c1_i64] : <bf16>, <1x64xbf16>
+    ttig.descriptor_scatter %desc[%arg1, %y], %arg2 : !tt.tensordesc<1x64xbf16>, tensor<16xi32, #x>, i32, tensor<16x64xbf16, #dpas>
     tt.return
   }
 
@@ -202,7 +239,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c0_i32 = arith.constant 0 : i32
     %c1_i64 = arith.constant 1 : i64
     %c4096_i32 = arith.constant 4096 : i32
-    %c128_i32 = arith.constant 128 : i32
+    %c128_i32 = arith.constant 120 : i32
     %c128_i64 = arith.constant 128 : i64
     %desc = tt.make_tensor_descriptor %arg0, [%c4096_i32, %c128_i32], [%c128_i64, %c1_i64] : <bf16>, <1x64xbf16>
     ttig.descriptor_scatter %desc[%arg1, %c0_i32], %arg2 : !tt.tensordesc<1x64xbf16>, tensor<16xi32, #x>, i32, tensor<16x64xbf16, #dpas>
@@ -280,5 +317,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
 }
 
 // CHECK-LABEL: llvm.func spir_kernelcc @fast_tpw32
-// CHECK:       llvm.mlir.constant(64 : i64) : i64
-// CHECK:       llvm.mlir.constant(32 : i64) : i64
+// CHECK-NOT:   triton_gen.predicated_store
+// CHECK:       triton_gen.sub_group_block_write %{{.*}}, %{{.*}} : !llvm.ptr<1>, vector<2xi16>
+// CHECK-NOT:   triton_gen.predicated_store
+// CHECK:       llvm.return

@@ -37,14 +37,14 @@ static ttg::DotOperandEncodingAttr allTransitiveUsesHaveDotEncoding(Value val);
 
 namespace {
 
-/// A load operation eligible for prefetching. Only tt::LoadOp and
-/// tt::DescriptorLoadOp are valid. Static predicates centralize the
-/// candidacy logic.
+/// A load operation eligible for prefetching. Static predicates centralize
+/// the candidacy logic.
 struct PrefetchCandidate {
   explicit PrefetchCandidate(Operation *op) : op(op) {
     assert(
-        (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op)) &&
-        "only tt::LoadOp, tt::DescriptorLoadOp and tt::DescriptorGatherOp can "
+        (isa<tt::LoadOp, tt::DescriptorLoadOp, ttgi::DescriptorGatherOp>(op)) &&
+        "only tt::LoadOp, tt::DescriptorLoadOp and ttgi::DescriptorGatherOp "
+        "can "
         "be prefetched");
   }
   Operation *op;
@@ -52,7 +52,7 @@ struct PrefetchCandidate {
   /// Whether \p op has the block_io attribute and rank >= 2 result type,
   /// making it eligible for 2D block prefetching.
   static bool isCandidate(Operation *op) {
-    if (!isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op))
+    if (!isa<tt::LoadOp, tt::DescriptorLoadOp, ttgi::DescriptorGatherOp>(op))
       return false;
     if (!op->getAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName()))
       return false;
@@ -499,7 +499,7 @@ void createPrefetchOp(scf::ForOp &forOp, OpType loadOp, bool useAnnotations) {
     prefetchOp = ttgi::DescriptorPrefetchOp::create(
         builder, loadOp->getLoc(), loadOp.getDesc(), loadOp.getIndices(),
         loadOp.getCache(), loadOp.getEvict());
-  } else if constexpr (std::is_same_v<OpType, tt::DescriptorGatherOp>) {
+  } else if constexpr (std::is_same_v<OpType, ttgi::DescriptorGatherOp>) {
     prefetchOp = ttgi::DescriptorGatherPrefetchOp::create(
         builder, loadOp->getLoc(), loadOp.getDesc(), loadOp.getXOffsets(),
         loadOp.getYOffset(), triton::CacheModifier::CA,
@@ -593,7 +593,7 @@ static void createPrefetchOps(scf::ForOp &forOp,
   assert(!candidates.empty() && "Expecting at least one candidate");
   for (const PrefetchCandidate &candidate : candidates) {
     TypeSwitch<Operation *>(candidate.op)
-        .Case<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp>(
+        .Case<tt::LoadOp, tt::DescriptorLoadOp, ttgi::DescriptorGatherOp>(
             [&](auto loadOp) {
               createPrefetchOp(forOp, loadOp, useAnnotations);
             })
@@ -691,7 +691,7 @@ createSchedule(scf::ForOp forOp, int numStages) {
       if (isa<RankedTensorType>(loadOp.getPtr().getType()))
         loadOps.emplace_back(&op);
     }
-    if (isa<tt::DescriptorLoadOp, tt::DescriptorGatherOp>(op))
+    if (isa<tt::DescriptorLoadOp, ttgi::DescriptorGatherOp>(op))
       loadOps.emplace_back(&op);
   }
 

@@ -824,22 +824,22 @@ struct TritonMatrixDPASLowering
       SmallVector<Type> argTypes{int32Ty, aTy, bTy, cTy, int32Ty};
       fnName = intel::mangle(fnName, argTypes);
 
-    TritonLLVMOpBuilder builder(loc, rewriter);
-    Value kDim = builder.i32_val(8 /*systolic depth*/ *
-                                 getNumOperandsPerDword(precisionA));
-    SmallVector<Value> args{
-        kDim, a, b, c,
-        builder.i32_val(getMatrixMultiplyAccumulateOperandsVal(
-            cOrigTy.getElementType(), precisionA, op.getPb()))};
-    auto memAttr = rewriter.getAttr<LLVM::MemoryEffectsAttr>(
-        /*other=*/LLVM::ModRefInfo::NoModRef,
-        /*argMem=*/LLVM::ModRefInfo::NoModRef,
-        /*inaccessibleMem=*/LLVM::ModRefInfo::NoModRef,
-        /*errnoMem=*/LLVM::ModRefInfo::NoModRef,
-        /*targetMem0=*/LLVM::ModRefInfo::NoModRef,
-        /*targetMem1=*/LLVM::ModRefInfo::NoModRef);
-    auto funcAttrs = intel::convergentNoUnwindWillReturnAttrs;
-    funcAttrs.memEffectsAttr = memAttr;
+      TritonLLVMOpBuilder builder(loc, rewriter);
+      Value kDim = builder.i32_val(8 /*systolic depth*/ *
+                                   getNumOperandsPerDword(precisionA));
+      SmallVector<Value> args{
+          kDim, a, b, c,
+          builder.i32_val(getMatrixMultiplyAccumulateOperandsVal(
+              cOrigTy.getElementType(), precisionA, op.getPb()))};
+      auto memAttr = rewriter.getAttr<LLVM::MemoryEffectsAttr>(
+          /*other=*/LLVM::ModRefInfo::NoModRef,
+          /*argMem=*/LLVM::ModRefInfo::NoModRef,
+          /*inaccessibleMem=*/LLVM::ModRefInfo::NoModRef,
+          /*errnoMem=*/LLVM::ModRefInfo::NoModRef,
+          /*targetMem0=*/LLVM::ModRefInfo::NoModRef,
+          /*targetMem1=*/LLVM::ModRefInfo::NoModRef);
+      auto funcAttrs = intel::convergentNoUnwindWillReturnAttrs;
+      funcAttrs.memEffectsAttr = memAttr;
 
       result = intel::createDeviceFunctionCall(rewriter, fnName, cTy, argTypes,
                                                args, {}, funcAttrs)
@@ -1404,17 +1404,14 @@ struct TritonSubGroupGatherLoadLowering
     if (!typeSyntax)
       llvm_unreachable("Unsupported scalar type");
 
-    // Predicated-off channels are zeroed after the load: `RET` has no
-    // early-clobber, so it must not be written before the inputs are read.
+    // Initialize padding before the load to avoid a post-load destination wait.
     constexpr StringLiteral asmFormat = R"({
   .decl RET v_type=G type={0} num_elts=32 align=wordx32 alias=<$0, 0>
   .decl ADDR v_type=G type=uq num_elts=32 align=wordx32 alias=<$1, 0>
   .decl PRED v_type=P num_elts=32
-  .decl NPRED v_type=P num_elts=32
   cmp.eq (M1_NM, 32) PRED 0x1:b $2(0, 0)<1;1,0>
-  cmp.ne (M1_NM, 32) NPRED 0x1:b $2(0, 0)<1;1,0>
+  mov (M1_NM, 32) RET(0, 0)<1> 0x0:{0}
   (PRED) lsc_load.ugm (M1_NM, 32)  RET:d{1}  flat[ADDR]:a64
-  (NPRED) mov (M1_NM, 32) RET(0, 0)<1> 0x0:{0}
 })";
     std::string asmText =
         llvm::formatv(asmFormat.data(), *typeSyntax, loadBits).str();

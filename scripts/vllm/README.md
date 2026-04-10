@@ -13,6 +13,30 @@ Scripts for installing and testing vLLM on Intel XPU as part of the Triton CI.
 - **vllm-xpu-patch.py** - AST-guided patcher that scans vLLM test files for
   hardcoded CUDA references and applies source-level XPU replacements.
 
+## Fused MoE descriptor-scatter experiment
+
+The optional
+[`tensor-descriptor-scatter.patch`](../../benchmarks/triton_kernels_benchmark/vllm/fused_moe/tensor-descriptor-scatter.patch)
+updates `fused_moe_kernel` in an already prepared vLLM checkout:
+
+```sh
+git -C /path/to/vllm apply /path/to/triton/benchmarks/triton_kernels_benchmark/vllm/fused_moe/tensor-descriptor-scatter.patch
+```
+
+With `VLLM_TRITON_USE_TD=1`, eligible outputs use a device-side descriptor
+scatter, including missing-expert zero writes. Padded rows and partial column
+tiles remain bounded by the descriptor; sorted outputs retain zero padding.
+Unsupported output alignment, strides, tile sizes, or row counts keep the
+existing pointer store. No allocator or host tensor allocation changes are
+needed on XPU.
+
+Native-scatter admission checks element width and row alignment, not whether
+the source comes directly from a dot. Dot-plus-add accumulation, zero fills,
+and epilogues therefore do not by themselves disqualify a scatter. LLVM
+lowering selects block writes or per-lane stores using the actual layout;
+descriptor syntax alone does not guarantee native block writes. This patch
+is separate from the autotuning experiment in `fused_moe.patch`.
+
 ## Test Suites
 
 ### `--vllm-spec-decode` (TRITON_TEST_SUITE=vllm_spec_decode)

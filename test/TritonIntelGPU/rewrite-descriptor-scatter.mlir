@@ -78,8 +78,8 @@ module {
 
 // -----
 
-// COM: Case 4 - Fallback: non-contiguous offsets. x_offsets is an arbitrary
-// COM: argument tensor, not a make_range pattern. Should fall back to tt.store.
+// COM: Case 4 - Non-contiguous offsets remain a native scatter even when the
+// COM: source is an arbitrary tensor rather than a dot result.
 module {
   tt.func public @scatter_noncontiguous_fallback(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg1: tensor<16x32xf16>, %arg2: tensor<16xi32>) {
     %c1_i64 = arith.constant 1 : i64
@@ -94,7 +94,8 @@ module {
 
 // CHECK-LABEL: @scatter_noncontiguous_fallback
 // CHECK-NOT: tt.descriptor_store
-// CHECK: tt.store
+// CHECK: tt.descriptor_scatter
+// CHECK-NOT: tt.store
 
 // -----
 
@@ -122,7 +123,7 @@ module {
 
 // -----
 
-// COM: Case 6 - Fallback: multi-range with unequal sub-range sizes.
+// COM: Case 6 - Native scatter: multi-range with unequal sub-range sizes.
 // COM: x_offsets = [0,1,2,3,4, 8,9,10] has sub-ranges of size 5 and 3.
 // COM: All sub-ranges must be equal for the multi-range rewrite to apply.
 module {
@@ -140,4 +141,5 @@ module {
 
 // CHECK-LABEL: @scatter_unequal_ranges
 // CHECK-NOT: tt.descriptor_store
-// CHECK: tt.store
+// CHECK: tt.descriptor_scatter
+// CHECK-NOT: tt.store

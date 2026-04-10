@@ -2737,9 +2737,6 @@ private:
     DescriptorFields desc =
         unpackDescriptor(adaptor.getDesc(), descRank, loc, rewriter);
     Value baseAddress = desc.base;
-    // update offset Y.
-    baseAddress =
-        b.gep(ptr_ty(ctx, 1), eltTy, baseAddress, adaptor.getYOffset());
 
     Intrinsic blockIO1D =
         GenISA<llvm::GenISAIntrinsic::ID::GenISA_LSCSimdBlockPrefetch>(
@@ -2763,21 +2760,29 @@ private:
         offsetX = b.zext(int_ty(64), offsetsX[row]);
       }
 
-      Value pred = b.icmp_ule(offsetX, desc.shapes[/*row dim*/ 0]);
+      Value rowPred = b.icmp_ult(offsetX, desc.shapes[/*row dim*/ 0]);
       Value offsetXStrided = b.mul(offsetX, desc.strides[/*row dim*/ 0]);
       addrElem = b.gep(ptr_ty(ctx, 1), eltTy, addrElem, offsetXStrided);
       // update offset Y.
       Value offsetY =
           b.mul(offsets[1].second,
                 b.i32_val(prefetchBitsNum * prefetchVecSize / elemSizeInBits));
-      pred = b.and_(pred, b.icmp_ule(b.zext(int_ty(64), offsetY),
-                                     desc.shapes[/*row dim*/ 1]));
-      addrElem = b.gep(ptr_ty(ctx, 1), eltTy, addrElem, offsetY);
-
+      Value rowAddress = addrElem;
+      unsigned prefetchElems =
+          prefetchBitsNum * prefetchVecSize * threadsPerWarp / elemSizeInBits;
       for (size_t col = 0; col < prefetchColsNumPerWarp; col++) {
-        addrElem = b.gep(ptr_ty(ctx, 1), eltTy, addrElem,
-                         b.i32_val(col * (numWarpsN * prefetchBitsNum *
-                                          prefetchVecSize / elemSizeInBits)));
+        Value colOffset =
+            b.add(b.sext(i64_ty, adaptor.getYOffset()),
+                  b.add(b.zext(i64_ty, offsetY),
+                        b.i64_val(col * numWarpsN * prefetchBitsNum *
+                                  prefetchVecSize / elemSizeInBits)));
+        // Prefetch has no per-element mask: skip partially out-of-bounds
+        // blocks.
+        Value colEnd = b.add(colOffset, b.i64_val(prefetchElems));
+        Value pred =
+            b.and_(rowPred, b.and_(b.icmp_ult(colOffset, desc.shapes[1]),
+                                   b.icmp_ule(colEnd, desc.shapes[1])));
+        addrElem = b.gep(ptr_ty(ctx, 1), eltTy, rowAddress, colOffset);
         addrElem = b.bitcast(addrElem, ptr_ty(ctx, 1 /*global*/));
         auto createLoadWithAttrs = [&]() {
           blockIO1D(
@@ -2787,8 +2792,8 @@ private:
                /*vector size*/
                b.i32_val(get1DBlockIOVectorSize(prefetchVecSize)),
                /*cache controls*/
-               b.i32_val(
-                   static_cast<int>(prefetchCacheControl(op.getCache())))});
+               // Temporary CRI experiment: L1C_L2C_L3C.
+               b.i32_val(25)});
           return SmallVector<Value>{};
         };
 
@@ -4758,6 +4763,8 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     unsigned numPackedVals = 1;
     unsigned numPtrsPerLoad = 1;
     unsigned numElemsPerLoad = 1;
+    unsigned bytesPerPtr = 0;
+    bool hasFastConfig = false;
     // A load predicated only on its first column also reads the next ones.
     bool chunksSpanColumns = false;
     LinearLayout regMapping;
@@ -4819,6 +4826,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
           ctx, llEncoding, offsetsXLLEncoding, valueElemTy, threadsPerWarp);
     if (succeeded(gatherLoadCfgOr)) {
       DescriptorGatherLoadConfig &gatherLoadCfg = *gatherLoadCfgOr;
+      config.hasFastConfig = true;
       config.numPackedVals = gatherLoadCfg.numPackedVals;
       std::optional<SetVector<unsigned>> regPackedBases =
           std::move(gatherLoadCfg.regPackedBases);
@@ -4827,6 +4835,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       config.offMapping = std::move(gatherLoadCfg.offsetMapping);
       unsigned elemBytes =
           std::max(8u, valueElemTy.getIntOrFloatBitWidth()) / 8;
+      config.bytesPerPtr = gatherLoadCfg.bytesPerPtr;
       config.chunksSpanColumns = config.numPtrsPerLoad == threadsPerWarp
                                      ? config.numElemsPerLoad > 1
                                      : gatherLoadCfg.bytesPerPtr > elemBytes;
@@ -5079,6 +5088,10 @@ private:
     GatherStringAttrs gatherAttrs{kRegister, kLane, kPtrs, kOffIdx, kDim1};
 
     Type valueElemTy = typeConverter->convertType(resultType.getElementType());
+    unsigned alignment =
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
+            .getDescriptorAlignment(op.getDesc(), /*dim=*/1, op.getYOffset(),
+                                    valueElemTy.getIntOrFloatBitWidth());
     unsigned numElems = getTotalElemsPerThread(resultType);
     ModuleOp mod = op->getParentOfType<ModuleOp>();
     unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
@@ -5087,10 +5100,7 @@ private:
     RankedTensorType descTensorType = descType.getBlockType();
     size_t descRank = descTensorType.getRank();
 
-    // The per-lane and sub-group fast paths are disabled; their code is kept
-    // for a later, measured re-enable. Every gather takes the vectorized path
-    // below.
-    constexpr bool kEnableGatherFastPaths = false;
+    constexpr bool kEnableGatherFastPaths = true;
     GatherLayoutConfig layoutConfig = buildLayoutConfig(
         *llEncoding, resultType, *offsetsXLLEncoding, valueElemTy, mod,
         /*allowFastPath=*/kEnableGatherFastPaths);
@@ -5155,9 +5165,57 @@ private:
       return packTensorElements(loc, typeConverter, loadedVals, rewriter,
                                 op.getType());
     };
-    if (!kEnableGatherFastPaths) {
+    unsigned warpColumnBits = 0;
+    unsigned threadColumnBits = 0;
+    for (unsigned i = 0; i < llvm::Log2_32(llEncoding->getInDimSize(kWarp));
+         ++i)
+      warpColumnBits |= llEncoding->getBasis(kWarp, i, kDim1);
+    for (StringAttr dim : {kRegister, kLane})
+      for (unsigned i = 0; i < llvm::Log2_32(llEncoding->getInDimSize(dim));
+           ++i)
+        threadColumnBits |= llEncoding->getBasis(dim, i, kDim1);
+    // The gather paths add the warp offset to the thread offset, whereas the
+    // layout combines them with XOR.
+    bool additiveWarpOffset = (warpColumnBits & threadColumnBits) == 0;
+    if (!kEnableGatherFastPaths || !layoutConfig.hasFastConfig ||
+        getFreeVariableMasks(resultType)[kRegister] != 0 ||
+        !additiveWarpOffset) {
+      if (layoutConfig.hasFastConfig)
+        layoutConfig = buildLayoutConfig(*llEncoding, resultType,
+                                         *offsetsXLLEncoding, valueElemTy, mod,
+                                         /*allowFastPath=*/false);
       rewriter.replaceOp(op, {emitVectorized()});
       return success();
+    }
+
+    if (layoutConfig.chunksSpanColumns) {
+      unsigned elemBytes =
+          std::max(8u, valueElemTy.getIntOrFloatBitWidth()) / 8;
+      unsigned chunkElems = layoutConfig.bytesPerPtr / elemBytes;
+      bool aligned = layoutConfig.bytesPerPtr % elemBytes == 0 &&
+                     llvm::isPowerOf2_32(chunkElems) &&
+                     alignment % chunkElems == 0;
+      // The offset mapping uses XOR, so aligned basis vectors preserve the
+      // low zero bits of every chunk start.
+      for (unsigned i = 0; aligned && i < numElems;
+           i += layoutConfig.numElemsPerLoad) {
+        unsigned reg =
+            layoutConfig.regMapping.apply({{kRegister, i}})[0].second;
+        auto start =
+            layoutConfig.offMapping.apply({{kRegister, reg}, {kPtrs, 0}});
+        aligned = start[1].second % chunkElems == 0;
+      }
+      for (unsigned i = 0;
+           aligned && i < llvm::Log2_32(layoutConfig.numPtrsPerLoad); ++i)
+        aligned =
+            layoutConfig.offMapping.getBasis(kPtrs, i, kDim1) % chunkElems == 0;
+      for (unsigned i = 0;
+           aligned && i < llvm::Log2_32(llEncoding->getInDimSize(kWarp)); ++i)
+        aligned = llEncoding->getBasis(kWarp, i, kDim1) % chunkElems == 0;
+      if (!aligned)
+        layoutConfig = buildLayoutConfig(*llEncoding, resultType,
+                                         *offsetsXLLEncoding, valueElemTy, mod,
+                                         /*allowFastPath=*/false);
     }
 
     Value laneId = getLaneAndWarpId(rewriter, loc).first;
@@ -5220,36 +5278,7 @@ private:
                             llvmResultStructTy);
     };
 
-    if (!layoutConfig.chunksSpanColumns) {
-      rewriter.replaceOp(op, {emitGather(layoutConfig)});
-      return success();
-    }
-
-    // The fast path checks bounds once per chunk, so take it only when the
-    // whole column window is in bounds; otherwise check every element.
-    Value y64 = b.sext(i64_ty, offsetY);
-    Value yEnd = b.add(y64, b.i64_val(resultType.getShape()[1]));
-    Value colsInBounds =
-        b.and_(b.icmp_sge(y64, b.i64_val(0)), b.icmp_sle(yEnd, desc.shapes[1]));
-    GatherLayoutConfig perElemConfig =
-        buildLayoutConfig(*llEncoding, resultType, *offsetsXLLEncoding,
-                          valueElemTy, mod, /*allowFastPath=*/false);
-
-    Block *curBlock = rewriter.getInsertionBlock();
-    Block *fastBlock =
-        rewriter.splitBlock(curBlock, rewriter.getInsertionPoint());
-    Block *slowBlock = rewriter.splitBlock(fastBlock, fastBlock->begin());
-    Block *endBlock = rewriter.splitBlock(slowBlock, slowBlock->begin());
-    rewriter.setInsertionPointToEnd(curBlock);
-    cf::CondBranchOp::create(rewriter, loc, colsInBounds, fastBlock, slowBlock);
-    for (auto [block, cfg] : {std::pair{fastBlock, &layoutConfig},
-                              std::pair{slowBlock, &perElemConfig}}) {
-      rewriter.setInsertionPointToStart(block);
-      Value armResult = emitGather(*cfg);
-      cf::BranchOp::create(rewriter, loc, endBlock, armResult);
-    }
-    rewriter.setInsertionPointToStart(endBlock);
-    rewriter.replaceOp(op, endBlock->addArgument(llvmResultStructTy, loc));
+    rewriter.replaceOp(op, {emitGather(layoutConfig)});
     return success();
   }
 };
@@ -5366,6 +5395,54 @@ private:
     StringAttr kBlock = S("block");
     StringAttr kDim1 = S("dim1");
 
+    auto &axisInfo =
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass);
+    AxisInfo *descInfo = axisInfo.getAxisInfo(op.getDesc());
+    AxisInfo *yInfo = axisInfo.getAxisInfo(op.getYOffset());
+    int64_t shapeAlignment =
+        descInfo && descInfo->getRank() > 1 ? descInfo->getContiguity(1) : 1;
+    int64_t yAlignment = yInfo ? yInfo->getDivisibility(0) : 1;
+    // Both ends of a run are multiples of its span when the shape, offset and
+    // all contributing layout bases are aligned. It is then entirely in or
+    // out of bounds, including at the signed lower boundary.
+    auto isAlignedRun = [&](const ScatterBlockWriteRun &run, unsigned start,
+                            unsigned count) {
+      int64_t span = count * s.threadsPerWarp;
+      if (shapeAlignment % span || yAlignment % span ||
+          (run.col + start * s.threadsPerWarp) % span)
+        return false;
+      for (int i = 0; i < s.ll.getInDimSizeLog2(kWarp); ++i)
+        if (s.ll.getBasis(kWarp, i, kDim1) % span)
+          return false;
+      return true;
+    };
+
+    SmallVector<std::pair<ScatterBlockWriteRun, bool>> writeRuns;
+    for (const ScatterBlockWriteRun &run : runs) {
+      if (!isAlignedRun(run, 0, 1)) {
+        writeRuns.emplace_back(run, false);
+        continue;
+      }
+      for (unsigned start = 0; start < run.regs.size();) {
+        // The initial one-subgroup proof also holds at every later start.
+        unsigned count = 1;
+        for (unsigned candidate : {8u, 4u, 2u})
+          if (start + candidate <= run.regs.size() &&
+              isAlignedRun(run, start, candidate)) {
+            count = candidate;
+            break;
+          }
+        ScatterBlockWriteRun part{
+            {},
+            run.row,
+            static_cast<int32_t>(run.col + start * s.threadsPerWarp)};
+        part.regs.append(run.regs.begin() + start,
+                         run.regs.begin() + start + count);
+        writeRuns.emplace_back(std::move(part), true);
+        start += count;
+      }
+    }
+
     Value warpId = arith::IndexCastOp::create(
         rewriter, loc, i32_ty,
         mlir::gpu::SubgroupIdOp::create(rewriter, loc, /*upperBound=*/nullptr));
@@ -5382,7 +5459,7 @@ private:
       return elem.getType() == wordTy ? elem : b.bitcast(elem, wordTy);
     };
 
-    for (const ScatterBlockWriteRun &run : runs) {
+    for (const auto &[run, aligned] : writeRuns) {
       auto coords = applyLinearLayout(loc, rewriter, s.ll,
                                       {{kRegister, b.i32_val(run.regs[0])},
                                        {kLane, b.i32_val(0)},
@@ -5396,10 +5473,12 @@ private:
       Value rowOffset = b.mul(x64, s.desc.strides[0]);
       Value c0 = b.add(s.y64, b.zext(i64_ty, getNamedOffset(coords, kDim1)));
       Value ge = b.icmp_sge(c0, b.i64_val(0));
-      Value limit = b.sub(s.desc.shapes[1],
-                          b.i64_val(run.regs.size() * s.threadsPerWarp));
-      Value le = b.icmp_sle(c0, limit);
-      Value winOk = b.and_(ge, le);
+      Value upper = aligned
+                        ? b.icmp_slt(c0, s.desc.shapes[1])
+                        : b.icmp_sle(c0, b.sub(s.desc.shapes[1],
+                                               b.i64_val(run.regs.size() *
+                                                         s.threadsPerWarp)));
+      Value winOk = b.and_(ge, upper);
 
       Value inWindow = maybeAnd(rewriter, loc, warpOk, b.and_(rowOk, winOk));
       LLVM::intel::createPredicatedBlock(rewriter, loc, inWindow, [&] {
@@ -5417,6 +5496,8 @@ private:
         return ArrayRef<Value>();
       });
 
+      if (aligned)
+        continue;
       Value outOfWindow = b.xor_(winOk, b.true_val());
       Value inRows =
           maybeAnd(rewriter, loc, warpOk, b.and_(rowOk, outOfWindow));
@@ -6415,10 +6496,10 @@ struct StoreOpToBlockIOConversion
     // unfolded.
     auto unmasked = BlockIOTileSizeInfo::unknown();
     bool unmaskedFolded = false;
-    if (!validate2DBlockStoreTile(ll, contiguousDim, elemSizeInBits, tensorType,
-                                  /*maskAxisInfo=*/nullptr, unmasked,
-                                  unmaskedFolded,
-                                  /*allowColumnBlockFold=*/false))
+    if (!validate2DBlockStoreTile(
+            ll, contiguousDim, elemSizeInBits, tensorType, nullptr,
+            /*maskAxisInfo=*/nullptr, unmasked, unmaskedFolded,
+            /*allowColumnBlockFold=*/false))
       return std::nullopt;
     AxisInfo::DimVectorT constancy = maskAxisInfo->getConstancy();
     if (constancy[contiguousDim] >=
@@ -6439,7 +6520,7 @@ struct StoreOpToBlockIOConversion
     auto relaxedInfo = BlockIOTileSizeInfo::unknown();
     bool relaxedFolded = false;
     if (!validate2DBlockStoreTile(ll, contiguousDim, elemSizeInBits, tensorType,
-                                  &relaxed, relaxedInfo, relaxedFolded,
+                                  nullptr, &relaxed, relaxedInfo, relaxedFolded,
                                   allowColumnBlockFold))
       return std::nullopt;
     assert(relaxedInfo.colDim == static_cast<int>(contiguousDim) &&
@@ -6526,8 +6607,8 @@ struct StoreOpToBlockIOConversion
     bool allowFold = allowStoreColumnBlockFold(op, op.getValue());
     bool foldedColumnBlock = false;
     bool tileIsValid = validate2DBlockStoreTile(
-        llEncoding.value(), contiguousDim, elemSizeInBits, tensorType,
-        nullptr, maskAxisInfo, sizeInfo, foldedColumnBlock, allowFold);
+        llEncoding.value(), contiguousDim, elemSizeInBits, tensorType, nullptr,
+        maskAxisInfo, sizeInfo, foldedColumnBlock, allowFold);
     // A valid tile whose mask is constant over the unmasked tile's height is
     // lowered as it is.
     auto unmasked = BlockIOTileSizeInfo::unknown();

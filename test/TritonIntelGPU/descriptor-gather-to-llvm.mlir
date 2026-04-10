@@ -1,5 +1,131 @@
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s
 
+// The DPAS A layout uses four bf16 elements per subgroup address. The fast
+// path is selected statically only when each chunk is entirely in or out of
+// bounds. The row and column predicates remain on the subgroup loads.
+#fast_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [4, 2], A = [32, 16], B = [16, 32], C = [32, 32]}>
+#fast_dot = #ttg.dot_op<{opIdx = 0, parent = #fast_dpas, kWidth = 1}>
+#fast_x = #ttg.slice<{dim = 1, parent = #fast_dot}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func public @gather_aligned(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #fast_x>, %cols: i32 {tt.divisibility = 16 : i32}, %y: i32 {tt.divisibility = 4 : i32}) -> tensor<32x64xbf16, #fast_dot> {
+    %c1 = arith.constant 1 : i64
+    %c64 = arith.constant 64 : i64
+    %c256 = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%c256, %cols], [%c64, %c1] : <bf16>, <1x64xbf16>
+    %r = ttig.descriptor_gather %desc[%rows, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #fast_x>, i32) -> tensor<32x64xbf16, #fast_dot>
+    tt.return %r : tensor<32x64xbf16, #fast_dot>
+  }
+
+  tt.func public @gather_negative_aligned(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #fast_x>) -> tensor<32x64xbf16, #fast_dot> {
+    %c1 = arith.constant 1 : i64
+    %c64 = arith.constant 64 : i64
+    %c256 = arith.constant 256 : i32
+    %y = arith.constant -16 : i32
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <bf16>, <1x64xbf16>
+    %r = ttig.descriptor_gather %desc[%rows, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #fast_x>, i32) -> tensor<32x64xbf16, #fast_dot>
+    tt.return %r : tensor<32x64xbf16, #fast_dot>
+  }
+
+  tt.func public @gather_unknown_y(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #fast_x>, %y: i32) -> tensor<32x64xbf16, #fast_dot> {
+    %c1 = arith.constant 1 : i64
+    %c64 = arith.constant 64 : i64
+    %c256 = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <bf16>, <1x64xbf16>
+    %r = ttig.descriptor_gather %desc[%rows, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #fast_x>, i32) -> tensor<32x64xbf16, #fast_dot>
+    tt.return %r : tensor<32x64xbf16, #fast_dot>
+  }
+
+  tt.func public @gather_unaligned_y(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #fast_x>) -> tensor<32x64xbf16, #fast_dot> {
+    %c1 = arith.constant 1 : i64
+    %c6 = arith.constant 6 : i32
+    %c64 = arith.constant 64 : i64
+    %c256 = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <bf16>, <1x64xbf16>
+    %r = ttig.descriptor_gather %desc[%rows, %c6] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #fast_x>, i32) -> tensor<32x64xbf16, #fast_dot>
+    tt.return %r : tensor<32x64xbf16, #fast_dot>
+  }
+
+  tt.func public @gather_unaligned_shape(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #fast_x>) -> tensor<32x64xbf16, #fast_dot> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i64
+    %c64 = arith.constant 64 : i64
+    %c62 = arith.constant 62 : i32
+    %c256 = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c62], [%c64, %c1] : <bf16>, <1x64xbf16>
+    %r = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #fast_x>, i32) -> tensor<32x64xbf16, #fast_dot>
+    tt.return %r : tensor<32x64xbf16, #fast_dot>
+  }
+
+  tt.func public @gather_unaligned_base(%base: !tt.ptr<bf16> {tt.divisibility = 4 : i32}, %rows: tensor<32xi32, #fast_x>) -> tensor<32x64xbf16, #fast_dot> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i64
+    %c64 = arith.constant 64 : i64
+    %c256 = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <bf16>, <1x64xbf16>
+    %r = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #fast_x>, i32) -> tensor<32x64xbf16, #fast_dot>
+    tt.return %r : tensor<32x64xbf16, #fast_dot>
+  }
+
+  tt.func public @gather_unaligned_pitch(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #fast_x>, %pitch: i64 {tt.divisibility = 2 : i32}) -> tensor<32x64xbf16, #fast_dot> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i64
+    %c256 = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%pitch, %c1] : <bf16>, <1x64xbf16>
+    %r = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #fast_x>, i32) -> tensor<32x64xbf16, #fast_dot>
+    tt.return %r : tensor<32x64xbf16, #fast_dot>
+  }
+}
+
+// CHECK-LABEL: llvm.func spir_kernelcc @gather_aligned
+// CHECK-NOT: llvm.cond_br
+// CHECK: llvm.icmp "ult"
+// CHECK: llvm.icmp "ult"
+// CHECK: triton_gen.sub_group_gather_load
+// CHECK-NOT: llvm.cond_br
+// CHECK: llvm.return
+// CHECK-LABEL: llvm.func spir_kernelcc @gather_negative_aligned
+// CHECK-NOT: llvm.cond_br
+// CHECK: triton_gen.sub_group_gather_load
+// CHECK-NOT: llvm.cond_br
+// CHECK: llvm.return
+// CHECK-LABEL: llvm.func spir_kernelcc @gather_unknown_y
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.cond_br
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.load {{.*}} -> vector<1xbf16>
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.return
+// CHECK-LABEL: llvm.func spir_kernelcc @gather_unaligned_y
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.cond_br
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.load {{.*}} -> vector<1xbf16>
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.return
+// CHECK-LABEL: llvm.func spir_kernelcc @gather_unaligned_shape
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.cond_br
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.load {{.*}} -> vector<1xbf16>
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.return
+// CHECK-LABEL: llvm.func spir_kernelcc @gather_unaligned_base
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.cond_br
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.load {{.*}} -> vector<1xbf16>
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.return
+// CHECK-LABEL: llvm.func spir_kernelcc @gather_unaligned_pitch
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.cond_br
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.load {{.*}} -> vector<1xbf16>
+// CHECK-NOT: triton_gen.sub_group_gather_load
+// CHECK: llvm.return
+
+// -----
+
 // ttig.descriptor_gather lowers to one load per `vec` registers that are adjacent
 // columns of one row, predicated on the chunk's row and first column (vec divides
 // shape[1] and is aligned with y). With ttig.support_predicated_io the loads are
@@ -81,6 +207,27 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32}
 // CHECK:     %[[ZERO:.*]] = llvm.mlir.zero : vector<4xi32>
 // CHECK:     llvm.cond_br %{{.*}}, ^{{.*}}, ^{{.*}}(%[[ZERO]] : vector<4xi32>)
 // CHECK:     llvm.load %{{.*}} : !llvm.ptr<1> -> vector<4xi32>
+// CHECK-NOT: triton_gen.predicated_load
+
+// -----
+
+// A runtime column offset with known divisibility retains vectorized loads.
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#slice_x = #ttg.slice<{dim = 1, parent = #blocked}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+  tt.func public @aligned_runtime_y(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<64xi32, #slice_x>, %y: i32 {tt.divisibility = 16 : i32}) -> tensor<64x128xbf16, #blocked> {
+    %c1_i64 = arith.constant 1 : i64
+    %c256_i32 = arith.constant 256 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c128_i64 = arith.constant 128 : i64
+    %desc = tt.make_tensor_descriptor %arg0, [%c256_i32, %c128_i32], [%c128_i64, %c1_i64] : <bf16>, <1x128xbf16>
+    %result = ttig.descriptor_gather %desc[%arg1, %y] : (!tt.tensordesc<1x128xbf16>, tensor<64xi32, #slice_x>, i32) -> tensor<64x128xbf16, #blocked>
+    tt.return %result : tensor<64x128xbf16, #blocked>
+  }
+}
+
+// CHECK-LABEL: llvm.func spir_kernelcc @aligned_runtime_y
+// CHECK-COUNT-8: triton_gen.predicated_load {{.*}} -> vector<4xi32>
 // CHECK-NOT: triton_gen.predicated_load
 
 // -----
@@ -195,7 +342,7 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// Test 7: DPAS dot-operand result layout lowers through RV too.
+// Test 7: this DPAS dot-operand layout uses subgroup gathers.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 #slice_x = #ttg.slice<{dim = 1, parent = #dot0}>
@@ -212,9 +359,10 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
 }
 
 // CHECK-LABEL: llvm.func spir_kernelcc @dot_operand
-// CHECK-NOT: triton_gen.sub_group_gather_load
-// CHECK-COUNT-32: triton_gen.predicated_load {{.*}} -> i16
-// CHECK-NOT: triton_gen.predicated_load
+// CHECK-NOT: llvm.cond_br
+// CHECK-COUNT-4: triton_gen.sub_group_gather_load {{.*}} -> vector<8xf16>
+// CHECK-NOT: llvm.cond_br
+// CHECK: llvm.return
 
 // -----
 

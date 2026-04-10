@@ -6,8 +6,8 @@
 
 // COM: A gather on a device-side descriptor stays native (later lowered as
 // COM: ttig.descriptor_gather) when the descriptor uses zero padding, the elements
-// COM: are at least 8 bits wide (not i1), the last stride is 1, the column offset is
-// COM: the constant 0 and the row access is proven 16-byte aligned. Otherwise its
+// COM: are at least 8 bits wide (not i1), the last stride is 1, and the row
+// COM: access is proven 16-byte aligned. Otherwise its
 // COM: makers are expanded and the gather becomes a masked tt.load, as before.
 // COM: The first RUN line checks these rules with the tile-class rule off; CLS, NW2 and NW8
 // COM: check the class rule (last section) at 4, 2 and 8 warps.
@@ -203,7 +203,7 @@ module {
 
 // COM: One function per admission rule; each is admissible but for its rule.
 module {
-  // COM: A runtime column offset is rejected, even one proven 16-aligned.
+  // COM: Runtime and constant nonzero column offsets stay native.
   tt.func public @runtime_y(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %idx: tensor<32xi32>, %y: i32 {tt.divisibility = 16 : i32}) -> tensor<32x64xbf16> {
     %c1_i64 = arith.constant 1 : i64
     %c64_i64 = arith.constant 64 : i64
@@ -212,7 +212,6 @@ module {
     %g = tt.descriptor_gather %desc[%idx, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32>, i32) -> tensor<32x64xbf16>
     tt.return %g : tensor<32x64xbf16>
   }
-  // COM: A nonzero constant column offset is rejected.
   tt.func public @const_y16(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %idx: tensor<32xi32>) -> tensor<32x64xbf16> {
     %c16_i32 = arith.constant 16 : i32
     %c1_i64 = arith.constant 1 : i64
@@ -220,6 +219,14 @@ module {
     %c256_i32 = arith.constant 256 : i32
     %desc = tt.make_tensor_descriptor %arg0, [%c256_i32, %c256_i32], [%c64_i64, %c1_i64] : <bf16>, <1x64xbf16>
     %g = tt.descriptor_gather %desc[%idx, %c16_i32] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32>, i32) -> tensor<32x64xbf16>
+    tt.return %g : tensor<32x64xbf16>
+  }
+  tt.func public @unaligned_y(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %idx: tensor<32xi32>, %y: i32) -> tensor<32x64xbf16> {
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c256_i32 = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %arg0, [%c256_i32, %c256_i32], [%c64_i64, %c1_i64] : <bf16>, <1x64xbf16>
+    %g = tt.descriptor_gather %desc[%idx, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32>, i32) -> tensor<32x64xbf16>
     tt.return %g : tensor<32x64xbf16>
   }
   // COM: A shape hint of 12 has power-of-two divisor 4 (8 bytes) and is rejected.
@@ -263,11 +270,14 @@ module {
 }
 
 // CHECK-LABEL: @runtime_y
-// CHECK-NOT:   tt.descriptor_gather
-// CHECK:       tt.load
+// CHECK:       tt.descriptor_gather
+// CHECK-NOT:   tt.load
 // CHECK-LABEL: @const_y16
-// CHECK-NOT:   tt.descriptor_gather
-// CHECK:       tt.load
+// CHECK:       tt.descriptor_gather
+// CHECK-NOT:   tt.load
+// CHECK-LABEL: @unaligned_y
+// CHECK:       tt.descriptor_gather
+// CHECK-NOT:   tt.load
 // CHECK-LABEL: @shape_div12
 // CHECK-NOT:   tt.descriptor_gather
 // CHECK:       tt.load
@@ -282,7 +292,7 @@ module {
 
 // COM: One function per class rule; bytes are per warp (num-warps 4 by default, 2 and 8 under NW2 and NW8).
 module {
-  // COM: An f16/bf16 tile used only as a tt.dot A operand is native on 2 or 4 warps ...
+  // COM: An f16/bf16 tile used only as a tt.dot A operand is native ...
   tt.func public @dot16_1k(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %idx: tensor<32xi32>, %b: tensor<128x64xbf16>) -> tensor<32x64xf32> {
     %c0_i32 = arith.constant 0 : i32
     %c1_i64 = arith.constant 1 : i64
@@ -354,7 +364,7 @@ module {
     tt.return %d : tensor<32x16xf32>
   }
 
-  // COM: An f8E4M3FN tile converted by tt.fp_to_fp is native on 4 warps at 2-4 KiB per warp: not at 1 KiB ...
+  // COM: An f8E4M3FN tile converted by tt.fp_to_fp is native at 2-4 KiB per warp: not at 1 KiB ...
   tt.func public @fp8_cvt_1k(%arg0: !tt.ptr<f8E4M3FN> {tt.divisibility = 16 : i32}, %idx: tensor<32xi32>) -> tensor<32x128xf32> {
     %c0_i32 = arith.constant 0 : i32
     %c1_i64 = arith.constant 1 : i64
@@ -484,9 +494,9 @@ module {
 // NW2-LABEL: @f32_dot
 // NW2-NOT:   tt.descriptor_gather
 // NW2-LABEL: @fp8_cvt_1k
-// NW2-NOT:   tt.descriptor_gather
+// NW2:       tt.descriptor_gather
 // NW2-LABEL: @fp8_cvt_2k
-// NW2-NOT:   tt.descriptor_gather
+// NW2:       tt.descriptor_gather
 // NW2-LABEL: @fp8_cvt_4k
 // NW2-NOT:   tt.descriptor_gather
 // NW2-LABEL: @fp8_cvt_8k
@@ -496,9 +506,9 @@ module {
 // NW2-LABEL: @fp8e5_cvt
 // NW2-NOT:   tt.descriptor_gather
 // NW8-LABEL: @dot16_1k
-// NW8-NOT:   tt.descriptor_gather
+// NW8:       tt.descriptor_gather
 // NW8-LABEL: @dot16_8k
-// NW8-NOT:   tt.descriptor_gather
+// NW8:       tt.descriptor_gather
 // NW8-LABEL: @dotB16
 // NW8-NOT:   tt.descriptor_gather
 // NW8-LABEL: @dotA_and_store16
@@ -510,10 +520,50 @@ module {
 // NW8-LABEL: @fp8_cvt_2k
 // NW8-NOT:   tt.descriptor_gather
 // NW8-LABEL: @fp8_cvt_4k
-// NW8-NOT:   tt.descriptor_gather
+// NW8:       tt.descriptor_gather
 // NW8-LABEL: @fp8_cvt_8k
-// NW8-NOT:   tt.descriptor_gather
+// NW8:       tt.descriptor_gather
 // NW8-LABEL: @fp8_dot
 // NW8-NOT:   tt.descriptor_gather
 // NW8-LABEL: @fp8e5_cvt
 // NW8-NOT:   tt.descriptor_gather
+
+// -----
+
+// COM: The fused MoE pattern uses a nonzero, loop-varying K offset.
+module {
+  tt.func public @dot_loop_offset(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %idx: tensor<32xi32>, %b: tensor<64x32xbf16>, %n: i32) -> tensor<32x32xf32> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c64 = arith.constant 64 : i32
+    %c256 = arith.constant 256 : i32
+    %stride = arith.constant 256 : i64
+    %one = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %arg0, [%c256, %c256], [%stride, %one] : <bf16>, <1x64xbf16>
+    %acc = arith.constant dense<0.000000e+00> : tensor<32x32xf32>
+    %result = scf.for %i = %c0 to %n step %c1 iter_args(%a = %acc) -> (tensor<32x32xf32>) : i32 {
+      %y = arith.muli %i, %c64 : i32
+      %g = tt.descriptor_gather %desc[%idx, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32>, i32) -> tensor<32x64xbf16>
+      %d = tt.dot %g, %b, %a : tensor<32x64xbf16> * tensor<64x32xbf16> -> tensor<32x32xf32>
+      scf.yield %d : tensor<32x32xf32>
+    }
+    tt.return %result : tensor<32x32xf32>
+  }
+}
+
+// CHECK-LABEL: @dot_loop_offset
+// CHECK:       scf.for
+// CHECK:       tt.descriptor_gather
+// CHECK:       tt.dot
+// CLS-LABEL: @dot_loop_offset
+// CLS:       scf.for
+// CLS:       tt.descriptor_gather
+// CLS:       tt.dot
+// NW2-LABEL: @dot_loop_offset
+// NW2:       scf.for
+// NW2:       tt.descriptor_gather
+// NW2:       tt.dot
+// NW8-LABEL: @dot_loop_offset
+// NW8:       scf.for
+// NW8:       tt.descriptor_gather
+// NW8:       tt.dot

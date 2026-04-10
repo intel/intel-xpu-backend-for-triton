@@ -1,8 +1,8 @@
-"""Native descriptor gathers (#8666) on XPU: a gather with a constant zero column offset, a 16-byte-aligned row
+"""Native descriptor gathers (#8666) on XPU: a gather with a 16-byte-aligned row
 access and a measured tile class (here 16-bit tt.dot A operands and an fp8 reduction) stays a ttig.descriptor_gather,
-reads zero out of bounds, and emits the same multiset of global-load widths as the pointer expansion
-(TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1); any other gather, including the 16-bit stores and reductions here,
-is expanded exactly as with that switch.
+reads zero out of bounds, and either uses subgroup gather loads or emits the same multiset of global-load widths as
+the pointer expansion (TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1); any other gather, including the 16-bit stores
+and reductions here, is expanded exactly as with that switch.
 """
 
 import os
@@ -56,6 +56,22 @@ def _gather_dot(out_ptr, a_ptr, b_ptr, idx_ptr, y, X, K, BLOCK_M: tl.constexpr, 
     a = a_desc.gather(idx, 0 if Y0 else y)
     b = tl.load(b_ptr + tl.arange(0, BLOCK_K)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :])
     tl.store(out_ptr + tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :], tl.dot(a, b))
+
+
+@triton.jit
+def _gather_dot_loop(out_ptr, a_ptr, b_ptr, idx_ptr, X, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                     BLOCK_K: tl.constexpr):
+    idx = tl.load(idx_ptr + tl.arange(0, BLOCK_M))
+    desc = tl.make_tensor_descriptor(a_ptr, [X, K], [K, 1], [1, BLOCK_K])
+    n = tl.arange(0, BLOCK_N)
+    k = tl.arange(0, BLOCK_K)
+    acc = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
+    for tile in range(tl.cdiv(K, BLOCK_K)):
+        cols = tile * BLOCK_K + k
+        a = desc.gather(idx, tile * BLOCK_K)
+        b = tl.load(b_ptr + cols[:, None] * BLOCK_N + n[None, :], cols[:, None] < K, 0)
+        acc = tl.dot(a, b, acc)
+    tl.store(out_ptr + tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + n[None, :], acc)
 
 
 @triton.jit
@@ -125,8 +141,7 @@ def _load_widths(llir, masked_only=False):
 
 def _launch_arms(kernel, monkeypatch, admitted, *args, **kwargs):
     """Launch `kernel` natively and compare it with a separate JITFunction compiled, not launched, with the pointer
-    expansion: an admitted gather stays native with the same multiset of global load widths, and a rejected one
-    compiles to the pointer arm's TTGIR."""
+    expansion: an admitted gather stays native, and a rejected one compiles to the pointer arm's TTGIR."""
     monkeypatch.setenv(ENV, "1")
     pointer = triton.jit(kernel.fn).warmup(*args, grid=(1, ), **kwargs)
     monkeypatch.delenv(ENV)
@@ -134,7 +149,8 @@ def _launch_arms(kernel, monkeypatch, admitted, *args, **kwargs):
     assert "ttig.descriptor_gather" not in pointer.asm["ttgir"]
     if admitted:
         _check_native(native)
-        assert _load_widths(native.asm["llir"]) == _load_widths(pointer.asm["llir"])
+        if "lsc_load.ugm" not in native.asm["llir"]:
+            assert _load_widths(native.asm["llir"]) == _load_widths(pointer.asm["llir"])
     else:
         assert native.asm["ttgir"] == pointer.asm["ttgir"]
     return native
@@ -145,10 +161,10 @@ def _aligned(y, src):
     return y % 16 == 0 and src.shape[1] % 16 == 0
 
 
-def _admitted(y0, src):
+def _admitted(src):
     """The admission rule for these 16-bit tt.dot operands at 4 warps (their tile classes are native): a constexpr
-    y = 0 and a pitch and shape (both src.shape[1]) that launch specialization proves are multiples of 16 elements."""
-    return y0 and src.shape[1] % 16 == 0
+    pitch and shape (both src.shape[1]) that launch specialization proves are multiples of 16 elements."""
+    return src.shape[1] % 16 == 0
 
 
 def _check_native(kernel):
@@ -194,33 +210,80 @@ def test_gather_dot(case, y0, device, monkeypatch):
     a, idx, y = _make_case(case, 64, 32, torch.float16, device)
     b = torch.randn(32, 64, device=device, dtype=torch.float16)
     out = torch.empty(64, 64, device=device)
-    k = _launch_arms(_gather_dot, monkeypatch, _admitted(y0, a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32,
-                     Y0=y0, num_warps=4)
-    assert "lsc_load.ugm" not in k.asm["llir"]
+    _launch_arms(_gather_dot, monkeypatch, _admitted(a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32, Y0=y0,
+                 num_warps=4)
     ref = _gather_ref(a, idx, y, 32).float() @ b.float()
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
 
-@pytest.mark.parametrize("num_warps", [4, 8])
-def test_gather_dot_class_num_warps(num_warps, device, monkeypatch):
-    """The class gate reads the kernel's num_warps: a 2 KiB-per-warp fp16 dot operand stays native at 4 warps and takes
-    the pointer expansion at 8, which is outside the measured 2 or 4."""
-    a, idx, y = _make_case("in_bounds", 64, 64, torch.float16, device)
-    b = torch.randn(64, 64, device=device, dtype=torch.float16)
+@pytest.mark.parametrize("y", [16, 50, -3, -16])
+def test_gather_dot_nonzero_offset(y, device):
+    torch.manual_seed(0)
+    a = torch.randn(128, 64, device=device, dtype=torch.float16)
+    idx = torch.randperm(128, device=device)[:64].to(torch.int32)
+    idx[0] = -1
+    b = torch.randn(32, 64, device=device, dtype=a.dtype)
     out = torch.empty(64, 64, device=device)
-    _launch_arms(_gather_dot, monkeypatch, num_warps == 4, out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 64,
-                 Y0=True, num_warps=num_warps)
+    kernel = _gather_dot[(1, )](out, a, b, idx, y, 128, 64, 64, 64, 32, num_warps=4)
+    _check_native(kernel)
+    torch.testing.assert_close(out, _gather_ref(a, idx, y, 32).float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("y", [0, 48, -16, -3])
+def test_gather_dot_chunk_boundaries(y, device):
+    torch.manual_seed(0)
+    a = torch.randn(128, 80, device=device, dtype=torch.bfloat16)
+    idx = torch.randperm(128, device=device)[:32].to(torch.int32)
+    idx[0] = -1
+    b = torch.randn(64, 128, device=device, dtype=a.dtype)
+    out = torch.empty(32, 128, device=device)
+    kernel = _gather_dot[(1, )](out, a, b, idx, y, 128, 80, 32, 128, 64, num_warps=4)
+    _check_native(kernel)
     torch.testing.assert_close(out, _gather_ref(a, idx, y, 64).float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_gather_dot_loop_offsets(device):
+    torch.manual_seed(0)
+    a = torch.randn(128, 144, device=device, dtype=torch.bfloat16)
+    idx = torch.randperm(128, device=device)[:64].to(torch.int32)
+    idx[0] = -1
+    b = torch.randn(144, 64, device=device, dtype=a.dtype)
+    out = torch.empty(64, 64, device=device)
+    kernel = _gather_dot_loop[(1, )](out, a, b, idx, 128, 144, 64, 64, 32, num_warps=4)
+    _check_native(kernel)
+    torch.testing.assert_close(out, _gather_ref(a, idx, 0, 144).float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("num_warps", [2, 4, 8])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_gather_dot_class_num_warps(num_warps, dtype, device):
+    a, idx, y = _make_case("rows", 128, 64, dtype, device)
+    b = torch.randn(64, 64, device=device, dtype=dtype)
+    out = torch.empty(128, 64, device=device)
+    kernel = _gather_dot[(1, )](out, a, b, idx, y, a.shape[0], a.shape[1], 128, 64, 64, Y0=True, num_warps=num_warps)
+    _check_native(kernel)
+    torch.testing.assert_close(out, _gather_ref(a, idx, y, 64).float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("num_warps, block_x", [(2, 32), (4, 64), (8, 128)])
+def test_gather_fp8_class_num_warps(num_warps, block_x, device):
+    src, idx, y = _make_case("rows", block_x, 128, torch.float8_e4m3fn, device)
+    w = torch.randn(128, device=device)
+    out = torch.empty(block_x, device=device)
+    kernel = _gather_reduce[(1, )](out, src, idx, w, y, src.shape[0], src.shape[1], block_x, 128, Y0=True,
+                                   num_warps=num_warps)
+    _check_native(kernel)
+    ref = (_gather_ref(src.float(), idx, y, 128) * w[None, :]).sum(1)
+    torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize("y0", [True, False])
 def test_gather_reduce_fp8(y0, device, monkeypatch):
-    """An fp8 tile converted by tt.fp_to_fp, at 2 KiB per warp on 4 warps, stays native with a constexpr y = 0 and
-    takes the pointer expansion with a runtime y."""
+    """An fp8 tile converted by tt.fp_to_fp stays native with either constexpr or runtime y."""
     src, idx, y = _make_case("rows", 64, 128, torch.float8_e4m3fn, device)
     w = torch.randn(128, device=device)
     out = torch.empty(64, device=device)
-    _launch_arms(_gather_reduce, monkeypatch, y0, out, src, idx, w, y, src.shape[0], src.shape[1], 64, 128, Y0=y0,
+    _launch_arms(_gather_reduce, monkeypatch, True, out, src, idx, w, y, src.shape[0], src.shape[1], 64, 128, Y0=y0,
                  num_warps=4)
     ref = (_gather_ref(src.float(), idx, y, 128) * w[None, :]).sum(1)
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-3)
