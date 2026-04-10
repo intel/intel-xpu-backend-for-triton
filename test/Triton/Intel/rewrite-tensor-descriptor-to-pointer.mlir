@@ -1586,3 +1586,70 @@ module {
     tt.return %x : tensor<16x!tt.fp4e2m1x2>
   }
 }
+
+// -----
+
+// COM: Native scatter admission must not depend on dot-source recognition.
+// COM: In particular, dot-plus-add combining runs after descriptor rewriting.
+module {
+  // CHECK-LABEL: @scatter_arithmetic_source
+  // CHECK: arith.addf
+  // CHECK-NOT: tt.store
+  // CHECK: tt.descriptor_scatter
+  // RAW-LABEL: @scatter_arithmetic_source
+  // RAW: tt.descriptor_scatter
+  // TWICE-LABEL: @scatter_arithmetic_source
+  // TWICE: tt.descriptor_scatter
+  tt.func public @scatter_arithmetic_source(
+      %ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+      %rows: tensor<32xi32>, %lhs: tensor<32x128xf32>,
+      %rhs: tensor<32x128xf32>) {
+    %c1 = arith.constant 1 : i64
+    %stride = arith.constant 128 : i64
+    %size = arith.constant 128 : i32
+    %y = arith.constant 0 : i32
+    %desc = tt.make_tensor_descriptor %ptr, [%size, %size], [%stride, %c1] : <f32>, <1x128xf32>
+    %sum = arith.addf %lhs, %rhs : tensor<32x128xf32>
+    tt.descriptor_scatter %desc[%rows, %y], %sum : !tt.tensordesc<1x128xf32>, tensor<32xi32>, i32, tensor<32x128xf32>
+    tt.return
+  }
+
+  // CHECK-LABEL: @scatter_zero_source
+  // CHECK-NOT: tt.store
+  // CHECK: tt.descriptor_scatter
+  // RAW-LABEL: @scatter_zero_source
+  // RAW: tt.descriptor_scatter
+  // TWICE-LABEL: @scatter_zero_source
+  // TWICE: tt.descriptor_scatter
+  tt.func public @scatter_zero_source(
+      %ptr: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
+      %rows: tensor<32xi32>) {
+    %c1 = arith.constant 1 : i64
+    %stride = arith.constant 128 : i64
+    %size = arith.constant 128 : i32
+    %y = arith.constant 0 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x128xbf16>
+    %desc = tt.make_tensor_descriptor %ptr, [%size, %size], [%stride, %c1] : <bf16>, <1x128xbf16>
+    tt.descriptor_scatter %desc[%rows, %y], %zero : !tt.tensordesc<1x128xbf16>, tensor<32xi32>, i32, tensor<32x128xbf16>
+    tt.return
+  }
+
+  // CHECK-LABEL: @scatter_unaligned_source
+  // CHECK-NOT: tt.descriptor_scatter
+  // CHECK: tt.store
+  // RAW-LABEL: @scatter_unaligned_source
+  // RAW: tt.store
+  // TWICE-LABEL: @scatter_unaligned_source
+  // TWICE: tt.store
+  tt.func public @scatter_unaligned_source(
+      %ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+      %rows: tensor<32xi32>, %value: tensor<32x128xf32>) {
+    %c1 = arith.constant 1 : i64
+    %stride = arith.constant 128 : i64
+    %size = arith.constant 128 : i32
+    %y = arith.constant 1 : i32
+    %desc = tt.make_tensor_descriptor %ptr, [%size, %size], [%stride, %c1] : <f32>, <1x128xf32>
+    tt.descriptor_scatter %desc[%rows, %y], %value : !tt.tensordesc<1x128xf32>, tensor<32xi32>, i32, tensor<32x128xf32>
+    tt.return
+  }
+}

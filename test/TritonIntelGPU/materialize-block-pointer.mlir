@@ -1,4 +1,77 @@
 // RUN: triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer | FileCheck %s
+// RUN: triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer --tritonintelgpu-remove-layout-conversions | FileCheck %s --check-prefix=LAYOUT
+
+// COM: The fused MoE gather can be relabeled directly to the DPAS A layout.
+#gather = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#gather_x = #ttg.slice<{dim = 1, parent = #gather}>
+#mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [4, 2], A = [32, 16], B = [16, 32], C = [32, 32]}>
+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>
+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: @intel_gather_dot
+  // LAYOUT-LABEL: @intel_gather_dot
+  tt.func public @intel_gather_dot(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %idx_ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %pitch: i64 {tt.divisibility = 16 : i32}, %y: i32, %b: tensor<64x128xbf16, #dot_b>, %acc: tensor<32x128xf32, #mma>) -> tensor<32x128xf32, #mma> {
+    %c1 = arith.constant 1 : i64
+    %size = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%size, %size], [%pitch, %c1] : <bf16>, <1x64xbf16>
+    %range = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #gather_x>
+    %idx_base = tt.splat %idx_ptr : !tt.ptr<i32> -> tensor<32x!tt.ptr<i32>, #gather_x>
+    %idx_addrs = tt.addptr %idx_base, %range : tensor<32x!tt.ptr<i32>, #gather_x>, tensor<32xi32, #gather_x>
+    %indices = tt.load %idx_addrs : tensor<32x!tt.ptr<i32>, #gather_x>
+    // CHECK: ttig.descriptor_gather {{.*}} {ttig.block_io = "row_major"}
+    // LAYOUT: %[[A:.*]] = ttig.descriptor_gather {{.*}} {ttig.block_io = "row_major"} {{.*}} -> tensor<32x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #[[MMA:.*]], kWidth = 1}>>
+    // LAYOUT-NOT: ttg.convert_layout %[[A]]
+    // LAYOUT: tt.dot %[[A]],
+    %a = ttig.descriptor_gather %desc[%indices, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #gather_x>, i32) -> tensor<32x64xbf16, #gather>
+    %a_dot = ttg.convert_layout %a : tensor<32x64xbf16, #gather> -> tensor<32x64xbf16, #dot_a>
+    %result = tt.dot %a_dot, %b, %acc : tensor<32x64xbf16, #dot_a> * tensor<64x128xbf16, #dot_b> -> tensor<32x128xf32, #mma>
+    tt.return %result : tensor<32x128xf32, #mma>
+  }
+}
+
+// -----
+
+// COM: Intel descriptor gathers use the same stride checks as Triton gathers.
+#gather = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#gather_x = #ttg.slice<{dim = 1, parent = #gather}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: @intel_gather_stride_checks
+  tt.func public @intel_gather_stride_checks(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %indices: tensor<32xi32, #gather_x>, %pitch: i64, %last: i64, %y: i32) -> (tensor<32x64xbf16, #gather>, tensor<32x64xbf16, #gather>, tensor<32x64xbf16, #gather>) {
+    %c1 = arith.constant 1 : i64
+    %c64 = arith.constant 64 : i64
+    %size = arith.constant 256 : i32
+    %good = tt.make_tensor_descriptor %base, [%size, %size], [%c64, %c1] : <bf16>, <1x64xbf16>
+    %unknown_pitch = tt.make_tensor_descriptor %base, [%size, %size], [%pitch, %c1] : <bf16>, <1x64xbf16>
+    %unknown_last = tt.make_tensor_descriptor %base, [%size, %size], [%c64, %last] : <bf16>, <1x64xbf16>
+    // CHECK: ttig.descriptor_gather {{.*}} {ttig.block_io = "row_major"}
+    %a = ttig.descriptor_gather %good[%indices, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #gather_x>, i32) -> tensor<32x64xbf16, #gather>
+    // CHECK: ttig.descriptor_gather {{.*}} : (!tt.tensordesc
+    %b = ttig.descriptor_gather %unknown_pitch[%indices, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #gather_x>, i32) -> tensor<32x64xbf16, #gather>
+    // CHECK: ttig.descriptor_gather {{.*}} : (!tt.tensordesc
+    %c = ttig.descriptor_gather %unknown_last[%indices, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #gather_x>, i32) -> tensor<32x64xbf16, #gather>
+    tt.return %a, %b, %c : tensor<32x64xbf16, #gather>, tensor<32x64xbf16, #gather>, tensor<32x64xbf16, #gather>
+  }
+}
+
+// -----
+
+// COM: No annotation is added without the target capability.
+#gather = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#gather_x = #ttg.slice<{dim = 1, parent = #gather}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @intel_gather_without_block_io_capability
+  tt.func public @intel_gather_without_block_io_capability(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %indices: tensor<32xi32, #gather_x>, %y: i32) -> tensor<32x64xbf16, #gather> {
+    %c1 = arith.constant 1 : i64
+    %c64 = arith.constant 64 : i64
+    %size = arith.constant 256 : i32
+    %desc = tt.make_tensor_descriptor %base, [%size, %size], [%c64, %c1] : <bf16>, <1x64xbf16>
+    // CHECK: ttig.descriptor_gather {{.*}} : (!tt.tensordesc
+    %g = ttig.descriptor_gather %desc[%indices, %y] : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #gather_x>, i32) -> tensor<32x64xbf16, #gather>
+    tt.return %g : tensor<32x64xbf16, #gather>
+  }
+}
+
+// -----
 
 // COM: Ensure pointers with strides [0, 1]/[1, 0] are considered row/column major respectively.
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 4], warpsPerCTA = [32, 1], order = [1, 0]}>

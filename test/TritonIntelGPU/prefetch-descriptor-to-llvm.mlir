@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s
+// RUN: env TRITON_INTEL_ENABLE_COORP_GATHER_PREFETCH=1 triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s
 
 // COM: Test row-major descriptor prefetch lowering.
 // COM: Tensor descriptor struct layout: { shape[rank], stride[rank], base }
@@ -164,6 +165,39 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     // CHECK:     triton_gen.2Dblockprefetch {{.*}} {elem_size_in_bits = 16, tile_width = 32, tile_height = 4, v_blocks = 1, cache_control = L1C_L3C}
     ttig.descriptor_prefetch %desc[%c0_i32, %c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<2x16x32xf16>
 
+    tt.return
+  }
+}
+
+// -----
+
+// Gather prefetch must reject rows equal to the extent and check the whole
+// prefetch block at its absolute column, including the descriptor's K offset.
+#gather_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
+#gather_dot = #ttg.dot_op<{opIdx = 0, parent = #gather_dpas, kWidth = 1}>
+#gather_rows = #ttg.slice<{dim = 1, parent = #gather_dot}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_prefetch_bounds(
+  tt.func public @gather_prefetch_bounds(%base: !tt.ptr<bf16>, %rows: tensor<8xi32, #gather_rows>, %y: i32) {
+    %c1 = arith.constant 1 : i64
+    %c80 = arith.constant 80 : i32
+    %c2048 = arith.constant 2048 : i32
+    %stride = arith.constant 2048 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c80, %c2048], [%stride, %c1] : <bf16>, <1x32xbf16>
+    // CHECK: %[[HEIGHT:.*]] = llvm.extractvalue {{.*}}[0] : !llvm.struct<(i64, i64, i64, i64, ptr<1>)>
+    // CHECK: %[[WIDTH:.*]] = llvm.extractvalue {{.*}}[1] : !llvm.struct<(i64, i64, i64, i64, ptr<1>)>
+    // CHECK: %[[ROW_OK:.*]] = llvm.icmp "ult" {{.*}}, %[[HEIGHT]] : i64
+    // CHECK: %[[Y:.*]] = llvm.sext {{.*}} : i32 to i64
+    // CHECK: %[[COL:.*]] = llvm.add %[[Y]], {{.*}} : i64
+    // CHECK: %[[SPAN:.*]] = llvm.mlir.constant(32 : i64) : i64
+    // CHECK: %[[END:.*]] = llvm.add %[[COL]], %[[SPAN]] : i64
+    // CHECK-DAG: %[[COL_OK:.*]] = llvm.icmp "ult" %[[COL]], %[[WIDTH]] : i64
+    // CHECK-DAG: %[[END_OK:.*]] = llvm.icmp "ule" %[[END]], %[[WIDTH]] : i64
+    // CHECK: %[[BLOCK_OK:.*]] = llvm.and %[[COL_OK]], %[[END_OK]] : i1
+    // CHECK: %[[VALID:.*]] = llvm.and %[[ROW_OK]], %[[BLOCK_OK]] : i1
+    // CHECK: llvm.cond_br %[[VALID]]
+    // CHECK: llvm.call {{.*}}LSCSimdBlockPrefetch
+    ttig.descriptor_gather_prefetch %desc[%rows, %y] {ttig.block_io = "row_major"} : !tt.tensordesc<1x32xbf16>, tensor<8xi32, #gather_rows>, i32
     tt.return
   }
 }

@@ -511,3 +511,48 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
     tt.return %2#0 : tensor<64x256xf32, #dpas>
   }
 }
+
+// -----
+
+// COM: Native Intel descriptor gathers must participate in prefetch creation
+// COM: and scheduling together with descriptor loads feeding the other operand.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [4, 2]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#rows = #ttg.slice<{dim = 1, parent = #dot0}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: @matmul_native_descriptor_gather
+  // CHECK: ttig.descriptor_gather_prefetch
+  // CHECK: ttig.descriptor_prefetch
+  // CHECK: ttig.descriptor_gather_prefetch
+  // CHECK: ttig.descriptor_prefetch
+  // CHECK: scf.for
+  // CHECK: ttig.descriptor_gather_prefetch
+  // CHECK: ttig.descriptor_prefetch
+  // CHECK: ttig.descriptor_gather
+  // CHECK: tt.descriptor_load
+  // CHECK: tt.dot
+  tt.func public @matmul_native_descriptor_gather(
+      %a: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
+      %b: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
+      %indices: tensor<32xi32, #rows>, %iters: i32) -> tensor<32x128xf32, #dpas> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %c2048 = arith.constant 2048 : i32
+    %s1 = arith.constant 1 : i64
+    %s2048 = arith.constant 2048 : i64
+    %zero = arith.constant dense<0.0> : tensor<32x128xf32, #dpas>
+    %ad = tt.make_tensor_descriptor %a, [%c128, %c2048], [%s2048, %s1] : <bf16>, <1x64xbf16>
+    %bd = tt.make_tensor_descriptor %b, [%c128, %c2048], [%s2048, %s1] : <bf16>, <128x64xbf16>
+    %result = scf.for %iv = %c0 to %iters step %c1 iter_args(%acc = %zero) -> tensor<32x128xf32, #dpas> : i32 {
+      %k = arith.muli %iv, %c64 : i32
+      %av = ttig.descriptor_gather %ad[%indices, %k] {ttig.block_io = "row_major"} : (!tt.tensordesc<1x64xbf16>, tensor<32xi32, #rows>, i32) -> tensor<32x64xbf16, #dot0>
+      %bv = tt.descriptor_load %bd[%c0, %k] {ttig.block_io = "column_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<128x64xbf16> -> tensor<64x128xbf16, #dot1>
+      %next = tt.dot %av, %bv, %acc : tensor<32x64xbf16, #dot0> * tensor<64x128xbf16, #dot1> -> tensor<32x128xf32, #dpas>
+      scf.yield %next : tensor<32x128xf32, #dpas>
+    }
+    tt.return %result : tensor<32x128xf32, #dpas>
+  }
+}

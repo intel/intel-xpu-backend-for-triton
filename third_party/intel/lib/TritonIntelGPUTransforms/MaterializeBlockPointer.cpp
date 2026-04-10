@@ -276,6 +276,9 @@ public:
     mod.walk([&](tt::DescriptorGatherOp op) {
       visit(op, axisInfoAnalysis, context);
     });
+    mod.walk([&](ttgi::DescriptorGatherOp op) {
+      visit(op, axisInfoAnalysis, context);
+    });
     mod.walk([&](tt::DescriptorStoreOp op) {
       visit(op, axisInfoAnalysis, context);
     });
@@ -369,6 +372,12 @@ private:
     visitDescriptor(op, op.getResult().getType(), axisInfoAnalysis, context);
   }
 
+  void visit(ttgi::DescriptorGatherOp op,
+             tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+             MLIRContext *context) const {
+    visitDescriptor(op, op.getResult().getType(), axisInfoAnalysis, context);
+  }
+
   void visit(tt::DescriptorStoreOp op,
              tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
              MLIRContext *context) const {
@@ -422,7 +431,8 @@ private:
       }
     }
 
-    if constexpr (!std::is_same_v<OpType, tt::DescriptorGatherOp>) {
+    if constexpr (!std::is_same_v<OpType, tt::DescriptorGatherOp> &&
+                  !std::is_same_v<OpType, ttgi::DescriptorGatherOp>) {
       if (!satisfies2DBlockReadAlignment(op, axisInfoAnalysis)) {
         LDBG("Alignment checks failed for: " << *op);
         return;

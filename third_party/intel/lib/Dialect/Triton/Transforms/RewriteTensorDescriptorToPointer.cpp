@@ -1518,14 +1518,13 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
 }
 
 // One of the gather admission checks (all are listed at the DescriptorGatherOp
-// case below): column offset 0, elements of at least 8 bits (so no i1), and a
-// row access proven 16-byte aligned.
+// case below): elements of at least 8 bits (so no i1), and a row access
+// proven 16-byte aligned. The lowering accounts for column offset alignment
+// when selecting its vector width.
 // Power-of-two divisors, not floors, keep non-power-of-two hints from
 // overclaiming.
 static bool isAlignedNativeGather(triton::DescriptorGatherOp op,
                                   intel::ModuleAxisInfoAnalysis &axisInfo) {
-  if (!matchPattern(op.getYOffset(), m_Zero()))
-    return false;
   Type elemTy = getElementTypeOrSelf(op.getType());
   if (!elemTy.isIntOrFloat() || elemTy.getIntOrFloatBitWidth() < 8)
     return false;
@@ -1539,11 +1538,9 @@ static bool isAlignedNativeGather(triton::DescriptorGatherOp op,
          pow2Divisor(info->getContiguity(1)) * elemBytes >= kAlignBytes;
 }
 
-// The two classes where IGC was shown to schedule the native lowering better
-// than the pointer expansion (B580), within their measured ranges: f16/bf16
-// tiles used only as tt.dot A operands, whose loads reach SLM unconverted, up
-// to 8 KiB per warp on 2 or 4 warps; and f8E4M3FN tiles used only by
-// tt.fp_to_fp at 2-4 KiB per warp on 4 warps.
+// The two classes originally measured on B580: f16/bf16 tiles used only as
+// tt.dot A operands, up to 8 KiB per warp; and f8E4M3FN tiles used only by
+// tt.fp_to_fp at 2-4 KiB per warp. Other warp counts have not been measured.
 static bool isMeasuredNativeGatherClass(triton::DescriptorGatherOp op,
                                         int numWarps) {
   auto type = cast<RankedTensorType>(op.getType());
@@ -1553,14 +1550,13 @@ static bool isMeasuredNativeGatherClass(triton::DescriptorGatherOp op,
                          std::max(numWarps, 1);
   Value result = op.getResult();
   if (elemTy.isF16() || elemTy.isBF16())
-    return (numWarps == 2 || numWarps == 4) && bytesPerWarp <= 8192 &&
-           !result.use_empty() &&
+    return bytesPerWarp <= 8192 && !result.use_empty() &&
            llvm::all_of(result.getUses(), [](OpOperand &use) {
              return isa<triton::DotOp>(use.getOwner()) &&
                     use.getOperandNumber() == 0;
            });
-  return isa<Float8E4M3FNType>(elemTy) && numWarps == 4 &&
-         bytesPerWarp >= 2048 && bytesPerWarp <= 4096 && !result.use_empty() &&
+  return isa<Float8E4M3FNType>(elemTy) && bytesPerWarp >= 2048 &&
+         bytesPerWarp <= 4096 && !result.use_empty() &&
          llvm::all_of(result.getUsers(), [](Operation *user) {
            return isa<triton::FpToFpOp>(user);
          });
@@ -2018,9 +2014,10 @@ public:
     mlir::scf::populateSCFStructuralTypeConversions(converter, patterns);
     triton::populateArithTypeConversions(converter, patterns);
 
-    patterns.add<RewriteMakeTensorDesc, RewriteLoadPattern, RewriteStorePattern,
-                 /*RewriteGatherPattern,*/ RewriteScatterPattern,
-                 RewriteReducePattern>(converter, &getContext());
+    patterns
+        .add<RewriteMakeTensorDesc, RewriteLoadPattern, RewriteStorePattern,
+             RewriteGatherPattern, RewriteScatterPattern, RewriteReducePattern>(
+            converter, &getContext());
 
     ConversionConfig config;
     config.buildMaterializations = false;
