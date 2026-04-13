@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import builtins
 from .. import knobs
 from .._instrumentation import is_enabled
-from ..runtime.jit import JITCallable
+from ..runtime.jit import JITCallable, constexpr_function
 import inspect
 
 from .._C.libtriton import ir

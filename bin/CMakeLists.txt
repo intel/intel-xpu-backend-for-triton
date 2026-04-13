@@ -1,5 +1,11 @@
 get_property(triton_libs GLOBAL PROPERTY TRITON_LIBS)
 
+# triton-distributed: the CLI tools (triton-opt/-reduce/-lsp/...) are optional.
+# The Triton-distributed parent build adds this directory unconditionally, and with
+# TRITON_ENABLE_AMD/TRITON_ENABLE_PROTON OFF the tools' AMD/Proton test libraries
+# do not exist. Gate the whole directory on TRITON_BUILD_TOOLS (default ON).
+if(NOT DEFINED TRITON_BUILD_TOOLS OR TRITON_BUILD_TOOLS)
+
 add_library(TritonToolRegistration OBJECT RegisterTritonDialects.cpp)
 target_compile_options(TritonToolRegistration PRIVATE ${TRITON_DISABLE_EH_RTTI_FLAGS})
 target_link_libraries(TritonToolRegistration PRIVATE ${triton_libs})
@@ -103,3 +109,4 @@ target_link_libraries(triton-tensor-layout PRIVATE
   MLIRRegisterAllPasses
   MLIRTransforms
 )
+endif() # TRITON_BUILD_TOOLS
