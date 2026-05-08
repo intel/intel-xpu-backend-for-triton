@@ -535,7 +535,7 @@ private:
         LDBG("Found non-contiguous row: "
              << axisInfo.getContiguity(fastChangeDim));
         return false;
-      }
+          }
 
       // Runtime stride (-1) is OK if AxisInfo proves 16-byte alignment.
       int64_t otherDimStride =
@@ -613,15 +613,16 @@ private:
               ttgi::isBlockPitchSupported(std::nullopt,
                                           /*hasRuntimeStride=*/true, rowBytes))
             outer->removeAttr("tt.flatten");
-        }
+                }
 
-    if (!isRowMajor && !isColMajor) {
-      if (contiguousDim >= 0) {
-        op->setAttr(
-            blockIOAttrName,
-            StringAttr::get(op.getContext(), std::to_string(contiguousDimVal)));
-      }
-    }
+
+    //if (!isRowMajor && !isColMajor) {
+    // if (contiguousDim >= 0) {
+    //    op->setAttr(
+    //        blockIOAttrName,
+    //        StringAttr::get(op.getContext(), std::to_string(contiguousDimVal)));
+    //  }
+    //}
   }
 
   /// A 2D block message carries a single predicate for the whole tile, so
