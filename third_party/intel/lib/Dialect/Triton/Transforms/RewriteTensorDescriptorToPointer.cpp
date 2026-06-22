@@ -1639,6 +1639,45 @@ public:
       // through to the pointer-based conversion below.
       (void)applyPatternsGreedily(op, std::move(patterns));
     }
+#if 0
+
+    auto rewriteGather =
+        tools::getBoolEnv("TRITON_INTEL_ENABLE_DESCRIPTOR_GATHER_REWRITE");
+
+    llvm::SmallSetVector<triton::MakeTensorDescOp, 4>
+        candidateMakeTensorDescOps;
+    llvm::SmallSetVector<triton::MakeTensorDescOp, 4>
+        unhandledMakeTensorDescOps;
+    op->walk([&](Operation *op) {
+      TypeSwitch<Operation *>(op)
+          .Case<triton::DescriptorLoadOp, triton::DescriptorStoreOp>(
+              [&](auto op) {
+                for (auto d :
+                     triton::intel::findDescriptorDefinitions(op.getDesc()))
+                  candidateMakeTensorDescOps.insert(d);
+              })
+          .Case<triton::DescriptorScatterOp, triton::DescriptorReduceOp>(
+              [&](auto op) {
+                for (auto d :
+                     triton::intel::findDescriptorDefinitions(op.getDesc()))
+                  unhandledMakeTensorDescOps.insert(d);
+              })
+          .Case<triton::DescriptorGatherOp>([&](auto op) {
+            for (auto d :
+                 triton::intel::findDescriptorDefinitions(op.getDesc())) {
+              if (rewriteGather) {
+                unhandledMakeTensorDescOps.insert(d);
+              } else {
+                candidateMakeTensorDescOps.insert(d);
+              }
+            }
+          })
+          .Default([](auto) {});
+      return WalkResult::advance();
+    });
+    for (auto op : unhandledMakeTensorDescOps)
+      candidateMakeTensorDescOps.remove(op);
+#endif
 
     // Split after the greedy pre-rewrites: they replace gathers/scatters with
     // new direct descriptor loads/stores, which the split must see.
@@ -1692,6 +1731,8 @@ public:
               .Case<triton::MakeTensorDescOp>([&](auto op) {
                 return candidateMakeTensorDescOps.contains(op);
               })
+              .Case<triton::DescriptorGatherOp>(
+                  [&](auto op) { return !rewriteGather; })
               .Default([&](auto *op) { return allDescValuesAreCandidate(op); });
         });
     // Unconditional: a signature descriptor expands whether or not its maker
@@ -1747,10 +1788,12 @@ public:
     mlir::scf::populateSCFStructuralTypeConversions(converter, patterns);
     triton::populateArithTypeConversions(converter, patterns);
 
-    patterns
-        .add<RewriteMakeTensorDesc, RewriteLoadPattern, RewriteStorePattern,
-             RewriteGatherPattern, RewriteScatterPattern, RewriteReducePattern>(
-            converter, &getContext());
+    patterns.add<RewriteMakeTensorDesc, RewriteLoadPattern, RewriteStorePattern,
+                 /*RewriteGatherPattern,*/ RewriteScatterPattern,
+                 RewriteReducePattern>(converter, &getContext());
+    if (rewriteGather) {
+      patterns.add<RewriteGatherPattern>(converter, &getContext());
+    }
 
     ConversionConfig config;
     config.buildMaterializations = false;
