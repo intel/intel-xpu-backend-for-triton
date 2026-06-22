@@ -273,6 +273,9 @@ public:
       visit(op, axisInfoAnalysis, strideAnalysis, context);
     mod.walk(
         [&](tt::DescriptorLoadOp op) { visit(op, axisInfoAnalysis, context); });
+    mod.walk([&](tt::DescriptorGatherOp op) {
+      visit(op, axisInfoAnalysis, context);
+    });
     mod.walk([&](tt::DescriptorStoreOp op) {
       visit(op, axisInfoAnalysis, context);
     });
@@ -355,6 +358,12 @@ private:
 
   // Visit method for descriptor operations
   void visit(tt::DescriptorLoadOp op,
+             tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+             MLIRContext *context) const {
+    visitDescriptor(op, op.getResult().getType(), axisInfoAnalysis, context);
+  }
+
+  void visit(tt::DescriptorGatherOp op,
              tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
              MLIRContext *context) const {
     visitDescriptor(op, op.getResult().getType(), axisInfoAnalysis, context);
