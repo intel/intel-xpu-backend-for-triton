@@ -43,7 +43,7 @@ def keep(config):
     return m % n == 0
 
 
-@triton.autotune(list(filter(keep, fwd_autotune_config())), key=["QK_DIM", "V_DIM", "MASK_FN", "SPARSE_OPT"])
+@triton.autotune(list(filter(keep, fwd_autotune_config())), key=["QK_DIM", "V_DIM", "MASK_FN", "SPARSE_OPT", "MAX_LEN"])
 @triton.jit
 def fa_fwd_kernel(
     q_ptr,
@@ -64,11 +64,15 @@ def fa_fwd_kernel(
     SPARSE_OPT: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    MAX_LEN: tl.constexpr,
+    START_M_AXIS: tl.constexpr = 0,
+    START_QH_AXIS: tl.constexpr = 1,
+    START_B_AXIS: tl.constexpr = 2,
 ):
     dtype = o_ptr.type.element_ty
-    start_m = tl.program_id(0)
-    start_qh = tl.program_id(1)
-    start_b = tl.program_id(2)
+    start_m = tl.program_id(START_M_AXIS)
+    start_qh = tl.program_id(START_QH_AXIS)
+    start_b = tl.program_id(START_B_AXIS)
     start_kvh = start_qh // (q_head // kv_head)
 
     q_start = tl.load(cu_seqlens_q + start_b)
@@ -188,7 +192,18 @@ def batched_attention(q, k, v, q_attn_arg, k_attn_arg, cu_seqlens_q, cu_seqlens_
     batch_size = cu_seqlens_q.shape[0] - 1
     o = q.new_empty(q_len, q_head, v_dim)
     l = q.new_empty(q_len, q_head, dtype=torch.float32)
-    grid = lambda META: (triton.cdiv(max_seqlen_q, META["BLOCK_M"]), q_head, batch_size)
+
+    def grid(META):
+        g = [0, 0, 0]
+        num_m = triton.cdiv(max_seqlen_q, META["BLOCK_M"])
+        num_qh = q_head
+        num_b = batch_size
+        g[META["START_M_AXIS"]] = num_m
+        g[META["START_QH_AXIS"]] = num_qh
+        g[META["START_B_AXIS"]] = num_b
+        return tuple(g)
+
+    # grid = lambda META: (triton.cdiv(max_seqlen_q, META["BLOCK_M"]), q_head, batch_size)
     fa_fwd_kernel[grid](
         q,
         k,
@@ -206,6 +221,7 @@ def batched_attention(q, k, v, q_attn_arg, k_attn_arg, cu_seqlens_q, cu_seqlens_
         V_DIM=v_dim,
         MASK_FN=mask_opt,
         SPARSE_OPT=sparse_opt,
+        MAX_LEN=max_seqlen_q,
     )
     return o
 
