@@ -4,8 +4,17 @@ import torch
 import triton
 import triton.language as tl
 
+from torch.nn.attention.flex_attention import flex_attention
+
 import triton_kernels_benchmark as benchmark_suite
 from triton_kernels_benchmark.benchmark_testing import DEVICE
+
+compiled_flex_attention = torch.compile(flex_attention, dynamic=False)
+
+
+def _assert_same_output(triton_out: torch.Tensor, flex_out: torch.Tensor):
+    # fp16 attention can accumulate small numerical drift across implementations.
+    torch.testing.assert_close(triton_out, flex_out, rtol=3e-2, atol=3e-2)
 
 
 def fwd_autotune_config() -> list[triton.Config]:
@@ -210,6 +219,41 @@ def batched_attention(q, k, v, q_attn_arg, k_attn_arg, cu_seqlens_q, cu_seqlens_
     return o
 
 
+def batched_attention_flex(q, k, v, q_attn_arg, k_attn_arg, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, scale, mask_opt,
+                           sparse_opt):
+    del cu_seqlens_k, max_seqlen_q, sparse_opt
+    if compiled_flex_attention is None:
+        raise RuntimeError("FlexAttention is not available in this PyTorch build")
+    if mask_opt != 1:
+        raise NotImplementedError("FlexAttention path currently implements MASK_FN=1 only")
+
+    # Keep tensors flattened (no explicit repacking) and enforce segment-local
+    # masking semantics directly via score_mod.
+    q_attn_arg = q_attn_arg.to(torch.int32)
+    k_attn_arg = k_attn_arg.to(torch.int32)
+    total_tokens = q.shape[0]
+    token_idx = torch.arange(total_tokens, device=q.device, dtype=torch.long)
+    seg_end = cu_seqlens_q[1:]
+    seg_id = torch.bucketize(token_idx, seg_end, right=False)
+    local_idx = token_idx - cu_seqlens_q[seg_id]
+
+    def score_mod(score, b, _h, q_idx, kv_idx):
+        del b
+        same_seg = seg_id[q_idx] == seg_id[kv_idx]
+        q_local = local_idx[q_idx]
+        k_local = local_idx[kv_idx]
+        same_arg = (q_attn_arg[q_idx] == k_attn_arg[kv_idx]) | (k_attn_arg[kv_idx] == 0)
+        keep = same_seg & (((q_local <= k_local) & same_arg) | (q_local == k_local))
+        return torch.where(keep, score, torch.full_like(score, float("-inf")))
+
+    q_4d = q.permute(1, 0, 2).unsqueeze(0)
+    k_4d = k.permute(1, 0, 2).unsqueeze(0)
+    v_4d = v.permute(1, 0, 2).unsqueeze(0)
+    enable_gqa = q_4d.shape[1] != k_4d.shape[1]
+    out_4d = compiled_flex_attention(q_4d, k_4d, v_4d, score_mod=score_mod, scale=scale, enable_gqa=enable_gqa)
+    return out_4d[0].permute(1, 0, 2)
+
+
 def random_segments(
     total: int,
     num_segments: int,
@@ -372,6 +416,7 @@ def build_segment_bitmap(boundaries: torch.Tensor, total_tokens: int, device: st
 def get_benchmark(providers_filter: Optional[List[str]] = None):
     supported_providers = {
         "triton": "Triton",
+        "flex": "FlexAttention",
     }
     providers = benchmark_suite.filter_providers(supported_providers, providers_filter)
     x_vals = [[
@@ -424,6 +469,14 @@ def get_benchmark(providers_filter: Optional[List[str]] = None):
         if provider == "triton":
             triton_fn = lambda: batched_attention(q, k, v, bitmap, bitmap, segments, segments, max_len, scale, 1, False)
             _, min_ms, max_ms, mean_ms, cv = do_bench(triton_fn)
+        elif provider == "flex":
+            triton_ref = batched_attention(q, k, v, bitmap, bitmap, segments, segments, max_len, scale, 1, False)
+            flex_ref = batched_attention_flex(q, k, v, bitmap, bitmap, segments, segments, max_len, scale, 1, False)
+            _assert_same_output(triton_ref, flex_ref)
+
+            flex_fn = lambda: batched_attention_flex(q, k, v, bitmap, bitmap, segments, segments, max_len, scale, 1,
+                                                     False)
+            _, min_ms, max_ms, mean_ms, cv = do_bench(flex_fn)
         else:
             raise NotImplementedError(f"Unsupported provider {provider}")
 
