@@ -23,11 +23,6 @@ _IS_WINDOWS = sys.platform == "win32"
 SUBPROCESS_DECODE_ARGS = (locale.getpreferredencoding(), ) if _IS_WINDOWS else ()
 
 
-def is_xpu():
-    import torch
-    return torch.xpu.is_available()
-
-
 def _cc_cmd(cc, src, out, include_dirs, library_dirs, libraries):
     if "cl.EXE" in cc or "clang-cl" in cc or "icx-cl" in cc:
         cc_cmd = [cc, "/Zc:__cplusplus", "/std:c++20", src, "/nologo", "/O2", "/LD", "/wd4996", "/MD", "/EHsc"]
@@ -109,37 +104,10 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
     custom_backend_dirs = knobs.build.backend_dirs
     include_dirs = include_dirs + [srcdir, py_include_dir, *custom_backend_dirs]
 
-    if is_xpu():
-        csycl = shutil.which(knobs.intel.sycl_compiler) if knobs.intel.sycl_compiler else None
-        if csycl is None:
-            icpx = shutil.which("icpx")
-            dpclang = shutil.which("dpclang++")
-            csycl = icpx or dpclang
-        cxx = shutil.which(os.environ.get("CXX", "shutil-dummy-value"))
-        if cxx is None:
-            clangpp = shutil.which("clang++")
-            gxx = shutil.which("g++")
-            cl = shutil.which("cl")
-            cxx = csycl or cl if os.name == "nt" else csycl or clangpp or gxx
-            if cxx is None:
-                raise RuntimeError("Failed to find C++ compiler. Please specify via CXX environment variable.")
-        cc = cxx
-
-        if cxx is csycl:
-            ccflags += ["-fsycl", "-fno-sycl-id-queries-fit-in-int"]
-        else:
-            if os.name != "nt":
-                ccflags += ["--std=c++20"]
-            if os.environ.get("TRITON_SUPPRESS_GCC_HOST_CODE_DEPRECATION_WARNINGS", "1") == "1":
-                ccflags += ["-Wno-deprecated-declarations"]
-            if os.environ.get("TRITON_SUPPRESS_SYCL_DISABLE_FSYCL_SYCLHPP_WARNING", "1") == "1":
-                ccflags += ["-DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING"]
-        if os.name == "nt":
-            library_dirs = library_dirs + [
-                os.path.abspath(os.path.join(sysconfig.get_paths(scheme=scheme)["stdlib"], "..", "libs"))
-            ]
-    else:
-        cc_cmd = [cc]
+    if os.name == "nt":
+        library_dirs = library_dirs + [
+            os.path.abspath(os.path.join(sysconfig.get_paths(scheme=scheme)["stdlib"], "..", "libs"))
+        ]
 
     # for -Wno-psabi, see https://gcc.gnu.org/bugzilla/show_bug.cgi?id=111047
     cc_cmd = _cc_cmd(cc, src, so, include_dirs, library_dirs, libraries)
