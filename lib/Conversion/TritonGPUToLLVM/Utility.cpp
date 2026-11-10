@@ -1314,7 +1314,10 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
     return;
   auto emitBarrier = [&] {
     if (triton::gpu::lookupNumCTAs(op) == 1)
-      targetInfo.barrier(op->getLoc(), rewriter, triton::gpu::AddrSpace::Local);
+      targetInfo.barrier(op->getLoc(), rewriter,
+                         triton::gpu::AddrSpace::Local |
+                             triton::gpu::AddrSpace::GlobalRead |
+                             triton::gpu::AddrSpace::GlobalWrite);
     else
       targetInfo.clusterBarrier(op->getLoc(), rewriter, op);
   };
