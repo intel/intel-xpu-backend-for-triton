@@ -178,6 +178,8 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
               &gpu::intel::TritonAnnotateModuleOptions::sub32DPAS)
       .def_rw("block_io_base_alignment",
               &gpu::intel::TritonAnnotateModuleOptions::blockIOBaseAlignment)
+      .def_rw("block_io_pitch_alignment",
+              &gpu::intel::TritonAnnotateModuleOptions::blockIOPitchAlignment)
       .def_rw("max_grf_mode",
               &gpu::intel::TritonAnnotateModuleOptions::maxGRFMode)
       .def_rw("grf_register_size",
