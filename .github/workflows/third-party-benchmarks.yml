@@ -8,6 +8,8 @@ on:
       - .github/workflows/third-party-benchmarks.yml
       - scripts/sglang/sglang-pin.txt
       - benchmarks/third_party/liger/liger-pin.txt
+      - benchmarks/third_party/liger/liger-fix.patch
+      - benchmarks/third_party/liger/run_benchmarks.sh
   workflow_dispatch:
     inputs:
       runner_label:
