@@ -1003,6 +1003,7 @@ private:
              "expected the same number of successor inputs as operands");
 
       auto valueToLattice = [&](Value v) { return getLatticeElement(v); };
+      auto getLattice = [&](Value v) { return getLatticeElementFor(point, v); };
       unsigned firstIndex = 0;
       if (inputs.size() != lattices.size()) {
         RegionSuccessor nonSuccessor =
@@ -1017,7 +1018,8 @@ private:
             branch.getNonSuccessorInputs(nonSuccessor);
         visitNonControlFlowArguments(
             branch, nonSuccessor, nonSuccessorInputs,
-            llvm::map_to_vector(nonSuccessorInputs, valueToLattice));
+            llvm::map_to_vector(nonSuccessorInputs, valueToLattice),
+            getLattice);
       }
 
       bool intoLoopBody = forOp && point->isBlockStart();
@@ -1043,7 +1045,8 @@ private:
   void visitNonControlFlowArguments(
       Operation *op, const RegionSuccessor & /*successor*/,
       ValueRange /*nonSuccessorInputs*/,
-      ArrayRef<dataflow::Lattice<StrideInfo> *> argLattices) override {
+      ArrayRef<dataflow::Lattice<StrideInfo> *> argLattices,
+      GetLatticeFn /*getLattice*/) override {
     if (auto forOp = dyn_cast<scf::ForOp>(op)) {
       // Induction variable has spatial stride 0 (scalar) and IV stride 1
       // w.r.t. its own loop's IV; no entries for any other loop
