@@ -609,6 +609,18 @@ private:
                   StringAttr::get(op.getContext(),
                                   ttgi::stringifyBlockIOMode(
                                       ttgi::BlockIOMode::ColumnMajor)));
+
+    // Drop tt.flatten on the loop defining a runtime pitch for a nested load,
+    // or fusion moves the stride into an scf.if and loses the pitch (#8687).
+    if constexpr (std::is_same_v<OpType, tt::LoadOp>)
+      if (contiguousDim && strideInfo)
+        if (Value pitch = strideInfo->getStrideValue(
+                *contiguousDim == rank - 1 ? rank - 2 : rank - 1)) {
+          auto outer = pitch.getParentRegion()->getParentOfType<scf::ForOp>();
+          auto inner = op->template getParentOfType<scf::ForOp>();
+          if (outer && inner && outer->isProperAncestor(inner))
+            outer->removeAttr("tt.flatten");
+        }
   }
 
   /// A 2D block message carries a single predicate for the whole tile, so
