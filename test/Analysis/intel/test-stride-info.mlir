@@ -810,6 +810,6 @@ tt.func @dead_zero_init(%n: i32) {
     scf.yield %kn, %qif, %qrd, %qlate, %qne, %qth, %r : i32, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>
   }
   // A zero-trip loop returns the zero inits, so the loop results join them.
-  // CHECK-NOT: } => stride = [64, 0]
+  // CHECK-COUNT-6: } => stride = [-1, 0]{{($|, iv_strides)}}
   tt.return
 }
