@@ -1,0 +1,218 @@
+"""Every entry point that builds an xpu target gets the same backend properties (#8904).
+
+The driver adds keys torch's capability dict lacks (the queried extensions, `core_clock_rate`, 'arch'); Inductor,
+user `GPUTarget`s, AOT strings and cache reloads do not. `parse_target` runs the same device-facts query as the
+driver and keys every per-arch policy on `device_arch`, so the properties, and with them the cache key and the
+GRF policy, must not depend on which entry point built the target.
+"""
+import json
+import os
+import subprocess
+import sys
+import warnings
+from dataclasses import asdict
+
+import pytest
+import torch
+
+import triton
+from triton.backends.compiler import GPUTarget
+from triton._internal_testing import is_xpu
+
+pytestmark = pytest.mark.skipif(not is_xpu(), reason="XPU backend properties")
+
+# Keys of the capability dict that describe the device but decide nothing.
+DESCRIPTIVE = ("name", "platform_name", "vendor", "version", "gpu_eu_count", "gpu_subslice_count")
+# Keys every entry point is expected to pass (the minimal target contract).
+CONTRACT = ("architecture", "device_id", "driver_version", "sub_group_sizes", "max_num_sub_groups",
+            "max_work_group_size", "local_mem_size", "memory_clock_rate", "has_fp64")
+ALL_GRF_MODES = ("128", "160", "192", "256", "512")
+# The per-arch GRF table, restated: a change to it must show up here.
+EXPECTED_GRF_MODES = {"cri": ALL_GRF_MODES, "bmg": ("128", "256"), "pvc": ("128", "256"), "lnl": ("128", "256")}
+
+
+def _driver():
+    return triton.runtime.driver.active
+
+
+def _torch_cap():
+    return dict(torch.xpu.get_device_capability(_driver().get_current_device()))
+
+
+def _inductor_target():
+    try:
+        from torch._inductor.runtime.hints import DeviceProperties
+    except ImportError:
+        return None
+    props = DeviceProperties.create(torch.device("xpu", _driver().get_current_device()))
+    return GPUTarget("xpu", dict(props.cc), 32)
+
+
+def _round_trip(target):
+    # As CompiledKernel reloads `metadata['target']` from the cache's JSON.
+    t = json.loads(json.dumps(asdict(target)))
+    return GPUTarget(t["backend"], t["arch"], t["warp_size"])
+
+
+def _targets():
+    """Target dicts by entry point, all for the current device."""
+    from triton.tools.compile import parse_target as parse_aot_target
+    driver_target = _driver().get_current_target()
+    torch_target = GPUTarget("xpu", _torch_cap(), 32)
+    targets = {
+        "driver": driver_target,
+        "torch_cap": torch_target,
+        "driver_json": _round_trip(driver_target),
+        "torch_cap_json": _round_trip(torch_target),
+        "aot_string": parse_aot_target(f"xpu:{torch_target.arch!r}:32"),
+        "warmup_pool": GPUTarget(**driver_target.__dict__),
+    }
+    if (inductor := _inductor_target()) is not None:
+        targets["inductor"] = inductor
+    return targets
+
+
+def _backend(target):
+    return triton.compiler.make_backend(target)
+
+
+@pytest.fixture
+def fresh_driver_target():
+    # The driver caches its target; one built under a forced knob must not leak into later tests.
+    _driver()._construct_target.cache_clear()
+    yield
+    _driver()._construct_target.cache_clear()
+
+
+def test_properties_and_hash_match_across_entry_points():
+    backends = {name: _backend(t) for name, t in _targets().items()}
+    ref = backends["driver"]
+    for name, backend in backends.items():
+        assert backend.properties == ref.properties, name
+        assert backend.hash() == ref.hash(), name
+
+
+def test_driver_core_clock_matches_level_zero():
+    # Before the device-facts query the driver took its clock from Level Zero (`sm_clock_rate`); it must not change.
+    sm_clock_rate = _driver().utils.get_device_properties(_driver().get_current_device())["sm_clock_rate"]
+    assert sm_clock_rate > 0
+    assert _backend(_driver().get_current_target()).properties["core_clock_rate"] == sm_clock_rate
+
+
+_LEVEL_ZERO_ONLY_CHECK = """
+import os
+import triton
+from triton.backends.intel.extension_utils import _get_extension_checker, query_device_extensions
+driver = triton.runtime.driver.active
+# Build driver.c and extension_utils.c first: the host compiler may share a directory with ocloc.
+driver.utils
+_get_extension_checker()
+# The extension check reads PATH on each call.
+os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                                     if d and not os.path.exists(os.path.join(d, "ocloc")))
+target = driver.get_current_target()
+# No OpenCL and no ocloc: every queried extension is False, which shows the OpenCL platform is hidden.
+assert not any(query_device_extensions(target.arch["device_id"]).values())
+sm_clock_rate = driver.utils.get_device_properties(driver.get_current_device())["sm_clock_rate"]
+assert sm_clock_rate > 0
+assert triton.compiler.make_backend(target).properties["core_clock_rate"] == sm_clock_rate
+"""
+
+
+def test_driver_core_clock_without_opencl_and_ocloc():
+    # The clock must not depend on what the extension check needs (OpenCL, or ocloc in PATH).
+    env = dict(os.environ, ONEAPI_DEVICE_SELECTOR="level_zero:gpu")
+    env.pop("TRITON_INTEL_DEVICE_EXTENSIONS", None)
+    result = subprocess.run([sys.executable, "-c", _LEVEL_ZERO_ONLY_CHECK], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_contract_keys_are_enough():
+    cap = _torch_cap()
+    contract_only = GPUTarget("xpu", {k: cap[k] for k in CONTRACT if k in cap}, 32)
+    ref = _backend(_driver().get_current_target()).properties
+    props = _backend(contract_only).properties
+    assert {k: v for k, v in props.items() if k not in DESCRIPTIVE} == \
+        {k: v for k, v in ref.items() if k not in DESCRIPTIVE}
+
+
+def _accepted_grf_modes(backend):
+    accepted = []
+    for mode in ALL_GRF_MODES:
+        try:
+            backend.parse_options({"grf_mode": mode})
+        except RuntimeError:
+            continue
+        accepted.append(mode)
+    return tuple(accepted)
+
+
+def test_options_match_across_entry_points():
+    fields = ("max_grf_mode", "is_lts", "core_clock_rate", "local_mem_size", "has_spirv_2d_block_io")
+    backends = {name: _backend(t) for name, t in _targets().items()}
+    ref = backends["driver"]
+    ref_opts = ref.parse_options({})
+    for name, backend in backends.items():
+        opts = backend.parse_options({})
+        assert {f: getattr(opts, f) for f in fields} == {f: getattr(ref_opts, f) for f in fields}, name
+        assert _accepted_grf_modes(backend) == ref.properties["grf_modes"], name
+
+
+@pytest.mark.parametrize("device_arch", sorted(EXPECTED_GRF_MODES))
+def test_per_arch_policy_for_every_entry_point(device_arch, monkeypatch, fresh_driver_target):
+    from triton.backends.intel.compiler import get_grf_modes, get_max_grf_mode
+    # No `arch_to_impl` reset: the knob is part of its key.
+    monkeypatch.setenv("TRITON_INTEL_DEVICE_ARCH", device_arch)
+    _driver()._construct_target.cache_clear()
+    targets = _targets()
+    expected = EXPECTED_GRF_MODES[device_arch]
+    for name, target in targets.items():
+        props = _backend(target).properties
+        assert props["device_arch"] == device_arch, name
+        assert props["grf_modes"] == expected, name
+        assert props["max_grf_mode"] == max(expected, key=int), name
+        assert props["max_grf_mode"] in props["grf_modes"], name
+        assert props["l1_store_write_bypass"] == (device_arch == "bmg"), name
+    # The deprecated lookups keep their answers for the driver target, the one that carries 'arch'.
+    driver_arch = targets["driver"].arch
+    assert get_grf_modes(driver_arch) == expected
+    assert get_max_grf_mode(driver_arch) == max(expected, key=int)
+
+
+def test_explicit_max_grf_mode_wins_and_is_validated():
+    cap = _torch_cap()
+    assert _backend(GPUTarget("xpu", {**cap, "max_grf_mode": "128"}, 32)).properties["max_grf_mode"] == "128"
+    with pytest.raises(AssertionError, match="invalid max_grf_mode override"):
+        _backend(GPUTarget("xpu", {**cap, "max_grf_mode": "64"}, 32))
+
+
+def test_parse_target_wrapper_keeps_its_keys(monkeypatch):
+    # An out-of-tree metaclass may wrap `parse_target` and post-process its result.
+    from triton.backends.intel.compiler import XPUBackend
+    original = XPUBackend.parse_target
+
+    def wrapped(self, tgt_prop):
+        dev_prop = original(self, tgt_prop)
+        dev_prop["wrapper_key"] = self.device_arch
+        return dev_prop
+
+    monkeypatch.setattr(XPUBackend, "parse_target", wrapped)
+    for name, target in _targets().items():
+        props = _backend(target).properties
+        assert props["wrapper_key"] == props["device_arch"], name
+
+
+def test_absent_device_keeps_passed_facts():
+    from triton.backends.intel import extension_utils
+    absent = 0x7FFFFFFF
+    extension_utils.query_device_facts.cache_clear()
+    try:
+        with pytest.warns(UserWarning, match="cannot query the core clock"):
+            props = _backend(GPUTarget("xpu", {**_torch_cap(), "device_id": absent, "core_clock_rate": 1234},
+                                       32)).properties
+        assert props["core_clock_rate"] == 1234
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            extension_utils.query_device_facts(absent)  # one warning per device_id
+    finally:
+        extension_utils.query_device_facts.cache_clear()
