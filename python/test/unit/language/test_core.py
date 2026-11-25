@@ -44,6 +44,7 @@ from triton._internal_testing import (
     is_hip_cdna5,
     is_xpu,
     is_xpu_cri,
+    xpu_properties,
     torch_float8_dtypes,
     torch_dtypes,
     numpy_random,
@@ -66,8 +67,7 @@ def promotion_numpy_2_0():
 
 def xpu_has_fp64():
     assert is_xpu()
-    target = triton.runtime.driver.active.get_current_target()
-    return target.arch['has_fp64']
+    return xpu_properties()['has_fp64']
 
 
 # No need to emulate NumPy 2.0 if the user has NumPy 2.0
@@ -5317,7 +5317,9 @@ def test_scaled_dot(M, N, K, col_a, col_b, rhs_scale, mxfp_type, normal_type, nu
     if is_hip_cdna4() and normal_type in ["bf16", "fp16"]:
         amdgcn = pgm.asm['amdgcn']
         assert (re.search(r"v_cvt_scalef32_pk_.*?(fp4|fp8|bf8).*?op_sel", amdgcn))
-    if is_xpu_cri():
+    # With the scaled DPAS feature every case here takes BDPAS: a mixed e2m1 dot without the FP4 feature is
+    # upcast to bf16/fp16 first.
+    if is_xpu() and re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b", pgm.asm["ttgir"]):
         llir = pgm.asm["llir"]
         count = llir.count("__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL")
         assert count > 0, "Unexpected LLVM IR generated."
@@ -5348,7 +5350,8 @@ def _scaled_dot_scale_kernel(X, W, S, Y, RHS_SCALE: tl.constexpr, NORMAL_TYPE: t
 @pytest.mark.parametrize("scale_dtype", ["uint8", "float8_e8m0fnu"])
 @pytest.mark.enable_warmup(min_capability=9)
 def test_scaled_dot_minimum_scale(rhs_scale, normal_type, fast_math, scale_dtype, device):
-    if not (is_xpu() and not is_xpu_cri()) and (not is_cuda() or torch.cuda.get_device_capability() < (8, 9)):
+    decomposed_xpu = is_xpu() and not is_xpu_cri()  # arch-name-ok: the scaled-DPAS key is not yet run on CRI (#8904)
+    if not decomposed_xpu and (not is_cuda() or torch.cuda.get_device_capability() < (8, 9)):
         pytest.xfail("requires CUDA FP8 support")
     scale_dtype = getattr(torch, scale_dtype)
 
@@ -5380,7 +5383,8 @@ def test_scaled_dot_both_operands_minimum_scale(scale_dtype, device):
     # Without block-scale DPAS, a rank-2 dot with only an rhs scale is transposed into an lhs-scaled one before it is
     # decomposed, so test_scaled_dot_minimum_scale never reaches the rhs decode path there. Scaling both operands does,
     # with fast_math off so the NaN handling runs on both.
-    if not (is_xpu() and not is_xpu_cri()) and (not is_cuda() or torch.cuda.get_device_capability() < (8, 9)):
+    decomposed_xpu = is_xpu() and not is_xpu_cri()  # arch-name-ok: the scaled-DPAS key is not yet run on CRI (#8904)
+    if not decomposed_xpu and (not is_cuda() or torch.cuda.get_device_capability() < (8, 9)):
         pytest.xfail("requires CUDA FP8 support")
     scale_dtype = getattr(torch, scale_dtype)
 
@@ -5406,8 +5410,8 @@ def test_scaled_dot_both_operands_minimum_scale(scale_dtype, device):
 @pytest.mark.parametrize("scale_dtype, scale_factor", [(torch.uint8, 32), (torch.float8_e4m3fn, 16)])
 @pytest.mark.enable_warmup(min_capability=9)
 def test_scaled_dot_zero_scale(rhs_scale, normal_type, scale_dtype, scale_factor, device):
-    if not is_interpreter() and not (is_xpu() and not is_xpu_cri()) and (not is_cuda() or
-                                                                         torch.cuda.get_device_capability() < (8, 9)):
+    decomposed_xpu = is_xpu() and not is_xpu_cri()  # arch-name-ok: the scaled-DPAS key is not yet run on CRI (#8904)
+    if not is_interpreter() and not decomposed_xpu and (not is_cuda() or torch.cuda.get_device_capability() < (8, 9)):
         pytest.xfail("requires CUDA FP8 support")
 
     dtype = torch.bfloat16 if normal_type == "bf16" else torch.float16
