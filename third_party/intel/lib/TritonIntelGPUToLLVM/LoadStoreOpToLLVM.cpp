@@ -851,9 +851,11 @@ struct LoadStoreConversionBase {
       // masked store whose mask is statically uniform across the vector group,
       // and the fast arm of the two-armed predicated store block. Explicit
       // per-level cache controls are emitted only on the paths that pass a
-      // Load/StoreCacheControl to TritonGEN::Predicated{Load,Store}Op. Which of
-      // the masked arms is taken depends on
-      // TRITON_INTEL_PREDICATED_{LOAD,STORE}, so no arm may rely on the flag.
+      // Load/StoreCacheControl to TritonGEN::Predicated{Load,Store}Op, and on a
+      // volatile `tt.load` other than `cv` (see
+      // getVolatileLoadCacheControls()). Which of the masked arms is taken
+      // depends on TRITON_INTEL_PREDICATED_{LOAD,STORE}, so no arm may rely on
+      // the flag.
       //
       // NOTE: for `cs` this is a deliberate approximation. `L1S_L3S` cannot be
       // expressed on a plain store, so the only choice is between bypassing L3
@@ -879,6 +881,27 @@ struct LoadStoreConversionBase {
     default:
       return false;
     }
+  }
+
+  // A volatile load must not hit a stale L1 line: L1 is not coherent across
+  // Xe-cores. Bypass L1 and keep L3 cached (L1UC_L3C, LSC `.uc.ca`), whatever
+  // the cache hint, except `cv` which keeps its exact `nontemporal` encoding.
+  // The decoration rides on the plain `llvm.load`: InstCombine never retypes a
+  // volatile load, so the metadata survives (unlike non-volatile loads, see
+  // getNonTemporalFlag()).
+  TritonGEN::DecorationCacheControlAttr
+  getVolatileLoadCacheControls(triton::LoadOp op, Builder &builder) const {
+    if (!op.getIsVolatile() ||
+        getCachePolicy(op.getCachePolicyAttr()).cacheModifier ==
+            triton::CacheModifier::CV)
+      return {};
+    using Ctl = TritonGEN::LoadCacheControlDecorationEnum;
+    return builder.getAttr<TritonGEN::DecorationCacheControlAttr>(
+        SmallVector<Attribute>{
+            builder.getAttr<TritonGEN::LoadCacheControlDecorationAttr>(
+                0, Ctl::Uncached, 0),
+            builder.getAttr<TritonGEN::LoadCacheControlDecorationAttr>(
+                1, Ctl::Cached, 0)});
   }
 
 protected:
@@ -2650,9 +2673,13 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       Value addrElem = b.bitcast(ptrElems[vecStart], ptr_ty(ctx, 1 /*global*/));
       uint32_t alignment = nWords * width / 8;
       auto createLoadWithAttrs = [&]() {
-        return SmallVector<Value>{b.load(retTy, addrElem, alignment,
-                                         op.getIsVolatile(),
-                                         getNonTemporalFlag(op))};
+        LLVM::LoadOp load = b.load(retTy, addrElem, alignment,
+                                   op.getIsVolatile(), getNonTemporalFlag(op));
+        if (TritonGEN::DecorationCacheControlAttr cacheControls =
+                getVolatileLoadCacheControls(op, rewriter))
+          load->setAttr(TritonGEN::TritonGENDialect::getCacheControlsAttrName(),
+                        cacheControls);
+        return SmallVector<Value>{load};
       };
 
       // FIXME: this is a workaround for IGC bug. For details see
