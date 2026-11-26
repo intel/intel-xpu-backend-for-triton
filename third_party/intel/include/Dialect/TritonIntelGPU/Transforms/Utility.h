@@ -19,7 +19,13 @@ namespace mlir {
 class ConversionPatternRewriter;
 }
 
+namespace mlir::triton {
+class DescriptorLoadOp;
+}
+
 namespace mlir::triton::gpu::intel {
+
+class RegisterPressureAnalysis;
 
 // If the given type is a pointer of tensors, return the pointee type.
 // Otherwise, attempt to cast the given type to a ranked tensor and return the
@@ -148,6 +154,13 @@ calculateDPASRepetitions(ArrayRef<int64_t> shape, DpasEncodingAttr::OpIdx opIdx,
 // writes are ignored: prefetches declare them only to survive CSE/DCE. Shared
 // memory writes are ignored if `ignoreSharedMemory`.
 bool mayWriteMemory(Operation *op, bool ignoreSharedMemory = false);
+
+/// The operation ReduceVariableLiveness's in-loop sink moves \p loadOp before,
+/// or null when that pass keeps \p loadOp in place, as it decides from
+/// \p analysis (defined in ReduceVariableLiveness.cpp).
+Operation *getInLoopSinkTarget(triton::DescriptorLoadOp loadOp,
+                               const RegisterPressureAnalysis &analysis,
+                               unsigned perLaneGRFBudget);
 
 } // namespace mlir::triton::gpu::intel
 

@@ -6,6 +6,8 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -42,9 +44,9 @@ unsigned RegisterPressureAnalysis::getPerThreadSizeInBytes(Type type) {
 
 /// GRF register width in bytes assumed when the module carries no valid
 /// `ttig.grf_register_size` attribute (e.g. a hand-written test module that
-/// never went through TritonAnnotateModule). 32 B preserves the behaviour
-/// from before the attribute existed; every compile through the Python
-/// pipeline stamps the target's real size (see `get_grf_register_size()` in
+/// never went through TritonAnnotateModule). 32 B preserves the behaviour from
+/// before the attribute existed; every compile through the Python pipeline
+/// stamps the target's real size (see `get_grf_register_size()` in
 /// third_party/intel/backend/compiler.py).
 static constexpr unsigned DefaultGRFRegisterSizeBytes = 32;
 
@@ -125,6 +127,26 @@ bool RegisterPressureAnalysis::isRematerializable(Value value) const {
   return false;
 }
 
+/// Returns \p perLaneBytes, divided by the lane count (rounded up) when every
+/// lane of a warp holds the same elements of \p type, i.e. every "lane" basis
+/// of its linear layout is zero. IGC holds such a value once per warp and
+/// reads it with a scalar region (`r53.9<0;1,0>`), e.g. a row vector sliced
+/// from a DPAS result, so charging each lane the full copy overcounts.
+static unsigned shareAcrossUniformLanes(Type type, unsigned perLaneBytes) {
+  auto tensorType = dyn_cast<RankedTensorType>(type);
+  if (!tensorType || perLaneBytes == 0 ||
+      !isa_and_nonnull<gpu::DistributedEncodingTrait>(tensorType.getEncoding()))
+    return perLaneBytes;
+  LinearLayout layout = gpu::toLinearLayout(tensorType);
+  StringAttr kLane = StringAttr::get(type.getContext(), "lane");
+  if (!layout.hasInDim(kLane) ||
+      !layout.sublayoutIsZero({kLane},
+                              llvm::to_vector(layout.getOutDimNames())))
+    return perLaneBytes;
+  return llvm::divideCeil(perLaneBytes,
+                          static_cast<unsigned>(layout.getInDimSize(kLane)));
+}
+
 unsigned RegisterPressureAnalysis::pressureContribution(Value value) const {
   // A value nothing reads never needs to occupy a register. This also keeps the
   // reported figures independent of which operation happens to come first in a
@@ -140,9 +162,74 @@ unsigned RegisterPressureAnalysis::pressureContribution(Value value) const {
   if (options.excludeRematerializable && isRematerializable(value))
     return 0;
   auto [it, inserted] = typeSizeCache.try_emplace(value.getType(), 0);
-  if (inserted)
+  if (inserted) {
     it->second = getPerThreadSizeInBytes(value.getType());
+    if (options.modelAllocation)
+      it->second = shareAcrossUniformLanes(value.getType(), it->second);
+  }
   return it->second;
+}
+
+/// The value whose registers \p value occupies: up its chain of views and of
+/// `sameRegisters` entries to the first value that is neither.
+static Value getRegisterRoot(Value value,
+                             const DenseMap<Value, Value> &sameRegisters) {
+  while (true) {
+    if (Value shared = sameRegisters.lookup(value)) {
+      value = shared;
+      continue;
+    }
+    Operation *defOp = value.getDefiningOp();
+    if (!defOp ||
+        !isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(defOp))
+      return value;
+    value = defOp->getOperand(0);
+  }
+}
+
+bool RegisterPressureAnalysis::isChargedInFull(
+    Value value, const RegisterPressureOptions &opts) {
+  if (!opts.modelAllocation)
+    return true;
+  if (getRegisterRoot(value, opts.sameRegisters) != value)
+    return false;
+  unsigned bytes = getPerThreadSizeInBytes(value.getType());
+  return shareAcrossUniformLanes(value.getType(), bytes) == bytes;
+}
+
+/// True if \p value is a load `sunkLoads` maps to a use \p point runs before:
+/// once sunk, the load is not issued yet there.
+static bool isSunkPast(Value value, Operation *point,
+                       const DenseMap<Value, Operation *> &sunkLoads) {
+  Operation *target = sunkLoads.lookup(value);
+  if (!target)
+    return false;
+  Operation *ancestor = target->getBlock()->findAncestorOpInBlock(*point);
+  return ancestor && ancestor->isBeforeInBlock(target);
+}
+
+unsigned
+RegisterPressureAnalysis::chargeValues(const Liveness::ValueSetT &values,
+                                       Operation *point) const {
+  unsigned pressure = 0;
+  if (!options.modelAllocation) {
+    for (Value value : values)
+      pressure += pressureContribution(value);
+    return pressure;
+  }
+  // A root is charged even where it is itself dead: its view still reads it.
+  DenseSet<Value> chargedRoots;
+  for (Value value : values) {
+    if (value.use_empty() ||
+        (options.excludeRematerializable && isRematerializable(value)))
+      continue;
+    if (isSunkPast(value, point, options.sunkLoads))
+      continue;
+    Value root = getRegisterRoot(value, options.sameRegisters);
+    if (chargedRoots.insert(root).second)
+      pressure += pressureContribution(root);
+  }
+  return pressure;
 }
 
 void RegisterPressureAnalysis::claimCache(QueryCache &cache) const {
@@ -264,6 +351,42 @@ Liveness::ValueSetT RegisterPressureAnalysis::computeLiveValues(
   return liveValues;
 }
 
+unsigned RegisterPressureAnalysis::chargeAt(Operation *op,
+                                            const Liveness::ValueSetT &live,
+                                            QueryCache &cache) const {
+  if (!options.modelAllocation)
+    return chargeValues(live, op);
+
+  // Live just below `op`: at the next operation, or for the last one of a
+  // block, through its parent (empty at the root's top level).
+  Liveness::ValueSetT liveBelow;
+  if (Operation *next = op->getNextNode()) {
+    liveBelow = computeLiveValues(next, cache.liveCache, cache.ancestorCache);
+  } else {
+    Operation *rootOp = liveness.getOperation();
+    if (Operation *parent = op->getParentOp();
+        parent && parent != rootOp && parent->getBlock()) {
+      const Liveness::ValueSetT &liveThrough = getLiveThroughAncestorSet(
+          parent, cache.liveCache, cache.ancestorCache, rootOp);
+      liveBelow.insert(liveThrough.begin(), liveThrough.end());
+    }
+  }
+
+  // The values an operation reads and those it writes are never all held at
+  // once: a result can take the registers of an operand dying there. So `op`
+  // costs the larger of the set it reads from and the set it leaves.
+  Liveness::ValueSetT liveInto, liveOutOf;
+  for (Value liveVal : live) {
+    if (liveVal.getDefiningOp() != op)
+      liveInto.insert(liveVal);
+    bool diesHere = llvm::is_contained(op->getOperands(), liveVal) &&
+                    !liveBelow.contains(liveVal);
+    if (!diesHere)
+      liveOutOf.insert(liveVal);
+  }
+  return std::max(chargeValues(liveInto, op), chargeValues(liveOutOf, op));
+}
+
 unsigned RegisterPressureAnalysis::pressureAt(Operation *op) const {
   QueryCache cache;
   return pressureAt(op, cache);
@@ -272,32 +395,9 @@ unsigned RegisterPressureAnalysis::pressureAt(Operation *op) const {
 unsigned RegisterPressureAnalysis::pressureAt(Operation *op,
                                               QueryCache &cache) const {
   claimCache(cache);
-  // Sum over a set: a value live at several nesting levels counts once.
-  unsigned pressure = 0;
-  for (Value liveVal :
-       computeLiveValues(op, cache.liveCache, cache.ancestorCache))
-    pressure += pressureContribution(liveVal);
-  return pressure;
-}
-
-RegisterPressureAnalysis::PressureAtPoint
-RegisterPressureAnalysis::pressureAt(Operation *op, Value value) const {
-  QueryCache cache;
-  return pressureAt(op, value, cache);
-}
-
-RegisterPressureAnalysis::PressureAtPoint
-RegisterPressureAnalysis::pressureAt(Operation *op, Value value,
-                                     QueryCache &cache) const {
-  claimCache(cache);
-  PressureAtPoint result;
-  for (Value liveVal :
-       computeLiveValues(op, cache.liveCache, cache.ancestorCache)) {
-    result.pressure += pressureContribution(liveVal);
-    if (liveVal == value)
-      result.valueLive = true;
-  }
-  return result;
+  // Charged over a set: a value live at several nesting levels counts once.
+  return chargeAt(
+      op, computeLiveValues(op, cache.liveCache, cache.ancestorCache), cache);
 }
 
 bool RegisterPressureAnalysis::isLiveAt(Operation *op, Value value,
@@ -315,19 +415,49 @@ bool RegisterPressureAnalysis::isLiveAt(Operation *op, Value value,
 }
 
 unsigned RegisterPressureAnalysis::pressureBefore(Operation *op) const {
+  return pressureBeforeWith(op, Value());
+}
+
+unsigned RegisterPressureAnalysis::pressureBeforeWith(Operation *op,
+                                                      Value added) const {
   QueryCache cache;
 
-  unsigned pressure = 0;
+  Liveness::ValueSetT liveAbove;
   for (Value liveVal :
        computeLiveValues(op, cache.liveCache, cache.ancestorCache)) {
     // `pressureAt` counts a value at its defining op, which above `op` has not
     // run yet. Everything else live at `op` is also live immediately above it.
     if (liveVal.getDefiningOp() == op)
       continue;
-    pressure += pressureContribution(liveVal);
+    liveAbove.insert(liveVal);
   }
+  if (added)
+    liveAbove.insert(added);
 
-  return pressure;
+  return chargeValues(liveAbove, op);
+}
+
+unsigned RegisterPressureAnalysis::pressureAtWith(Operation *op, Value added,
+                                                  Value removed,
+                                                  QueryCache &cache) const {
+  claimCache(cache);
+  Liveness::ValueSetT liveValues =
+      computeLiveValues(op, cache.liveCache, cache.ancestorCache);
+  if (removed)
+    liveValues.erase(removed);
+  if (added)
+    liveValues.insert(added);
+  return chargeAt(op, liveValues, cache);
+}
+
+unsigned RegisterPressureAnalysis::peakPressureWith(Block *block, Value added,
+                                                    Value removed,
+                                                    QueryCache &cache) const {
+  unsigned peak = 0;
+  block->walk([&](Operation *op) {
+    peak = std::max(peak, pressureAtWith(op, added, removed, cache));
+  });
+  return peak;
 }
 
 unsigned RegisterPressureAnalysis::peakPressure(Block *block) const {
@@ -397,17 +527,6 @@ unsigned RegisterPressureAnalysis::liveInPressure(Block *block) const {
 bool RegisterPressureAnalysis::isLiveIn(Block *block, Value value) const {
   const LivenessBlockInfo *blockInfo = liveness.getLiveness(block);
   return blockInfo && blockInfo->isLiveIn(value);
-}
-
-unsigned RegisterPressureAnalysis::liveInContribution(Block *block,
-                                                      Value value) const {
-  // Mirror liveInPressure's per-value accounting exactly, so that subtracting
-  // this result from liveInPressure(block) yields the pressure the block would
-  // report if `value` stopped being live-in.
-  const LivenessBlockInfo *blockInfo = liveness.getLiveness(block);
-  if (!blockInfo || !blockInfo->isLiveIn(value))
-    return 0;
-  return pressureContribution(value);
 }
 
 void RegisterPressureAnalysis::print(raw_ostream &os) const {

@@ -143,6 +143,57 @@ bool movedLoadCrossesAliasingWrite(tt::DescriptorLoadOp loadOp,
       [](Operation &op) { return mayWriteGlobalMemory(&op); });
 }
 
+/// The first use in its loop body that \p loadOp is sunk to, or null when it
+/// stays (see `sinkInLoopDotOperandLoads`).
+Operation *
+getSinkTargetInLoopBody(tt::DescriptorLoadOp loadOp,
+                        const ttg::intel::RegisterPressureAnalysis &analysis,
+                        unsigned perLaneGRFBudget) {
+  Block *loop = loadOp->getBlock();
+  auto tensorType = dyn_cast<RankedTensorType>(loadOp.getResult().getType());
+  if (!tensorType || tensorType.getRank() != 2)
+    return nullptr;
+  if (!isa<ttg::DotOperandEncodingAttr>(tensorType.getEncoding()))
+    return nullptr;
+
+  // The earliest user, as seen from the loop body block. A user with no
+  // ancestor there lives in an unrelated region: bail rather than guess.
+  Operation *firstUse = nullptr;
+  for (Operation *user : loadOp->getUsers()) {
+    Operation *ancestor = loop->findAncestorOpInBlock(*user);
+    if (!ancestor)
+      return nullptr;
+    if (!firstUse || ancestor->isBeforeInBlock(firstUse))
+      firstUse = ancestor;
+  }
+  if (!firstUse || firstUse == loadOp->getNextNode())
+    return nullptr;
+  if (crossesAliasingWrite(loadOp, firstUse))
+    return nullptr;
+
+  // Highest pressure over the live range this sink would remove, nested
+  // regions included: the load stays live through them.
+  ttg::intel::RegisterPressureAnalysis::QueryCache queryCache;
+  unsigned rangePressure = 0;
+  for (Operation *op = loadOp; op && op != firstUse; op = op->getNextNode())
+    op->walk([&](Operation *nested) {
+      rangePressure =
+          std::max(rangePressure, analysis.pressureAt(nested, queryCache));
+    });
+  if (rangePressure < perLaneGRFBudget) {
+    LDBG("Keeping in-loop dot operand load in place: its live range peaks at "
+         << rangePressure << " B/lane, within the " << perLaneGRFBudget
+         << " B/lane GRF budget: " << *loadOp);
+    return nullptr;
+  }
+
+  LDBG("Sinking in-loop dot operand load to its first use (live range peaks "
+       "at "
+       << rangePressure << " B/lane, at or above the " << perLaneGRFBudget
+       << " B/lane GRF budget): " << *loadOp);
+  return firstUse;
+}
+
 /// Sink 2D dot-operand loads that already sit in \p forOp's body down to just
 /// before the first operation that uses them. Returns `true` if any load moved.
 ///
@@ -185,55 +236,26 @@ bool sinkInLoopDotOperandLoads(
       loads.push_back(loadOp);
 
   for (tt::DescriptorLoadOp loadOp : loads) {
-    auto tensorType = dyn_cast<RankedTensorType>(loadOp.getResult().getType());
-    if (!tensorType || tensorType.getRank() != 2)
-      continue;
-    if (!isa<ttg::DotOperandEncodingAttr>(tensorType.getEncoding()))
-      continue;
-
-    // The earliest user, as seen from the loop body block. A user with no
-    // ancestor there lives in an unrelated region: bail rather than guess.
-    Operation *firstUse = nullptr;
-    bool hasOutOfBlockUser = false;
-    for (Operation *user : loadOp->getUsers()) {
-      Operation *ancestor = loop->findAncestorOpInBlock(*user);
-      if (!ancestor) {
-        hasOutOfBlockUser = true;
-        break;
-      }
-      if (!firstUse || ancestor->isBeforeInBlock(firstUse))
-        firstUse = ancestor;
+    if (Operation *firstUse =
+            getSinkTargetInLoopBody(loadOp, analysis, perLaneGRFBudget)) {
+      loadOp->moveBefore(firstUse);
+      changed = true;
     }
-    if (hasOutOfBlockUser || !firstUse || firstUse == loadOp->getNextNode())
-      continue;
-    if (crossesAliasingWrite(loadOp, firstUse))
-      continue;
-
-    // Highest pressure over the live range this sink would remove, nested
-    // regions included: the load stays live through them.
-    ttg::intel::RegisterPressureAnalysis::QueryCache queryCache;
-    unsigned rangePressure = 0;
-    for (Operation *op = loadOp; op && op != firstUse; op = op->getNextNode())
-      op->walk([&](Operation *nested) {
-        rangePressure =
-            std::max(rangePressure, analysis.pressureAt(nested, queryCache));
-      });
-    if (rangePressure < perLaneGRFBudget) {
-      LDBG("Keeping in-loop dot operand load in place: its live range peaks at "
-           << rangePressure << " B/lane, within the " << perLaneGRFBudget
-           << " B/lane GRF budget: " << *loadOp);
-      continue;
-    }
-
-    LDBG("Sinking in-loop dot operand load to its first use (live range peaks "
-         "at "
-         << rangePressure << " B/lane, at or above the " << perLaneGRFBudget
-         << " B/lane GRF budget): " << *loadOp);
-    loadOp->moveBefore(firstUse);
-    changed = true;
   }
 
   return changed;
+}
+
+/// True if `optimizeDotOperands` gets past its loop checks for \p loop: it has
+/// a tt.dot and every one is DPAS-encoded.
+bool admitsDotOperandSinks(Block *loop) {
+  bool hasDot = false;
+  for (auto dotOp : loop->getOps<tt::DotOp>()) {
+    if (!ttgi::hasDpasEncoding(dotOp.getResult().getType()))
+      return false;
+    hasDot = true;
+  }
+  return hasDot;
 }
 
 /// Identifies the tile a descriptor load reads: the descriptor together with
@@ -404,20 +426,12 @@ bool optimizeDotOperands(scf::ForOp forOp,
     candidates.push_back({opId, dot, loadOp});
   };
 
-  SmallVector<tt::DotOp> dotsInFor;
-  for (Operation &op : *loop)
-    if (auto dotOp = dyn_cast<tt::DotOp>(op)) {
-      // Only accepts dotOps encoded as DPAS MMA
-      if (!ttgi::hasDpasEncoding(dotOp.getResult().getType()))
-        // Don't rewrite if any other type is found.
-        return false;
-      dotsInFor.push_back(dotOp);
-    }
-
-  if (dotsInFor.empty())
+  // Only accepts dotOps encoded as DPAS MMA; don't rewrite if any other type
+  // is found.
+  if (!admitsDotOperandSinks(loop))
     return false;
 
-  for (tt::DotOp dot : dotsInFor) {
+  for (tt::DotOp dot : loop->getOps<tt::DotOp>()) {
     collectOperand(0, dot, dot.getA());
     collectOperand(1, dot, dot.getB());
   }
@@ -524,3 +538,19 @@ public:
 };
 
 } // namespace
+
+namespace mlir::triton::gpu::intel {
+
+/// The loop peak gate of `optimizeDotOperands` is not repeated: the live range
+/// checked here lies in the loop, so a range at or above the budget puts the
+/// loop there too.
+Operation *getInLoopSinkTarget(tt::DescriptorLoadOp loadOp,
+                               const RegisterPressureAnalysis &analysis,
+                               unsigned perLaneGRFBudget) {
+  if (!isa_and_nonnull<scf::ForOp>(loadOp->getParentOp()) ||
+      !admitsDotOperandSinks(loadOp->getBlock()))
+    return nullptr;
+  return getSinkTargetInLoopBody(loadOp, analysis, perLaneGRFBudget);
+}
+
+} // namespace mlir::triton::gpu::intel

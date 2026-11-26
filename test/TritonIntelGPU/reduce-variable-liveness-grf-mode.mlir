@@ -76,9 +76,8 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
 
 // -----
 
-// COM: Peak 644 B/lane, at or above the 256 and 512 B/lane budgets, so the A
-// COM: load sinks in the 128, default, auto and 256 modes, and stays put in 512
-// COM: (whose budget is 1024 B/lane).
+// COM: Peak 644 B/lane, above every budget but 512's (1024 B/lane), so the A
+// COM: load sinks in every mode but 512, where it stays put.
 #dpas1 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot0_1 = #ttg.dot_op<{opIdx = 0, parent = #dpas1, kWidth=1}>
 #dot1_1 = #ttg.dot_op<{opIdx = 1, parent = #dpas1, kWidth=2}>
@@ -203,7 +202,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 4 : i32, "ttg.thr
 // COM: Peak 644 B/lane, the same shape as @mid_pressure_gate above, but this module
 // COM: also sets `ttig.max_grf_mode = "512"`. The attribute does not change any
 // COM: budget, so the outcome matches @mid_pressure_gate: the A load sinks in
-// COM: "128", "default", "auto" and "256", and stays put in "512". "512" because
+// COM: every mode but "512", where it stays put. "512" because
 // COM: it is the value that would move the outcome if "default"/"auto" read it
 // COM: (1024 B/lane > 644); "256" (512 B/lane) would not.
 #dpas4 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
@@ -243,8 +242,8 @@ module attributes {ttig.support_2d_block_io, ttig.max_grf_mode = "512", "ttg.num
 
 // -----
 
-// COM: Peak 644 B/lane, the same shape and `ttig.max_grf_mode = "256"` as
-// COM: @max_grf_mode_attr_gate above, but with `ttig.grf_register_size = 64`, so
+// COM: Peak 644 B/lane, the same shape as @max_grf_mode_attr_gate above, with
+// COM: `ttig.max_grf_mode = "256"` and `ttig.grf_register_size = 64`, so
 // COM: every budget doubles: 512 B/lane for "128", "default" and "auto", 640 for
 // COM: "160", 768 for "192", 1024 for "256", 2048 for "512". The A load now stays
 // COM: put in "192" and "256", where with 32-byte registers it sank.
