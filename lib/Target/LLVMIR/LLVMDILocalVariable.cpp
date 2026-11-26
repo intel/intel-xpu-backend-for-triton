@@ -9,6 +9,7 @@
 #include "mlir/Target/LLVMIR/Export.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
 #include "triton/Target/LLVMIR/Passes.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/BinaryFormat/Dwarf.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/Path.h"
@@ -26,8 +27,121 @@ using namespace LLVMDIUtils;
 #define GEN_PASS_DEF_LLVMDILOCALVARIABLE
 #include "triton/Target/LLVMIR/Passes.h.inc"
 
+// The frontend attaches the target's NameLoc to every op created while
+// evaluating `name = ...`. Only the value that leaves the statement is the
+// source variable
+static bool isIntermediateOfNamedValue(Value value, StringAttr name) {
+  if (value.use_empty())
+    return false;
+  return llvm::all_of(value.getUsers(), [&](Operation *user) {
+    auto userLoc = dyn_cast<NameLoc>(user->getLoc());
+    return userLoc && userLoc.getName() == name;
+  });
+}
+
+// Identifies a source variable by name and the line it is assigned on.
+using VariableKey = std::tuple<StringAttr, StringAttr, unsigned>;
+static VariableKey getVariableKey(NameLoc nameLoc) {
+  FileLineColLoc fileLoc = extractFileLoc(nameLoc.getChildLoc());
+  return {nameLoc.getName(), fileLoc.getFilename(), fileLoc.getLine()};
+}
+
 struct LLVMDILocalVariablePass
     : public impl::LLVMDILocalVariableBase<LLVMDILocalVariablePass> {
+
+  std::optional<unsigned> getBitWidth(Type type) {
+    if (isa<LLVM::LLVMPointerType>(type))
+      return dataLayout->getTypeSizeInBits(type);
+    return calcBitWidth(type);
+  }
+
+  LLVM::DITypeAttr convertValueType(MLIRContext *context, Type type) {
+    if (auto ptrTy = dyn_cast<LLVM::LLVMPointerType>(type))
+      return convertPtrType(context, ptrTy, NoneType::get(context),
+                            *dataLayout);
+    // Booleans are widened to a byte (see `widenBool`).
+    if (type.isInteger(1))
+      return LLVM::DIBasicTypeAttr::get(context, llvm::dwarf::DW_TAG_base_type,
+                                        StringAttr::get(context, "bool"),
+                                        /*sizeInBits=*/8,
+                                        llvm::dwarf::DW_ATE_boolean);
+    return convertType(context, type);
+  }
+
+  Value widenBool(OpBuilder &builder, Location loc, Value value) {
+    if (!value.getType().isInteger(1))
+      return value;
+    return LLVM::ZExtOp::create(builder, loc, builder.getI8Type(), value);
+  }
+
+  // Returns element `idx` of a struct built by a chain of `insertvalue`s, or a
+  // new `extractvalue` if the chain does not provide it.
+  Value getElement(OpBuilder &builder, Location loc, Value value,
+                   unsigned idx) {
+    Value elem;
+    for (Value container = value; !elem;) {
+      auto insert = container.getDefiningOp<LLVM::InsertValueOp>();
+      if (!insert)
+        break;
+      if (insert.getPosition() == ArrayRef<int64_t>{idx})
+        elem = insert.getValue();
+      container = insert.getContainer();
+    }
+    if (!elem)
+      return LLVM::ExtractValueOp::create(builder, loc, value, idx);
+
+    while (auto bitcast = elem.getDefiningOp<LLVM::BitcastOp>()) {
+      Type srcTy = bitcast.getArg().getType();
+      Type dstTy = elem.getType();
+      if (!srcTy.isIntOrFloat() || !dstTy.isIntOrFloat() ||
+          srcTy.getIntOrFloatBitWidth() != dstTy.getIntOrFloatBitWidth())
+        break;
+      elem = bitcast.getArg();
+    }
+    return elem;
+  }
+
+  // Describe it as an array and bind each element to its own
+  // fragment, so the debugger shows the thread's whole slice rather than the
+  // last element written.
+  void fuseTensorVariable(OpBuilder &builder, Location loc, Value value,
+                          LLVM::LLVMStructType structTy, StringAttr name,
+                          LLVM::DILocalScopeAttr scope, LLVM::DIFileAttr file) {
+    MLIRContext *context = builder.getContext();
+    ArrayRef<Type> body = structTy.getBody();
+    if (body.empty() || !llvm::all_equal(body))
+      return;
+    Type elemTy = body.front();
+    std::optional<unsigned> elemBits =
+        elemTy.isInteger(1) ? std::optional<unsigned>(8) : getBitWidth(elemTy);
+    if (!elemBits)
+      return;
+
+    unsigned numElems = body.size();
+    auto subrange = LLVM::DISubrangeAttr::get(
+        context, builder.getI64IntegerAttr(numElems), /*lowerBound=*/nullptr,
+        /*upperBound=*/nullptr, /*stride=*/nullptr);
+    LLVM::DITypeAttr elemDIType = convertValueType(context, elemTy);
+    auto arrayType = LLVM::DICompositeTypeAttr::get(
+        context, llvm::dwarf::DW_TAG_array_type, StringAttr::get(context, ""),
+        file, /*line=*/0, /*scope=*/nullptr, elemDIType, LLVM::DIFlags::Zero,
+        numElems * *elemBits, /*alignInBits=*/0,
+        /*dataLocation=*/nullptr, /*rank=*/nullptr, /*allocated=*/nullptr,
+        /*associated=*/nullptr, /*identifier=*/nullptr,
+        /*discriminator=*/nullptr, {subrange});
+    auto var = LLVM::DILocalVariableAttr::get(
+        context, scope, name, file, 0, 0, 0, arrayType, LLVM::DIFlags::Zero);
+
+    for (unsigned idx = 0; idx < numElems; ++idx) {
+      Value elem =
+          widenBool(builder, loc, getElement(builder, loc, value, idx));
+      auto fragment = LLVM::DIExpressionElemAttr::get(
+          context, llvm::dwarf::DW_OP_LLVM_fragment,
+          {idx * *elemBits, *elemBits});
+      LLVM::DbgValueOp::create(builder, loc, elem, var,
+                               LLVM::DIExpressionAttr::get(context, fragment));
+    }
+  }
 
   void fuseDILocalVariable(Operation *op) {
     if (op->getNumResults() == 0) {
@@ -49,6 +163,8 @@ struct LLVMDILocalVariablePass
     if (auto nameLoc = dyn_cast<NameLoc>(loc)) {
       Location childLoc = nameLoc.getChildLoc();
       StringAttr nameAttr = nameLoc.getName();
+      if (isIntermediateOfNamedValue(op->getResult(0), nameAttr))
+        return;
 
       // also see reference of operation construction from
       // mlir/lib/Target/LLVMIR/ModuleImport.cpp which translated llvm::Module
@@ -66,13 +182,31 @@ struct LLVMDILocalVariablePass
         // later assertion fault
         return;
       }
-      LLVM::DITypeAttr diTypeAttr = convertType(context, resultType);
-      LLVM::DIFlags diFlags = LLVM::DIFlags::Zero;
+      // Right after lowering, `unrealized_conversion_cast`s back to Triton
+      // types are still present (e.g. for kernel arguments); they are removed
+      // later and cannot be the operand of `llvm.intr.dbg.value`.
+      if (!LLVM::isCompatibleType(resultType))
+        return;
 
       // LLVM Dialect to LLVM translation requires DILocalScope when
       // DILocalVariable is present
       LLVM::DILocalScopeAttr diLocalScopeAttr =
           dyn_cast<LLVM::DILocalScopeAttr>(diSubprogramAttr);
+
+      builder.setInsertionPointAfter(op);
+      if (auto structTy = dyn_cast<LLVM::LLVMStructType>(resultType)) {
+        fuseTensorVariable(builder, childLoc, op->getResult(0), structTy,
+                           nameAttr, diLocalScopeAttr, diFileAttr);
+        return;
+      }
+
+      // Lowering a tensor op also produces per-element scalars carrying the
+      // same name. the tensor variable already describes them.
+      if (tensorVariables.contains(getVariableKey(nameLoc)))
+        return;
+
+      LLVM::DITypeAttr diTypeAttr = convertValueType(context, resultType);
+      LLVM::DIFlags diFlags = LLVM::DIFlags::Zero;
 
       // DILocalVariable of LLVM Dialect, which will be translated to LLVM IR's
       // llvm::DILocalVariable
@@ -84,13 +218,9 @@ struct LLVMDILocalVariablePass
           diFlags);
 
       LLVM::DIExpressionAttr diExprAttr = LLVM::DIExpressionAttr::get(context);
-      // Note: must set insertion point before calling create since it will
-      // automatically insert the op
-      builder.setInsertionPointAfter(op);
-      // a subclass of mlir::Value, which is the value defined by this operation
-      OpResult opResult = op->getResult(0);
+      Value value = widenBool(builder, childLoc, op->getResult(0));
       // create and insert this call-dbg-value intrinsic after the op
-      LLVM::DbgValueOp::create(builder, childLoc, opResult, diLocalVarAttr,
+      LLVM::DbgValueOp::create(builder, childLoc, value, diLocalVarAttr,
                                diExprAttr);
     }
   }
@@ -365,8 +495,22 @@ struct LLVMDILocalVariablePass
 
   // set it while traversing into a function
   LLVM::DISubprogramAttr diSubprogramAttr = {};
+  std::optional<DataLayout> dataLayout;
+  // Source variables that are described as tensors (see fuseTensorVariable).
+  llvm::DenseSet<VariableKey> tensorVariables;
 
   void runOnOperation() override {
+    dataLayout.emplace(getOperation());
+    getOperation()->walk([&](Operation *op) {
+      if (op->getNumResults() == 0)
+        return;
+      auto nameLoc = dyn_cast<NameLoc>(op->getLoc());
+      Value result = op->getResult(0);
+      if (nameLoc && isa<LLVM::LLVMStructType>(result.getType()) &&
+          !isIntermediateOfNamedValue(result, nameLoc.getName()))
+        tensorVariables.insert(getVariableKey(nameLoc));
+    });
+
     getOperation()->walk<WalkOrder::PreOrder>([&](Operation *op) -> void {
       if (isa<LLVM::LLVMFuncOp>(op)) {
         auto funcOp = cast<LLVM::LLVMFuncOp>(op);
