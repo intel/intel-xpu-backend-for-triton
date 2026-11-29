@@ -123,7 +123,7 @@ DpasEncodingAttr parameters and layout details are in `intel-layout-encodings.md
 - Same scaled types as Xe2
 
 #### Factory Selection
-`DPASAnalysisFactory::createDPASAnalysis()` selects V1 (Xe2) or V2 (Xe3P) based on `support_subgroup_matrix_multiply_accumulate_bf8` module attribute.
+`DPASAnalysisFactory::createDPASAnalysis()` selects V2 (Xe3P) when the module has `support_subgroup_matrix_multiply_accumulate_bf8` or `support_subgroup_scaled_matrix_multiply_accumulate` (`DPASAnalysisFactory::usesXe3PEngineTypes()`, which the DPAS lowering also uses to pick its engine types), V1 (Xe2) otherwise. Only Xe3P reports block scale DPAS, and an fp8 `tt.dot_scaled` needs the Xe3P types to lower to it (#8986). Whether a plain `tt.dot` uses fp8 DPAS is decided from the bf8 attribute alone, in either variant.
 
 ### Memory Hierarchy
 

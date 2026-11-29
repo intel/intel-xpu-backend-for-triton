@@ -889,10 +889,8 @@ LogicalResult convertDPAS(OpTy op, typename OpTy::Adaptor adaptor,
   DotOpDPASConversionHelper helper(dpasLayout, rewriter, typeConverter,
                                    op.getLoc());
 
-  bool supportDPASWithBF8 = mod->hasAttr(
-      ttgi::TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
-
-  if (!supportDPASWithBF8)
+  // The engine types must match the ones AccelerateMatmul assigned.
+  if (!ttgi::DPASAnalysisFactory::usesXe3PEngineTypes(mod))
     return helper.convertDot<OpTy, ttgi::DPASEngineTypeXe2>(op, adaptor);
 
   return helper.convertDot<OpTy, ttgi::DPASEngineTypeXe3P>(op, adaptor);
