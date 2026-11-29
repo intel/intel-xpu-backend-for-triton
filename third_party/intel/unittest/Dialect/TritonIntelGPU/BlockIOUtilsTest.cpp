@@ -14,22 +14,27 @@
 // rejected it.
 
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
+#include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Parser/Parser.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/Support/Signals.h"
+#include <algorithm>
+#include <cstdlib>
 #include <gtest/gtest.h>
 
 using namespace mlir;
 using namespace mlir::triton;
 using namespace mlir::triton::gpu;
 using namespace mlir::triton::gpu::intel;
+using mlir::triton::LinearLayout;
 
 namespace {
 
@@ -77,7 +82,445 @@ public:
 
 protected:
   MLIRContext ctx;
+
+  // Rebuild `ll` with its "register" basis vectors reordered by `perm`
+  // (perm[i] = source index for the i-th output basis). The resulting layout
+  // holds the same data in each lane, with the registers renumbered -- the
+  // scenario issue #7806 is about. Out-dim sizes and surjectivity are
+  // preserved.
+  LinearLayout permuteRegisterBases(const LinearLayout &ll,
+                                    ArrayRef<unsigned> perm) {
+    StringAttr kRegister = StringAttr::get(&ctx, "register");
+    LinearLayout::BasesT bases = ll.getBases();
+    auto it = bases.find(kRegister);
+    assert(it != bases.end() && "layout has no register dim");
+    std::vector<std::vector<int32_t>> &regBases = it->second;
+    assert(perm.size() == regBases.size() && "permutation size mismatch");
+    std::vector<std::vector<int32_t>> reordered;
+    reordered.reserve(regBases.size());
+    for (unsigned src : perm)
+      reordered.push_back(regBases[src]);
+    regBases = std::move(reordered);
+
+    SmallVector<std::pair<StringAttr, int32_t>> outDims;
+    for (StringAttr d : ll.getOutDimNames())
+      outDims.push_back({d, ll.getOutDimSize(d)});
+    return LinearLayout(std::move(bases), outDims, ll.isSurjective());
+  }
+
+  // Convenience: reverse the register bases.
+  LinearLayout reverseRegisterBases(const LinearLayout &ll) {
+    StringAttr kRegister = StringAttr::get(&ctx, "register");
+    unsigned n = ll.getBases().find(kRegister)->second.size();
+    SmallVector<unsigned> perm(n);
+    for (unsigned i = 0; i < n; ++i)
+      perm[i] = n - 1 - i;
+    return permuteRegisterBases(ll, perm);
+  }
+
+  unsigned numRegisterBases(const LinearLayout &ll) {
+    StringAttr kRegister = StringAttr::get(&ctx, "register");
+    return ll.getBases().find(kRegister)->second.size();
+  }
+
+  // The physical mapping a single 2D-block-load message realizes:
+  // (delivery-order register, lane) -> tensor coordinate. `regPackedBases`
+  // defines regMapping (delivery -> tensor register index) exactly as the LLVM
+  // lowering builds it (LoadStoreOpToLLVM.cpp buildBlock2DLoadConfig);
+  // composing it with the layout's register/lane sublayout yields the delivered
+  // coordinate. Only the first message's registers are kept: the remaining
+  // "leftover" bases are independent whole-tile repetitions whose relative
+  // order is a benign load-scheduling choice. Two content-equivalent layouts
+  // must realize the same mapping regardless of how their register bases are
+  // listed.
+  LinearLayout singleTileDeliveryMapping(const LinearLayout &ll,
+                                         const BlockIOTileSizeInfo &info) {
+    StringAttr kReg = StringAttr::get(&ctx, "register");
+    StringAttr kLane = StringAttr::get(&ctx, "lane");
+    const SetVector<unsigned> &regPackedBases = *info.regPackedBases;
+    std::vector<std::vector<int32_t>> bases(regPackedBases.size());
+    llvm::transform(regPackedBases, bases.begin(), [](unsigned b) {
+      return std::vector<int32_t>{static_cast<int32_t>(b)};
+    });
+    int regSize = ll.getInDimSize(kReg);
+    LinearLayout regMapping({{kReg, bases}}, {{kReg, regSize}},
+                            /*requireSurjective=*/true);
+    int tpw = ll.getInDimSize(kLane);
+    int elemsPerTile = info.tileHeight * info.tileWidth *
+                       info.numElemPerPackedVal * info.vBlocks;
+    // Rounds up, like the lowering.
+    int numElemsPerLoad = (elemsPerTile + tpw - 1) / tpw;
+    LinearLayout tileMapping = regMapping.resizeInDim(kReg, numElemsPerLoad);
+    LinearLayout ext =
+        tileMapping * LinearLayout::identity1D(tpw, kLane, kLane);
+    LinearLayout sub =
+        ll.sublayout({kReg, kLane}, llvm::to_vector(ll.getOutDimNames()));
+    return ext.compose(sub);
+  }
 };
+
+// issue #7806: the 2D-block-I/O tile geometry must not depend on the order in
+// which a layout happens to list its register basis vectors. A DPAS operand-A
+// f16/opsPerChan=2 layout (the case confirmed in the ticket) sized to
+// tileHeight=32 must still size to tileHeight=32 when its register bases are
+// reversed -- otherwise the same data silently needs ~16x more load messages.
+TEST_F(BlockIOUtilsTest, RegisterBaseOrderInvariance_DpasOperandA_F16) {
+  auto dpas = makeDpas(/*warpsPerCTA=*/{1, 1}, /*threadsPerWarp=*/16,
+                       /*opsPerChan=*/2);
+  auto dot = DotOperandEncodingAttr::get(&ctx, /*opIdx=*/0, dpas, /*kWidth=*/1);
+  SmallVector<int64_t> shape = {64, 32}; // M=64, K=32
+  auto ll = cast<DistributedEncodingTrait>(dot).toLinearLayout(shape);
+
+  // row-major A: memContiguousDim = rank-1 = 1 (K direction).
+  auto canonical = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/1,
+                                          /*elemSizeInBits=*/16,
+                                          /*maskAxisInfo=*/nullptr,
+                                          /*oneMatrixPerLoadForBT=*/false);
+  ASSERT_TRUE(canonical.isValid());
+
+  auto reversed = getBlockIOLoadTileSize(reverseRegisterBases(ll),
+                                         /*memContiguousDim=*/1,
+                                         /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(reversed.isValid());
+
+  EXPECT_EQ(reversed.tileHeight, canonical.tileHeight);
+  EXPECT_EQ(reversed.tileWidth, canonical.tileWidth);
+  EXPECT_EQ(reversed.vBlocks, canonical.vBlocks);
+  EXPECT_EQ(reversed.numElemPerPackedVal, canonical.numElemPerPackedVal);
+}
+
+// Beyond geometry, the register mapping itself must be order-independent: the
+// physical (delivery-register, lane) -> tensor mapping of a single 2D block
+// load message must match the canonical one for *any* permutation of the
+// register bases, so a reordered layout is not just sized like the canonical
+// one but also loaded into the same registers.
+TEST_F(BlockIOUtilsTest,
+       RegisterBaseOrderInvariance_RegMappingEquivalent_DpasOperandA_F16) {
+  auto dpas = makeDpas(/*warpsPerCTA=*/{1, 1}, /*threadsPerWarp=*/16,
+                       /*opsPerChan=*/2);
+  auto dot = DotOperandEncodingAttr::get(&ctx, /*opIdx=*/0, dpas, /*kWidth=*/1);
+  SmallVector<int64_t> shape = {64, 32}; // M=64, K=32
+  auto ll = cast<DistributedEncodingTrait>(dot).toLinearLayout(shape);
+
+  auto canonical =
+      getBlockIOLoadTileSize(ll, /*memContiguousDim=*/1,
+                             /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(canonical.isValid());
+  ASSERT_TRUE(canonical.regPackedBases.has_value());
+  LinearLayout ref = singleTileDeliveryMapping(ll, canonical);
+
+  unsigned n = numRegisterBases(ll);
+  SmallVector<SmallVector<unsigned>> perms;
+  { // reversed
+    SmallVector<unsigned> p(n);
+    for (unsigned i = 0; i < n; ++i)
+      p[i] = n - 1 - i;
+    perms.push_back(p);
+  }
+  { // rotate by 3
+    SmallVector<unsigned> p(n);
+    for (unsigned i = 0; i < n; ++i)
+      p[i] = (i + 3) % n;
+    perms.push_back(p);
+  }
+  { // swap adjacent pairs
+    SmallVector<unsigned> p(n);
+    for (unsigned i = 0; i < n; ++i)
+      p[i] = i;
+    for (unsigned i = 0; i + 1 < n; i += 2)
+      std::swap(p[i], p[i + 1]);
+    perms.push_back(p);
+  }
+
+  for (const auto &perm : perms) {
+    LinearLayout permuted = permuteRegisterBases(ll, perm);
+    auto info = getBlockIOLoadTileSize(permuted, /*memContiguousDim=*/1,
+                                       /*elemSizeInBits=*/16, nullptr, false);
+    ASSERT_TRUE(info.isValid());
+    EXPECT_EQ(info.tileHeight, canonical.tileHeight);
+    EXPECT_EQ(info.tileWidth, canonical.tileWidth);
+    EXPECT_EQ(info.vBlocks, canonical.vBlocks);
+    EXPECT_EQ(info.numElemPerPackedVal, canonical.numElemPerPackedVal);
+    ASSERT_TRUE(info.regPackedBases.has_value());
+    EXPECT_EQ(singleTileDeliveryMapping(permuted, info), ref);
+  }
+}
+
+// The same order-independence must hold for the transpose (column-major B)
+// path, which is a distinct set of growth loops (transpose col-grow + row grow
+// bounded by MAX_BITS_WIDTH). Uses the known-valid column-major B config.
+TEST_F(BlockIOUtilsTest,
+       RegisterBaseOrderInvariance_RegMappingEquivalent_ColumnMajorB_F16) {
+  auto dpas = makeDpas(/*warpsPerCTA=*/{4, 2}, /*threadsPerWarp=*/16,
+                       /*opsPerChan=*/2);
+  auto dot = DotOperandEncodingAttr::get(&ctx, /*opIdx=*/1, dpas, /*kWidth=*/2);
+  SmallVector<int64_t> shape = {32, 64}; // K=32, N=64
+  auto ll = cast<DistributedEncodingTrait>(dot).toLinearLayout(shape);
+
+  // column_major: memContiguousDim = rank-2 = 0 (K direction) -> transpose.
+  auto canonical =
+      getBlockIOLoadTileSize(ll, /*memContiguousDim=*/0,
+                             /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(canonical.isValid());
+  ASSERT_TRUE(canonical.transpose);
+  ASSERT_TRUE(canonical.regPackedBases.has_value());
+  LinearLayout ref = singleTileDeliveryMapping(ll, canonical);
+
+  unsigned n = numRegisterBases(ll);
+  SmallVector<SmallVector<unsigned>> perms;
+  { // reversed
+    SmallVector<unsigned> p(n);
+    for (unsigned i = 0; i < n; ++i)
+      p[i] = n - 1 - i;
+    perms.push_back(p);
+  }
+  { // swap adjacent pairs
+    SmallVector<unsigned> p(n);
+    for (unsigned i = 0; i < n; ++i)
+      p[i] = i;
+    for (unsigned i = 0; i + 1 < n; i += 2)
+      std::swap(p[i], p[i + 1]);
+    perms.push_back(p);
+  }
+
+  for (const auto &perm : perms) {
+    LinearLayout permuted = permuteRegisterBases(ll, perm);
+    auto info = getBlockIOLoadTileSize(permuted, /*memContiguousDim=*/0,
+                                       /*elemSizeInBits=*/16, nullptr, false);
+    ASSERT_TRUE(info.isValid());
+    EXPECT_EQ(info.tileHeight, canonical.tileHeight);
+    EXPECT_EQ(info.tileWidth, canonical.tileWidth);
+    EXPECT_EQ(info.vBlocks, canonical.vBlocks);
+    EXPECT_EQ(info.numElemPerPackedVal, canonical.numElemPerPackedVal);
+    ASSERT_TRUE(info.regPackedBases.has_value());
+    EXPECT_EQ(singleTileDeliveryMapping(permuted, info), ref);
+  }
+}
+
+// Rank-3 order-independence (issue #7806). For a rank-3 dot operand A the outer
+// (batch) dimension is folded into the base pointer, not tiled; the row
+// dimension must be the inner M dimension. The register bases of a rank-3 DPAS
+// layout list the batch-dim bases too, so an order-sensitive row-dimension
+// choice can wrongly pick the batch dim (collapsing tileHeight). Verify the
+// expected geometry and that it is invariant to register-base order.
+TEST_F(BlockIOUtilsTest, RegisterBaseOrderInvariance_Rank3DpasOperandA_F16) {
+  auto dpas =
+      DpasEncodingAttr::get(&ctx, /*repeatCount=*/8, /*systolicDepth=*/8,
+                            /*executionSize=*/16, /*opsPerChan=*/2,
+                            /*warpsPerCTA=*/{1, 4, 2},
+                            /*repCluster=*/{1, 1, 1},
+                            /*threadsPerWarp=*/16, std::nullopt);
+  auto dot = DotOperandEncodingAttr::get(&ctx, /*opIdx=*/0, dpas, /*kWidth=*/1);
+  SmallVector<int64_t> shape = {4, 64, 32}; // batch=4, M=64, K=32
+  auto ll = cast<DistributedEncodingTrait>(dot).toLinearLayout(shape);
+
+  // row-major: memContiguousDim = rank-1 = 2 (K direction).
+  auto canonical =
+      getBlockIOLoadTileSize(ll, /*memContiguousDim=*/2,
+                             /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(canonical.isValid());
+  // The row dimension is the inner M dim (1), never the batch dim (0).
+  EXPECT_EQ(canonical.rowDim, 1);
+  EXPECT_EQ(canonical.colDim, 2);
+  EXPECT_EQ(canonical.tileHeight, 8);
+  EXPECT_EQ(canonical.tileWidth, 16);
+  EXPECT_EQ(canonical.vBlocks, 2);
+  LinearLayout ref = singleTileDeliveryMapping(ll, canonical);
+
+  LinearLayout reversed = reverseRegisterBases(ll);
+  auto info = getBlockIOLoadTileSize(reversed, /*memContiguousDim=*/2,
+                                     /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(info.isValid());
+  EXPECT_EQ(info.rowDim, canonical.rowDim);
+  EXPECT_EQ(info.colDim, canonical.colDim);
+  EXPECT_EQ(info.tileHeight, canonical.tileHeight);
+  EXPECT_EQ(info.tileWidth, canonical.tileWidth);
+  EXPECT_EQ(info.vBlocks, canonical.vBlocks);
+  ASSERT_TRUE(info.regPackedBases.has_value());
+  EXPECT_EQ(singleTileDeliveryMapping(reversed, info), ref);
+}
+
+// A transposed tile reads its rows along the memory contiguous dimension, so
+// the row dimension must be that dimension -- the check at the end of
+// getBlockIOTileSize rejects any other. Discovering the row dimension by
+// looking for a unit-stride register base can pick a different dimension (the
+// memory contiguous one may own only wider strides), which turned a tile the
+// transpose path can express into a scatter fallback. Rank 3 is needed to
+// expose it: at rank 2 there is only one candidate dimension.
+TEST_F(BlockIOUtilsTest, TransposeRowDimIsMemContiguousDim_Rank3Blocked) {
+  auto cga = CGAEncodingAttr::get1CTALayout(&ctx, 3);
+  SmallVector<int64_t> shape = {32, 64, 64};
+
+  // The lanes run along dim 2, so dim 2 is the column dim; memContiguousDim 0
+  // makes this a transpose. Dim 1 owns the unit-stride register base and dim 0
+  // only wider ones, so a unit-stride search picks dim 1 and the tile is
+  // rejected.
+  auto blocked = BlockedEncodingAttr::get(&ctx, /*sizePerThread=*/{1, 1, 1},
+                                          /*threadsPerWarp=*/{1, 1, 16},
+                                          /*warpsPerCTA=*/{1, 1, 1},
+                                          /*order=*/{0, 1, 2}, cga);
+  auto ll = cast<DistributedEncodingTrait>(blocked).toLinearLayout(shape);
+  auto info = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/0,
+                                     /*elemSizeInBits=*/32, nullptr, false);
+  ASSERT_TRUE(info.isValid());
+  EXPECT_TRUE(info.transpose);
+  EXPECT_EQ(info.rowDim, 0);
+  EXPECT_EQ(info.tileHeight, 32);
+  EXPECT_EQ(info.tileWidth, 8);
+
+  // Same, with the canonical row-major order and a memory contiguous dim that
+  // owns no register base at all: the tile is still valid, one column wide.
+  auto blocked2 = BlockedEncodingAttr::get(&ctx, /*sizePerThread=*/{1, 1, 1},
+                                           /*threadsPerWarp=*/{1, 1, 16},
+                                           /*warpsPerCTA=*/{1, 2, 2},
+                                           /*order=*/{2, 1, 0}, cga);
+  auto ll2 = cast<DistributedEncodingTrait>(blocked2).toLinearLayout(shape);
+  auto info2 = getBlockIOLoadTileSize(ll2, /*memContiguousDim=*/1,
+                                      /*elemSizeInBits=*/32, nullptr, false);
+  ASSERT_TRUE(info2.isValid());
+  EXPECT_TRUE(info2.transpose);
+  EXPECT_EQ(info2.rowDim, 1);
+  EXPECT_EQ(info2.tileHeight, 16);
+  EXPECT_EQ(info2.tileWidth, 1);
+}
+
+// When the lanes leave the row dimension open, it is the dimension whose
+// register bases give the tallest tile, not the innermost one that has a
+// unit-stride register base. Here dim 1 has one (height 2) and dim 0 has five
+// (height 32): preferring the inner dim needs 16x the messages.
+TEST_F(BlockIOUtilsTest, RowDimIsTallest_Rank3Blocked) {
+  auto cga = CGAEncodingAttr::get1CTALayout(&ctx, 3);
+  SmallVector<int64_t> shape = {32, 2, 128};
+  auto blocked = BlockedEncodingAttr::get(&ctx, /*sizePerThread=*/{1, 1, 2},
+                                          /*threadsPerWarp=*/{1, 1, 16},
+                                          /*warpsPerCTA=*/{1, 1, 4},
+                                          /*order=*/{2, 0, 1}, cga);
+  auto ll = cast<DistributedEncodingTrait>(blocked).toLinearLayout(shape);
+  auto info = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/2,
+                                     /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(info.isValid());
+  EXPECT_FALSE(info.transpose);
+  EXPECT_EQ(info.rowDim, 0);
+  EXPECT_EQ(info.colDim, 2);
+  EXPECT_EQ(info.tileHeight, 32);
+
+  // The choice is by geometry, so listing the register bases differently does
+  // not change it.
+  auto reversed = getBlockIOLoadTileSize(reverseRegisterBases(ll),
+                                         /*memContiguousDim=*/2,
+                                         /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(reversed.isValid());
+  EXPECT_EQ(reversed.rowDim, 0);
+  EXPECT_EQ(reversed.tileHeight, 32);
+
+  // A descriptor load can only tile its inner two dims, so it gets dim 1.
+  auto inner = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/2,
+                                      /*elemSizeInBits=*/16, nullptr, false,
+                                      /*innerRowDimOnly=*/true);
+  ASSERT_TRUE(inner.isValid());
+  EXPECT_EQ(inner.rowDim, 1);
+  EXPECT_EQ(inner.tileHeight, 2);
+}
+
+// innerRowDimOnly keeps the row dimension off the batch dim even when the
+// inner dim cannot grow at all. The warps split dim 1, so its only register
+// base has stride 2, and the batch dim owns the unit-stride one.
+TEST_F(BlockIOUtilsTest, InnerRowDimOnly_Rank3Blocked) {
+  auto cga = CGAEncodingAttr::get1CTALayout(&ctx, 3);
+  SmallVector<int64_t> shape = {2, 4, 16};
+  auto blocked = BlockedEncodingAttr::get(&ctx, /*sizePerThread=*/{1, 1, 1},
+                                          /*threadsPerWarp=*/{1, 1, 16},
+                                          /*warpsPerCTA=*/{1, 2, 1},
+                                          /*order=*/{2, 1, 0}, cga);
+  auto ll = cast<DistributedEncodingTrait>(blocked).toLinearLayout(shape);
+  auto f16 = Float16Type::get(&ctx);
+  auto tensorType = RankedTensorType::get(shape, f16, blocked);
+
+  // A pointer load can tile across the batch dim.
+  auto info = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/2,
+                                     /*elemSizeInBits=*/16, nullptr, false);
+  ASSERT_TRUE(info.isValid());
+  EXPECT_EQ(info.rowDim, 0);
+  EXPECT_EQ(info.tileHeight, 2);
+
+  auto inner = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/2,
+                                      /*elemSizeInBits=*/16, nullptr, false,
+                                      /*innerRowDimOnly=*/true);
+  ASSERT_TRUE(inner.isValid());
+  EXPECT_EQ(inner.rowDim, 1);
+  EXPECT_EQ(inner.tileHeight, 1);
+  EXPECT_TRUE(validate2DBlockLoadTile(ll, /*memContiguousDim=*/2,
+                                      /*elemSizeInBits=*/16, tensorType,
+                                      /*oneMatrixPerLoadForBT=*/false,
+                                      /*maskAxisInfo=*/nullptr,
+                                      /*innerRowDimOnly=*/true));
+}
+
+// The mask bounds how tall each candidate row dim can grow, so it takes part
+// in the choice. Same layout as RowDimIsTallest_Rank3Blocked, where dim 0
+// wins without a mask.
+TEST_F(BlockIOUtilsTest, RowDimIsTallestUnderMask_Rank3Blocked) {
+  auto cga = CGAEncodingAttr::get1CTALayout(&ctx, 3);
+  SmallVector<int64_t> shape = {32, 2, 128};
+  auto blocked = BlockedEncodingAttr::get(&ctx, /*sizePerThread=*/{1, 1, 2},
+                                          /*threadsPerWarp=*/{1, 1, 16},
+                                          /*warpsPerCTA=*/{1, 1, 4},
+                                          /*order=*/{2, 0, 1}, cga);
+  auto ll = cast<DistributedEncodingTrait>(blocked).toLinearLayout(shape);
+
+  // A mask constant over only 2 rows of dim 0 caps it at dim 1's height, and
+  // on a tie the inner dim wins.
+  AxisInfo capped(/*contiguity=*/{1, 1, 1}, /*divisibility=*/{1, 1, 1},
+                  /*constancy=*/{2, 2, 128});
+  auto info = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/2,
+                                     /*elemSizeInBits=*/16, &capped, false);
+  ASSERT_TRUE(info.isValid());
+  EXPECT_EQ(info.rowDim, 1);
+  EXPECT_EQ(info.tileHeight, 2);
+
+  // A dim whose mask constancy is not a power of 2 cannot be the row dim, so
+  // it is passed over rather than rejecting the whole tile. Here no other dim
+  // grows either, and the tile is one row tall.
+  AxisInfo nonPow2(/*contiguity=*/{1, 1, 1}, /*divisibility=*/{1, 1, 1},
+                   /*constancy=*/{3, 1, 128});
+  auto info2 = getBlockIOLoadTileSize(ll, /*memContiguousDim=*/2,
+                                      /*elemSizeInBits=*/16, &nonPow2, false);
+  ASSERT_TRUE(info2.isValid());
+  EXPECT_EQ(info2.rowDim, 1);
+  EXPECT_EQ(info2.tileHeight, 1);
+}
+
+// The cost model sizes a descriptor load's tile on the inner two dims, as its
+// lowering does, while a pointer load of the same type tiles across the batch
+// dim. Layout as in InnerRowDimOnly_Rank3Blocked.
+TEST_F(BlockIOUtilsTest, EstimateLoadHWCost_DescriptorTilesInnerDims) {
+  ctx.getOrLoadDialect<TritonDialect>();
+  const char *ir = R"mlir(
+#blocked = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 2, 1], order = [2, 1, 0]}>
+module attributes {"ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func @f(%desc: !tt.tensordesc<2x4x16xf16>, %ptrs: tensor<2x4x16x!tt.ptr<f16>, #blocked>, %i: i32) {
+    %0 = tt.descriptor_load %desc[%i, %i, %i] {ttig.block_io = "row_major"} : !tt.tensordesc<2x4x16xf16> -> tensor<2x4x16xf16, #blocked>
+    %1 = tt.load %ptrs {ttig.block_io = "row_major"} : tensor<2x4x16x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+})mlir";
+  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(ir, &ctx);
+  ASSERT_TRUE(module);
+  DescriptorLoadOp descLoad;
+  LoadOp ptrLoad;
+  module->walk([&](DescriptorLoadOp op) { descLoad = op; });
+  module->walk([&](LoadOp op) { ptrLoad = op; });
+  ASSERT_TRUE(descLoad && ptrLoad);
+
+  // The 4 rows of dim 1, one per message.
+  EXPECT_EQ(
+      estimateLoadHWCost(cast<RankedTensorType>(descLoad.getType()), descLoad),
+      4u);
+  // The 2 rows of the batch dim in one message.
+  EXPECT_EQ(
+      estimateLoadHWCost(cast<RankedTensorType>(ptrLoad.getType()), ptrLoad),
+      1u);
+}
 
 // Test that validate2DBlockLoadTile accepts a column-major B matrix load with
 // sub-group-size=32 and f16/opsPerChan=2.
@@ -801,12 +1244,19 @@ TEST_F(ComputeRowLimitHeightTest, I64InputsUseOverflowSafeClamp) {
 class MatchBoundaryCheckMaskTest : public MatchRowLimitMaskTest {
 protected:
   std::optional<BoundaryMaskInfo> match(Value mask, ArrayRef<int64_t> shape,
-                                        Value other = Value()) {
+                                        Value other = Value(),
+                                        bool allowConstBounds = false) {
     // The mask's own op stands in for the load as the point the index base's
     // sign is asked at.
     return matchBoundaryCheckMask(mask, other, shape, /*contiguousDim=*/1,
                                   /*pitchDimIsBroadcast=*/false,
-                                  mask.getDefiningOp());
+                                  mask.getDefiningOp(), allowConstBounds);
+  }
+
+  // `match` with constant bounds allowed.
+  std::optional<BoundaryMaskInfo> matchConst(Value mask,
+                                             ArrayRef<int64_t> shape) {
+    return match(mask, shape, Value(), /*allowConstBounds=*/true);
   }
 
   Value cmpSge(Value lhs, Value rhs) {
@@ -823,6 +1273,23 @@ protected:
     Value zero = splatTo(constI(0, 32), narrowShape);
     return broadcastTo(cmpSge(indexND, zero), tensorShape);
   }
+
+  // `index < dense<bound>` along `varyDim`, the constant of the index's type,
+  // broadcast to `tensorShape`; `ult` compares unsigned.
+  Value buildConstBoundedMask(Value index1D, unsigned varyDim,
+                              ArrayRef<int64_t> tensorShape, int64_t bound,
+                              bool ult = false) {
+    SmallVector<int64_t> narrowShape(tensorShape.size(), 1);
+    narrowShape[varyDim] = tensorShape[varyDim];
+    Value indexND = expandToShape(index1D, varyDim, narrowShape);
+    auto ty = cast<RankedTensorType>(indexND.getType());
+    IntegerAttr attr = builder.getIntegerAttr(ty.getElementType(), bound);
+    Value boundND = arith::ConstantOp::create(builder, loc(), ty,
+                                              DenseElementsAttr::get(ty, attr));
+    auto pred = ult ? arith::CmpIPredicate::ult : arith::CmpIPredicate::slt;
+    Value cmp = arith::CmpIOp::create(builder, loc(), pred, indexND, boundND);
+    return broadcastTo(cmp, tensorShape);
+  }
 };
 
 TEST_F(MatchBoundaryCheckMaskTest, BothDimsBoundedAccepted) {
@@ -835,9 +1302,9 @@ TEST_F(MatchBoundaryCheckMaskTest, BothDimsBoundedAccepted) {
 
   auto result = match(andI(rowMask, colMask), shape);
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result->rowBound, rowBound);
+  EXPECT_EQ(result->rowBound, OpFoldResult(rowBound));
   EXPECT_FALSE(result->rowBase); // bare arange
-  EXPECT_EQ(result->colBound, colBound);
+  EXPECT_EQ(result->colBound, OpFoldResult(colBound));
   EXPECT_EQ(result->colBase, colBase);
   EXPECT_TRUE(result->extraPreds.empty());
 }
@@ -850,7 +1317,7 @@ TEST_F(MatchBoundaryCheckMaskTest, ColBoundAloneAccepted) {
   auto result = match(colMask, shape);
   ASSERT_TRUE(result.has_value());
   EXPECT_FALSE(result->rowBound);
-  EXPECT_EQ(result->colBound, colBound);
+  EXPECT_EQ(result->colBound, OpFoldResult(colBound));
 }
 
 // Both surfaces start at the tensor, so a column before it is read like any
@@ -892,7 +1359,7 @@ TEST_F(MatchBoundaryCheckMaskTest, SeveralUniformConjunctsKept) {
 
   auto result = match(andI(flagA, andI(rowMask, flagB)), shape);
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result->rowBound, rowBound);
+  EXPECT_EQ(result->rowBound, OpFoldResult(rowBound));
   ASSERT_EQ(result->extraPreds.size(), 2u);
   EXPECT_EQ(result->extraPreds[0], flagA);
   EXPECT_EQ(result->extraPreds[1], flagB);
@@ -942,7 +1409,7 @@ TEST_F(MatchBoundaryCheckMaskTest, SharedAndVisitedOnce) {
 
   auto result = match(mask, shape);
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result->rowBound, rowBound);
+  EXPECT_EQ(result->rowBound, OpFoldResult(rowBound));
   ASSERT_EQ(result->extraPreds.size(), 1u);
   EXPECT_EQ(result->extraPreds.front(), flag);
 }
@@ -958,7 +1425,7 @@ TEST_F(MatchBoundaryCheckMaskTest, SwappedComparisonAccepted) {
 
   auto result = match(mask, shape);
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result->rowBound, rowBound);
+  EXPECT_EQ(result->rowBound, OpFoldResult(rowBound));
 }
 
 // `index > bound` is a lower bound, which base_height cannot express.
@@ -981,7 +1448,7 @@ TEST_F(MatchBoundaryCheckMaskTest, LowerBoundDroppedNextToUpperBound) {
 
   auto result = match(rowMask, shape);
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result->rowBound, rowBound);
+  EXPECT_EQ(result->rowBound, OpFoldResult(rowBound));
   EXPECT_TRUE(result->extraPreds.empty());
 }
 
@@ -1027,7 +1494,7 @@ TEST_F(MatchBoundaryCheckMaskTest, SwappedLowerBoundAccepted) {
 
   auto result = match(andI(lower, upper), shape);
   ASSERT_TRUE(result.has_value());
-  EXPECT_EQ(result->rowBound, rowBound);
+  EXPECT_EQ(result->rowBound, OpFoldResult(rowBound));
 }
 
 // matchRowLimitMask has no load to ask the sign at, so it drops a lower
@@ -1049,6 +1516,279 @@ TEST_F(MatchBoundaryCheckMaskTest, LowerBoundWithBaseNeedsLoadOp) {
                                  /*contiguousDim=*/1,
                                  /*pitchDimIsBroadcast=*/false)
                    .has_value());
+}
+
+// A splat constant bound is matched only with `allowConstBounds`.
+TEST_F(MatchBoundaryCheckMaskTest, ConstBoundNeedsOptIn) {
+  SmallVector<int64_t, 2> shape = {256, 32};
+  Value mask = buildConstBoundedMask(arange(256), /*varyDim=*/0, shape, 100);
+  EXPECT_FALSE(match(mask, shape).has_value());
+}
+
+// Each constant bound comes back as an IntegerAttr of the compare's type.
+TEST_F(MatchBoundaryCheckMaskTest, ConstBoundsAccepted) {
+  SmallVector<int64_t, 2> shape = {256, 32};
+  Value colBase = constI(64, 32);
+  Value colIndex = addI32(splatTo(colBase, {32}), arange(32));
+  Value mask =
+      andI(buildConstBoundedMask(arange(256), /*varyDim=*/0, shape, 100),
+           buildConstBoundedMask(colIndex, /*varyDim=*/1, shape, 24));
+
+  auto result = matchConst(mask, shape);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->rowBound, OpFoldResult(builder.getI32IntegerAttr(100)));
+  EXPECT_FALSE(result->rowBase); // bare arange
+  EXPECT_EQ(result->colBound, OpFoldResult(builder.getI32IntegerAttr(24)));
+  EXPECT_EQ(result->colBase, colBase);
+  EXPECT_TRUE(result->extraPreds.empty());
+}
+
+// A scalar bound stays a Value next to a constant one.
+TEST_F(MatchBoundaryCheckMaskTest, ScalarAndConstBoundsKeepTheirForms) {
+  SmallVector<int64_t, 2> shape = {256, 32};
+  Value rowBound = constI(100, 32);
+  Value mask =
+      andI(buildBoundedMask(arange(256), /*varyDim=*/0, shape, rowBound),
+           buildConstBoundedMask(arange(32), /*varyDim=*/1, shape, 24));
+
+  auto result = matchConst(mask, shape);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->rowBound, OpFoldResult(rowBound));
+  EXPECT_EQ(result->colBound, OpFoldResult(builder.getI32IntegerAttr(24)));
+}
+
+// One upper bound per dim also when one is a constant, in either order.
+TEST_F(MatchBoundaryCheckMaskTest, SecondRowBoundRejectedWhenConst) {
+  SmallVector<int64_t, 2> shape = {256, 32};
+  Value scalar =
+      buildBoundedMask(arange(256), /*varyDim=*/0, shape, constI(100, 32));
+  Value constant = buildConstBoundedMask(arange(256), /*varyDim=*/0, shape, 90);
+  EXPECT_FALSE(matchConst(andI(scalar, constant), shape).has_value());
+  EXPECT_FALSE(matchConst(andI(constant, scalar), shape).has_value());
+}
+
+// A constant bound has to be a splat.
+TEST_F(MatchBoundaryCheckMaskTest, NonSplatConstBoundRejected) {
+  SmallVector<int64_t, 2> shape = {256, 32};
+  SmallVector<int64_t, 2> narrow = {1, 32};
+  SmallVector<int32_t> limits(32, 24);
+  limits.back() = 25;
+  auto ty = RankedTensorType::get(narrow, builder.getI32Type());
+  auto attr = DenseElementsAttr::get(ty, ArrayRef<int32_t>(limits));
+  Value bound = arith::ConstantOp::create(builder, loc(), ty, attr);
+  Value index2D = expandDims(arange(32), /*axis=*/0, narrow);
+  Value mask = broadcastTo(cmpSlt(index2D, bound), shape);
+  EXPECT_FALSE(matchConst(mask, shape).has_value());
+}
+
+// An i64 constant bound keeps its width.
+TEST_F(MatchBoundaryCheckMaskTest, I64ConstBoundKeepsWidth) {
+  SmallVector<int64_t, 2> shape = {256, 32};
+  auto i64TensorTy = RankedTensorType::get({256}, builder.getI64Type());
+  Value idx64 =
+      arith::ExtSIOp::create(builder, loc(), i64TensorTy, arange(256));
+  int64_t bound = int64_t(1) << 40;
+  Value mask = buildConstBoundedMask(idx64, /*varyDim=*/0, shape, bound);
+
+  auto result = matchConst(mask, shape);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->rowBound, OpFoldResult(builder.getI64IntegerAttr(bound)));
+}
+
+// matchStoreBoundaryClamp on the 64x128 store of #8813: rows
+// `pid_m * rowMul + arange(64)` below `rowBound` and columns
+// `pid_n * colMul + arange(numCols)` below `colBound`, both splat constants.
+class MatchStoreBoundaryClampTest : public MatchBoundaryCheckMaskTest {
+protected:
+  struct Spec {
+    std::optional<int64_t> rowBound = 8450, colBound = 504;
+    int64_t rowMul = 64, numCols = 128, colMul = numCols;
+    bool rowShl = false;              // row base `pid_m << 6` instead
+    bool rowAndZero = false;          // adds `pid_n & 0` to the row base
+    bool f32 = false;                 // f16 otherwise
+    unsigned intBits = 0;             // iN elements if nonzero, else f16/f32
+    bool colUlt = false;              // unsigned column compare
+    bool flag = false;                // ANDs in a splatted i1 argument
+    std::optional<int32_t> alignment; // ttig.2d_block_io_base_alignment
+    unsigned contiguousDim = 1;
+  };
+
+  // Builds the store in a new function and matches it.
+  StoreBoundaryClamp matchStore(const Spec &s, std::optional<int64_t> pitch) {
+    SmallVector<int64_t, 2> shape = {64, s.numCols};
+    Type elemTy = s.f32 ? builder.getF32Type() : builder.getF16Type();
+    if (s.intBits)
+      elemTy = builder.getIntegerType(s.intBits);
+    Type i32 = builder.getI32Type();
+    SmallVector<Type> args = {
+        RankedTensorType::get(shape, triton::PointerType::get(elemTy)),
+        RankedTensorType::get(shape, elemTy), i32, i32, builder.getI1Type()};
+    builder.setInsertionPointToEnd(module->getBody());
+    auto funcOp = triton::FuncOp::create(builder, loc(),
+                                         "store" + std::to_string(numFuncs++),
+                                         builder.getFunctionType(args, {}));
+    builder.setInsertionPointToStart(funcOp.addEntryBlock());
+    auto ret = triton::ReturnOp::create(builder, loc(), ValueRange{});
+    builder.setInsertionPoint(ret);
+
+    Value pidM = funcOp.getArgument(2), pidN = funcOp.getArgument(3);
+    rowBase = mulI32(pidM, constI(s.rowMul, 32));
+    if (s.rowShl)
+      rowBase = arith::ShLIOp::create(builder, loc(), pidM, constI(6, 32));
+    if (s.rowAndZero)
+      rowBase = addI32(rowBase, andI(pidN, constI(0, 32)));
+    colBase = mulI32(pidN, constI(s.colMul, 32));
+    Value rows = addI32(splatTo(rowBase, {64}), arange(64));
+    Value cols = addI32(splatTo(colBase, {s.numCols}), arange(s.numCols));
+    Value mask;
+    auto andWith = [&](Value c) { mask = mask ? andI(mask, c) : c; };
+    if (s.rowBound)
+      andWith(buildConstBoundedMask(rows, /*varyDim=*/0, shape, *s.rowBound));
+    if (s.colBound)
+      andWith(buildConstBoundedMask(cols, /*varyDim=*/1, shape, *s.colBound,
+                                    s.colUlt));
+    if (s.flag)
+      andWith(splatTo(funcOp.getArgument(4), shape));
+    auto store = triton::StoreOp::create(builder, loc(), funcOp.getArgument(0),
+                                         funcOp.getArgument(1), mask);
+
+    StringRef attrName =
+        TritonIntelGPUDialect::get2DBlockIOBaseAlignmentAttrName();
+    if (s.alignment)
+      (*module)->setAttr(attrName, builder.getI32IntegerAttr(*s.alignment));
+    else
+      (*module)->removeAttr(attrName);
+    triton::intel::ModuleAxisInfoAnalysis axisInfo(*module);
+    return matchStoreBoundaryClamp(store, s.contiguousDim, pitch, axisInfo);
+  }
+
+  // The dims `matchStore` clamps: "row+col", "row", "col" or "none".
+  std::string clampedDims(const Spec &s, std::optional<int64_t> pitch = 1008) {
+    StoreBoundaryClamp c = matchStore(s, pitch);
+    if (c.row && c.col)
+      return "row+col";
+    return c.row ? "row" : c.col ? "col" : "none";
+  }
+
+  // Sets `name` to `value`, or unsets it for a null `value`.
+  static void setEnv(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value)
+      setenv(name, value, /*overwrite=*/1);
+    else
+      unsetenv(name);
+#endif
+  }
+
+  // Each test starts with the kill switch unset; TearDown restores it.
+  void SetUp() override {
+    MatchBoundaryCheckMaskTest::SetUp();
+    if (const char *old = std::getenv(kKillSwitch))
+      savedKillSwitch = old;
+    setEnv(kKillSwitch, nullptr);
+  }
+  void TearDown() override {
+    setEnv(kKillSwitch, savedKillSwitch ? savedKillSwitch->c_str() : nullptr);
+  }
+
+  static constexpr const char *kKillSwitch =
+      "TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP";
+  std::optional<std::string> savedKillSwitch;
+  Value rowBase, colBase; // of the last `matchStore`
+  int numFuncs = 0;
+};
+
+// The #8813 store mask clamps each dim at its constant bound.
+TEST_F(MatchStoreBoundaryClampTest, KernelMaskClampsBothDims) {
+  StoreBoundaryClamp c = matchStore({}, /*pitch=*/1008);
+  ASSERT_TRUE(c.row.has_value());
+  ASSERT_TRUE(c.col.has_value());
+  EXPECT_EQ(c.row->base, rowBase);
+  EXPECT_EQ(c.row->bound, OpFoldResult(builder.getI32IntegerAttr(8450)));
+  EXPECT_EQ(c.row->extent, 64);
+  EXPECT_EQ(c.col->base, colBase);
+  EXPECT_EQ(c.col->bound, OpFoldResult(builder.getI32IntegerAttr(504)));
+  EXPECT_EQ(c.col->extent, 128);
+}
+
+// A uniform extra conjunct refuses every dim.
+TEST_F(MatchStoreBoundaryClampTest, UniformConjunctRefused) {
+  EXPECT_EQ(clampedDims({.flag = true}), "none");
+}
+
+// An unsigned compare is no boundary check, so nothing clamps.
+TEST_F(MatchStoreBoundaryClampTest, UnsignedCompareRefused) {
+  EXPECT_EQ(clampedDims({.colUlt = true}), "none");
+}
+
+// A base not provably a multiple of PowerOf2Ceil(extent) may wrap.
+TEST_F(MatchStoreBoundaryClampTest, UnalignedBaseRefused) {
+  EXPECT_EQ(clampedDims({.rowMul = 32}), "col");
+  EXPECT_EQ(clampedDims({.colMul = 64}), "row");
+}
+
+// Proving the row base a multiple of 64 needs both provers: only AxisInfo
+// admits `<< 6`, only isDivisible `& 0`.
+TEST_F(MatchStoreBoundaryClampTest, RowBaseNeedsBothProvers) {
+  EXPECT_EQ(clampedDims({.rowShl = true}), "col");
+  EXPECT_EQ(clampedDims({.rowAndZero = true}), "col");
+}
+
+// 505 f16 columns are no whole number of 4-byte granules; f32 ones are.
+TEST_F(MatchStoreBoundaryClampTest, OddColumnBoundNeedsGranule) {
+  EXPECT_EQ(clampedDims({.colBound = 505}), "row");
+  EXPECT_EQ(clampedDims({.colBound = 505, .f32 = true}), "row+col");
+}
+
+// An i1 width has no exact byte count, so even a bound of 512, a whole
+// number of 4-byte granules of i1, is refused.
+TEST_F(MatchStoreBoundaryClampTest, SubByteColumnRefused) {
+  EXPECT_EQ(clampedDims({.colBound = 512, .intBits = 1}), "row");
+}
+
+// The column base must start on a 4-byte granule: two i8 columns at
+// `pid_n * 2` may start mid-granule, which the base's PowerOf2Ceil(extent)
+// proof alone admits.
+TEST_F(MatchStoreBoundaryClampTest, UnalignedColumnBaseRefused) {
+  EXPECT_EQ(clampedDims({.numCols = 2, .intBits = 8}), "row");
+}
+
+// With compensation, a 128-column f16 tile needs a pitch of 256 + 63 bytes
+// on every dim; an unknown pitch or a contiguous dim past the rank refuses.
+TEST_F(MatchStoreBoundaryClampTest, PitchMustCoverCompensatedTile) {
+  EXPECT_EQ(clampedDims({.colBound = 120}, /*pitch=*/240), "none");
+  Spec rowOnly{.colBound = std::nullopt};
+  EXPECT_EQ(clampedDims(rowOnly, /*pitch=*/256), "none");
+  rowOnly.alignment = 64;
+  EXPECT_EQ(clampedDims(rowOnly, /*pitch=*/256), "none");
+  EXPECT_EQ(clampedDims({.colBound = 120}, /*pitch=*/320), "row+col");
+  EXPECT_EQ(clampedDims({}, /*pitch=*/std::nullopt), "none");
+  EXPECT_EQ(clampedDims({.contiguousDim = 2}), "none");
+}
+
+// Without compensation (base alignment 4), a pitch of 256 bytes suffices.
+TEST_F(MatchStoreBoundaryClampTest, TilePitchSufficesWithoutCompensation) {
+  EXPECT_EQ(clampedDims({.alignment = 4}, /*pitch=*/256), "row+col");
+}
+
+// The pitch floor is 64 bytes: a 32-byte row with compensation needs 127.
+TEST_F(MatchStoreBoundaryClampTest, NarrowRowNeedsPitchFloor) {
+  EXPECT_EQ(clampedDims({.numCols = 16}, /*pitch=*/112), "none");
+  EXPECT_EQ(clampedDims({.numCols = 16}, /*pitch=*/128), "row+col");
+}
+
+// The minimum pitch is exact in bytes: 128 f32 columns need 512 + 63.
+TEST_F(MatchStoreBoundaryClampTest, CompensationIs63Bytes) {
+  EXPECT_EQ(clampedDims({.f32 = true}, /*pitch=*/574), "none");
+  EXPECT_EQ(clampedDims({.f32 = true}, /*pitch=*/575), "row+col");
+}
+
+// The kill switch refuses every dim.
+TEST_F(MatchStoreBoundaryClampTest, KillSwitchRefused) {
+  setEnv(kKillSwitch, "1");
+  EXPECT_EQ(clampedDims({}), "none");
 }
 
 // The pitch policy shared by MaterializeBlockPointer and LowerTo2DBlockLoad.
