@@ -458,45 +458,17 @@ Fp16_to_Fp8E4M3B15(Location loc, ConversionPatternRewriter &rewriter,
 }
 
 /// True if the fp8 -> fp16 upcast of \p op must keep its rebias multiply apart
-/// from the multiplies that use its result. Under TRITON_INTEL_FAST_MATH=1 (the
-/// `ttig.fast_math` module attribute) every floating-point instruction gets
-/// `fast`, and the multiply by 256.0 would then be reassociated with a
-/// multiply of the converted value: `x.to(f16) * s` becomes `x * (256 * s)`
-/// (the NaN compare and select are dropped under `nnan`), and `256 * s`
-/// overflows fp16 for s >= 256, turning every result, zeros included, into inf
-/// or NaN. An upcast whose result only reaches DPAS dots (directly, or through
-/// a layout conversion or shared memory) feeds no such multiply and keeps the
-/// faster sequence; a dot with another layout lowers to multiply-adds. An
-/// upcast to f32 (through f16) feeds f32 multiplies, where `256 * s` does not
-/// overflow.
+/// from the multiplies that use its result. Under TRITON_INTEL_FAST_MATH=1
+/// every floating-point instruction gets `fast`, and the multiply by 256.0
+/// would then be reassociated with a multiply of the converted value:
+/// `x.to(f16) * s` becomes `x * (256 * s)` (the NaN compare and select are
+/// dropped under `nnan`), and `256 * s` overflows fp16 for s >= 256, turning
+/// every result, zeros included, into inf or NaN. Which upcasts need it is
+/// decided before the conversion, by tritonintelgpu-mark-fast-math-reassoc-
+/// barriers: those whose result reaches anything other than a DPAS dot.
 static bool needsFastMathReassocBarrier(Operation *op) {
-  if (!mlir::LLVM::intel::hasModuleAttr(
-          op, triton::gpu::intel::TritonIntelGPUDialect::getFastMathAttrName()))
-    return false;
-  if (!getElementTypeOrSelf(op->getResult(0).getType()).isF16())
-    return false;
-  SmallVector<Value> worklist(op->getResults());
-  while (!worklist.empty()) {
-    Value val = worklist.pop_back_val();
-    for (Operation *user : val.getUsers()) {
-      if (isa<triton::DotOp>(user)) {
-        auto resultTy = cast<RankedTensorType>(user->getResult(0).getType());
-        if (isa<triton::gpu::intel::DpasEncodingAttr>(resultTy.getEncoding()))
-          continue;
-        return true;
-      }
-      // A dealloc of a buffer does no arithmetic.
-      if (isa<triton::gpu::LocalDeallocOp>(user))
-        continue;
-      // A local_store is not followed (the loads of its buffer are not
-      // tracked), so it counts as a multiply.
-      if (!isa<triton::gpu::ConvertLayoutOp, triton::gpu::LocalAllocOp,
-               triton::gpu::LocalLoadOp>(user))
-        return true;
-      llvm::append_range(worklist, user->getResults());
-    }
-  }
-  return false;
+  return op->hasAttr(triton::gpu::intel::TritonIntelGPUDialect::
+                         getFastMathReassocBarrierAttrName());
 }
 
 /* ----- FP8E4M3 ------ */
@@ -556,6 +528,14 @@ static bool needsFastMathReassocBarrier(Operation *op) {
 // be reassociated with the operations on either side, whatever is known about
 // it (see needsFastMathReassocBarrier); an integer operation that leaves the
 // value unchanged would be folded away when LLVM can prove that it does.
+//
+// FIXME: a workaround for the reassociation of the fp16 rebias multiply under
+// fast math, which IGC does from the flags of the outer multiply alone (so
+// clearing the flags of the rebias multiply is not enough), and for the lack
+// of an arithmetic fence in IGC (it rejects SPV_EXT_arithmetic_fence and
+// SPV_INTEL_arithmetic_fence). Drop it, and the mark-fast-math-reassoc-barriers
+// pass, once fast math no longer allows this reassociation or an arithmetic
+// fence is available.
 static Value opaqueCopy(Location loc, ConversionPatternRewriter &rewriter,
                         Value v) {
   auto mod =

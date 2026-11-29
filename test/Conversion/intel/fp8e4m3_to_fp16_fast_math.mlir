@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --canonicalize | FileCheck %s
+// RUN: triton-opt %s -split-input-file --tritonintelgpu-mark-fast-math-reassoc-barriers --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --canonicalize | FileCheck %s
 
 // COM: With TRITON_INTEL_FAST_MATH=1 (the ttig.fast_math module attribute) every floating-point
 // COM: instruction later gets `fast`, and the rebias multiply by 256.0 would be reassociated with

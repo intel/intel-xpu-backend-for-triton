@@ -94,6 +94,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                             std::string, bool);
   ADD_PASS_WRAPPER_0("add_fold_fp_to_fp",
                      gpu::intel::createTritonIntelGPUFoldFpToFp);
+  ADD_PASS_WRAPPER_0(
+      "add_mark_fast_math_reassoc_barriers",
+      gpu::intel::createTritonIntelGPUMarkFastMathReassocBarriers);
   ADD_PASS_OPTION_WRAPPER_2(
       "add_stage_large_fma_dots_via_slm",
       gpu::intel::createTritonIntelGPUStageLargeFMADotsViaSLM, unsigned, bool);
