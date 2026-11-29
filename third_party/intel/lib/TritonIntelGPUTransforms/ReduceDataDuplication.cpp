@@ -66,14 +66,17 @@ public:
       if (!cvtNeedsSharedMemory(cvtOp))
         return;
       // A tile loaded in the conversion's loop is stored on every iteration
-      // anyway, and staging it through a buffer in its load order makes a dot
+      // anyway, and staging it through a buffer in its load order makes a DPAS
       // operand that needs another order read it one element at a time: a
       // K-contiguous A tile read along M is 1.5x slower that way than through
       // the generic conversion lowering (#8890). Other sources keep the
       // buffer: one defined before the loop is stored once (see
       // getLoopInvariantAllocAnchor), and a computed one, such as a transposed
-      // DPAS result, measured 2% slower without it.
-      if (!isa<triton::gpu::intel::DpasEncodingAttr>(srcEncoding)) {
+      // DPAS result, measured 2% slower without it. FMA operands keep it too:
+      // StageLargeFMADotsViaSLM reads large ones from it, and without it the
+      // float64 test_cast_matmul cases overflow the per-thread scratch space.
+      if (!isa<triton::gpu::intel::DpasEncodingAttr>(srcEncoding) &&
+          isa<triton::gpu::intel::DpasEncodingAttr>(dstDotOp.getParent())) {
         auto loop = cvtOp->getParentOfType<LoopLikeOpInterface>();
         Operation *srcDef = cvtOp.getSrc().getDefiningOp();
         if (loop && isa_and_nonnull<triton::LoadOp>(srcDef) &&

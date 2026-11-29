@@ -140,3 +140,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return %res : tensor<8x64xf32, #mma>
   }
 }
+
+// -----
+
+// COM: Control: an FMA operand loaded in the loop is still staged through a
+// COM: buffer. StageLargeFMADotsViaSLM reads large FMA operands from it.
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [4, 4], warpsPerCTA = [2, 2], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
+  // CHECK-LABEL: loop_variant_fma_operand
+  // CHECK:       scf.for
+  // CHECK:       %[[A:.*]] = tt.load
+  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[A]] :
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
+  tt.func public @loop_variant_fma_operand(%a_ptr: tensor<64x128x!tt.ptr<f64>, #blocked>, %b: tensor<128x64xf64, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>, %n: i32) -> tensor<64x64xf64, #blocked1> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf64, #blocked1>
+    %res = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %cst) -> (tensor<64x64xf64, #blocked1>) : i32 {
+      %a = tt.load %a_ptr : tensor<64x128x!tt.ptr<f64>, #blocked>
+      %a_cvt = ttg.convert_layout %a : tensor<64x128xf64, #blocked> -> tensor<64x128xf64, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>>
+      %d = tt.dot %a_cvt, %b, %acc : tensor<64x128xf64, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>> * tensor<128x64xf64, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> -> tensor<64x64xf64, #blocked1>
+      scf.yield %d : tensor<64x64xf64, #blocked1>
+    }
+    tt.return %res : tensor<64x64xf64, #blocked1>
+  }
+}
