@@ -1,7 +1,7 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
 from .native import intel
-from .driver import compile_module_from_src, get_ocloc_version, has_spirv_2d_block_io, is_lts
+from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_extensions
@@ -75,6 +75,8 @@ class XPUOptions:
     is_lts: bool = True
     # Whether the SPIR-V 2D block I/O builtins can be used (#8858); see `has_spirv_2d_block_io`.
     has_spirv_2d_block_io: bool = True
+    # Whether bf16 -> f32 can be a plain `fpext`; see `has_bf16_fpext`.
+    has_bf16_fpext: bool = False
     # Whether these SPIR-V extensions are allowed; overwritten with the
     # ground-truth probe result in `parse_options`.
     allow_long_vector: bool = True
@@ -332,6 +334,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                                                            False)
         dev_prop['has_subgroup_scaled_matrix_multiply_accumulate'] = tgt_prop.get(
             'has_subgroup_scaled_matrix_multiply_accumulate', False)
+        dev_prop['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] = tgt_prop.get(
+            'has_subgroup_scaled_matrix_multiply_accumulate_fp4', False)
         dev_prop['has_f4_conversions'] = tgt_prop.get('has_f4_conversions', False)
         dev_prop['has_f8_conversions'] = tgt_prop.get('has_f8_conversions', False)
         dev_prop['has_256b_prefetch'] = tgt_prop.get('has_256b_prefetch', False)
@@ -415,6 +419,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Like the probes above: `ocloc` consumes the SPIR-V of an AOT compile, the driver that of a JIT one.
         igc_version = (get_ocloc_version() if native else None) or self.target.arch.get("driver_version")
         options.has_spirv_2d_block_io = has_spirv_2d_block_io(igc_version)
+        options.has_bf16_fpext = has_bf16_fpext(igc_version)
         return options
 
     @staticmethod
@@ -527,6 +532,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         module_opts.support_subgroup_matrix_multiply_accumulate = properties["has_subgroup_matrix_multiply_accumulate"]
         module_opts.support_subgroup_scaled_matrix_multiply_accumulate = properties[
             "has_subgroup_scaled_matrix_multiply_accumulate"]
+        module_opts.support_subgroup_scaled_matrix_multiply_accumulate_fp4 = properties[
+            "has_subgroup_scaled_matrix_multiply_accumulate_fp4"]
         module_opts.support_f4_conversion = properties["has_f4_conversions"]
         module_opts.support_f8_conversion = properties["has_f8_conversions"]
         module_opts.support_256b_prefetch = properties["has_256b_prefetch"]
@@ -716,6 +723,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
+        intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
         # nanoseconds.

@@ -89,6 +89,12 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.support_subgroup_scaled_matrix_multiply_accumulate";
     }
 
+    /// Get the name of the attribute used to indicate whether the Block Scale DPAS
+    /// operation supports FP4 (E2M1) operands.
+    static constexpr llvm::StringRef getSupportBlockScaleDPASWithFP4AttrName() {
+      return "ttig.support_subgroup_scaled_matrix_multiply_accumulate_fp4";
+    }
+
     /// Get the name of the attribute used to indicate whether the F4 conversion
     /// operation is available.
     static constexpr llvm::StringRef getSupportF4ConversionAttrName() {
@@ -159,6 +165,12 @@ def TritonIntelGPU_Dialect : Dialect {
     /// is set.
     static constexpr llvm::StringRef getStoreL1WriteBackAttrName() {
       return "ttig.store_l1_write_back";
+    }
+
+    /// Get the name of the attribute that lets bf16 -> f32 lower to `fpext`
+    /// instead of the conversion builtin (set for IGC >= 2.43).
+    static constexpr llvm::StringRef getUseBF16FPExtAttrName() {
+      return "ttig.use_bf16_fpext";
     }
 
     /// Get the name of the attribute holding the core clock rate in kHz, used
