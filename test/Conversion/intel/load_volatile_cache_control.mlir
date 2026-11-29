@@ -104,7 +104,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     %pp = tt.addptr %ps, %r : tensor<64x!tt.ptr<f32>, #blocked>, tensor<64xi32, #blocked>
     %os = tt.splat %out : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>, #blocked>
     %op = tt.addptr %os, %r : tensor<64x!tt.ptr<f32>, #blocked>, tensor<64xi32, #blocked>
+    // CHECK-NOT: triton_gen.predicated_load
     // CHECK: llvm.cond_br
+    // CHECK-NOT: triton_gen.predicated_load
     // CHECK: llvm.load volatile {{.*}} <alignment = 16> {triton_gen.DecorationCacheControlINTEL = #triton_gen.decoration_cache_control<#triton_gen.load_cache_control<0, Uncached, 0>, #triton_gen.load_cache_control<1, Cached, 0>>} : !llvm.ptr<1> -> vector<4xi32>
     // CHECK-NOT: triton_gen.predicated_load
     // CHECK: llvm.return
