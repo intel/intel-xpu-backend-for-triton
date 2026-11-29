@@ -1,0 +1,32 @@
+name: n2-gpurun-probe-04fca6b2
+on:
+  pull_request:
+    branches: [main]
+permissions: read-all
+jobs:
+  probe:
+    name: probe-${{ matrix.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tag: a770
+            labels: ["linux","gpu","a770"]
+          - tag: b580
+            labels: ["linux","gpu","b580"]
+          - tag: b60
+            labels: ["linux","gpu","b60"]
+          - tag: max1550
+            labels: ["linux","gpu","max1550"]
+          - tag: max1100
+            labels: ["gpu","rolling","runner-0.0.22"]
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 5
+    steps:
+      - name: marker
+        run: |
+          echo "N2-GPURUN-MARKER:04fca6b2-68c5-4512-a4ec-4cf8e7a30a1f tag=${{ matrix.tag }} host=$(hostname) user=$(id -un) uid=$(id -u)"
+          (nvidia-smi -L 2>&1 || true) | head -20
+          (xpu-smi discovery 2>&1 || true) | head -60
+          (lspci -nn 2>/dev/null | grep -iE 'vga|display|3d' || true) | head -20
+          uname -a
