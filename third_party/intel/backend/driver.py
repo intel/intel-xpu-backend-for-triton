@@ -70,6 +70,7 @@ def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list
         warnings.warn(
             f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
             "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
+            # Point at the caller of `find_sycl_icpx` or `find_sycl`, not into the driver.
             stacklevel=3,
         )
     return include_dir, []
@@ -109,11 +110,11 @@ def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]
 
 def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
     """The first SYCL found among `icpx` on `PATH`, `ONEAPI_ROOT` and the `intel-sycl-rt` wheel."""
-    for finder in (_find_sycl_from_icpx, _find_sycl_from_oneapi_root, _find_sycl_from_wheel):
+    for finder in (_find_sycl_from_icpx, _find_sycl_from_oneapi_root):
         found_include_dir, sycl_dirs = finder(include_dir)
         if sycl_dirs:
             return found_include_dir, sycl_dirs
-    return include_dir.copy(), []
+    return _find_sycl_from_wheel(include_dir)
 
 
 def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
