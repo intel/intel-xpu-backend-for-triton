@@ -780,6 +780,35 @@ def test_helpers_built_without_icpx_for_pytorch_runtime(monkeypatch, request, tm
     assert icpx_ran.exists() == runs_icpx
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("torch_runtime, explains", [("libsycl.so.9", True), ("libsycl.so.8", False)])
+def test_helpers_explain_why_icpx_is_not_used(monkeypatch, request, tmp_path: pathlib.Path, torch_runtime, explains):
+    """With `icpx` the only C++ compiler, a build that may not use it says why it needs another one."""
+    _, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime)
+    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
+    request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("CXX", raising=False)
+    monkeypatch.setattr(build, "is_xpu", lambda: True)
+    # Pick the SYCL to build against with `icpx` on `PATH`, then leave the build no compiler at all: only
+    # a SYCL compiler that was passed over is worth explaining.
+    assert intel_driver.COMPILATION_HELPER.use_sycl_compiler is not explains
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd, *args, **kwargs: None
+        if cmd in ("clang++", "g++", "icpx") else real_which(cmd, *args, **kwargs))
+
+    with pytest.raises(RuntimeError, match=r"^Failed to find C\+\+ compiler\.") as error:
+        intel_driver.compile_module_from_src("#error stop after choosing the compiler\n", "sycl_compiler_hint")
+
+    if explains:
+        assert re.fullmatch(
+            r".* A SYCL compiler such as icpx is not used .* built against the SYCL in " +
+            re.escape(str(wheel_root / "lib")) + r",.* need a host C\+\+ compiler .*", str(error.value)), error.value
+    else:
+        assert "is not used" not in str(error.value)
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="host compilers are looked up as on Linux")
 @pytest.mark.parametrize("sycl_compiler", [None, "icpx"])
 @pytest.mark.parametrize("use_sycl_compiler", [True, False])

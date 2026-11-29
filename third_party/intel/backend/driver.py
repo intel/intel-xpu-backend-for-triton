@@ -610,9 +610,19 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
                 else:
                     extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
 
-            so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
-                        COMPILATION_HELPER.libraries, ccflags=extra_compiler_args,
-                        use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
+            try:
+                so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
+                            COMPILATION_HELPER.libraries, ccflags=extra_compiler_args,
+                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
+            except RuntimeError as error:
+                if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
+                    raise
+                # Otherwise the error does not say why the SYCL compiler that is installed was not used.
+                raise RuntimeError(
+                    f"{error} A SYCL compiler such as icpx is not used for Triton's SYCL helpers: they are built "
+                    f"against the SYCL in {os.pathsep.join(COMPILATION_HELPER.libsycl_dir)}, which is not that "
+                    "compiler's own (Triton picks the SYCL that fits the runtime PyTorch links), so they need a "
+                    "host C++ compiler such as g++ or clang++.") from error
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
