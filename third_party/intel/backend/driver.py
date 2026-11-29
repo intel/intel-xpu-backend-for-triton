@@ -35,37 +35,48 @@ ARG_KERNEL = None
 ARG_TUPLE = None
 
 
-def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+def _find_sycl_from_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the `icpx` on `PATH`: only the compiler knows where its runtime and headers are."""
     include_dir = include_dir.copy()
     icpx_path = shutil.which("icpx")
-    if icpx_path:
-        # only `icpx` compiler knows where sycl runtime binaries and header files are
-        compiler_root = os.path.abspath(f"{icpx_path}/../..")
-        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-        sycl_dir = os.path.join(compiler_root, "lib")
-        return include_dir, [sycl_dir]
+    if not icpx_path:
+        return include_dir, []
+    compiler_root = os.path.abspath(f"{icpx_path}/../..")
+    include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
+    return include_dir, [os.path.join(compiler_root, "lib")]
 
+
+def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the compiler under `ONEAPI_ROOT`, if the variable names an install that has one."""
+    include_dir = include_dir.copy()
     oneapi_root = os.getenv("ONEAPI_ROOT")
-    if oneapi_root:
-        # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
-        # installed here (a VTune-only install has no `compiler` directory at all). Check that both
-        # paths exist before returning them.
-        # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
-        compiler_root = os.path.join(oneapi_root, "compiler", "latest")
-        sycl_dir = os.path.join(compiler_root, "lib")
-        if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
-            include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-            return include_dir, [sycl_dir]
-        if os.path.isdir(compiler_root):
-            # A compiler directory with only half of SYCL in it is not something a normal install
-            # leaves behind, and the SYCL found below may be a different version than the one
-            # meant to be used, so do not skip it silently.
-            warnings.warn(
-                f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
-                "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
-                stacklevel=2,
-            )
+    if not oneapi_root:
+        return include_dir, []
+    # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
+    # installed here (a VTune-only install has no `compiler` directory at all). Check that both
+    # paths exist before returning them.
+    # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
+    compiler_root = os.path.join(oneapi_root, "compiler", "latest")
+    sycl_dir = os.path.join(compiler_root, "lib")
+    if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
+        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
+        return include_dir, [sycl_dir]
+    if os.path.isdir(compiler_root):
+        # A compiler directory with only half of SYCL in it is not something a normal install
+        # leaves behind, and the SYCL found below may be a different version than the one
+        # meant to be used, so do not skip it silently.
+        warnings.warn(
+            f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
+            "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
+            # Point at the caller of `find_sycl_icpx`, as before it called this function.
+            stacklevel=3,
+        )
+    return include_dir, []
 
+
+def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the `intel-sycl-rt` wheel, which PyTorch's XPU wheels depend on."""
+    include_dir = include_dir.copy()
     try:
         sycl_rt = importlib.metadata.metadata("intel-sycl-rt")
     except importlib.metadata.PackageNotFoundError:
@@ -90,6 +101,15 @@ def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
             sycl_dirs.append(str(sycl_dir))
 
     return include_dir, sycl_dirs
+
+
+def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The first SYCL found among `icpx` on `PATH`, `ONEAPI_ROOT` and the `intel-sycl-rt` wheel."""
+    for finder in (_find_sycl_from_icpx, _find_sycl_from_oneapi_root):
+        found_include_dir, sycl_dirs = finder(include_dir)
+        if sycl_dirs:
+            return found_include_dir, sycl_dirs
+    return _find_sycl_from_wheel(include_dir)
 
 
 def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
