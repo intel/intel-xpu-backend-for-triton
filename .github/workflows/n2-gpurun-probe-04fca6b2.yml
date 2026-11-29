@@ -25,8 +25,21 @@ jobs:
     steps:
       - name: marker
         run: |
-          echo "N2-GPURUN-MARKER:04fca6b2-68c5-4512-a4ec-4cf8e7a30a1f tag=${{ matrix.tag }} host=$(hostname) user=$(id -un) uid=$(id -u)"
-          (nvidia-smi -L 2>&1 || true) | head -20
-          (xpu-smi discovery 2>&1 || true) | head -60
-          (lspci -nn 2>/dev/null | grep -iE 'vga|display|3d' || true) | head -20
+          echo "N2-GPURUN-MARKER:04fca6b2-68c5-4512-a4ec-4cf8e7a30a1f tag=${{ matrix.tag }} host=$(hostname) user=$(id -un) uid=$(id -u) kernel=$(uname -r)"
+          source /opt/intel/oneapi/setvars.sh > /dev/null 2>&1 || true
+          echo "--- level-zero dpkg ---"
+          dpkg-query --show --showformat='${version}\n' intel-level-zero-gpu libze1 2>/dev/null || true
+          echo "--- clinfo ---"
+          clinfo -l 2>&1 | head -20 || true
+          clinfo --json 2>/dev/null | jq -r '[.devices[].online[] | select(.CL_DEVICE_TYPE.raw == 4)][0].CL_DEVICE_NAME' 2>&1 | head -3 || true
+          echo "--- sycl-ls ---"
+          ONEAPI_DEVICE_SELECTOR=level_zero:gpu sycl-ls --verbose 2>&1 | head -60 || true
+          echo "--- dev-dri ---"
+          ls -l /dev/dri 2>&1 | head -20 || true
+          echo "--- sysfs vendor/device ---"
+          for f in /sys/class/drm/card*/device/vendor /sys/class/drm/card*/device/device; do echo "$f: $(cat $f 2>/dev/null)"; done
+          echo "--- lspci ---"
+          lspci -nn 2>&1 | grep -iE 'vga|display|3d' | head -10 || true
+          echo "--- nvidia ---"
+          nvidia-smi -L 2>&1 | head -5 || true
           uname -a
