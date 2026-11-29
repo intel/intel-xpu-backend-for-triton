@@ -432,6 +432,60 @@ def test_find_sycl_prefers_pytorch_runtime(monkeypatch, recwarn, tmp_path: pathl
         assert not warned, f"unexpected warnings: {warned}"
 
 
+@pytest.mark.parametrize("torch_runtime, builds_against", [
+    pytest.param("sycl9.dll", "wheel", id="issue_8200"),
+    pytest.param("SYCL8.dll", "oneapi", id="pytorch_links_icpx_runtime"),  # DLL names are case-insensitive
+])
+def test_find_sycl_prefers_pytorch_runtime_on_windows(monkeypatch, recwarn, tmp_path: pathlib.Path, torch_runtime,
+                                                      builds_against):
+    """On Windows the runtime is the `syclN.dll` PyTorch's DLLs import, matched to each installation's DLL.
+
+    Runs the Windows code on any platform, with PE images for `torch_xpu.dll` and `c10_xpu.dll`.
+    """
+    monkeypatch.setattr(sycl_runtime, "_WINDOWS", True)
+
+    def install(root: pathlib.Path, dll: str):
+        # As oneAPI and the wheel lay it out: the import library in `lib`, the DLL in `bin`.
+        for directory in ("lib", "bin", "include/sycl"):
+            (root / directory).mkdir(parents=True)
+        (root / "lib" / "sycl.lib").touch()
+        (root / "bin" / dll).touch()
+        (root / "include" / "sycl" / "sycl.hpp").touch()
+        (root / "include" / "sycl" / "version.hpp").write_text("#define __SYCL_COMPILER_VERSION 20250508\n")
+
+    oneapi, wheel_root = tmp_path / "oneapi" / "compiler" / "latest", tmp_path / "venv"
+    install(oneapi, "sycl8.dll")
+    install(wheel_root, "sycl9.dll")
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd, *args, **kwargs: str(oneapi / "bin" / "icpx.exe")
+        if cmd == "icpx" else real_which(cmd, *args, **kwargs))
+    monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    monkeypatch.delenv("ONEAPI_ROOT", raising=False)
+    # The wheel's finder on Windows returns the DLL's `bin` and the import library's `lib`.
+    wheel_dirs = [str(wheel_root / "bin"), str(wheel_root / "lib")]
+    monkeypatch.setattr(intel_driver, "_find_sycl_from_wheel", lambda include_dir:
+                        (include_dir + [str(wheel_root / "include")], wheel_dirs))
+    added = []
+    monkeypatch.setattr(intel_driver, "_add_wheel_dll_directory", added.append)
+    libraries = []
+    for name in ("torch_xpu.dll", "c10_xpu.dll"):
+        library = tmp_path / "torch" / "lib" / name
+        library.parent.mkdir(parents=True, exist_ok=True)
+        _write_pe_image(library, ("KERNEL32.dll", torch_runtime, "MSVCP140.dll"))
+        libraries.append(str(library))
+    monkeypatch.setattr(sycl_runtime, "_torch_xpu_libraries", lambda: libraries)
+
+    include_dir, sycl_dirs, use_sycl_compiler = intel_driver.find_sycl([])
+
+    if builds_against == "wheel":
+        assert (sycl_dirs, use_sycl_compiler, added) == (wheel_dirs, False, [wheel_dirs])
+        assert str(wheel_root / "include") in include_dir
+    else:
+        assert (sycl_dirs, use_sycl_compiler, added) == ([os.path.join(str(oneapi), "lib")], True, [])
+    assert not [str(w.message) for w in recwarn]
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
 @pytest.mark.parametrize("icpx_version, builds_against", [
     pytest.param(20260601, "wheel", id="icpx_newer_than_pytorch_runtime"),

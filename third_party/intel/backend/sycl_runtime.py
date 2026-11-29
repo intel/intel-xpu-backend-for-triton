@@ -12,6 +12,9 @@ import re
 import struct
 import warnings
 
+# Which platform's libraries to read. Tests set it to run the Windows code anywhere.
+_WINDOWS = os.name == "nt"
+
 
 def _elf_dynamic(path: str) -> tuple[str | None, list[str]] | None:
     """Returns the soname and the needed libraries of the 64-bit little-endian ELF file at `path`.
@@ -117,7 +120,7 @@ def _pe_imports(path: str) -> list[str] | None:
 
 def _linked_libraries(path: str) -> list[str] | None:
     """Returns the libraries the shared library at `path` links, as the dynamic loader names them."""
-    if os.name == "nt":
+    if _WINDOWS:
         return _pe_imports(path)
     dynamic = _elf_dynamic(path)
     return dynamic[1] if dynamic else None
@@ -126,10 +129,11 @@ def _linked_libraries(path: str) -> list[str] | None:
 # The file name the dynamic loader resolves a SYCL runtime by: `libsycl.so.N` (its soname) on Linux,
 # `syclN.dll` on Windows.
 _WINDOWS_SYCL_RUNTIME = re.compile(r"sycl\d*\.dll", re.IGNORECASE)
-_SYCL_RUNTIME = _WINDOWS_SYCL_RUNTIME if os.name == "nt" else re.compile(r"libsycl\.so(\.\d+)*")
+_LINUX_SYCL_RUNTIME = re.compile(r"libsycl\.so(\.\d+)*")
 
 # The PyTorch libraries that link the SYCL runtime; both carry the dependency.
-_TORCH_XPU_LIBRARIES = ("torch_xpu.dll", "c10_xpu.dll") if os.name == "nt" else ("libtorch_xpu.so", "libc10_xpu.so")
+_WINDOWS_TORCH_XPU_LIBRARIES = ("torch_xpu.dll", "c10_xpu.dll")
+_LINUX_TORCH_XPU_LIBRARIES = ("libtorch_xpu.so", "libc10_xpu.so")
 
 
 def _torch_xpu_libraries() -> list[str]:
@@ -141,9 +145,10 @@ def _torch_xpu_libraries() -> list[str]:
         spec = importlib.util.find_spec("torch")
     except (ImportError, ValueError):
         spec = None
+    names = _WINDOWS_TORCH_XPU_LIBRARIES if _WINDOWS else _LINUX_TORCH_XPU_LIBRARIES
     libraries = []
     for location in (spec.submodule_search_locations or []) if spec else []:
-        for name in _TORCH_XPU_LIBRARIES:
+        for name in names:
             library = os.path.join(location, "lib", name)
             if os.path.isfile(library):
                 libraries.append(library)
@@ -155,7 +160,7 @@ def _torch_xpu_libraries() -> list[str]:
         files = importlib.metadata.files("torch")
     except importlib.metadata.PackageNotFoundError:
         files = None
-    return [str(f.locate()) for f in files or [] if f.name in _TORCH_XPU_LIBRARIES]
+    return [str(f.locate()) for f in files or [] if f.name in names]
 
 
 def _torch_sycl_runtime() -> str | None:
@@ -167,13 +172,14 @@ def _torch_sycl_runtime() -> str | None:
     imported nor its runtime loaded yet. None if PyTorch is not installed or has no XPU support,
     or if its libraries do not tell or disagree; the last two warn, as the search then ignores PyTorch.
     """
+    pattern = _WINDOWS_SYCL_RUNTIME if _WINDOWS else _LINUX_SYCL_RUNTIME
     runtimes = {}
     libraries = _torch_xpu_libraries()
     for library in libraries:
         linked = _linked_libraries(library)
         if linked is None:
             continue
-        found = {name for name in linked if _SYCL_RUNTIME.fullmatch(name)}
+        found = {name for name in linked if pattern.fullmatch(name)}
         if len(found) == 1:
             runtimes[library] = found.pop()
     if not runtimes:
@@ -226,7 +232,7 @@ def _runtime_in(sycl_dirs: list[str]) -> str | None:
     symlink left dangling by an uninstall. On Windows it is the `syclN.dll` of the installation.
     """
     for sycl_dir in sycl_dirs:
-        if os.name == "nt":
+        if _WINDOWS:
             dll = _windows_runtime_in(sycl_dir)
             if dll is not None:
                 return dll
@@ -245,7 +251,7 @@ def _has_sycl_headers(include_dir: list[str]) -> bool:
 def _links_runtime(sycl_dirs: list[str], runtime: str) -> bool:
     """Whether `-lsycl` in `sycl_dirs` links the SYCL runtime named `runtime`, which helpers then use."""
     found = _runtime_in(sycl_dirs)
-    return found is not None and (found.lower() == runtime.lower() if os.name == "nt" else found == runtime)
+    return found is not None and (found.lower() == runtime.lower() if _WINDOWS else found == runtime)
 
 
 def _sycl_header_version(include_dir: list[str]) -> int | None:
