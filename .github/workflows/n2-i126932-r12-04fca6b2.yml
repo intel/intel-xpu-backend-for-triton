@@ -12,8 +12,9 @@ jobs:
       - name: battery
         shell: bash
         run: |
+          set +e
           echo "CANARY-OK uid=$(id -u) host=$(hostname)"
-          echo "N2-DELIVERY-R12-MARKER:126932-R12-XPU-04fca6b2"
+          echo "N2-DELIVERY-R12-MARKER:126932-R12-XPU-04fca6b2-v2"
           echo "RUNNER_NAME=${RUNNER_NAME:-?} RUNNER_GROUP=${RUNNER_GROUP:-?} RUNNER_OS=${RUNNER_OS:-?}"
           date -u
           hostname
@@ -24,13 +25,14 @@ jobs:
             echo "== IDENT_BEGIN $1 ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "-- proc_self_cmdline: $(tr '\0' ' ' < /proc/self/cmdline 2>/dev/null)"
             echo "-- ps_self: $(ps -o args= -p $$ 2>/dev/null || echo ps_failed)"
+            echo "-- tools:"
+            for c in lspci xpu-smi sycl-ls clinfo nvidia-smi ldconfig sha256sum; do if command -v $c >/dev/null 2>&1; then echo "   $c=$(command -v $c)"; else echo "   $c=ABSENT"; fi; done
             echo "-- lspci -nnp (gpu-ish):"
-            lspci -nnp 2>&1 | grep -Ei 'vga|display|3d controller|accel|nvidia|10de|8086' || echo "lspci_grep_no_match rc=$?"
-            echo "-- lspci total lines: $(lspci -nnp 2>/dev/null | wc -l)"
-            echo "-- /dev/dri:"; ls -l /dev/dri/ 2>&1 || true
-            echo "-- /dev/accel:"; ls -l /dev/accel/ 2>&1 || true
+            if command -v lspci >/dev/null 2>&1; then lspci -nnp 2>&1 | grep -Ei 'vga|display|3d controller|accel|nvidia|10de|8086' || echo "lspci_grep_no_match rc=$?"; echo "-- lspci total lines: $(lspci -nnp 2>/dev/null | wc -l)"; else echo "lspci ABSENT"; fi
+            echo "-- /dev/dri:"; ls -l /dev/dri/ 2>&1 || echo "no /dev/dri"
+            echo "-- /dev/accel:"; ls -l /dev/accel/ 2>&1 || echo "no /dev/accel"
             echo "-- /dev/nvidia:"; ls -l /dev/nvidia* 2>&1 || echo "no /dev/nvidia*"
-            echo "-- libcuda/libcudart:"; ldconfig -p 2>/dev/null | grep -E 'libcuda|libcudart' || echo "libcuda/libcudart NOT in ldconfig rc=$?"
+            echo "-- libcuda/libcudart:"; if command -v ldconfig >/dev/null 2>&1; then ldconfig -p 2>/dev/null | grep -E 'libcuda|libcudart' || echo "libcuda/libcudart NOT in ldconfig rc=$?"; else echo "ldconfig ABSENT"; fi
             echo "-- nvidia-smi:"; if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi -L 2>&1; nvidia-smi --query-gpu=index,uuid,name,pci.bus_id,memory.total,driver_version --format=csv,noheader 2>&1; else echo "nvidia-smi NOT installed rc=$?"; fi
             echo "-- xpu-smi discovery:"; if command -v xpu-smi >/dev/null 2>&1; then xpu-smi discovery 2>&1 | head -100; else echo "xpu-smi NOT installed rc=$?"; fi
             echo "-- sycl-ls --verbose:"; if command -v sycl-ls >/dev/null 2>&1; then sycl-ls --verbose 2>&1 | head -100; else echo "sycl-ls NOT installed rc=$?"; fi
@@ -39,18 +41,17 @@ jobs:
             echo "== IDENT_END $1 ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
           echo "== ARGV DIFFERENTIAL (distinct argv -> distinct output, same binary)"
-          A1=$( (lspci -nn 2>/dev/null | head -1) | sha256sum | cut -c1-16 )
-          B1=$( (lspci -mm 2>/dev/null | head -1) | sha256sum | cut -c1-16 )
-          echo "argv_differential lspci-nn A=$A1 lspci-mm B=$B1 differ=$([ "$A1" != "$B1" ] && echo YES || echo NO)"
+          A1=$(ls -l /dev/dri 2>&1 | tr '\n' '|')
+          B1=$(ls -la /dev/dri 2>&1 | tr '\n' '|')
+          if [ -n "$A1" ] && [ "$A1" != "$B1" ]; then echo "argv_differential ls-l vs ls-la differ=YES"; else echo "argv_differential ls-l vs ls-la differ=NO_A=[$A1]_B=[$B1]"; fi
           if command -v xpu-smi >/dev/null 2>&1; then
-            C1=$( (xpu-smi -h 2>&1 | head -3) | sha256sum | cut -c1-16 )
-            D1=$( (xpu-smi discovery 2>&1 | head -3) | sha256sum | cut -c1-16 )
-            echo "argv_differential xpu-smi-h C=$C1 xpu-smi-discovery D=$D1 differ=$([ "$C1" != "$D1" ] && echo YES || echo NO)"
+            C1=$(xpu-smi -h 2>&1 | head -3 | tr '\n' '|')
+            D1=$(xpu-smi discovery 2>&1 | head -3 | tr '\n' '|')
+            if [ "$C1" != "$D1" ]; then echo "argv_differential xpu-smi -h vs discovery differ=YES C=[$C1] D=[$D1]"; else echo "argv_differential xpu-smi -h vs discovery differ=NO"; fi
           fi
-          if command -v nvidia-smi >/dev/null 2>&1; then
-            E1=$( (nvidia-smi -L 2>&1 | head -1) | sha256sum | cut -c1-16 )
-            F1=$( (nvidia-smi --help 2>&1 | head -1) | sha256sum | cut -c1-16 )
-            echo "argv_differential nvidia-smi-L E=$E1 nvidia-smi--help F=$F1 differ=$([ "$E1" != "$F1" ] && echo YES || echo NO)"
+          if command -v clinfo >/dev/null 2>&1; then
+            G1=$(clinfo -l 2>&1 | head -2 | tr '\n' '|'); H1=$(clinfo --version 2>&1 | head -1 | tr '\n' '|')
+            if [ "$G1" != "$H1" ]; then echo "argv_differential clinfo -l vs --version differ=YES G=[$G1] H=[$H1]"; else echo "argv_differential clinfo -l vs --version differ=NO"; fi
           fi
           ident SAMPLE1
           echo "== SLEEP 260 $(date -u +%Y-%m-%dT%H:%M:%SZ)"
