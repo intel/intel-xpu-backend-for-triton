@@ -16,6 +16,14 @@
 #define EXPORT_FUNC __attribute__((visibility("default")))
 #endif
 
+// `dev_arch` comes from the SYCL runtime the process loaded, which can be newer
+// than the headers this file is built against: Triton builds its helpers
+// against the oldest headers of the runtime PyTorch links. So an architecture
+// that not every supported release names is matched by its value, the device's
+// Level Zero IP version, which is the same in every release.
+#define ARCH(value)                                                            \
+  static_cast<sycl::ext::oneapi::experimental::architecture>(value##ull)
+
 extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   sycl::ext::oneapi::experimental::architecture sycl_arch =
       static_cast<sycl::ext::oneapi::experimental::architecture>(dev_arch);
@@ -28,9 +36,7 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_arl_s:
     arch = "arl_s";
     break;
-#if __SYCL_COMPILER_VERSION >= 20251010
-  case sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31:
-#endif
+  case ARCH(0x0000000500800000): // intel_gpu_bmg_g31
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21:
     arch = "bmg";
     break;
@@ -46,30 +52,24 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc:
     arch = "pvc";
     break;
-#if __SYCL_COMPILER_VERSION >= 20250000
-  case sycl::ext::oneapi::experimental::architecture::intel_gpu_ptl_h:
+  case ARCH(0x0000000780000400): // intel_gpu_ptl_h
     arch = "ptl_h";
     break;
-  case sycl::ext::oneapi::experimental::architecture::intel_gpu_ptl_u:
+  case ARCH(0x0000000780400100): // intel_gpu_ptl_u
     arch = "ptl_u";
     break;
-#endif
-#if __SYCL_COMPILER_VERSION >= 20260331
-  case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_s:
+  case ARCH(0x0000000781000400): // intel_gpu_nvl_s
     arch = "nvl_s";
     break;
-  case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_u:
+  case ARCH(0x0000000781400400): // intel_gpu_nvl_u
     arch = "nvl_u";
     break;
-  case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_p:
+  case ARCH(0x00000008c2800000): // intel_gpu_nvl_p
     arch = "nvl_p";
     break;
-#endif
-#if __SYCL_COMPILER_VERSION >= 20260930
-  case sycl::ext::oneapi::experimental::architecture::intel_gpu_cri:
+  case ARCH(0x00000008c2c00000): // intel_gpu_cri
     arch = "cri";
     break;
-#endif
   case sycl::ext::oneapi::experimental::architecture::unknown:
     arch = "unknown";
     break;
