@@ -5,12 +5,24 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu, is_xpu_cri
+from triton._internal_testing import is_xpu
 
 E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float64)
 
-pytestmark = pytest.mark.skipif(not is_xpu() or is_xpu_cri(),
-                                reason="emulation on XPU targets without block-scaled DPAS")
+
+def _emulates_fp4_dot_scaled():
+    # As isEmulatedFp4ScaledDot: 16-wide DPAS (the DPAS width is the minimum sub-group size), without block-scaled
+    # DPAS and without bf8 DPAS.
+    if not is_xpu():
+        return False
+    arch = triton.runtime.driver.active.get_current_target().arch
+    return (arch.get("has_subgroup_matrix_multiply_accumulate", False) and min(arch["sub_group_sizes"]) == 16
+            and not arch.get("has_subgroup_scaled_matrix_multiply_accumulate", False)
+            and not arch.get("has_subgroup_matrix_multiply_accumulate_bfloat8", False))
+
+
+pytestmark = pytest.mark.skipif(not _emulates_fp4_dot_scaled(),
+                                reason="emulation on XPU targets with 16-wide DPAS, without block-scaled or bf8 DPAS")
 
 
 @triton.jit
@@ -37,7 +49,10 @@ def fp4_dot_scaled_kernel(a_ptr, a_scale_ptr, b_ptr, b_scale_ptr, c_ptr, M: tl.c
     tl.store(c_ptr + rm[:, None] * N + rn[None, :], acc)
 
 
-def _run(a, a_scale, b, b_scale, desc, M, N, K, device, kernel=fp4_dot_scaled_kernel):
+def _run(a, a_scale, b, b_scale, desc, M, N, K, device):
+    # A new JITFunction for every run: the in-memory cache of a JITFunction does not look at TRITON_INTEL_FAST_MATH
+    # or TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS.
+    kernel = triton.jit(fp4_dot_scaled_kernel.fn)
     c = torch.empty(M, N, dtype=torch.float32, device=device)
     h = kernel[(1, )](a.to(device), a_scale.to(device), b.to(device), b_scale.to(device), c, M, N, K, BLOCK_K=128,
                       DESC=desc, num_warps=8)
@@ -58,8 +73,7 @@ def test_emulated_fp4_dot_scaled(desc, fast_math, device, monkeypatch):
     # Under fast math the two multiplies of a value (by 2^126 to decode it, and by its scale) could be reassociated
     # into one by 2^126 times the scale, which overflows for scales above 2^1 and turned zeros into NaN. Every
     # product and sum here is exact in f32.
-    if fast_math:
-        monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "1")
+    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "1" if fast_math else "0")
     M, N, K = 64, 64, 256
     torch.manual_seed(0)
     a = torch.randint(0, 256, (M, K // 2), dtype=torch.uint8)
@@ -84,11 +98,11 @@ def test_emulated_fp4_dot_scaled_extreme_scales(scale_byte, device, monkeypatch)
     a_scale = torch.full((M, K // 32), scale_byte, dtype=torch.uint8)
     # The other operand brings the products back into range, except with byte 255.
     b_scale = torch.full((N, K // 32), 254 - scale_byte if scale_byte < 255 else 127, dtype=torch.uint8)
+    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "0")
     emulated, ttgir = _run(a, a_scale, b, b_scale, False, M, N, K, device)
     assert "tt.dot_scaled" in ttgir and "ttg.fp4_to_fp" not in ttgir
     monkeypatch.setenv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS", "1")
-    # A new JITFunction: the in-memory cache of the first one does not look at the knob.
-    decomposed, ttgir = _run(a, a_scale, b, b_scale, False, M, N, K, device, triton.jit(fp4_dot_scaled_kernel.fn))
+    decomposed, ttgir = _run(a, a_scale, b, b_scale, False, M, N, K, device)
     assert "ttg.fp4_to_fp" in ttgir
     if scale_byte == 255:
         assert torch.isnan(emulated).all()
