@@ -48,8 +48,11 @@ def _find_sycl_from_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
     return include_dir, [os.path.join(compiler_root, "lib")]
 
 
-def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The SYCL of the compiler under `ONEAPI_ROOT`, if the variable names an install that has one."""
+def _find_sycl_from_oneapi_root(include_dir: list[str], warn: bool = True) -> tuple[list[str], list[str]]:
+    """The SYCL of the compiler under `ONEAPI_ROOT`, if the variable names an install that has one.
+
+    `warn`: whether half an install there is worth a warning, as it is when SYCL would be taken from it.
+    """
     include_dir = include_dir.copy()
     oneapi_root = os.getenv("ONEAPI_ROOT")
     if not oneapi_root:
@@ -63,7 +66,7 @@ def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list
     if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
         include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
         return include_dir, [sycl_dir]
-    if os.path.isdir(compiler_root):
+    if warn and os.path.isdir(compiler_root):
         # A compiler directory with only half of SYCL in it is not something a normal install
         # leaves behind, and the SYCL found below may be a different version than the one
         # meant to be used, so do not skip it silently.
@@ -97,15 +100,22 @@ def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]
         if re.fullmatch(r"libsycl\.so(\.\d+)*|sycl\.lib", f.name):
             sycl_dir = f.locate().parent.resolve()
             if os.name == "nt":
-                # for sycl8.dll loading on Windows
+                # for sycl8.dll loading on Windows, see `_add_wheel_dll_directory`
                 dll_path = sycl_dir.parent.joinpath("bin")
                 if str(dll_path) not in sycl_dirs:
                     sycl_dirs.append(str(dll_path))
-                    _ = os.add_dll_directory(str(dll_path))
             if str(sycl_dir) not in sycl_dirs:
                 sycl_dirs.append(str(sycl_dir))
 
     return include_dir, sycl_dirs
+
+
+def _add_wheel_dll_directory(sycl_dirs: list[str]):
+    """Lets the helpers load `syclN.dll` from the `bin` of the wheel they are built against: it is not on `PATH`."""
+    if os.name == "nt":
+        for sycl_dir in sycl_dirs:
+            if os.path.basename(sycl_dir) == "bin":
+                os.add_dll_directory(sycl_dir)
 
 
 def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
@@ -114,7 +124,9 @@ def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
         found_include_dir, sycl_dirs = finder(include_dir)
         if sycl_dirs:
             return found_include_dir, sycl_dirs
-    return _find_sycl_from_wheel(include_dir)
+    found_include_dir, sycl_dirs = _find_sycl_from_wheel(include_dir)
+    _add_wheel_dll_directory(sycl_dirs)
+    return found_include_dir, sycl_dirs
 
 
 def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
@@ -166,6 +178,9 @@ def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
     return include_dir, sycl_dirs
 
 
+_WHEEL = "the intel-sycl-rt wheel"
+
+
 def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str], bool]:
     """
     Looks for the sycl library in known places.
@@ -184,21 +199,20 @@ def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str], bool]:
     # was taken into account: what it is, its include and library directories, and whether it is a
     # SYCL compiler's own, which that compiler may then build against.
     candidates: list[tuple[str, list[str], list[str], bool]] = []
+
+    def add_candidate(what: str, found: tuple[list[str], list[str]], is_compiler: bool):
+        found_include_dir, sycl_dirs = found
+        if sycl_dirs:
+            candidates.append((what, found_include_dir, sycl_dirs, is_compiler))
+
     csycl = knobs.intel.sycl_compiler
     if not csycl or csycl == "icpx":
-        finders = [
-            ("icpx", _find_sycl_from_icpx, True),
-            ("ONEAPI_ROOT", _find_sycl_from_oneapi_root, False),
-            ("the intel-sycl-rt wheel", _find_sycl_from_wheel, False),
-        ]
-        for what, finder, is_compiler in finders:
-            found_include_dir, sycl_dirs = finder(include_dir)
-            if sycl_dirs:
-                candidates.append((what, found_include_dir, sycl_dirs, is_compiler))
+        add_candidate("icpx", _find_sycl_from_icpx(include_dir), True)
+        # Half an install under `ONEAPI_ROOT` is worth a warning only without `icpx`, which comes first.
+        add_candidate("ONEAPI_ROOT", _find_sycl_from_oneapi_root(include_dir, warn=not candidates), False)
+        add_candidate(_WHEEL, _find_sycl_from_wheel(include_dir), False)
     if not candidates and (not csycl or csycl.startswith("dpclang")):
-        found_include_dir, sycl_dirs = find_sycl_dpclang(include_dir)
-        if sycl_dirs:
-            candidates.append((csycl or "dpclang++", found_include_dir, sycl_dirs, True))
+        add_candidate(csycl or "dpclang++", find_sycl_dpclang(include_dir), True)
     if not candidates:
         raise AssertionError("sycl headers not found, please install `icpx` compiler, "
                              "or provide `ONEAPI_ROOT` environment "
@@ -238,7 +252,9 @@ def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str], bool]:
                 f"Triton builds its helpers against {chosen[0]}, which crashes if the two runtimes' ABIs differ.",
                 stacklevel=2,
             )
-    _, include_dir, sycl_dirs, is_compiler = chosen
+    what, include_dir, sycl_dirs, is_compiler = chosen
+    if what == _WHEEL:
+        _add_wheel_dll_directory(sycl_dirs)
     return include_dir, sycl_dirs, is_compiler
 
 

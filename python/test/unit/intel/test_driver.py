@@ -872,6 +872,48 @@ def test_find_sycl_warns_when_sycl_compiler_knob_is_not_used(monkeypatch, recwar
         assert not warned, f"unexpected warnings: {warned}"
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("icpx_installed", [True, False])
+def test_find_sycl_warns_about_oneapi_root_only_without_icpx(monkeypatch, recwarn, tmp_path: pathlib.Path,
+                                                             icpx_installed):
+    """Looking at every installation does not warn about a `ONEAPI_ROOT` that `icpx` made irrelevant.
+
+    Without `icpx` half an install there is where SYCL would have come from, as before PyTorch's
+    runtime was taken into account, so that still warns.
+    """
+    _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9")
+    half_install = tmp_path / "half_oneapi"
+    (half_install / "compiler" / "latest" / "lib").mkdir(parents=True)
+    monkeypatch.setenv("ONEAPI_ROOT", str(half_install))
+    if not icpx_installed:
+        real_which = shutil.which
+        monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: None
+                            if cmd == "icpx" else real_which(cmd, *args, **kwargs))
+
+    intel_driver.find_sycl([])
+
+    warned = [w for w in recwarn if "does not provide SYCL" in str(w.message)]
+    if icpx_installed:
+        assert not warned, [str(w.message) for w in warned]
+    else:
+        assert [w.filename for w in warned] == [__file__], [str(w.message) for w in recwarn]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("torch_runtime, wheel_chosen", [("libsycl.so.9", True), ("libsycl.so.8", False)])
+def test_find_sycl_adds_wheel_dll_directory_only_when_chosen(monkeypatch, tmp_path: pathlib.Path, torch_runtime,
+                                                             wheel_chosen):
+    """The wheel's `bin` becomes a DLL directory of the process only when the helpers use the wheel."""
+    _, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime)
+    added = []
+    monkeypatch.setattr(intel_driver, "_add_wheel_dll_directory", added.append)
+
+    _, sycl_dirs, _ = intel_driver.find_sycl([])
+
+    assert added == ([[str(wheel_root / "lib")]] if wheel_chosen else [])
+    assert (sycl_dirs == [str(wheel_root / "lib")]) == wheel_chosen
+
+
 @pytest.mark.parametrize("version, expected", [
     ("1.15.38308+1", False),  # compute-runtime 26.18.38308.1 (IGC 2.34.4), the failing driver of #8858
     ("1.17.38646+4", False),  # 26.22.38646.4 (IGC 2.36.3)
