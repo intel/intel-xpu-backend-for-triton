@@ -178,6 +178,9 @@ def extract_spill_size_from_zebin(file):
 # `properties['max_grf_mode']` for every entry point.
 GRF_MODES = {"cri": ("128", "160", "192", "256", "512")}
 DEFAULT_GRF_MODES = ("128", "256")
+# The modes a large-GRF retry can select: `-cl-intel-<n>-GRF-per-thread` exists only for these, and `driver.c` and
+# `RegisterPressureAnalysis` read no other `max_grf_mode`.
+RETRY_GRF_MODES = ("128", "256", "512")
 
 
 def grf_modes_for(device_arch: str | None) -> tuple[str, ...]:
@@ -368,12 +371,14 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # 512-byte pressure budget paired with a 256-GRF hardware ceiling)
         # silently reproducing a register-pressure undercount.
         # Validate here, once, so every downstream consumer agrees, against
-        # `grf_modes` rather than a fixed list so an override cannot name a
-        # mode an explicit `grf_mode` request would reject as unknown.
-        dev_prop['max_grf_mode'] = tgt_prop.get('max_grf_mode', max(dev_prop['grf_modes'], key=int))
-        if dev_prop['max_grf_mode'] not in dev_prop['grf_modes']:
+        # the `grf_modes` a retry can select, so an override cannot name a
+        # mode an explicit `grf_mode` request would reject as unknown, nor one
+        # with no retry flag (CRI's '160' and '192').
+        retry_modes = tuple(mode for mode in dev_prop['grf_modes'] if mode in RETRY_GRF_MODES)
+        dev_prop['max_grf_mode'] = tgt_prop.get('max_grf_mode', max(retry_modes, key=int))
+        if dev_prop['max_grf_mode'] not in retry_modes:
             raise AssertionError(f"invalid max_grf_mode override {dev_prop['max_grf_mode']!r}: must be one of "
-                                 f"{dev_prop['grf_modes']} on {self.device_arch}")
+                                 f"{retry_modes} on {self.device_arch}")
         return dev_prop
 
     def parse_options(self, opts) -> Any:

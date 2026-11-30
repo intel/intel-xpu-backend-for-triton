@@ -108,8 +108,9 @@ driver = triton.runtime.driver.active
 driver.utils
 _get_extension_checker()
 # The extension check reads PATH on each call.
+ocloc = "ocloc.exe" if os.name == "nt" else "ocloc"
 os.environ["PATH"] = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
-                                     if d and not os.path.exists(os.path.join(d, "ocloc")))
+                                     if d and not os.path.exists(os.path.join(d, ocloc)))
 target = driver.get_current_target()
 # No OpenCL and no ocloc: every queried extension is False, which shows the OpenCL platform is hidden.
 assert not any(query_device_extensions(target.arch["device_id"]).values())
@@ -186,6 +187,16 @@ def test_explicit_max_grf_mode_wins_and_is_validated():
         _backend(GPUTarget("xpu", {**cap, "max_grf_mode": "64"}, 32))
 
 
+def test_max_grf_mode_override_needs_a_retry_flag(monkeypatch, fresh_driver_target):
+    # CRI accepts grf_mode '160' and '192', but no large-GRF retry can select them.
+    monkeypatch.setenv("TRITON_INTEL_DEVICE_ARCH", "cri")
+    cap = _torch_cap()
+    for mode in ("160", "192"):
+        with pytest.raises(AssertionError, match="invalid max_grf_mode override"):
+            _backend(GPUTarget("xpu", {**cap, "max_grf_mode": mode}, 32))
+    assert _backend(GPUTarget("xpu", {**cap, "max_grf_mode": "512"}, 32)).properties["max_grf_mode"] == "512"
+
+
 def test_parse_target_wrapper_keeps_its_keys(monkeypatch):
     # An out-of-tree metaclass may wrap `parse_target` and post-process its result.
     from triton.backends.intel.compiler import XPUBackend
@@ -215,4 +226,25 @@ def test_absent_device_keeps_passed_facts():
             warnings.simplefilter("error")
             extension_utils.query_device_facts(absent)  # one warning per device_id
     finally:
+        extension_utils.query_device_facts.cache_clear()
+
+
+def test_unbuildable_checker_keeps_passed_clock(monkeypatch):
+    # An offline compile answers the extensions from the knob; a checker that cannot be built must not fail the target.
+    from triton.backends.intel import extension_utils
+
+    def unbuildable():
+        raise AssertionError("sycl headers not found")
+
+    monkeypatch.setenv("TRITON_INTEL_DEVICE_EXTENSIONS", "cl_intel_subgroup_2d_block_io")
+    monkeypatch.setattr(extension_utils, "_get_extension_checker", unbuildable)
+    extension_utils.get_device_extensions_from_env.cache_clear()
+    extension_utils.query_device_facts.cache_clear()
+    try:
+        with pytest.warns(UserWarning, match="cannot query the core clock"):
+            props = _backend(GPUTarget("xpu", {**_torch_cap(), "core_clock_rate": 1234}, 32)).properties
+        assert props["core_clock_rate"] == 1234
+        assert props["has_2d_block_io"]
+    finally:
+        extension_utils.get_device_extensions_from_env.cache_clear()
         extension_utils.query_device_facts.cache_clear()
