@@ -989,6 +989,13 @@ def test_squeeze_unsqueeze_negative_dim(device):
         t = tl.squeeze(tl.expand_dims(offset1, 0), -2)
         tl.static_assert(t.shape == [N])
 
+        # Test unsqueeze on rank-0 scalar
+        scalar = tl.load(dummy)
+        t_scalar0 = tl.unsqueeze(scalar, 0)
+        tl.static_assert(t_scalar0.shape == [1])
+        t_scalar_neg1 = tl.unsqueeze(scalar, -1)
+        tl.static_assert(t_scalar_neg1.shape == [1])
+
     N = 32
     dummy_tensor = torch.empty((), device=device)
     kernel[(1, )](dummy_tensor, N)
@@ -2722,6 +2729,7 @@ def test_tensor_atomic_xchg(dtype_str, use_result, device):
                          [(dtype_x, dtype_z, False, 1024) for dtype_x in dtypes for dtype_z in dtypes] + [
                              ('float32', 'bfloat16', False, 1024),
                              ('bfloat16', 'float32', False, 1024),
+                             ('bfloat16', 'int32', False, 1024),
                              ('float32', 'int32', True, 1024),
                              ('float32', 'bool', False, 1024),
                              ('int8', 'bfloat16', False, 1024),
