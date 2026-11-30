@@ -735,6 +735,26 @@ def test_descriptor_wide_middle_stride(host, device, with_allocator):
     _check_head_tiles(storage, view.shape, view.stride(), view, host, device)
 
 
+# A middle collapse with no tokens at runtime: `shapes[0]` becomes the surface
+# height, emitted as `0 - 1`, a 16M-row surface over real data. The rank-3 load
+# pads every head, so the fused one must too. The other `_head_tiles_kernel`
+# tests read the same heads with a runtime `tokens` that is not empty.
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_descriptor_runtime_empty_middle_height_pads(device, with_allocator):
+    TOKENS, HEADS, HEAD_DIM, BLOCK_M = 128, 4, 128, 64
+    torch.manual_seed(42)
+    # Shifted away from zero so padding cannot be mistaken for real data.
+    a = torch.randn((TOKENS, HEADS, HEAD_DIM), dtype=torch.float16, device=device) + 1.0
+    c = torch.full((HEADS, BLOCK_M, HEAD_DIM), float("nan"), dtype=torch.float32, device=device)
+    kernel = _head_tiles_kernel[(HEADS, )](a, c, 0, HEADS, a.stride(0), a.stride(1), BLOCK_M, HEAD_DIM)
+
+    torch.testing.assert_close(c, torch.zeros_like(c))
+    assert f"!tt.tensordesc<{BLOCK_M}x1x{HEAD_DIM}x" not in kernel.asm["ttir"], "not fused"
+    llir = kernel.asm["llir"]
+    assert llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead') > 0
+
+
 @triton.jit
 def _runtime_strides_load(a_ptr, out_ptr, idx, stride0, stride1, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr,
                           OUTER: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):

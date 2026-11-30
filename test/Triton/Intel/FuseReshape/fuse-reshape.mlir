@@ -95,7 +95,8 @@ tt.func public @fuseMiddleDim(%arg0: tensor<128x256xbf16>, %arg1: !tt.ptr<bf16>)
 // COM: divides by it. The new base carries the descriptor's 16-byte stride
 // COM: contract as a hint: it is as aligned as the original base, which AxisInfo
 // COM: cannot derive through an unhinted stride and `MaterializeBlockPointer`
-// COM: needs to keep the base 4-byte aligned.
+// COM: needs to keep the base 4-byte aligned. The runtime %T becomes the surface
+// COM: height, so the guard also pads the load when %T is empty.
 tt.func public @fuseRuntimeMiddleStride(%arg0: tensor<128x64xf16>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %T: i32, %H: i32, %sT: i64, %sH: i64, %m: i32, %h: i32) {
   %c0_i32 = arith.constant 0 : i32
   %c128_i32 = arith.constant 128 : i32
@@ -121,7 +122,9 @@ tt.func public @fuseRuntimeMiddleStride(%arg0: tensor<128x64xf16>, %arg1: !tt.pt
 // CHECK: [[GE:%.*]] = arith.cmpi sge, %[[IDX]], %c0_i32 : i32
 // CHECK: [[LT:%.*]] = arith.cmpi slt, %[[IDX]], %[[H]] : i32
 // CHECK: [[IN:%.*]] = arith.andi [[GE]], [[LT]] : i1
-// CHECK: [[INR:%.*]] = arith.extui [[IN]] : i1 to i32
+// CHECK: [[HEIGHT:%.*]] = arith.cmpi sgt, %[[T]], %c0_i32 : i32
+// CHECK: [[READS:%.*]] = arith.andi [[IN]], [[HEIGHT]] : i1
+// CHECK: [[INR:%.*]] = arith.extui [[READS]] : i1 to i32
 // CHECK: [[OUT:%.*]] = arith.subi %c1_i32, [[INR]] : i32
 // CHECK: [[PAD:%.*]] = arith.muli [[OUT]], %c128_i32 : i32
 // CHECK: [[LOAD:%.*]] = tt.descriptor_load [[DESC]][%[[M]], [[PAD]]] : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16>

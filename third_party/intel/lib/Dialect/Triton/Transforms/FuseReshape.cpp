@@ -54,7 +54,8 @@ namespace {
 // %n and %e are only emitted for a %s1 that does not fold; otherwise %e is
 // %s1. A unit-extent middle dimension (e.g. a one-head tile of a contiguous
 // (TOKENS, HEADS, HEAD_DIM) tensor) is collapsed the same way, with %i and %g
-// taken from %y, %n and %e from %s2, and the guard on %z:
+// taken from %y, %n and %e from %s2, and the guard on %z. %g then also
+// requires a %s0 that does not fold to be positive:
 //   %desc = tt.make_tensor_descriptor %p, [%s0,%e], [%a,%c]
 //   %A = tt.descriptor_load %desc[%x,%j] -> tensor<64x128xf16>
 // The collapsed index goes into the base, so the new descriptor keeps the
@@ -290,9 +291,10 @@ private:
     //
     // The other dimension kept is passed through as is - on the middle
     // branch `shapes[0]` and `strides[0]` become the surface height and pitch
-    // - and so is exactly as trusted as in a rank-2 descriptor: a runtime
-    // zero height or negative pitch is not caught here. `isCandidate` declines
-    // a folded pitch unless a folded width fits in it.
+    // - and so is exactly as trusted as in a rank-2 descriptor: a negative
+    // pitch is not caught here, and a runtime zero height only by the guard
+    // below. `isCandidate` declines a folded pitch unless a folded width fits
+    // in it.
     SmallVector<Value> newShape = dropDim(shapes, collapsedDim);
     Value mergedShape = shapes[mergedDim];
     Value mergedNonEmpty;
@@ -335,7 +337,12 @@ private:
     // mask statically, and its `muli` case is an OR over the operands and its
     // `addi` case an AND. An empty merged dimension makes the rank-3 load
     // pure padding, so it counts as out of range too: an in-range index would
-    // otherwise read the floor declared above.
+    // otherwise read the floor declared above. So does an empty `shapes[0]`
+    // on the middle branch, where it becomes the surface height that the
+    // unfused gather never used as one: emitted as `0 - 1`, it spans 16M rows.
+    // The forced index is a column there, past the width, so the load pads
+    // whatever the height and needs no floor. A folded one is left to
+    // `LowerTo2DBlockLoad`, as above.
     builder.setInsertionPoint(descLoadOp);
     SmallVector<Value> newOffsets = dropDim(offsets, collapsedDim);
     Value nonNegative = builder.createOrFold<arith::CmpIOp>(
@@ -347,6 +354,12 @@ private:
     if (mergedNonEmpty)
       inBounds =
           builder.createOrFold<arith::AndIOp>(loc, inBounds, mergedNonEmpty);
+    if (collapsedDim == 1 && !tt::intel::getFoldedConstantValue(shapes[0])) {
+      Value heightNonEmpty = builder.createOrFold<arith::CmpIOp>(
+          loc, arith::CmpIPredicate::sgt, shapes[0], zero);
+      inBounds =
+          builder.createOrFold<arith::AndIOp>(loc, inBounds, heightNonEmpty);
+    }
     Value inRange =
         builder.createOrFold<arith::ExtUIOp>(loc, indexTy, inBounds);
     Value outOfRange = builder.createOrFold<arith::SubIOp>(loc, one, inRange);
