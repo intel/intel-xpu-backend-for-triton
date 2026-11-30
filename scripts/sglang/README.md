@@ -30,7 +30,7 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 | `--sglang-quant` | `registered/kernels/ops/quantization/test_fp8_kernel.py`, `test_awq_dequant.py`, `registered/kernels/ops/gemm/test_triton_scaled_mm.py` |
 | `--sglang-moe` | `registered/moe/test_fused_moe.py`, `registered/kernels/ops/lora/test_fused_moe_lora_kernel.py` |
 | `--sglang-mamba` | `registered/layers/mamba/test_causal_conv1d.py`, `test_mamba_ssm.py`, `test_mamba_ssm_ssd.py` |
-| `--sglang-gdn` | `registered/attention/test_chunk_gated_delta_rule.py` |
+| `--sglang-gdn` | `registered/attention/test_chunk_gated_delta_rule.py`, `test_gdn_fused_split_head_ratios.py`, `test_gdn_prefill_layout.py`, `registered/kernels/ops/attention/test_gdn_mis_output.py`, `registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py`, `registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py` |
 | `--sglang-kda` | `registered/attention/test_kda_kernels.py` |
 | `--sglang-spec` | `registered/spec/dspark/test_dspark_kernel_parity.py` |
 | `--sglang-memory` | `registered/kernels/ops/memory/test_paged_allocator.py` |
@@ -115,6 +115,26 @@ those paths too:
 `BaseException`, falling back to `"cpu"` - a target-reporting regression in the
 fork silently picks the NVIDIA kernels instead of failing.
 
+The suite also covers the other Triton kernels of the Qwen3.5 hybrid layers
+(`srt/models/qwen3_5.py`), which XPU runs through Triton:
+
+| Kernels | Source | Test |
+|---|---|---|
+| `fused_qkvzba_split_reshape_cat_contiguous_kernel` | `kernels/ops/attention/triton_gdn_fused_proj.py` | `test_gdn_fused_split_head_ratios.py` |
+| `fused_qkv_split_gdn_prefill_kernel` | `kernels/ops/attention/triton_gdn_fused_proj.py` | `test_gdn_mis_output.py`, `test_gdn_prefill_layout.py` |
+| `_layer_norm_fwd_1pass_kernel` | `kernels/ops/attention/fla/layernorm_gated.py` | `test_gdn_prefill_layout.py` |
+| `_fused_qk_gemma_rmsnorm_gate_kernel` | `srt/models/utils.py` | `test_fused_qk_gemma_rmsnorm_gate.py` |
+| `_fused_sigmoid_mul_kernel` | `kernels/ops/elementwise/elementwise.py` | `test_sigmoid_gate_mul.py` |
+
+Upstream registers these tests for CUDA or ROCm only and hardcodes `"cuda"`;
+`sglang-test-fix.patch` switches them to `get_device()` and adds
+`register_xpu_ci`. Four of them test paths XPU does not take and are in
+`sglang_gdn.txt`: three need GDN multi-item scoring, which the XPU chunk
+kernel does not implement, and one the prefill conv block table, which
+`gdn_backend.py` only builds on CUDA. `test_gdn_decode_fused_proj_conv.py` is
+left out for the same reason: the fused decode projection/conv kernel needs CUDA
+tensors, and XPU decode falls back to `fused_qkvzba_split_reshape_cat_contiguous`.
+
 `--sglang-kda`:
 
 | Kernels | Source |
@@ -175,7 +195,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 | `--sglang-quant` | 3 passed | 14s |
 | `--sglang-moe` | 110 passed | 46s |
 | `--sglang-mamba` | 940 passed, 16 skipped upstream | 19s |
-| `--sglang-gdn` | 30 passed, 1 skipped upstream | 9s |
+| `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 30 passed, 1 skipped upstream; the other five files: 147 passed, 5 skipped | 9s + 19s |
 | `--sglang-kda` | 1 passed, 19 skipped upstream | 18s |
 | `--sglang-spec` | 1 passed, 20 subtests | 35s |
 | `--sglang-memory` | 2 passed, 120 subtests | 38s |
