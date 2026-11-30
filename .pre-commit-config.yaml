@@ -67,9 +67,9 @@ repos:
       pass_filenames: false
 
     - id: check-copied-sources
-      name: Check that copies of upstream files are in sync
+      name: Check that copies of upstream files name an existing original
       language: python
-      entry: python scripts/check_copied_sources.py
+      entry: python scripts/check_copied_sources.py --headers-only
       pass_filenames: false
       always_run: true
 

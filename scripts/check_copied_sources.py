@@ -1,13 +1,14 @@
-"""Fail when an upstream file that the backend keeps a copy of has changed since the copy recorded its hash.
+"""Report copies of upstream files whose original changed since the copy recorded its hash.
 
 A copy names its original in two comment lines, anywhere in the file:
 
     copied-from: <path of the original>
     copied-from-sha256: <sha256 of the original's content>
 
-When the original changes, read its upstream change, port it to the copy or decide that it does not apply, then run
-`python3 scripts/check_copied_sources.py --update` to record the new hash. The check hashes the staged files, so
-unstaged edits and line-ending conversion in the checkout do not affect it.
+Without options, every copy whose original changed is reported with the commits that changed it. After porting what
+applies to the copy, `--update` records the new hashes. `--headers-only` (the pre-commit hook) only checks that each
+header names an existing original. `--changed-since <rev>` (CI) reports only the copies that differ from <rev> or
+whose original does. Staged files are hashed, so line-ending conversion in the checkout does not affect the check.
 """
 
 import argparse
@@ -21,14 +22,17 @@ SCRIPT = "scripts/check_copied_sources.py"
 HEADER = re.compile(rb"copied-from: *(\S+)[ \t]*\r?\n[^\n]*copied-from-sha256: *([0-9a-f]{64})")
 
 
-def staged(path):
-    result = subprocess.run(["git", "show", f":{path}"], capture_output=True, check=False)
+def git(*args):
+    result = subprocess.run(["git", *args], capture_output=True, check=False)
     return result.stdout if result.returncode == 0 else None
 
 
-def digest(path):
-    content = staged(path)
-    return None if content is None else hashlib.sha256(content).hexdigest()
+def staged(path):
+    return git("show", f":{path}")
+
+
+def sha256(content):
+    return hashlib.sha256(content).hexdigest()
 
 
 def copies():
@@ -39,14 +43,25 @@ def copies():
     return [path for path in result.stdout.decode().split("\0") if path]
 
 
+def commits_since(original, recorded):
+    """The commits that changed original after its newest version with the recorded hash, or a hint."""
+    if git("rev-parse", "--is-shallow-repository") == b"true\n":
+        return ["(shallow clone: fetch the full history to list the commits)"]
+    for commit in (git("log", "--format=%H", "--", original) or b"").decode().split():
+        content = git("show", f"{commit}:{original}")
+        if content is not None and sha256(content) == recorded:
+            return git("log", "--format=%h %s", f"{commit}..HEAD", "--", original).decode().splitlines()
+    return ["(no version of the original in this history has the recorded hash)"]
+
+
 def update(copy):
     """Record the current hashes in the working-tree copy, keeping its unstaged changes."""
 
     def rehash(match):
-        current = digest(match.group(1).decode())
+        current = staged(match.group(1).decode())
         if current is None:
             return match.group(0)
-        return match.group(0)[:match.start(2) - match.start(0)] + current.encode()
+        return match.group(0)[:match.start(2) - match.start(0)] + sha256(current).encode()
 
     with open(copy, "rb") as file:
         content = file.read()
@@ -55,36 +70,59 @@ def update(copy):
     print(f"updated {copy}")
 
 
-def main():
+def parse_args():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--update", action="store_true", help="record the current hashes of the originals")
-    args = parser.parse_args()
-    os.chdir(
-        subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, check=True,
-                       text=True).stdout.strip())
-    failed = False
-    for copy in copies():
-        content = staged(copy)
-        headers = HEADER.findall(content)
-        if len(headers) != content.count(b"copied-from-sha256:"):
-            print(f"{copy}: every copied-from-sha256 line needs a copied-from: <path> line right above it")
-            failed = True
-        stale = False
-        for path, recorded in headers:
-            original = path.decode()
-            current = digest(original)
-            if current is None:
-                print(f"{copy}: {original} does not exist")
-                failed = True
-            elif current != recorded.decode():
-                stale = True
-                if not args.update:
-                    print(f"{original} has changed since {copy} recorded its hash: port the change to the copy or "
-                          f"decide that it does not apply, then run python3 {SCRIPT} --update")
-                    failed = True
-        if args.update and stale:
-            update(copy)
-    return 1 if failed else 0
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--headers-only", action="store_true", help="only check that each header names an existing file")
+    mode.add_argument("--changed-since", metavar="REV",
+                      help="only report copies that differ from REV or whose original does")
+    mode.add_argument("--update", action="store_true", help="record the current hashes of the originals")
+    return parser.parse_args()
+
+
+def check(copy, args, changed):
+    """Print the problems of one copy and return (broken header or missing original, behind its original)."""
+    content = staged(copy)
+    headers = HEADER.findall(content)
+    broken = len(headers) != content.count(b"copied-from-sha256:")
+    if broken:
+        print(f"{copy}: every copied-from-sha256 line needs a copied-from: <path> line right above it")
+    behind = outdated = False
+    for path, recorded in headers:
+        original, recorded = path.decode(), recorded.decode()
+        current = staged(original)
+        if current is None:
+            print(f"{copy}: {original} does not exist")
+            broken = True
+        elif not args.headers_only and sha256(current) != recorded:
+            outdated = True
+            if args.update or (changed is not None and not {copy, original} & changed):
+                continue
+            print(f"{original} has changed since {copy} recorded its hash:")
+            for line in commits_since(original, recorded):
+                print(f"  {line}")
+            behind = True
+    if args.update and outdated:
+        update(copy)
+    return broken, behind
+
+
+def main():
+    args = parse_args()
+    toplevel = git("rev-parse", "--show-toplevel")
+    if toplevel is None:
+        sys.exit("not in a git repository")
+    os.chdir(toplevel.decode().strip())
+    changed = None
+    if args.changed_since:
+        diff = git("diff", "--cached", "--name-only", "-z", args.changed_since)
+        if diff is None:
+            sys.exit(f"cannot compare with {args.changed_since}")
+        changed = set(diff.decode().split("\0"))
+    results = [check(copy, args, changed) for copy in copies()]
+    if any(behind for _, behind in results):
+        print(f"Port what applies to the copies, then run python3 {SCRIPT} --update.")
+    return 1 if any(broken or behind for broken, behind in results) else 0
 
 
 if __name__ == "__main__":
