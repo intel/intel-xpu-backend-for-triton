@@ -48,6 +48,24 @@ void tensormap_cp_fenceproxy(Location loc, MLIRContext *ctx,
   ptxBuilder.launch(rewriter, loc, void_ty(ctx));
 };
 
+// Build TensormapReplaceOp from Properties to keep the API cross-LLVM
+// compatible after the addition of the optional alloc_class attribute.
+// TODO(akhilgoe): This is similar to 8e90b142ef3b0126b6060c611f787d46d0ccc247.
+// Revert this in the next hook update.
+void createTensormapReplaceOp(ConversionPatternRewriter &rewriter, Location loc,
+                              NVVM::TensormapFieldAttr field, Value descPtr,
+                              Value newVal, IntegerAttr ord,
+                              Attribute newValAttr) {
+  NVVM::TensormapReplaceOp::Properties props;
+  props.setField(field);
+  props.setOrd(ord);
+  props.setNewValueAttr(newValAttr);
+  SmallVector<Value, 2> operands{descPtr};
+  if (newVal)
+    operands.push_back(newVal);
+  NVVM::TensormapReplaceOp::create(rewriter, loc, TypeRange{}, operands, props);
+}
+
 void tensormap_replace_generic(Location loc, MLIRContext *ctx,
                                ConversionPatternRewriter &rewriter,
                                NVVM::TensormapField field, Value descPtr,
@@ -56,7 +74,7 @@ void tensormap_replace_generic(Location loc, MLIRContext *ctx,
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   if (isa<LLVM::LLVMPointerType>(newVal.getType()))
     newVal = b.ptrtoint(IntegerType::get(ctx, 64), newVal);
-  NVVM::TensormapReplaceOp::create(
+  createTensormapReplaceOp(
       rewriter, loc, NVVM::TensormapFieldAttr::get(ctx, field), descPtr, newVal,
       ord ? rewriter.getI32IntegerAttr(*ord) : IntegerAttr(), Attribute());
 }
@@ -69,9 +87,9 @@ void tensormap_replace_attr(Location loc, MLIRContext *ctx,
   // The zero-initialized descriptor already has the default attribute values.
   if (static_cast<int32_t>(newVal.getValue()) == 0)
     return;
-  NVVM::TensormapReplaceOp::create(rewriter, loc,
-                                   NVVM::TensormapFieldAttr::get(ctx, field),
-                                   descPtr, Value(), IntegerAttr(), newVal);
+  createTensormapReplaceOp(rewriter, loc,
+                           NVVM::TensormapFieldAttr::get(ctx, field), descPtr,
+                           Value(), IntegerAttr(), newVal);
 }
 
 struct TensormapFenceproxyAcquireOpConversion
