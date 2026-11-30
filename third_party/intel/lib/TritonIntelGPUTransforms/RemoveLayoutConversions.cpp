@@ -602,6 +602,33 @@ static bool keepsStoreLayout(tt::DescriptorStoreOp storeOp,
          !storeOp->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
 }
 
+// rewriteOp aborts on a non-scf op unless this holds for its new encoding.
+static bool canRewriteInPlace(Operation *op, Attribute encoding) {
+  return canUseResultEncoding(op, encoding) ||
+         op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+         op->hasTrait<OpTrait::Elementwise>() ||
+         isa<tt::BroadcastOp, tt::ReduceOp, tt::ExpandDimsOp, tt::ReshapeOp,
+             tt::TransOp, tt::JoinOp, tt::SplitOp, tt::GatherOp,
+             ttg::ConvertLayoutOp>(op);
+}
+
+// resolveConflicts' choice among encodings; op is null for a block argument.
+static Attribute
+pickEncoding(Operation *op,
+             const llvm::SmallSetVector<Attribute, 8> &encodings) {
+  // Hacky resolve, prefer block encoding.
+  // TODO: add a proper heuristic.
+  bool isLoadOrStore =
+      op && isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp,
+                tt::DescriptorStoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op);
+  for (Attribute e : encodings) {
+    if ((isLoadOrStore && isa<ttg::BlockedEncodingAttr>(e)) ||
+        (!isLoadOrStore && isa<ttg::MmaEncodingTrait>(e)))
+      return e;
+  }
+  return *encodings.begin();
+}
+
 SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
                                                        LayoutInfo &info) {
   SmallVector<Value> changed;
@@ -669,7 +696,33 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
         SmallVector<Value> valuesToChange{storeOp.getPtr(), storeOp.getValue()};
         if (storeOp.getMask())
           valuesToChange.emplace_back(storeOp.getMask());
-        setEncoding(valuesToChange, info, changed, user);
+        // rewriteOp aborts on a producer it cannot retype (#8896). scf.if is
+        // safe; scf.for/while would retype region args but not their users.
+        // An anchor is safe if resolveConflicts keeps its own layout.
+        bool canPush = llvm::all_of(valuesToChange, [&](Value v) {
+          auto type = dyn_cast<RankedTensorType>(v.getType());
+          if (!type || v == use.get() || isa<BlockArgument>(v))
+            return true;
+          Operation *defOp = v.getDefiningOp();
+          auto canRetype = [&](Attribute encoding) {
+            return type.getEncoding() == encoding ||
+                   canRewriteInPlace(defOp, encoding);
+          };
+          auto keepsOwnEncoding = [&] {
+            LayoutInfo afterPush = layouts.lookup(v);
+            afterPush.encodings.set_union(info.encodings);
+            return pickEncoding(defOp, afterPush.encodings) ==
+                   type.getEncoding();
+          };
+          if (isa<scf::IfOp>(defOp) ||
+              llvm::all_of(info.encodings, canRetype) ||
+              (isLayoutAnchor(defOp) && keepsOwnEncoding()))
+            return true;
+          LDBG("store push blocked by operand " << v);
+          return false;
+        });
+        if (canPush)
+          setEncoding(valuesToChange, info, changed, user);
       }
       continue;
     }
@@ -721,19 +774,7 @@ void LayoutPropagation::resolveConflicts() {
     LayoutInfo &info = it.second;
     if (info.encodings.size() <= 1)
       continue;
-    // Hacky resolve, prefer block encoding.
-    // TODO: add a proper heuristic.
-    Attribute encoding = *info.encodings.begin();
-    bool isLoadOrStore =
-        op && isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp,
-                  tt::DescriptorStoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op);
-    for (Attribute e : info.encodings) {
-      if ((isLoadOrStore && isa<ttg::BlockedEncodingAttr>(e)) ||
-          (!isLoadOrStore && isa<ttg::MmaEncodingTrait>(e))) {
-        encoding = e;
-        break;
-      }
-    }
+    Attribute encoding = pickEncoding(op, info.encodings);
     info.encodings.clear();
     info.encodings.insert(encoding);
   }
@@ -1108,11 +1149,7 @@ void LayoutPropagation::rewriteOp(Operation *op) {
     Attribute encoding = *layouts[op->getResult(0)].encodings.begin();
     if (canUseResultEncoding(op, encoding)) {
       setEncodingInPlace(op->getResult(0), encoding);
-    } else if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-               op->hasTrait<OpTrait::Elementwise>() ||
-               isa<tt::BroadcastOp, tt::ReduceOp, tt::ExpandDimsOp,
-                   tt::ReshapeOp, tt::TransOp, tt::JoinOp, tt::SplitOp,
-                   tt::GatherOp, ttg::ConvertLayoutOp>(op)) {
+    } else if (canRewriteInPlace(op, encoding)) {
       rewriteGenericOpInPlace(op, encoding);
     } else {
       llvm::report_fatal_error("unexpected op in rewrite");
