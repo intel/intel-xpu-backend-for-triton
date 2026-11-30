@@ -1051,9 +1051,8 @@ tt.func public @fuseKeepsPaddingOption(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<
 
 // -----
 
-// COM: A sub-byte element type has no whole-element stride to offset the base
-// COM: by (packed FP6, for one, counts its outer strides in bytes), so it
-// COM: keeps the rank-3 load.
+// COM: A sub-byte element type keeps the rank-3 load: `tt.addptr` would advance
+// COM: the base by the element's storage size, while the 2D block path packs it.
 tt.func public @noFuseSubByteElementType(%arg0: tensor<16x16xf16>, %arg1: !tt.ptr<i4>) {
   %c0_i32 = arith.constant 0 : i32
   %c2_i32 = arith.constant 2 : i32
@@ -1075,6 +1074,33 @@ tt.func public @noFuseSubByteElementType(%arg0: tensor<16x16xf16>, %arg1: !tt.pt
 // CHECK: [[LOAD:%.*]] = tt.descriptor_load {{.*}} : !tt.tensordesc<1x16x16xi4> -> tensor<1x16x16xi4>
 // CHECK: [[RESHAPE:%.*]] = tt.reshape [[LOAD]] : tensor<1x16x16xi4> -> tensor<16x16xi4>
 // CHECK: arith.sitofp [[RESHAPE]]
+
+// -----
+
+// COM: The narrowest element that fuses: one byte. With a runtime stride the new
+// COM: base gets the 16-byte stride contract, as for any other element size.
+tt.func public @fuseByteElementType(%arg0: tensor<16x16xf16>, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %s0: i64, %idx: i32) {
+  %c0_i32 = arith.constant 0 : i32
+  %c8_i32 = arith.constant 8 : i32
+  %c16_i32 = arith.constant 16 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %c16_i64 = arith.constant 16 : i64
+  %cst = arith.constant dense<0.000000e+00> : tensor<16x16xf32>
+  %0 = tt.make_tensor_descriptor %arg1, [%c8_i32, %c16_i32, %c16_i32], [%s0, %c16_i64, %c1_i64] : <i8>, <1x16x16xi8>
+  %1 = tt.descriptor_load %0[%idx, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xi8> -> tensor<1x16x16xi8>
+  %2 = tt.reshape %1 : tensor<1x16x16xi8> -> tensor<16x16xi8>
+  %3 = arith.sitofp %2 : tensor<16x16xi8> to tensor<16x16xf16>
+  %4 = tt.dot %3, %arg0, %cst, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  tt.return
+}
+// CHECK-LABEL: fuseByteElementType
+// CHECK-SAME: %[[S0:[a-z0-9]+]]: i64, %[[IDX:[a-z0-9]+]]: i32)
+// CHECK-NOT: tt.reshape
+// CHECK: [[OFF:%.*]] = arith.muli {{.*}}, %[[S0]] : i64
+// CHECK: [[BASE:%.*]] = tt.addptr %arg1, [[OFF]] {tt.divisibility = 16 : i32} : !tt.ptr<i8>, i64
+// CHECK: [[DESC:%.*]] = tt.make_tensor_descriptor [[BASE]], [%c16_i32, %c16_i32], [%c16_i64, %c1_i64] : <i8>, <16x16xi8>
+// CHECK: [[LOAD:%.*]] = tt.descriptor_load [[DESC]]{{.*}} : !tt.tensordesc<16x16xi8> -> tensor<16x16xi8>
+// CHECK: arith.sitofp [[LOAD]] : tensor<16x16xi8> to tensor<16x16xf16>
 
 // -----
 

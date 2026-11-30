@@ -68,7 +68,7 @@ def TritonIntelFuseReshape
 
     The transformation drops the reshape operation and folds the collapsed index into the
     base, keeping the other two dimensions' own shapes and strides:
-        %p = tt.addptr %base_ptr, max(min(%x, %s0 - 1), 0) * %a
+        %p = tt.addptr %base_ptr, max(min(%x, max(%s0, 1) - 1), 0) * %a
         %desc = tt.make_tensor_descriptor %p, [%s1, %s2], [%b, %c]
                                           : !tt.tensordesc<512x64xf16>
         %A = tt.descriptor_load %desc[%x in [0, %s0) ? %y : %s1, %z]
