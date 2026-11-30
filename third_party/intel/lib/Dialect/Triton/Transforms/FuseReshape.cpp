@@ -1,3 +1,4 @@
+#include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Dialect/Triton/Transforms/Passes.h"
 #include "intel/include/Utils/DefUseChain.h"
 #include "intel/include/Utils/Utility.h"
@@ -9,7 +10,6 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Verifier.h"
-#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -20,6 +20,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <numeric>
 
 #define DEBUG_TYPE "triton-intel-fuse-reshape"
 
@@ -106,6 +107,18 @@ public:
 
     LLVM_DEBUG(llvm::dbgs() << "[Before fusion]:\n" << manager << "\n");
 
+    // Only the stride-contract hint reads AxisInfo, and only for a collapsed
+    // stride that does not fold, so build it just for that. It is built
+    // before any fusion and asked only about original values.
+    if (llvm::any_of(manager.getChains(), [](const DefUseChain &chain) {
+          auto makeTensorDescOp = cast<tt::MakeTensorDescOp>(chain.getStart());
+          std::optional<unsigned> dim = getCollapsedDim(
+              makeTensorDescOp.getType().getBlockType().getShape());
+          return dim && !tt::intel::getFoldedConstantValue(
+                            makeTensorDescOp.getStrides()[*dim]);
+        }))
+      axisInfo.emplace(moduleOp);
+
     // Fuse tt.LoadOp->tt.ReshapeOp operations.
     Fuser::fuse(manager.getChains());
 
@@ -125,6 +138,22 @@ private:
     if (shape[1] == 1)
       return 1;
     return std::nullopt;
+  }
+
+  /// The byte divisibility of `base + i * stride` under the stride contract:
+  /// that of \p base, up to 16. Zero if \p stride's own divisibility already
+  /// gives AxisInfo as much.
+  int64_t getStrideContractDivisibility(Value base, Value stride,
+                                        unsigned elemBytes) {
+    assert(axisInfo && "Expecting AxisInfo for a stride that does not fold");
+    auto divisibility = [&](Value v) -> int64_t {
+      const tt::AxisInfo *info = axisInfo->getAxisInfo(v);
+      return info ? std::max<int64_t>(info->getDivisibility(0), 1) : 1;
+    };
+    int64_t contract = std::gcd<int64_t>(divisibility(base), 16);
+    int64_t strideBytes = std::min<int64_t>(divisibility(stride), 16) *
+                          static_cast<int64_t>(elemBytes);
+    return std::gcd(contract, strideBytes) < contract ? contract : 0;
   }
 
   /// Return \p values without the element at index \p dim.
@@ -221,47 +250,30 @@ private:
         loc, collapsedStride.getType(), clampedIdx);
     Value baseOffset =
         builder.createOrFold<arith::MulIOp>(loc, wideIdx, collapsedStride);
-    // `make_tensor_descriptor` requires every leading stride to be a multiple
-    // of 16 bytes, and `MaterializeBlockPointer` trusts that for a stride it
-    // knows nothing else about. AxisInfo cannot carry it through the product:
-    // for a stride without a `tt.divisibility` hint it proves only the element
-    // size for the new base, which the 4-byte base check then rejects - while
-    // the unfused load, its leading index folded into the base by
-    // `LowerTo2DBlockLoad`, kept 2D block I/O. So state the contract on the
-    // product. A folded stride needs no hint, and the check on the operands
-    // keeps it off a value the folder returned instead of a new op. An index
-    // that folds to 1 returns the caller's stride itself, so the hint goes on
-    // a copy of its defining op: a new `arith.muli` by 1 would lose it to the
-    // canonicalizer that runs before `MaterializeBlockPointer`. A stride with
-    // no defining op (an i64 kernel argument) is left without one.
-    unsigned elemBytes =
-        getIntOrFloatOrPtrBitWidth(
-            makeTensorDescOp.getType().getBlockType().getElementType()) /
-        8;
-    if (!tt::intel::getFoldedConstantValue(collapsedStride) && elemBytes &&
-        16 % elemBytes == 0) {
-      Operation *offsetOp = baseOffset.getDefiningOp();
-      if (baseOffset == collapsedStride) {
-        if (offsetOp && isPure(offsetOp) && offsetOp->getNumRegions() == 0 &&
-            offsetOp->getNumResults() == 1) {
-          offsetOp = builder.clone(*offsetOp);
-          baseOffset = offsetOp->getResult(0);
-        } else {
-          offsetOp = nullptr;
-        }
-      } else if (!isa_and_nonnull<arith::MulIOp>(offsetOp) ||
-                 !llvm::is_contained(offsetOp->getOperands(), wideIdx) ||
-                 !llvm::is_contained(offsetOp->getOperands(),
-                                     collapsedStride)) {
-        offsetOp = nullptr;
-      }
-      if (offsetOp)
-        offsetOp->setAttr("tt.divisibility",
-                          builder.getI32IntegerAttr(16 / elemBytes));
-    }
     Value base = makeTensorDescOp.getBase();
     Value newBase = builder.createOrFold<tt::AddPtrOp>(loc, base.getType(),
                                                        base, baseOffset);
+    // `make_tensor_descriptor` requires every leading stride to be a multiple
+    // of 16 bytes, so the new base is as aligned as the original one, up to 16
+    // bytes. AxisInfo cannot see that through the offset: for a stride without
+    // a `tt.divisibility` hint it proves only the element size, which
+    // `MaterializeBlockPointer`'s 4-byte base check rejects - while the
+    // unfused load, its leading index folded into the base by
+    // `LowerTo2DBlockLoad`, kept 2D block I/O. So state it on the new base,
+    // where it holds however the stride was produced. A folded stride
+    // needs no hint, and neither does an offset the folder reduced to zero,
+    // which leaves `base` itself.
+    if (auto addPtrOp = newBase.getDefiningOp<tt::AddPtrOp>();
+        addPtrOp && newBase != base &&
+        !tt::intel::getFoldedConstantValue(collapsedStride)) {
+      unsigned elemBytes =
+          getIntOrFloatOrPtrBitWidth(
+              makeTensorDescOp.getType().getBlockType().getElementType()) /
+          8;
+      if (int64_t div =
+              getStrideContractDivisibility(base, collapsedStride, elemBytes))
+        addPtrOp->setAttr("tt.divisibility", builder.getI32IntegerAttr(div));
+    }
 
     // A merged dimension that is empty at runtime would leave the rank-2 view
     // with a zero extent, which the 2D block lowering emits as `0 - 1`: a 16MB
@@ -545,6 +557,10 @@ private:
   /// MLIR keeps the intra-block ordering `properlyDominates` relies on up to
   /// date.
   DominanceInfo domInfo;
+
+  /// Built by `run` before the first fusion, if a collapsed stride does not
+  /// fold.
+  std::optional<tt::intel::ModuleAxisInfoAnalysis> axisInfo;
 };
 
 /// AxisInfo reads these at their stored length, so a rank change would leave

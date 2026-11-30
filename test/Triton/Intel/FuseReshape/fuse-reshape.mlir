@@ -92,11 +92,11 @@ tt.func public @fuseMiddleDim(%arg0: tensor<128x256xbf16>, %arg1: !tt.ptr<bf16>)
 // COM: Issue #8072: a runtime strides[1], as a host TensorDescriptor delivers
 // COM: it (strides[2] is the constant 1 that RewriteTensorDescriptorToPointer
 // COM: installs). The stride only scales the base offset, in i64, and nothing
-// COM: divides by it. The product carries the descriptor's 16-byte stride
-// COM: contract (8 f16 elements) as a hint, which AxisInfo cannot derive for an
-// COM: unhinted stride and `MaterializeBlockPointer` needs to keep the base
-// COM: 4-byte aligned.
-tt.func public @fuseRuntimeMiddleStride(%arg0: tensor<128x64xf16>, %arg1: !tt.ptr<f16>, %T: i32, %H: i32, %sT: i64, %sH: i64, %m: i32, %h: i32) {
+// COM: divides by it. The new base carries the descriptor's 16-byte stride
+// COM: contract as a hint: it is as aligned as the original base, which AxisInfo
+// COM: cannot derive through an unhinted stride and `MaterializeBlockPointer`
+// COM: needs to keep the base 4-byte aligned.
+tt.func public @fuseRuntimeMiddleStride(%arg0: tensor<128x64xf16>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %T: i32, %H: i32, %sT: i64, %sH: i64, %m: i32, %h: i32) {
   %c0_i32 = arith.constant 0 : i32
   %c128_i32 = arith.constant 128 : i32
   %c1_i64 = arith.constant 1 : i64
@@ -115,8 +115,8 @@ tt.func public @fuseRuntimeMiddleStride(%arg0: tensor<128x64xf16>, %arg1: !tt.pt
 // CHECK: [[MIN:%.*]] = arith.minsi %[[IDX]], [[LAST]] : i32
 // CHECK: [[CLAMPED:%.*]] = arith.maxsi [[MIN]], %c0_i32 : i32
 // CHECK: [[WIDE:%.*]] = arith.extsi [[CLAMPED]] : i32 to i64
-// CHECK: [[OFF:%.*]] = arith.muli [[WIDE]], %[[SH]] {tt.divisibility = 8 : i32} : i64
-// CHECK: [[BASE:%.*]] = tt.addptr %arg1, [[OFF]] : !tt.ptr<f16>, i64
+// CHECK: [[OFF:%.*]] = arith.muli [[WIDE]], %[[SH]] : i64
+// CHECK: [[BASE:%.*]] = tt.addptr %arg1, [[OFF]] {tt.divisibility = 16 : i32} : !tt.ptr<f16>, i64
 // CHECK: [[DESC:%.*]] = tt.make_tensor_descriptor [[BASE]], [%[[T]], %c128_i32], [%[[ST]], %c1_i64] : <f16>, <64x128xf16>
 // CHECK: [[GE:%.*]] = arith.cmpi sge, %[[IDX]], %c0_i32 : i32
 // CHECK: [[LT:%.*]] = arith.cmpi slt, %[[IDX]], %[[H]] : i32
@@ -239,9 +239,9 @@ tt.func public @fuseHugeCollapsedStride(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr
 // -----
 
 // COM: With collapsed index 1 the base offset folds to the stride itself, here
-// COM: the caller's own `arith.muli`. The stride-contract hint goes on a copy
-// COM: of that op, so the caller's op is left as it was.
-tt.func public @fuseUnitIndexLeavesStrideOp(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32>, %a: i64, %b: i64) {
+// COM: the caller's own `arith.muli`. The stride-contract hint goes on the new
+// COM: base, so the caller's op is left as it was.
+tt.func public @fuseUnitIndexLeavesStrideOp(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %a: i64, %b: i64) {
   %c0_i32 = arith.constant 0 : i32
   %c1_i32 = arith.constant 1 : i32
   %c8_i32 = arith.constant 8 : i32
@@ -258,12 +258,89 @@ tt.func public @fuseUnitIndexLeavesStrideOp(%arg0: tensor<16x16xf32>, %arg1: !tt
 }
 // CHECK-LABEL: fuseUnitIndexLeavesStrideOp
 // CHECK-SAME: %[[A:[a-z0-9]+]]: i64, %[[B:[a-z0-9]+]]: i64)
-// CHECK: arith.muli %[[A]], %[[B]] : i64
-// CHECK: [[OFF:%.*]] = arith.muli %[[A]], %[[B]] {tt.divisibility = 4 : i32} : i64
-// CHECK: [[BASE:%.*]] = tt.addptr %arg1, [[OFF]] : !tt.ptr<f32>, i64
+// CHECK: [[S0:%.*]] = arith.muli %[[A]], %[[B]] : i64
+// CHECK: [[BASE:%.*]] = tt.addptr %arg1, [[S0]] {tt.divisibility = 16 : i32} : !tt.ptr<f32>, i64
 // CHECK: [[DESC:%.*]] = tt.make_tensor_descriptor [[BASE]], [%c16_i32, %c16_i32], [%c16_i64, %c1_i64] : <f32>, <16x16xf32>
 // CHECK: [[LOAD:%.*]] = tt.descriptor_load [[DESC]][%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf32> -> tensor<16x16xf32>
 // CHECK: tt.dot [[LOAD]], {{.*}} : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+
+// -----
+
+// COM: The same with a stride that has no defining op, an i64 kernel argument:
+// COM: the offset is the argument itself, and the hint still goes on the new
+// COM: base. For f16 AxisInfo would otherwise prove only 2 bytes.
+tt.func public @fuseUnitIndexArgumentStride(%arg0: tensor<16x16xf16>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %s0: i64) {
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %c8_i32 = arith.constant 8 : i32
+  %c16_i32 = arith.constant 16 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %c16_i64 = arith.constant 16 : i64
+  %cst = arith.constant dense<0.000000e+00> : tensor<16x16xf32>
+  %0 = tt.make_tensor_descriptor %arg1, [%c8_i32, %c16_i32, %c16_i32], [%s0, %c16_i64, %c1_i64] : <f16>, <1x16x16xf16>
+  %1 = tt.descriptor_load %0[%c1_i32, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xf16> -> tensor<1x16x16xf16>
+  %2 = tt.reshape %1 : tensor<1x16x16xf16> -> tensor<16x16xf16>
+  %3 = tt.dot %2, %arg0, %cst, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  tt.return
+}
+// CHECK-LABEL: fuseUnitIndexArgumentStride
+// CHECK-SAME: %[[S0:[a-z0-9]+]]: i64)
+// CHECK: [[BASE:%.*]] = tt.addptr %arg1, %[[S0]] {tt.divisibility = 16 : i32} : !tt.ptr<f16>, i64
+// CHECK: [[DESC:%.*]] = tt.make_tensor_descriptor [[BASE]], [%c16_i32, %c16_i32], [%c16_i64, %c1_i64] : <f16>, <16x16xf16>
+// CHECK: [[LOAD:%.*]] = tt.descriptor_load [[DESC]][%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf16> -> tensor<16x16xf16>
+// CHECK: tt.dot [[LOAD]], {{.*}} : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+
+// -----
+
+// COM: Where the hint is not emitted. The new base is only as aligned as the
+// COM: original one, so a base AxisInfo proves only 2-byte aligned (%p) gets no
+// COM: 16-byte hint and stays off 2D block I/O, as the unfused load did; an
+// COM: unhinted base (%arg2), which `MaterializeBlockPointer` trusts as it trusts
+// COM: the original, gets none either. Nor does a stride whose own hint already
+// COM: proves 16 bytes (%s1, 8 f16 elements), or an index of 0, where the base is the caller's
+// COM: own value (%q) and must be left as it was.
+tt.func public @fuseRuntimeStrideWithoutHint(%arg0: tensor<16x16xf16>, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f16>, %s0: i64, %s1: i64 {tt.divisibility = 8 : i32}, %idx: i32) {
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %c8_i32 = arith.constant 8 : i32
+  %c16_i32 = arith.constant 16 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %c16_i64 = arith.constant 16 : i64
+  %cst = arith.constant dense<0.000000e+00> : tensor<16x16xf32>
+  %p = tt.addptr %arg1, %c1_i32 : !tt.ptr<f16>, i32
+  %0 = tt.make_tensor_descriptor %p, [%c8_i32, %c16_i32, %c16_i32], [%s0, %c16_i64, %c1_i64] : <f16>, <1x16x16xf16>
+  %1 = tt.descriptor_load %0[%idx, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xf16> -> tensor<1x16x16xf16>
+  %2 = tt.reshape %1 : tensor<1x16x16xf16> -> tensor<16x16xf16>
+  %3 = tt.dot %2, %arg0, %cst, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  %4 = tt.make_tensor_descriptor %arg2, [%c8_i32, %c16_i32, %c16_i32], [%s0, %c16_i64, %c1_i64] : <f16>, <1x16x16xf16>
+  %5 = tt.descriptor_load %4[%idx, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xf16> -> tensor<1x16x16xf16>
+  %6 = tt.reshape %5 : tensor<1x16x16xf16> -> tensor<16x16xf16>
+  %7 = tt.dot %6, %arg0, %cst, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  %8 = tt.make_tensor_descriptor %arg1, [%c8_i32, %c16_i32, %c16_i32], [%s1, %c16_i64, %c1_i64] : <f16>, <1x16x16xf16>
+  %9 = tt.descriptor_load %8[%idx, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xf16> -> tensor<1x16x16xf16>
+  %10 = tt.reshape %9 : tensor<1x16x16xf16> -> tensor<16x16xf16>
+  %11 = tt.dot %10, %arg0, %cst, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  %q = tt.addptr %arg1, %c8_i32 : !tt.ptr<f16>, i32
+  %12 = tt.make_tensor_descriptor %q, [%c8_i32, %c16_i32, %c16_i32], [%s0, %c16_i64, %c1_i64] : <f16>, <1x16x16xf16>
+  %13 = tt.descriptor_load %12[%c0_i32, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xf16> -> tensor<1x16x16xf16>
+  %14 = tt.reshape %13 : tensor<1x16x16xf16> -> tensor<16x16xf16>
+  %15 = tt.dot %14, %arg0, %cst, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+  tt.return
+}
+// CHECK-LABEL: fuseRuntimeStrideWithoutHint
+// CHECK-SAME: %[[S0:[a-z0-9]+]]: i64, %[[S1:[a-z0-9]+]]: i64 {tt.divisibility = 8 : i32}, %[[IDX:[a-z0-9]+]]: i32)
+// CHECK: [[P:%.*]] = tt.addptr %arg1, %c1_i32 : !tt.ptr<f16>, i32
+// CHECK: [[OFF:%.*]] = arith.muli {{.*}}, %[[S0]] : i64
+// CHECK: [[BASE:%.*]] = tt.addptr [[P]], [[OFF]] : !tt.ptr<f16>, i64
+// CHECK: tt.make_tensor_descriptor [[BASE]], {{.*}} : <f16>, <16x16xf16>
+// CHECK: [[OFF2:%.*]] = arith.muli {{.*}}, %[[S0]] : i64
+// CHECK: [[BASE2:%.*]] = tt.addptr %arg2, [[OFF2]] : !tt.ptr<f16>, i64
+// CHECK: tt.make_tensor_descriptor [[BASE2]], {{.*}} : <f16>, <16x16xf16>
+// CHECK: [[OFF3:%.*]] = arith.muli {{.*}}, %[[S1]] : i64
+// CHECK: [[BASE3:%.*]] = tt.addptr %arg1, [[OFF3]] : !tt.ptr<f16>, i64
+// CHECK: tt.make_tensor_descriptor [[BASE3]], {{.*}} : <f16>, <16x16xf16>
+// CHECK: [[Q:%.*]] = tt.addptr %arg1, %c8_i32 : !tt.ptr<f16>, i32
+// CHECK: tt.make_tensor_descriptor [[Q]], [%c16_i32, %c16_i32], [%c16_i64, %c1_i64] : <f16>, <16x16xf16>
 
 // -----
 
@@ -273,7 +350,7 @@ tt.func public @fuseUnitIndexLeavesStrideOp(%arg0: tensor<16x16xf32>, %arg1: !tt
 // COM: base offset, the one-block floor for an empty merged dimension (%K
 // COM: rows - 32, not the other dimension's 16), and the guard that keys on
 // COM: both dimensions.
-tt.func public @fusePaddedStrides(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32>, %G: i32, %K: i32, %M: i32, %stride0: i64, %stride1: i64, %g: i32) {
+tt.func public @fusePaddedStrides(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %G: i32, %K: i32, %M: i32, %stride0: i64, %stride1: i64, %g: i32) {
   %c0_i32 = arith.constant 0 : i32
   %c1_i64 = arith.constant 1 : i64
   %cst = arith.constant dense<0.000000e+00> : tensor<32x16xf32>
@@ -291,9 +368,9 @@ tt.func public @fusePaddedStrides(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32>,
 // CHECK: [[MIN:%.*]] = arith.minsi %[[IDX]], [[LAST]] : i32
 // CHECK: [[CLAMPED:%.*]] = arith.maxsi [[MIN]], %c0_i32 : i32
 // CHECK: [[WIDE:%.*]] = arith.extsi [[CLAMPED]] : i32 to i64
-// COM: The stride contract on the product: 16 bytes are 4 f32 elements.
-// CHECK: [[OFF:%.*]] = arith.muli [[WIDE]], %[[S0]] {tt.divisibility = 4 : i32} : i64
-// CHECK: [[BASE:%.*]] = tt.addptr %arg1, [[OFF]] : !tt.ptr<f32>, i64
+// CHECK: [[OFF:%.*]] = arith.muli [[WIDE]], %[[S0]] : i64
+// COM: The stride contract on the new base.
+// CHECK: [[BASE:%.*]] = tt.addptr %arg1, [[OFF]] {tt.divisibility = 16 : i32} : !tt.ptr<f32>, i64
 // CHECK: [[NONEMPTY:%.*]] = arith.cmpi sgt, %[[K]], %c0_i32 : i32
 // CHECK: [[NE:%.*]] = arith.extui [[NONEMPTY]] : i1 to i32
 // CHECK: [[EMPTY:%.*]] = arith.subi %c1_i32, [[NE]] : i32

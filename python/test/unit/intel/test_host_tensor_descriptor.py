@@ -704,8 +704,8 @@ def test_descriptor_wide_middle_stride(host, device, with_allocator):
 
 
 @triton.jit
-def _runtime_strides_kernel(a_ptr, out_ptr, idx, stride0, stride1, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr,
-                            OUTER: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+def _runtime_strides_load(a_ptr, out_ptr, idx, stride0, stride1, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr,
+                          OUTER: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
     # A unit outer ([1, R, C]) or middle ([R, 1, C]) block, collapsed at `idx`.
     if OUTER:
         desc = tl.make_tensor_descriptor(a_ptr, shape=[S0, S1, S2], strides=[stride0, stride1, 1],
@@ -720,6 +720,20 @@ def _runtime_strides_kernel(a_ptr, out_ptr, idx, stride0, stride1, S0: tl.conste
     tl.store(out_ptr + offs, acc)
 
 
+@triton.jit
+def _runtime_strides_kernel(a_ptr, out_ptr, idx, stride0, stride1, S0: tl.constexpr, S1: tl.constexpr, S2: tl.constexpr,
+                            OUTER: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+    _runtime_strides_load(a_ptr, out_ptr, idx, stride0, stride1, S0, S1, S2, OUTER, BLOCK_R, BLOCK_C)
+
+
+# The same with i64 stride arguments, which reach the descriptor with no defining op.
+@triton.jit
+def _runtime_i64_strides_kernel(a_ptr, out_ptr, idx, stride0: tl.int64, stride1: tl.int64, S0: tl.constexpr,
+                                S1: tl.constexpr, S2: tl.constexpr, OUTER: tl.constexpr, BLOCK_R: tl.constexpr,
+                                BLOCK_C: tl.constexpr):
+    _runtime_strides_load(a_ptr, out_ptr, idx, stride0, stride1, S0, S1, S2, OUTER, BLOCK_R, BLOCK_C)
+
+
 # A runtime collapsed stride that is a 16-byte multiple, as `make_tensor_descriptor`
 # requires, but 8 f16 elements past a multiple of 16, so it gets no divisibility
 # hint. Folding the collapsed index into the base must not leave the base provably
@@ -730,12 +744,13 @@ def _runtime_strides_kernel(a_ptr, out_ptr, idx, stride0, stride1, S0: tl.conste
 #
 # `idx` 2 leaves the base offset a runtime product. 1 is specialized to a
 # constant and the collapsed extent is constexpr, so the offset folds to the
-# stride itself.
+# stride itself: the `arith.extsi` of an i32 argument, or an i64 argument.
+@pytest.mark.parametrize("i64", [False, True])
 @pytest.mark.parametrize("idx", [1, 2])
 @pytest.mark.parametrize("outer", [True, False])
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
-def test_descriptor_unhinted_collapsed_stride_block_io(outer, idx, device, with_allocator):
+def test_descriptor_unhinted_collapsed_stride_block_io(outer, idx, i64, device, with_allocator):
     N, R, C = 4, 32, 64
     if outer:  # (N, R, C), slices R * C + 8 elements apart
         shape, strides = (N, R, C), (R * C + 8, C, 1)
@@ -745,7 +760,8 @@ def test_descriptor_unhinted_collapsed_stride_block_io(outer, idx, device, with_
     torch.manual_seed(42)
     a = torch.randn(shape[0] * strides[0], dtype=torch.float16, device=device)
     out = torch.full((R, C), -1.0, dtype=torch.float32, device=device)
-    kernel = _runtime_strides_kernel[(1, )](a, out, idx, strides[0], strides[1], *shape, outer, R, C)
+    kernel_fn = _runtime_i64_strides_kernel if i64 else _runtime_strides_kernel
+    kernel = kernel_fn[(1, )](a, out, idx, strides[0], strides[1], *shape, outer, R, C)
 
     view = torch.as_strided(a, shape, strides)
     tile = view[idx] if outer else view[:, idx]
