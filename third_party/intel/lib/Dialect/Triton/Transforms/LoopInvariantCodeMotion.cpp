@@ -1,12 +1,7 @@
-// Core's triton-licm
-// (lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp) with one change:
-// an op that carries `tt.no_licm` stays in its loop.
-// TritonIntelGPUHoistLayoutConversions stamps that attribute on the conversions
-// it decides to leave in place; core's pass does not know it. Keep the rest
-// identical to core's; copied-from-sha256 is the hash of the core file it was
-// copied from.
+// Core's triton-licm, except that ops marked tt.no_licm stay in their loop.
 // clang-format off
-// copied-from-sha256: 688fa8418ad8393d4e63835751e60db5adadf243989b8a63598bfce25a14c51b
+// copied-from: lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp
+// copied-from-sha256: c4cbd027766c8787f7cd827afd2c7ebeebbdb7147062c0931249997fd61e3757
 // clang-format on
 #include "intel/include/Dialect/Triton/Transforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
