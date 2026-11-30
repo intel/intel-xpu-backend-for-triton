@@ -730,7 +730,8 @@ def test_mxfp(BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, nonKDim, NUM_WARPS, device)
     if is_cuda() and torch.cuda.get_device_capability()[0] == 12:
         ptx = out.asm["ptx"]
         assert "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X" in ptx
-    if is_xpu() and re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b", out.asm["ttgir"]):
+    if is_xpu() and not is_compile_warmup() and re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b",
+                                                          out.asm["ttgir"]):
         llir = out.asm["llir"]
         count = llir.count("__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL")
         assert count > 0, "Unexpected LLVM IR generated."
@@ -1915,7 +1916,8 @@ def test_batched_mxfp(BATCH_SIZE, BLOCK_BATCH_SIZE, BLOCK_M, BLOCK_N, BLOCK_K, N
     if is_cuda() and torch.cuda.get_device_capability()[0] == 12:
         ptx = out.asm["ptx"]
         assert "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X" in ptx
-    if is_xpu() and re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b", out.asm["ttgir"]):
+    if is_xpu() and not is_compile_warmup() and re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b",
+                                                          out.asm["ttgir"]):
         llir = out.asm["llir"]
         assert "__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL" in llir
 
