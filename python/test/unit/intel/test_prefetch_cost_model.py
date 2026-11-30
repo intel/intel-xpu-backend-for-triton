@@ -39,7 +39,9 @@ def _prefetch_count(ttgir, arg):
                     reason="the prefetch cost model has constants for BMG only")
 @pytest.mark.parametrize("enabled", [False, True])
 def test_prefetch_cost_model_drops_a(enabled, device):
-    M, N, K = 256, 256, 28672  # 224 iterations at SPLIT_K=4, long enough for the model to drop A
+    # 256 iterations at SPLIT_K=4: the model drops A above a ~2.1 GHz core clock. At 224 iterations it needs
+    # ~2.47 GHz, which the B60 (2.4 GHz) does not reach.
+    M, N, K = 256, 256, 32768
     a = torch.empty((M, K), dtype=torch.bfloat16, device=device)
     b = torch.empty((K, N), dtype=torch.bfloat16, device=device)
     c = torch.empty((M, N), dtype=torch.float32, device=device)
