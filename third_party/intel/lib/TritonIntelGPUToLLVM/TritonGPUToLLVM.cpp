@@ -12,6 +12,7 @@
 #include "mlir/Dialect/SPIRV/IR/SPIRVDialect.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
+#include "llvm/ADT/TypeSwitch.h"
 
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Analysis/StrideInfo.h"
@@ -52,6 +53,21 @@ bool hasPartitionedSharedMemory(ModuleOp mod) {
     return WalkResult::advance();
   });
   return res.wasInterrupted();
+}
+
+/// True if \p atomic may publish data or gate a cross-work-group read.
+bool mayHandOffToOtherWorkGroups(triton::AtomicOpInterface atomic) {
+  if (!atomic->use_empty())
+    return true;
+  triton::MemSemantic sem = atomic.getMemSemantic();
+  bool isRelease = sem == triton::MemSemantic::RELEASE ||
+                   sem == triton::MemSemantic::ACQUIRE_RELEASE;
+  return TypeSwitch<Operation *, bool>(atomic)
+      .Case<triton::AtomicRMWOp, triton::AtomicCASOp, triton::AtomicLoadOp,
+            triton::AtomicStoreOp>([&](auto op) {
+        return isRelease && op.getScope() != triton::MemSyncScope::CTA;
+      })
+      .Default(true);
 }
 
 class TritonLLVMFunctionConversionTarget : public ConversionTarget {
@@ -130,17 +146,21 @@ struct ConvertTritonGPUToLLVM
     // covers the whole module and runs before this pass converts anything,
     // since a noinline callee is a separate function here. Where write-back is
     // not allowed this strips the module attribute, which the 2D block-store
-    // patterns read.
-    // TODO: only releases at gpu scope or wider can publish data.
+    // patterns read. An atomic counts unless it can neither publish nor gate a
+    // read (mayHandOffToOtherWorkGroups), like the relaxed atomic_max of a
+    // flexpoint scale.
     StringRef l1WriteBackAttr = triton::gpu::intel::TritonIntelGPUDialect::
         getStoreL1WriteBackAttrName();
     if (!mod->hasAttrOfType<UnitAttr>(l1WriteBackAttr) ||
         mod.walk([](Operation *op) {
-             if (isa<triton::AtomicOpInterface, triton::AtomicPollOp,
-                     triton::ElementwiseInlineAsmOp, triton::gpu::InlineAsmOp>(
+             if (isa<triton::ElementwiseInlineAsmOp, triton::gpu::InlineAsmOp>(
                      op) ||
                  triton::gpu::intel::isVolatileOrCVLoad(op))
                return WalkResult::interrupt();
+             if (auto atomic = dyn_cast<triton::AtomicOpInterface>(op))
+               return mayHandOffToOtherWorkGroups(atomic)
+                          ? WalkResult::interrupt()
+                          : WalkResult::advance();
              if (auto ext = dyn_cast<triton::ExternElementwiseOp>(op))
                return ext.getPure() ? WalkResult::advance()
                                     : WalkResult::interrupt();

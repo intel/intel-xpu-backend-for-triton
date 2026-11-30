@@ -165,6 +165,46 @@ def test_cross_work_group_handoff_keeps_default(device, with_allocator):
     assert stores > 0 and wb == 0
 
 
+@triton.jit
+def _store_then_atomic_reload(x_ptr, out_ptr, cnt_ptr, ACQUIRE: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
+    """Each program stores its tile (2D block stores), issues an atomic with an unused result, then re-reads the tile."""
+    pid = tl.program_id(0)
+    base = pid * BM * BN
+    r = tl.arange(0, BM)
+    c = tl.arange(0, BN)
+    tile = (((pid * BM + r[:, None]) * 37 + c[None, :] * 11) % 1999 - 999).to(tl.float16)
+    tile = tl.dot((r[:, None] == r[None, :]).to(tl.float16), tile).to(tl.float16)
+    tl.make_tensor_descriptor(x_ptr + base, shape=[BM, BN], strides=[BN, 1], block_shape=[BM, BN]).store([0, 0], tile)
+    tl.debug_barrier()
+    if ACQUIRE:
+        tl.atomic_add(cnt_ptr, 1, sem="acquire", scope="gpu")
+    else:
+        tl.atomic_max(cnt_ptr, pid, sem="relaxed")
+    off = r[:, None] * BN + c[None, :]
+    tl.store(out_ptr + base + off, tl.load(x_ptr + base + off))
+
+
+@pytest.mark.parametrize("acquire", [False, True])
+@pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_non_publishing_atomic_keeps_write_back(acquire, device, with_allocator):
+    """A relaxed or acquire atomic with an unused result (like the flexpoint atomic_max) cannot publish the tile to
+    another work-group, so the stores stay write-back. A gpu-scope acquire after them must keep the dirty lines."""
+    BM = BN = 64
+    progs = 512
+    r = torch.arange(progs * BM, device=device)[:, None]
+    want = ((r * 37 + torch.arange(BN, device=device)[None, :] * 11) % 1999 - 999).to(torch.float16).flatten()
+    cnt = torch.zeros(1, dtype=torch.int32, device=device)
+    for _ in range(20):
+        x = torch.full((progs * BM * BN, ), -1.0, dtype=torch.float16, device=device)
+        out = torch.full_like(x, -2.0)
+        kernel = _store_then_atomic_reload[(progs, )](x, out, cnt, acquire, BM, BN, num_warps=4)
+        assert torch.equal(out, want), "the reload missed a written-back line"
+        assert torch.equal(x, want), "a written-back line was lost"
+    stores, wb = _2d_store_counts(kernel.asm["llir"])
+    assert stores > 0 and wb == (stores if _writes_back() else 0)
+
+
 # A kernel on the same stream reads the write-back output in test_gemm_epilogue_store_policy.
 @pytest.mark.parametrize("reader", ["host_copy", "other_stream"])
 @pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")

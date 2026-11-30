@@ -119,7 +119,7 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
 }
 
 // -----
-// The same with an atomic poll (not an AtomicOpInterface op),
+// The same with an atomic poll,
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io", "ttig.store_l1_write_back"} {
   // CHECK-LABEL: llvm.func spir_kernelcc @store_f16_then_poll
@@ -302,6 +302,82 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
     %q = tt.addptr %p, %r : tensor<128x!tt.ptr<f16>, #blocked>, tensor<128xi32, #blocked>
     %v = tt.load %q {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_normal>} : tensor<128x!tt.ptr<f16>, #blocked>
     tt.store %q, %v : tensor<128x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+}
+
+// -----
+// Unused relaxed, acquire, and cta-scope rmw/cas/load/store atomics keep
+// write-back; used results and gpu/sys releases still remove it.
+// CHECK: module attributes {{.*}}ttig.store_l1_write_back
+// CHECK-LABEL: @keep_non_publishing_atomics
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.store_l1_write_back"} {
+  tt.func public @keep_non_publishing_atomics(%p: !tt.ptr<i32>, %c: i32, %v: i32) {
+    %0 = tt.atomic_rmw max, relaxed, gpu, %p, %v : (!tt.ptr<i32>, i32) -> i32
+    %1 = tt.atomic_rmw add, acquire, gpu, %p, %v : (!tt.ptr<i32>, i32) -> i32
+    %2 = tt.atomic_cas acq_rel, cta, %p, %c, %v : (!tt.ptr<i32>, i32, i32) -> i32
+    %3 = tt.atomic_load acquire, gpu, %p : (!tt.ptr<i32>) -> i32
+    tt.atomic_store relaxed, sys, %p, %v : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+// A used result can be the flag of a hand-off, also at cta scope.
+// CHECK: module attributes
+// CHECK-NOT: ttig.store_l1_write_back
+// CHECK-LABEL: @strip_relaxed_rmw_used
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.store_l1_write_back"} {
+  tt.func public @strip_relaxed_rmw_used(%p: !tt.ptr<i32>, %v: i32, %out: !tt.ptr<i32>) {
+    %0 = tt.atomic_rmw add, relaxed, gpu, %p, %v : (!tt.ptr<i32>, i32) -> i32
+    tt.store %out, %0 : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+// CHECK: module attributes
+// CHECK-NOT: ttig.store_l1_write_back
+// CHECK-LABEL: @strip_acquire_load_used
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.store_l1_write_back"} {
+  tt.func public @strip_acquire_load_used(%p: !tt.ptr<i32>, %out: !tt.ptr<i32>) {
+    %0 = tt.atomic_load acquire, gpu, %p : (!tt.ptr<i32>) -> i32
+    tt.store %out, %0 : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+// CHECK: module attributes
+// CHECK-NOT: ttig.store_l1_write_back
+// CHECK-LABEL: @strip_cta_cas_used
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.store_l1_write_back"} {
+  tt.func public @strip_cta_cas_used(%p: !tt.ptr<i32>, %c: i32, %v: i32, %out: !tt.ptr<i32>) {
+    %0 = tt.atomic_cas relaxed, cta, %p, %c, %v : (!tt.ptr<i32>, i32, i32) -> i32
+    tt.store %out, %0 : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+// A release at gpu scope or wider publishes, also with an unused result.
+// CHECK: module attributes
+// CHECK-NOT: ttig.store_l1_write_back
+// CHECK-LABEL: @strip_acq_rel_rmw
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.store_l1_write_back"} {
+  tt.func public @strip_acq_rel_rmw(%p: !tt.ptr<i32>, %v: i32) {
+    %0 = tt.atomic_rmw add, acq_rel, gpu, %p, %v : (!tt.ptr<i32>, i32) -> i32
+    tt.return
+  }
+}
+
+// -----
+// CHECK: module attributes
+// CHECK-NOT: ttig.store_l1_write_back
+// CHECK-LABEL: @strip_sys_release_store
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.store_l1_write_back"} {
+  tt.func public @strip_sys_release_store(%p: !tt.ptr<i32>, %v: i32) {
+    tt.atomic_store release, sys, %p, %v : !tt.ptr<i32>
     tt.return
   }
 }
