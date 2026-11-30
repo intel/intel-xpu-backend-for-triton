@@ -433,11 +433,11 @@ def test_descriptor_runtime_empty_merged_dim_pads(device, with_allocator, n, bat
 
 
 @triton.jit
-def _runtime_empty_merged_middle_kernel(a_ptr, out_ptr, n, head, TOKENS: tl.constexpr, HEADS: tl.constexpr,
-                                        S0: tl.constexpr, S1: tl.constexpr, BLOCK_M: tl.constexpr,
-                                        BLOCK_D: tl.constexpr):
+def _runtime_empty_merged_middle_kernel(a_ptr, out_ptr, n, head, S0, TOKENS: tl.constexpr, HEADS: tl.constexpr,
+                                        S1: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_D: tl.constexpr):
     # `n * BLOCK_D` is a runtime head width, so the fusion emits its
-    # empty-dimension floor - a surface width on this branch.
+    # empty-dimension floor - a surface width on this branch. A runtime width
+    # fuses only under a runtime pitch, hence the runtime `S0`.
     desc = tl.make_tensor_descriptor(a_ptr, shape=[TOKENS, HEADS, n * BLOCK_D], strides=[S0, S1, 1],
                                      block_shape=[BLOCK_M, 1, BLOCK_D])
     a = desc.load([0, head, 0]).reshape(BLOCK_M, BLOCK_D)
@@ -463,7 +463,7 @@ def test_descriptor_runtime_empty_merged_middle_dim_pads(device, with_allocator,
     torch.manual_seed(42)
     a = torch.randn(TOKENS * S0, dtype=torch.float16, device=device) + 1.0
     out = torch.full((BLOCK_M, BLOCK_D), -1.0, dtype=torch.float32, device=device)
-    kernel = _runtime_empty_merged_middle_kernel[(1, )](a, out, n, head, TOKENS, HEADS, S0, S1, BLOCK_M, BLOCK_D)
+    kernel = _runtime_empty_merged_middle_kernel[(1, )](a, out, n, head, S0, TOKENS, HEADS, S1, BLOCK_M, BLOCK_D)
 
     tile = torch.zeros((BLOCK_M, BLOCK_D), dtype=torch.float16, device=device)
     if n > 0:
@@ -634,6 +634,38 @@ def test_descriptor_middle_pitch_below_width(device, with_allocator):
 
     view = torch.as_strided(a, (TOKENS, HEADS, HEAD_DIM), (S0, S1, 1))
     torch.testing.assert_close(out, view[:, HEAD].to(torch.float32))
+    llir = kernel.asm["llir"]
+    n2d = llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
+    assert n2d == 0, "2D block load with a pitch below its width"
+
+
+@triton.jit
+def _overlap_middle_runtime_width_kernel(a_ptr, out_ptr, head, head_dim, TOKENS: tl.constexpr, HEADS: tl.constexpr,
+                                         S0: tl.constexpr, S1: tl.constexpr, BLOCK_M: tl.constexpr,
+                                         BLOCK_D: tl.constexpr):
+    desc = tl.make_tensor_descriptor(a_ptr, shape=[TOKENS, HEADS, head_dim], strides=[S0, S1, 1],
+                                     block_shape=[BLOCK_M, 1, BLOCK_D])
+    a = desc.load([0, head, 0]).reshape(BLOCK_M, BLOCK_D)
+    acc = tl.dot(a, _identity(BLOCK_D))
+    offs = tl.arange(0, BLOCK_M)[:, None] * BLOCK_D + tl.arange(0, BLOCK_D)[None, :]
+    tl.store(out_ptr + offs, acc)
+
+
+# The same with the head width a runtime value: a 64-element (128-byte) pitch, as
+# wide as the block, under a 96-element (192-byte) head. Only the runtime width
+# exceeds the pitch, so the fusion cannot tell from the folded fields.
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_descriptor_middle_pitch_below_runtime_width(device, with_allocator):
+    TOKENS, HEADS, HEAD_DIM, S0, S1, HEAD, BLOCK_D = 32, 2, 96, 64, 96, 1, 64
+
+    torch.manual_seed(42)
+    a = torch.randn((TOKENS - 1) * S0 + (HEADS - 1) * S1 + HEAD_DIM, dtype=torch.float16, device=device)
+    out = torch.full((TOKENS, BLOCK_D), -1.0, dtype=torch.float32, device=device)
+    kernel = _overlap_middle_runtime_width_kernel[(1, )](a, out, HEAD, HEAD_DIM, TOKENS, HEADS, S0, S1, TOKENS, BLOCK_D)
+
+    view = torch.as_strided(a, (TOKENS, HEADS, HEAD_DIM), (S0, S1, 1))
+    torch.testing.assert_close(out, view[:, HEAD, :BLOCK_D].to(torch.float32))
     llir = kernel.asm["llir"]
     n2d = llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
     assert n2d == 0, "2D block load with a pitch below its width"
