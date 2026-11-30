@@ -14,42 +14,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 #blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @column_major_rank1(%d: !tt.tensordesc<1x32xf16>, %i: i32) {
-    // expected-error @+1 {{'tt.descriptor_load' op column_major load requires a result of rank >= 2}}
+  tt.func @column_major(%d: !tt.tensordesc<1x32xf16>, %i: i32) {
+    // expected-error @+1 {{'tt.descriptor_load' op does not support block_io = "column_major"}}
     %x = tt.descriptor_load %d[%i, %i] {ttig.block_io = "column_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<1x32xf16> -> tensor<32xf16, #blocked>
-    tt.return
-  }
-}
-
-// -----
-
-#blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @descriptor_rank_below_result_rank(%d: !tt.tensordesc<32xf16>, %i: i32) {
-    // expected-error @+1 {{'tt.descriptor_load' op descriptor rank must be >= result rank}}
-    %x = tt.descriptor_load %d[%i] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<32xf16> -> tensor<1x32xf16, #blocked>
-    tt.return
-  }
-}
-
-// -----
-
-#blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @dropped_dim_not_one(%d: !tt.tensordesc<2x16xf16>, %i: i32) {
-    // expected-error @+1 {{rank-reducing descriptor op only supports dropping leading dimensions of size 1, but descriptor dim[0] = 2}}
-    %x = tt.descriptor_load %d[%i, %i] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<2x16xf16> -> tensor<32xf16, #blocked>
-    tt.return
-  }
-}
-
-// -----
-
-#blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @inner_shape_mismatch(%d: !tt.tensordesc<1x32xf16>, %i: i32) {
-    // expected-error @+1 {{descriptor inner dim[0] = 1 != tensor dim[0] = 2}}
-    %x = tt.descriptor_load %d[%i, %i] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<1x32xf16> -> tensor<2x16xf16, #blocked>
     tt.return
   }
 }

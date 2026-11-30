@@ -18,6 +18,8 @@
 #dpas8 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 4, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 32], B = [32, 16], C = [8, 16]}>
 #dpas3 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4, 8], repCluster = [1, 1, 1], A = [1, 8, 16], B = [1, 16, 16], C = [1, 8, 16]}>
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [8, 4], order = [1, 0]}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [16, 0], [0, 32], [0, 64], [0, 128]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0], [0, 0], [0, 8], [0, 16]], block = []}>
+#linear_t1 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [128, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[16, 0], [32, 0], [64, 0], [0, 0], [0, 0]], block = []}>
 module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
   // COM: 224 iterations of the gapped A walk: A's prefetch is dropped and B's is kept.
   // CHECK-LABEL: tt.func public @gapped_long_drops_a
@@ -108,8 +110,8 @@ module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32
     tt.return %r : tensor<256x256xf32, #dpas>
   }
 
-  // COM: A stored K x M and B stored N x K, both loaded column-major: only B is gapped, and dropping a
-  // COM: gapped B was never measured, so keep both.
+  // COM: A stored K x M and B stored N x K, both transposed after the load: the model does not price
+  // COM: an operand fed through a tt.trans, so keep both.
   // CHECK-LABEL: tt.func public @gapped_b_keeps_both
   // CHECK:         ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<256x32xbf16>
   tt.func public @gapped_b_keeps_both(%descA: !tt.tensordesc<32x256xbf16>, %descB: !tt.tensordesc<256x32xbf16>) -> tensor<256x256xf32, #dpas> {
@@ -118,8 +120,10 @@ module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32
     %c128_i32 = arith.constant 128 : i32
     %c28672_i32 = arith.constant 28672 : i32
     %r = scf.for %k = %c0_i32 to %c28672_i32 step %c128_i32 iter_args(%acc = %cst) -> (tensor<256x256xf32, #dpas>) : i32 {
-      %a = tt.descriptor_load %descA[%k, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<32x256xbf16> -> tensor<256x32xbf16, #dot0>
-      %b = tt.descriptor_load %descB[%c0_i32, %k] {ttig.block_io = "column_major"} : !tt.tensordesc<256x32xbf16> -> tensor<32x256xbf16, #dot1>
+      %bt1 = tt.descriptor_load %descA[%k, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<32x256xbf16> -> tensor<32x256xbf16, #linear_t0>
+      %a = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<32x256xbf16, #linear_t0> -> tensor<256x32xbf16, #dot0>
+      %bt2 = tt.descriptor_load %descB[%c0_i32, %k] {ttig.block_io = "row_major"} : !tt.tensordesc<256x32xbf16> -> tensor<256x32xbf16, #linear_t1>
+      %b = tt.trans %bt2 {order = array<i32: 1, 0>} : tensor<256x32xbf16, #linear_t1> -> tensor<32x256xbf16, #dot1>
       %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<256x32xbf16, #dot0> * tensor<32x256xbf16, #dot1> -> tensor<256x256xf32, #dpas>
       scf.yield %d : tensor<256x256xf32, #dpas>
     }
