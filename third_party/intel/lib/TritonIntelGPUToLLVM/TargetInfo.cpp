@@ -350,6 +350,9 @@ bool TargetInfo::warpBatchReduce(RewriterBase &rewriter, Location loc,
   static const bool disableGenISABatchedClusterReduce =
       triton::tools::getBoolEnv(
           "TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE");
+  static const bool disableGenISABatchedInterleaveReduce =
+      triton::tools::getBoolEnv(
+          "TRITON_INTEL_DISABLE_GENISA_BATCHED_INTERLEAVE_REDUCE");
   if (!enableBatchedReduce)
     return false;
   assert(reduceLaneIdMask && "reduceLaneIdMask cannot be 0");
@@ -380,6 +383,9 @@ bool TargetInfo::warpBatchReduce(RewriterBase &rewriter, Location loc,
 
   if (!useInlineVISAReduce && disableGenISABatchedClusterReduce &&
       numLaneToReduce * interleave < warpSize)
+    return false;
+  if (!useInlineVISAReduce && disableGenISABatchedInterleaveReduce &&
+      interleave > 1 && numLaneToReduce * interleave == warpSize)
     return false;
 
   if (!isSupportedWarpReduceOp(*reduceOp, numLaneToReduce, warpSize))

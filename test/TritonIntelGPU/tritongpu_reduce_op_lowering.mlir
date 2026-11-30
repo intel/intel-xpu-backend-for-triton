@@ -1,7 +1,9 @@
-// RUN: triton-opt %s --split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm
-// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=0 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=BATCHED
-// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=1 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=FALLBACK --implicit-check-not='llvm.genx.GenISA.WaveClustered{{(Interleave)?}}.v'
-// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=1 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=1 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=INLINE
+// RUN: env TRITON_INTEL_ENABLE_SIMD_REDUCE=0 triton-opt %s --split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm
+// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_INTERLEAVE_REDUCE=0 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=BATCHED
+// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=1 TRITON_INTEL_DISABLE_GENISA_BATCHED_INTERLEAVE_REDUCE=0 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=FALLBACK --implicit-check-not='llvm.genx.GenISA.WaveClustered{{(Interleave)?}}.v'
+// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_INTERLEAVE_REDUCE=1 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=INTERLEAVE-OFF --implicit-check-not='llvm.genx.GenISA.WaveInterleave.v'
+// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=0 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=1 TRITON_INTEL_DISABLE_GENISA_BATCHED_INTERLEAVE_REDUCE=1 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=BOTH-OFF --implicit-check-not='llvm.genx.GenISA.WaveClustered{{(Interleave)?}}.v' --implicit-check-not='llvm.genx.GenISA.WaveInterleave.v'
+// RUN: sed -n '/^\/\/ BEGIN BATCHED CLUSTER TEST/,/^\/\/ END BATCHED CLUSTER TEST/p' %s | env TRITON_INTEL_ENABLE_SIMD_REDUCE=1 TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE=1 TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=1 TRITON_INTEL_DISABLE_GENISA_BATCHED_INTERLEAVE_REDUCE=1 triton-opt --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=INLINE
 
 // COM: Tests reduction when threads_per_warp < num_warps.
 
@@ -201,9 +203,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
   // CHECK: llvm.return
   // BATCHED-LABEL: @batched_cluster(
   // BATCHED: llvm.call @llvm.genx.GenISA.WaveClustered.v{{[0-9]+}}f32
+  // INTERLEAVE-OFF-LABEL: @batched_cluster(
+  // INTERLEAVE-OFF: llvm.call @llvm.genx.GenISA.WaveClustered.v{{[0-9]+}}f32
   // FALLBACK-LABEL: @batched_cluster(
   // FALLBACK: llvm.call spir_funccc @_Z27__spirv_GroupNonUniformFAdd
   // FALLBACK: llvm.return
+  // BOTH-OFF-LABEL: @batched_cluster(
+  // BOTH-OFF: llvm.call spir_funccc @_Z27__spirv_GroupNonUniformFAdd
   // INLINE-LABEL: @batched_cluster(
   // INLINE: llvm.inline_asm
   tt.func public @batched_cluster(%arg: tensor<32x32xf32, #cluster>) -> tensor<32xf32, #ttg.slice<{dim = 1, parent = #cluster}>> {
@@ -219,8 +225,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
   // CHECK: llvm.return
   // BATCHED-LABEL: @batched_cluster_interleave(
   // BATCHED: llvm.call @llvm.genx.GenISA.WaveClusteredInterleave.v{{[0-9]+}}f32
+  // INTERLEAVE-OFF-LABEL: @batched_cluster_interleave(
+  // INTERLEAVE-OFF: llvm.call @llvm.genx.GenISA.WaveClusteredInterleave.v{{[0-9]+}}f32
   // FALLBACK-LABEL: @batched_cluster_interleave(
   // FALLBACK: llvm.return
+  // BOTH-OFF-LABEL: @batched_cluster_interleave(
+  // BOTH-OFF: llvm.return
   // INLINE-LABEL: @batched_cluster_interleave(
   // INLINE: llvm.inline_asm
   tt.func public @batched_cluster_interleave(%arg: tensor<8x16x4xf32, #cluster_interleave>) -> tensor<8x4xf32, #ttg.slice<{dim = 1, parent = #cluster_interleave}>> {
@@ -236,8 +246,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
   // CHECK: llvm.return
   // BATCHED-LABEL: @batched_full_wave(
   // BATCHED: llvm.call @llvm.genx.GenISA.WaveAll.v{{[0-9]+}}f32
+  // INTERLEAVE-OFF-LABEL: @batched_full_wave(
+  // INTERLEAVE-OFF: llvm.call @llvm.genx.GenISA.WaveAll.v{{[0-9]+}}f32
   // FALLBACK-LABEL: @batched_full_wave(
   // FALLBACK: llvm.call @llvm.genx.GenISA.WaveAll.v{{[0-9]+}}f32
+  // BOTH-OFF-LABEL: @batched_full_wave(
+  // BOTH-OFF: llvm.call @llvm.genx.GenISA.WaveAll.v{{[0-9]+}}f32
   // INLINE-LABEL: @batched_full_wave(
   // INLINE: llvm.inline_asm
   tt.func public @batched_full_wave(%arg: tensor<4x128xf32, #full>) -> tensor<4xf32, #ttg.slice<{dim = 1, parent = #full}>> {
@@ -253,8 +267,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
   // CHECK: llvm.return
   // BATCHED-LABEL: @batched_full_interleave(
   // BATCHED: llvm.call @llvm.genx.GenISA.WaveInterleave.v{{[0-9]+}}f32
+  // INTERLEAVE-OFF-LABEL: @batched_full_interleave(
+  // INTERLEAVE-OFF: llvm.call spir_funccc @_Z21sub_group_shuffle_xorfj
+  // INTERLEAVE-OFF: llvm.fadd
+  // INTERLEAVE-OFF: llvm.return
   // FALLBACK-LABEL: @batched_full_interleave(
   // FALLBACK: llvm.call @llvm.genx.GenISA.WaveInterleave.v{{[0-9]+}}f32
+  // BOTH-OFF-LABEL: @batched_full_interleave(
+  // BOTH-OFF: llvm.call spir_funccc @_Z21sub_group_shuffle_xorfj
+  // BOTH-OFF: llvm.fadd
+  // BOTH-OFF: llvm.return
   // INLINE-LABEL: @batched_full_interleave(
   // INLINE: llvm.inline_asm
   tt.func public @batched_full_interleave(%arg: tensor<8x64xf32, #full_interleave>) -> tensor<8xf32, #ttg.slice<{dim = 1, parent = #full_interleave}>> {
