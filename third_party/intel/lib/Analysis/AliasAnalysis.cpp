@@ -79,10 +79,11 @@ static bool hasReadOrWriteEffect(Operation *op) {
 /// comes back as uninitialized and the op is conservatively treated as
 /// Unknown — MayAlias everything — rather than being silently dropped.
 ///
-/// For any other op implementing `MemoryEffectOpInterface` with a Read or
-/// Write effect, returns the first pointer-like operand (per
-/// `isPointerLike`). Returns a null Value if the op has no pointer-like
-/// operand; the caller (ctor) still tracks such ops so they act as
+/// For any other op implementing MemoryEffectOpInterface with a Read or
+/// Write effect, returns its single pointer-like operand (per
+/// isPointerLike). Returns a null Value if the op has none or several, or
+/// if it is an inline asm or external call, whose effects are not bound to
+/// its operands; the caller (ctor) still tracks such ops so they act as
 /// universal MayAlias peers.
 ///
 /// Returns a null Value for ops that are neither modeled nor interface-
@@ -104,10 +105,19 @@ static Value getMemOpPointer(Operation *op) {
             // alive by returning the descriptor itself as an opaque sentinel.
             return desc;
           })
+      .Case<tt::ElementwiseInlineAsmOp, ttg::InlineAsmOp,
+            tt::ExternElementwiseOp>([](auto op) -> Value {
+        // Opaque asm or external call with unscoped Read/Write effects
+        // and possibly multiple pointer-like operands (e.g. one loaded,
+        // one stored). It has no single representative pointer, so
+        // return null: the ctor tracks it as a universal MayAlias peer.
+        return Value();
+      })
       .Default([](Operation *op) -> Value {
         // Interface-tracked path: any op with a Read or Write effect. Find
-        // the single pointer-like operand; if none, return null (the op is
-        // still tracked by the ctor as a universal peer).
+        // the single pointer-like operand; if there is none or several,
+        // return null (the op is still tracked by the ctor as a universal
+        // peer).
         auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
         if (!memEffects)
           return Value();
@@ -115,11 +125,9 @@ static Value getMemOpPointer(Operation *op) {
             !memEffects.hasEffect<MemoryEffects::Write>())
           return Value();
         auto isPtr = [](Value v) { return isPointerLike(v.getType()); };
-        assert(llvm::count_if(op->getOperands(), isPtr) <= 1 &&
-               "interface-tracked memory-effect op must have at most one "
-               "pointer-like operand");
-        auto it = llvm::find_if(op->getOperands(), isPtr);
-        return it == op->operand_end() ? Value() : *it;
+        if (llvm::count_if(op->getOperands(), isPtr) != 1)
+          return Value();
+        return *llvm::find_if(op->getOperands(), isPtr);
       });
 }
 
@@ -289,9 +297,9 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
     // For modeled ops, `getMemOpPointer` is guaranteed non-null: descriptor
     // ops fall back to the descriptor value as an opaque sentinel, and the
     // other four types (load/store/atomic_rmw/atomic_cas) directly return
-    // a required operand. For interface-tracked ops, `ptr` may be null:
-    // the op has no pointer-like operand and will be treated as a universal
-    // MayAlias peer by `getAliasingMemOps`.
+    // a required operand. For interface-tracked ops, 'ptr' may be null:
+    // no single pointer-like operand bounds the op's accesses, and it will
+    // be treated as a universal MayAlias peer by 'getAliasingMemOps'.
     assert((!modeled || ptr) && "modeled op returned null pointer");
     memOps.push_back(op);
     memOpPtrs.push_back(ptr); // may be null for interface-tracked ops
@@ -308,10 +316,10 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
 
   // Snapshot AliasInfo for every tracked memory-op pointer.
   auto snapshotRoots = [&](Value ptr) {
-    // Interface-tracked ops with no pointer-like operand are tracked with a
-    // null ptr; they act as universal MayAlias peers and are handled
-    // purely by the short-circuit in `getAliasingMemOps`, not by the
-    // pointer-roots map.
+    // Interface-tracked ops with no single pointer-like operand bounding
+    // their accesses are tracked with a null ptr; they act as universal
+    // MayAlias peers and are handled purely by the short-circuit in
+    // 'getAliasingMemOps', not by the pointer-roots map.
     if (!ptr)
       return;
     if (pointerRoots.contains(ptr))
@@ -355,7 +363,8 @@ AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
     return peers;
 
   Value qPtr = getMemOpPointer(queryOp);
-  // qPtr may be null: interface-tracked op with no pointer-like operand.
+  // qPtr may be null: interface-tracked op with no single pointer-like
+  // operand bounding its accesses.
   // Such an op acts as a universal MayAlias peer in both directions.
 
   if (pessimizeAll) {
