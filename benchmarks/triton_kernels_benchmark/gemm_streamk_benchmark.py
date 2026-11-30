@@ -221,8 +221,12 @@ def zero_streamk_tiles(
 # ---------------------------------------------------------------------------
 
 
-@functools.cache
 def num_xe_cores() -> int:
+    return _num_xe_cores(triton.runtime.driver.active.get_current_device())
+
+
+@functools.cache
+def _num_xe_cores(device: int) -> int:  # cached per device: `get_current_target` is the current device's
     target = triton.runtime.driver.active.get_current_target()
     return triton.compiler.make_backend(target).properties['gpu_subslice_count']
 
