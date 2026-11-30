@@ -29,9 +29,10 @@ namespace mlir::triton::intel {
 ///     `findMakeTensorDescOp`).
 ///   - Any other op implementing `MemoryEffectOpInterface` with at
 ///     least one `MemoryEffects::Read` or `MemoryEffects::Write`
-///     effect. For these, the pointer is the first pointer-like
-///     operand; if none exists, the op acts as a universal peer
-///     (MayAlias with every tracked op).
+///     effect. For these, the pointer is the single pointer-like
+///     operand; if there is none or several, or the op is an inline asm
+///     or external call, the op acts as a universal peer (MayAlias with
+///     every tracked op).
 ///
 /// Construct once per `tt::FuncOp`; query per `tt::LoadOp`. Cross-function
 /// aliasing (through call sites) is out of scope — Triton backends inline

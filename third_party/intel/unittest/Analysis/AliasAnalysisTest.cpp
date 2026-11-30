@@ -639,6 +639,63 @@ TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithNoPointerIsPeer) {
               ::testing::Contains(loadB.getOperation()));
 }
 
+TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithTwoPointersIsPeer) {
+  // No single pointer represents a tt.print of two pointers, so it is a
+  // universal peer.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto printOp = triton::PrintOp::create(
+      *builder, loc, builder->getStringAttr("dbg"),
+      /*hex=*/builder->getBoolAttr(false), ValueRange{argA, argB},
+      builder->getDenseI32ArrayAttr({0, 0}));
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(printOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Contains(printOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Not(::testing::Contains(loadB.getOperation())));
+}
+
+TEST_F(AliasAnalysisTest, ImpureInlineAsmIsPeer) {
+  // The effects of an impure inline asm are not bound to its pointer operand,
+  // so it is also a peer of a load through another argument.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getI16Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto asmOp = triton::ElementwiseInlineAsmOp::create(
+      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
+      /*constraints=*/"=r,r", /*pure=*/false, /*packed_element=*/1,
+      ValueRange{argA});
+  auto ttgAsmOp = triton::gpu::InlineAsmOp::create(
+      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
+      /*constraints=*/"=r,r", /*pure=*/false, ValueRange{argA});
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(asmOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Contains(asmOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Contains(ttgAsmOp.getOperation()));
+}
+
 TEST_F(AliasAnalysisTest, NonMemoryOpsDoNotPessimize) {
   // Verify that a function containing only pure ops (no memory effects)
   // does not pessimize aliasing. Two distinct-arg loads should remain
