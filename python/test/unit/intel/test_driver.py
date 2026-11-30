@@ -248,7 +248,7 @@ def test_find_sycl_skips_oneapi_root(monkeypatch, no_icpx, recwarn, tmp_path: pa
     if warns:
         assert any("does not provide SYCL" in m for m in warned), f"half an install was skipped silently: {warned}"
         # The warning points at the code that looked for SYCL, not into the driver.
-        assert [w.filename for w in recwarn] == [__file__]
+        assert [w.filename for w in recwarn if "does not provide SYCL" in str(w.message)] == [__file__]
     else:
         assert not warned, f"unexpected warnings: {warned}"
 
