@@ -347,6 +347,9 @@ bool TargetInfo::warpBatchReduce(RewriterBase &rewriter, Location loc,
   // Keep GenISA as the default; this opt-in selects the inline vISA path.
   static const bool useInlineVISAReduce =
       triton::tools::getBoolEnv("TRITON_INTEL_USE_INLINE_VISA_SIMD_REDUCE");
+  static const bool disableGenISABatchedClusterReduce =
+      triton::tools::getBoolEnv(
+          "TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE");
   if (!enableBatchedReduce)
     return false;
   assert(reduceLaneIdMask && "reduceLaneIdMask cannot be 0");
@@ -374,6 +377,10 @@ bool TargetInfo::warpBatchReduce(RewriterBase &rewriter, Location loc,
 
   auto mod = op->getParentOfType<ModuleOp>();
   unsigned warpSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
+
+  if (!useInlineVISAReduce && disableGenISABatchedClusterReduce &&
+      numLaneToReduce * interleave < warpSize)
+    return false;
 
   if (!isSupportedWarpReduceOp(*reduceOp, numLaneToReduce, warpSize))
     return false;
