@@ -108,7 +108,11 @@ def query_device_facts(device_id: int | None) -> dict:
         # TRITON_INTEL_DEVICE_EXTENSIONS answers the extension keys without a device.
         return query_device_extensions(device_id) if get_device_extensions_from_env() is not None else {}
     facts = query_device_extensions(device_id)
-    mhz = _get_extension_checker().get_max_clock_frequency(device_id)
+    try:
+        mhz = _get_extension_checker().get_max_clock_frequency(device_id)
+    except (RuntimeError, AssertionError, ImportError):
+        # The checker could not be built or loaded, e.g. an offline compile with TRITON_INTEL_DEVICE_EXTENSIONS.
+        mhz = None
     if mhz is None:
         warnings.warn(
             f"cannot query the core clock of device_id {device_id} (no visible GPU has it, or the query failed); "
