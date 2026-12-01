@@ -636,6 +636,8 @@ LogicalResult getConvertBackwardSlice(
     Value existing;
     if (getExistingConversion &&
         (existing = getExistingConversion(*currentValueUse, encoding))) {
+      // Upstream dropped this check. Keep it so that a slice that also
+      // needs `existing` in another encoding fails.
       if (failed(updateLayout(existing, encoding)))
         return failure();
       continue;

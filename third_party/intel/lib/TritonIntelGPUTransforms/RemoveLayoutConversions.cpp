@@ -278,6 +278,8 @@ public:
   // Any value that has an existing rematerialization for all of its uses will
   // have that rematerialization inserted in `existingRemats`, and will not
   // have its operands traversed for inclusion in `slice`.
+  // A use it does not dominate records a null entry, which later accepts
+  // do not overwrite, so one such use disables reuse in either visit order.
   LogicalResult getConvertBackwardSlice(
       OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
       DenseMap<Value, Attribute> &layout,
