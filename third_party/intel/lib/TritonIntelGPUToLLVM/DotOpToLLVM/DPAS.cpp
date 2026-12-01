@@ -538,8 +538,10 @@ public:
         int reg = regs[row * 2 + j / 2];
         Value bits =
             decode(aVals[reg], j % 2, aScales.empty() ? Value() : aScales[reg]);
-        Value upper = tb.extract_element(i16_ty, tb.bitcast(bits, halvesTy),
-                                         tb.i32_val(1));
+        // One op per statement, so that the order of the ops does not depend
+        // on the order in which C++ evaluates arguments.
+        Value halves = tb.bitcast(bits, halvesTy);
+        Value upper = tb.extract_element(i16_ty, halves, tb.i32_val(1));
         vec = tb.insert_element(aTy, vec, upper, tb.i32_val(row));
       }
       return it->second = vec;
@@ -560,8 +562,10 @@ public:
       for (unsigned c = 0; c < 8; ++c) {
         Value lo = decodeAt(4 * c + j / 2);
         Value hi = decodeAt(4 * c + 2 + j / 2);
-        Value dword = tb.or_(tb.and_(hi, tb.i32_val(0xFFFF0000)),
-                             tb.lshr(lo, tb.i32_val(16)));
+        // One op per statement, as above.
+        Value loHalf = tb.lshr(lo, tb.i32_val(16));
+        Value hiHalf = tb.and_(hi, tb.i32_val(0xFFFF0000));
+        Value dword = tb.or_(hiHalf, loHalf);
         vec = tb.insert_element(bTy, vec, dword, tb.i32_val(c));
       }
       return it->second = vec;
@@ -600,10 +604,12 @@ public:
         getB(n, k, j);
       }
       auto [m, n, k, j] = dpasOrder[i];
+      // Both operands were decoded above; one per statement all the same.
+      Value aOperand = getA(m, k, j);
+      Value bOperand = getB(n, k, j);
       Value &acc = fc.at({0, m, n});
-      acc = TritonGEN::MatrixDPASOp::create(rewriter, loc, dTy, acc,
-                                            getA(m, k, j), getB(n, k, j), bf16,
-                                            bf16, rc);
+      acc = TritonGEN::MatrixDPASOp::create(rewriter, loc, dTy, acc, aOperand,
+                                            bOperand, bf16, bf16, rc);
     }
 
     rewriter.replaceOp(op, composeValuesToDotOperandLayoutStruct(
