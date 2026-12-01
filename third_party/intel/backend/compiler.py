@@ -1,7 +1,7 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
 from .native import intel
-from .driver import compile_module_from_src, get_ocloc_version, has_spirv_2d_block_io, is_lts
+from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_extensions
@@ -44,6 +44,7 @@ class XPUOptions:
     launch_cooperative_grid: bool = False
     reduce_variable_liveness: bool = True
     in_loop_sink: bool = True
+    fold_trans: bool = True
     supported_fp8_dtypes: Tuple[str] = ("fp8e5", "fp8e4nv", "fp8e4b15")
     deprecated_fp8_dot_operand_dtypes: Tuple[str] = ()
     default_dot_input_precision: str = "tf32"
@@ -74,6 +75,8 @@ class XPUOptions:
     is_lts: bool = True
     # Whether the SPIR-V 2D block I/O builtins can be used (#8858); see `has_spirv_2d_block_io`.
     has_spirv_2d_block_io: bool = True
+    # Whether bf16 -> f32 can be a plain `fpext`; see `has_bf16_fpext`.
+    has_bf16_fpext: bool = False
     # Whether these SPIR-V extensions are allowed; overwritten with the
     # ground-truth probe result in `parse_options`.
     allow_long_vector: bool = True
@@ -331,6 +334,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                                                            False)
         dev_prop['has_subgroup_scaled_matrix_multiply_accumulate'] = tgt_prop.get(
             'has_subgroup_scaled_matrix_multiply_accumulate', False)
+        dev_prop['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] = tgt_prop.get(
+            'has_subgroup_scaled_matrix_multiply_accumulate_fp4', False)
         dev_prop['has_f4_conversions'] = tgt_prop.get('has_f4_conversions', False)
         dev_prop['has_f8_conversions'] = tgt_prop.get('has_f8_conversions', False)
         dev_prop['has_256b_prefetch'] = tgt_prop.get('has_256b_prefetch', False)
@@ -342,6 +347,10 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Defaults to 64; targets with a relaxed requirement (e.g. CRI) override
         # this so the downstream 64-byte alignment compensation is skipped.
         dev_prop['block_io_base_alignment'] = tgt_prop.get('block_io_base_alignment', 64)
+        # The driver's default L1 store policy is write-bypass on BMG (no driver property reports it), so narrow 2D
+        # block-store rows reach L2 as partial writes; such rows are written back through L1 instead. Only measured
+        # parts are listed: LNL and PVC bypass L1 too. Keyed on `device_arch`: Inductor's targets lack the "arch" key.
+        dev_prop['l1_store_write_bypass'] = tgt_prop.get('l1_store_write_bypass', self.device_arch == "bmg")
         dev_prop['core_clock_rate'] = self.core_clock_rate(tgt_prop)
         # MHz from torch.xpu.get_device_capability(). A missing key (0) leaves the prefetch cost model inert,
         # so loops keep every prefetch; kXe2Discrete is calibrated against the reported value (19000 on the B580).
@@ -410,6 +419,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Like the probes above: `ocloc` consumes the SPIR-V of an AOT compile, the driver that of a JIT one.
         igc_version = (get_ocloc_version() if native else None) or self.target.arch.get("driver_version")
         options.has_spirv_2d_block_io = has_spirv_2d_block_io(igc_version)
+        options.has_bf16_fpext = has_bf16_fpext(igc_version)
         return options
 
     @staticmethod
@@ -522,6 +532,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         module_opts.support_subgroup_matrix_multiply_accumulate = properties["has_subgroup_matrix_multiply_accumulate"]
         module_opts.support_subgroup_scaled_matrix_multiply_accumulate = properties[
             "has_subgroup_scaled_matrix_multiply_accumulate"]
+        module_opts.support_subgroup_scaled_matrix_multiply_accumulate_fp4 = properties[
+            "has_subgroup_scaled_matrix_multiply_accumulate_fp4"]
         module_opts.support_f4_conversion = properties["has_f4_conversions"]
         module_opts.support_f8_conversion = properties["has_f8_conversions"]
         module_opts.support_256b_prefetch = properties["has_256b_prefetch"]
@@ -532,6 +544,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         module_opts.threads_per_warp = opt.warp_size
         module_opts.sub_32_dpas = opt.sub_32_dpas
         module_opts.target_arch = cls.target_arch
+        module_opts.store_l1_write_back = (properties["l1_store_write_bypass"]
+                                           and not knobs.intel.disable_store_l1_write_back)
         module_opts.block_io_base_alignment = properties["block_io_base_alignment"]
         module_opts.max_grf_mode = opt.max_grf_mode
 
@@ -541,10 +555,10 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
         passes.common.add_inliner(pm)
-        intel.passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm)
+        intel.passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm, opt.num_warps)
         passes.common.add_cse(pm)
         intel.passes.ttir.add_reassociate_dot_scale(pm, knobs.intel.fast_math)
-        passes.ttir.add_triton_licm(pm)
+        intel.passes.ttir.add_triton_licm(pm)
         intel.passes.ttir.add_remove_masks(pm)
         intel.passes.ttir.add_stride_versioning(pm)
         intel.passes.ttir.add_descriptor_versioning(pm)
@@ -612,7 +626,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             intel.passes.ttgpuir.add_canonicalize_pointers(pm, True)
             passes.common.add_canonicalizer(pm)
 
-        intel.passes.ttgpuir.add_accelerate_matmul(pm, opt.grf_mode)
+        intel.passes.ttgpuir.add_accelerate_matmul(pm, opt.grf_mode, opt.fold_trans)
         intel.passes.ttgpuir.add_stage_large_fma_dots_via_slm(pm, metadata["target"].arch.get("local_mem_size") or 0,
                                                               True)
         intel.passes.ttgpuir.add_materialize_block_pointer(pm, knobs.intel.descriptor_block_io_relayout)
@@ -641,7 +655,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         passes.ttgpuir.add_fuse_nested_loops(pm)
 
         passes.common.add_canonicalizer(pm)
-        passes.ttir.add_triton_licm(pm)
+        intel.passes.ttir.add_triton_licm(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
@@ -709,6 +723,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
+        intel.set_fast_math_attr(mod, knobs.intel.fast_math)
+        intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
         # nanoseconds.
@@ -748,6 +764,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
+        intel.passes.ttgpuir.add_mark_fast_math_reassoc_barriers(pm)
         intel.passes.ttgpuir.add_to_llvmir(pm, options.dynamic_shared_memory)
         intel.passes.ttgpuir.add_gen_to_llvm(pm)
         passes.common.add_canonicalizer(pm)
