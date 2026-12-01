@@ -728,7 +728,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
 
       if (PyErr_Occurred()) {
         if (firstBuildFailed) {
-          // Retry also failed — propagate the original error.
+          // Retry also failed - propagate the original error.
           PyErr_Restore(orig_type, orig_value, orig_tb);
           return NULL;
         } else {
@@ -743,7 +743,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
         }
       } else {
         if (firstBuildFailed) {
-          // Retry succeeded — discard the saved original error.
+          // Retry succeeded - discard the saved original error.
           Py_XDECREF(orig_type);
           Py_XDECREF(orig_value);
           Py_XDECREF(orig_tb);
@@ -783,7 +783,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       }
     } catch (const std::exception &e) {
       if (firstBuildFailed) {
-        // Retry also failed — propagate the original error.
+        // Retry also failed - propagate the original error.
         PyErr_Restore(orig_type, orig_value, orig_tb);
         return NULL;
       }
