@@ -146,8 +146,12 @@ def test_row_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, bias_m
                                                 DESC_STORE=True, ROW_BIAS=True, num_warps=num_warps, num_stages=2)
     torch.testing.assert_close(c.float(), torch.addmm(bias, a, b).float(), atol=5e-2, rtol=1e-2)
     # Height-1 2D block loads come only from the bias row; its messages at identical offsets must share one load.
-    h1 = r"Subgroup2DBlockLoadINTELiiiiPU3AS1viiiDv2_iPv\(i32 2, i32 \d+, i32 1, i32 1,"
-    assert len(re.findall(h1, kernel.asm["llir"])) == bias_messages
+    # LTS and IGC < 2.38 emit GenISA calls instead: element bits, tile width/height, v-blocks, transpose, VNNI.
+    spirv_h1 = r"Subgroup2DBlockLoadINTELiiiiPU3AS1viiiDv2_iPv\(i32 2, i32 \d+, i32 1, i32 1,"
+    genisa_h1 = (r"GenISA\.LSC2DBlockRead\.[\w.]+\(i64 [^,]+(?:, i32 [^,]+){5}, "
+                 r"i32 16, i32 \d+, i32 1, i32 1, i1 false, i1 false,")
+    llir = kernel.asm["llir"]
+    assert len(re.findall(spirv_h1, llir)) + len(re.findall(genisa_h1, llir)) == bias_messages
 
 
 @pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="the bias is loaded in the DPAS encoding")
