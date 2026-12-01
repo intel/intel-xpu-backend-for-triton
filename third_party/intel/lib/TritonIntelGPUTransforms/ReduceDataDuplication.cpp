@@ -9,6 +9,10 @@
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/GenericSwizzling.h"
+#include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/LinearLayout.h"
 
 namespace mlir::triton::gpu::intel {
 #define GEN_PASS_DEF_TRITONINTELGPUREDUCEDATADUPLICATION
@@ -46,6 +50,68 @@ Operation *getLoopInvariantAllocAnchor(ConvertLayoutOp cvtOp) {
   return anchor;
 }
 
+/// Return a shared layout for staging \p srcType to \p dstType picked from both
+/// register layouts, as the generic convert_layout lowering picks its scratch
+/// layout (optimalSwizzlingLdSt), or nullptr. The lowering reuses one tile of
+/// that layout for each of its "reps"; here they are the highest offset bits,
+/// so the buffer holds the whole tensor.
+Attribute getSwizzledLinearEncoding(RankedTensorType srcType,
+                                    RankedTensorType dstType,
+                                    unsigned alignment) {
+  MLIRContext *ctx = srcType.getContext();
+  // The generic lowering widens sub-byte elements to i8 first.
+  unsigned bitwidth = srcType.getElementTypeBitWidth();
+  if (bitwidth < 8)
+    return {};
+  LinearLayout srcLayout = toLinearLayout(srcType);
+  LinearLayout dstLayout = toLinearLayout(dstType);
+  srcLayout = actionRemoveBroadcastedRegs(srcLayout).apply(srcLayout);
+  dstLayout = actionRemoveBroadcastedRegs(dstLayout).apply(dstLayout);
+  LinearLayout smem = optimalSwizzlingLdSt(srcLayout, dstLayout, bitwidth);
+
+  auto getBases = [&](ArrayRef<StringRef> names) {
+    std::vector<std::vector<int32_t>> bases;
+    for (StringRef name : names) {
+      auto dim = StringAttr::get(ctx, name);
+      if (!smem.hasInDim(dim))
+        continue;
+      for (int i = 0, e = smem.getInDimSizeLog2(dim); i < e; ++i) {
+        ArrayRef<int32_t> basis = smem.getBasis(dim, i);
+        bases.emplace_back(basis.begin(), basis.end());
+      }
+    }
+    return bases;
+  };
+  SmallVector<std::pair<StringAttr, int32_t>> outDims;
+  for (StringAttr dim : smem.getOutDimNames())
+    outDims.emplace_back(dim, smem.getOutDimSize(dim));
+  LinearLayout layout({{StringAttr::get(ctx, "offset"),
+                        getBases({"vector", "bank", "segment", "reps"})},
+                       {StringAttr::get(ctx, "block"), getBases({"block"})}},
+                      outDims, /*requireSurjective=*/true);
+  return SharedLinearEncodingAttr::get(ctx, std::move(layout), alignment);
+}
+
+/// Return the number of shared memory instructions per thread that storing
+/// \p srcType to a buffer in \p sharedEnc and loading \p dstType from it take,
+/// vectorized as lowerLocalLdSt vectorizes them.
+int getNumLocalLdSt(RankedTensorType srcType, RankedTensorType dstType,
+                    Attribute sharedEnc) {
+  MLIRContext *ctx = srcType.getContext();
+  auto kReg = StringAttr::get(ctx, "register");
+  LinearLayout shared = toLinearLayout(srcType.getShape(), sharedEnc);
+  int bitwidth = srcType.getElementTypeBitWidth();
+  int numInsts = 0;
+  for (RankedTensorType type : {srcType, dstType}) {
+    LinearLayout regs = toLinearLayout(type);
+    regs = actionRemoveBroadcastedRegs(regs).apply(regs);
+    LinearLayout regsToShared = regs.invertAndCompose(shared);
+    int vecSize = largestVectorisation(ctx, regsToShared, bitwidth).first;
+    numInsts += regsToShared.getInDimSize(kReg) / vecSize;
+  }
+  return numInsts;
+}
+
 class TritonIntelGPUReduceDataDuplicationPass
     : public intel::impl::TritonIntelGPUReduceDataDuplicationBase<
           TritonIntelGPUReduceDataDuplicationPass> {
@@ -65,24 +131,6 @@ public:
         return;
       if (!cvtNeedsSharedMemory(cvtOp))
         return;
-      // A tile loaded in the conversion's loop is stored on every iteration
-      // anyway, and staging it through a buffer in its load order makes a DPAS
-      // operand that needs another order read it one element at a time: a
-      // K-contiguous A tile read along M is 1.5x slower that way than through
-      // the generic conversion lowering (#8890). Other sources keep the
-      // buffer: one defined before the loop is stored once (see
-      // getLoopInvariantAllocAnchor), and a computed one, such as a transposed
-      // DPAS result, measured 2% slower without it. FMA operands keep it too:
-      // StageLargeFMADotsViaSLM reads large ones from it, and without it the
-      // float64 test_cast_matmul cases overflow the per-thread scratch space.
-      if (!isa<triton::gpu::intel::DpasEncodingAttr>(srcEncoding) &&
-          isa<triton::gpu::intel::DpasEncodingAttr>(dstDotOp.getParent())) {
-        auto loop = cvtOp->getParentOfType<LoopLikeOpInterface>();
-        Operation *srcDef = cvtOp.getSrc().getDefiningOp();
-        if (loop && isa_and_nonnull<triton::LoadOp>(srcDef) &&
-            loop->isAncestor(srcDef))
-          return;
-      }
       auto srcOrder = triton::gpu::getOrder(srcType);
       auto rank = srcOrder.size(); // TODO: maybe we can use upstream code.
       if (auto srcDpasEncoding =
@@ -112,11 +160,32 @@ public:
       }
       auto sharedMemorySpace =
           triton::gpu::SharedMemorySpaceAttr::get(srcType.getContext());
+      Attribute sharedEnc = triton::gpu::SwizzledSharedEncodingAttr::get(
+          mod.getContext(), dstDotOp, srcType.getShape(), sharedOrder,
+          triton::gpu::getCGALayout(srcEncoding), srcType.getElementType());
+      // The swizzled layout keeps the source's order, so a DPAS operand that
+      // reads along another dimension, such as a K-contiguous A tile read
+      // along M, loads it one element at a time (#8890). Use the layout the
+      // generic lowering would pick from both layouts instead when it takes
+      // far fewer shared memory instructions. Below 1.5x fewer, as for the
+      // operands of flash attention's backward pass, it can be slower: it
+      // trades vector stores for wider loads. DPAS sources and FMA operands
+      // (StageLargeFMADotsViaSLM reads large ones from this buffer) keep the
+      // swizzled layout.
+      if (!isa<triton::gpu::intel::DpasEncodingAttr>(srcEncoding) &&
+          isa<triton::gpu::intel::DpasEncodingAttr>(dstDotOp.getParent())) {
+        if (Attribute linearEnc = getSwizzledLinearEncoding(
+                srcType, dstType,
+                cast<triton::gpu::SharedEncodingTrait>(sharedEnc)
+                    .getAlignment())) {
+          int numSwizzled = getNumLocalLdSt(srcType, dstType, sharedEnc);
+          int numLinear = getNumLocalLdSt(srcType, dstType, linearEnc);
+          if (2 * numSwizzled >= 3 * numLinear)
+            sharedEnc = linearEnc;
+        }
+      }
       auto tmpType = triton::gpu::MemDescType::get(
-          dstType.getShape(), dstType.getElementType(),
-          triton::gpu::SwizzledSharedEncodingAttr::get(
-              mod.getContext(), dstDotOp, srcType.getShape(), sharedOrder,
-              triton::gpu::getCGALayout(srcEncoding), srcType.getElementType()),
+          dstType.getShape(), dstType.getElementType(), sharedEnc,
           sharedMemorySpace);
       if (Operation *anchor = getLoopInvariantAllocAnchor(cvtOp))
         builder.setInsertionPoint(anchor);

@@ -35,19 +35,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, "ttg.th
 
 // -----
 
-// COM: #8890: a K-contiguous A tile loaded in the loop. Staging it would store it
-// COM: on every iteration anyway, in an order the dot operand reads one element at
-// COM: a time, so the conversion is left to the generic lowering.
+// COM: #8890: a K-contiguous A tile read along M by the DPAS operand. A buffer
+// COM: in the tile's order would be read one element at a time, so it is staged
+// COM: through the layout the generic conversion lowering picks.
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
 #mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+// CHECK:       #[[$LINEAR:.+]] = #ttg.shared_linear<{offset = {{.*}}}, alignment = 16>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
   // CHECK-LABEL: loop_variant_blocked_source
-  // CHECK-NOT:   ttg.local_alloc
   // CHECK:       scf.for
   // CHECK:       %[[A:.*]] = tt.load
-  // CHECK-NEXT:  ttg.convert_layout %[[A]] :
-  // CHECK-NOT:   ttg.local_alloc
-  // CHECK:       tt.return
+  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[A]] : {{.*}} -> !ttg.memdesc<8x256xbf16, #[[$LINEAR]], #smem>
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
   tt.func public @loop_variant_blocked_source(%a_ptr: tensor<8x256x!tt.ptr<bf16>, #blocked>, %b: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %n: i32) -> tensor<8x64xf32, #mma> {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
@@ -64,50 +63,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-// COM: A tile computed in the loop from a loaded one is still staged through a
-// COM: buffer: only a tile loaded in the loop is left to the generic lowering.
+// COM: The same tile loaded before the loop and converted in it: it gets the
+// COM: same layout, and its buffer is still allocated before the loop.
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
 #mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+// CHECK:       #[[$LINEAR:.+]] = #ttg.shared_linear<{offset = {{.*}}}, alignment = 16>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
-  // CHECK-LABEL: loop_variant_computed_source
-  // CHECK:       scf.for
-  // CHECK:       %[[X:.*]] = arith.mulf
-  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[X]] :
-  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
-  tt.func public @loop_variant_computed_source(%a_ptr: tensor<8x256x!tt.ptr<bf16>, #blocked>, %b: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %n: i32) -> tensor<8x64xf32, #mma> {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %cst = arith.constant dense<0.000000e+00> : tensor<8x64xf32, #mma>
-    %res = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %cst) -> (tensor<8x64xf32, #mma>) : i32 {
-      %a = tt.load %a_ptr : tensor<8x256x!tt.ptr<bf16>, #blocked>
-      %x = arith.mulf %a, %a : tensor<8x256xbf16, #blocked>
-      %x_cvt = ttg.convert_layout %x : tensor<8x256xbf16, #blocked> -> tensor<8x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
-      %d = tt.dot %x_cvt, %b, %acc, inputPrecision = tf32 : tensor<8x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<256x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<8x64xf32, #mma>
-      scf.yield %d : tensor<8x64xf32, #mma>
-    }
-    tt.return %res : tensor<8x64xf32, #mma>
-  }
-}
-
-// -----
-
-// COM: The same tile loaded and converted before the loop, as K and V in
-// COM: _attn_bwd: it is stored once, so it is still staged through a buffer.
-#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
-#mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
-  // CHECK-LABEL: function_level_blocked_source
+  // CHECK-LABEL: loop_invariant_blocked_source
   // CHECK:       %[[A:.*]] = tt.load
-  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[A]] :
-  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
-  // CHECK:       scf.for
-  tt.func public @function_level_blocked_source(%a_ptr: tensor<8x256x!tt.ptr<bf16>, #blocked>, %b: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %n: i32) -> tensor<8x64xf32, #mma> {
+  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[A]] : {{.*}} -> !ttg.memdesc<8x256xbf16, #[[$LINEAR]], #smem>
+  // CHECK-NEXT:  scf.for
+  // CHECK-NOT:   ttg.local_alloc
+  // CHECK:       ttg.local_load %[[ALLOC]] :
+  tt.func public @loop_invariant_blocked_source(%a_ptr: tensor<8x256x!tt.ptr<bf16>, #blocked>, %b: tensor<256x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %n: i32) -> tensor<8x64xf32, #mma> {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
     %cst = arith.constant dense<0.000000e+00> : tensor<8x64xf32, #mma>
     %a = tt.load %a_ptr : tensor<8x256x!tt.ptr<bf16>, #blocked>
-    %a_cvt = ttg.convert_layout %a : tensor<8x256xbf16, #blocked> -> tensor<8x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
     %res = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %cst) -> (tensor<8x64xf32, #mma>) : i32 {
+      %a_cvt = ttg.convert_layout %a : tensor<8x256xbf16, #blocked> -> tensor<8x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
       %d = tt.dot %a_cvt, %b, %acc, inputPrecision = tf32 : tensor<8x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<256x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<8x64xf32, #mma>
       scf.yield %d : tensor<8x64xf32, #mma>
     }
@@ -117,52 +91,69 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-// COM: Control: a DPAS result computed in the loop and duplicated across the
-// COM: warps along N of its consumer is still staged through a buffer.
-#mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
-  // CHECK-LABEL: loop_variant_dpas_source
-  // CHECK:       scf.for
-  // CHECK:       %[[P:.*]] = arith.truncf
-  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[P]] :
+// COM: Control: a K-contiguous A tile whose operand reads along K too, as dO in
+// COM: _attn_bwd. The generic layout would take 64 shared memory instructions
+// COM: per thread against 68, so the tile keeps the swizzled layout.
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [16, 1], order = [1, 0]}>
+#mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 2], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
+// CHECK:       #[[$SWIZZLED:.+]] = #ttg.swizzled_shared
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
+  // CHECK-LABEL: small_gain_blocked_source
+  // CHECK:       %[[DO:.*]] = tt.load
+  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[DO]] : {{.*}} -> !ttg.memdesc<64x128xf16, #[[$SWIZZLED]], #smem>
   // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
-  tt.func public @loop_variant_dpas_source(%q: tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>, %k: tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %v: tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %n: i32) -> tensor<8x64xf32, #mma> {
+  tt.func public @small_gain_blocked_source(%do_ptr: tensor<64x128x!tt.ptr<f16>, #blocked>, %vT: tensor<128x64xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %n: i32) -> tensor<64x64xf32, #mma> {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
-    %cst = arith.constant dense<0.000000e+00> : tensor<8x64xf32, #mma>
-    %res = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %cst) -> (tensor<8x64xf32, #mma>) : i32 {
-      %qk = tt.dot %q, %k, %cst, inputPrecision = tf32 : tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<8x64xf32, #mma>
-      %p = arith.truncf %qk : tensor<8x64xf32, #mma> to tensor<8x64xbf16, #mma>
-      %p_cvt = ttg.convert_layout %p : tensor<8x64xbf16, #mma> -> tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
-      %d = tt.dot %p_cvt, %v, %acc, inputPrecision = tf32 : tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<8x64xf32, #mma>
-      scf.yield %d : tensor<8x64xf32, #mma>
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #mma>
+    %res = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %cst) -> (tensor<64x64xf32, #mma>) : i32 {
+      %do = tt.load %do_ptr : tensor<64x128x!tt.ptr<f16>, #blocked>
+      %do_cvt = ttg.convert_layout %do : tensor<64x128xf16, #blocked> -> tensor<64x128xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
+      %d = tt.dot %do_cvt, %vT, %acc, inputPrecision = tf32 : tensor<64x128xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<128x64xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<64x64xf32, #mma>
+      scf.yield %d : tensor<64x64xf32, #mma>
     }
-    tt.return %res : tensor<8x64xf32, #mma>
+    tt.return %res : tensor<64x64xf32, #mma>
   }
 }
 
 // -----
 
-// COM: Control: an FMA operand loaded in the loop is still staged through a
-// COM: buffer. StageLargeFMADotsViaSLM reads large FMA operands from it.
+// COM: Control: a DPAS result duplicated across the warps along N of its
+// COM: consumer keeps the swizzled layout.
+#mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+// CHECK:       #[[$SWIZZLED:.+]] = #ttg.swizzled_shared
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
+  // CHECK-LABEL: dpas_source
+  // CHECK:       %[[P:.*]] = arith.truncf
+  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[P]] : {{.*}} -> !ttg.memdesc<8x64xbf16, #[[$SWIZZLED]], #smem>
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
+  tt.func public @dpas_source(%q: tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>, %k: tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %v: tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>) -> tensor<8x64xf32, #mma> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<8x64xf32, #mma>
+    %qk = tt.dot %q, %k, %cst, inputPrecision = tf32 : tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<8x64xf32, #mma>
+    %p = arith.truncf %qk : tensor<8x64xf32, #mma> to tensor<8x64xbf16, #mma>
+    %p_cvt = ttg.convert_layout %p : tensor<8x64xbf16, #mma> -> tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
+    %d = tt.dot %p_cvt, %v, %cst, inputPrecision = tf32 : tensor<8x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<8x64xf32, #mma>
+    tt.return %d : tensor<8x64xf32, #mma>
+  }
+}
+
+// -----
+
+// COM: Control: an FMA operand keeps the swizzled layout.
+// COM: StageLargeFMADotsViaSLM reads large FMA operands from this buffer.
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [4, 4], warpsPerCTA = [2, 2], order = [1, 0]}>
+// CHECK:       #[[$SWIZZLED:.+]] = #ttg.swizzled_shared
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
-  // CHECK-LABEL: loop_variant_fma_operand
-  // CHECK:       scf.for
+  // CHECK-LABEL: fma_operand
   // CHECK:       %[[A:.*]] = tt.load
-  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[A]] :
+  // CHECK-NEXT:  %[[ALLOC:.*]] = ttg.local_alloc %[[A]] : {{.*}} -> !ttg.memdesc<64x128xf64, #[[$SWIZZLED]], #smem>
   // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
-  tt.func public @loop_variant_fma_operand(%a_ptr: tensor<64x128x!tt.ptr<f64>, #blocked>, %b: tensor<128x64xf64, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>, %n: i32) -> tensor<64x64xf64, #blocked1> {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
+  tt.func public @fma_operand(%a_ptr: tensor<64x128x!tt.ptr<f64>, #blocked>, %b: tensor<128x64xf64, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>) -> tensor<64x64xf64, #blocked1> {
     %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf64, #blocked1>
-    %res = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %cst) -> (tensor<64x64xf64, #blocked1>) : i32 {
-      %a = tt.load %a_ptr : tensor<64x128x!tt.ptr<f64>, #blocked>
-      %a_cvt = ttg.convert_layout %a : tensor<64x128xf64, #blocked> -> tensor<64x128xf64, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>>
-      %d = tt.dot %a_cvt, %b, %acc : tensor<64x128xf64, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>> * tensor<128x64xf64, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> -> tensor<64x64xf64, #blocked1>
-      scf.yield %d : tensor<64x64xf64, #blocked1>
-    }
-    tt.return %res : tensor<64x64xf64, #blocked1>
+    %a = tt.load %a_ptr : tensor<64x128x!tt.ptr<f64>, #blocked>
+    %a_cvt = ttg.convert_layout %a : tensor<64x128xf64, #blocked> -> tensor<64x128xf64, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>>
+    %d = tt.dot %a_cvt, %b, %cst : tensor<64x128xf64, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>> * tensor<128x64xf64, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> -> tensor<64x64xf64, #blocked1>
+    tt.return %d : tensor<64x64xf64, #blocked1>
   }
 }

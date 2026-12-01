@@ -26,10 +26,11 @@ def small_m_gemm_kernel(a_ptr, b_ptr, c_ptr, M: tl.constexpr, N: tl.constexpr, K
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("a_km", [True, False])
-def test_small_m_gemm_a_tile_not_staged(a_km, device):
-    # A small-M A tile loaded in the loop through a tensor of pointers is converted to the DPAS operand layout on
-    # every iteration. ReduceDataDuplication must leave that conversion to the generic lowering rather than staging it
-    # through a K-contiguous buffer the operand reads one element at a time (#8890).
+def test_small_m_gemm_a_tile_layout(a_km, device):
+    # A small-M A tile loaded K-contiguous through a tensor of pointers is converted to the DPAS operand layout on
+    # every iteration. A buffer in the tile's order would make the operand read it one element at a time, so
+    # ReduceDataDuplication must stage it through the layout the generic conversion lowering picks (#8890). Loaded
+    # M-contiguous and transposed, the tile needs no staging at all.
     if not triton.runtime.driver.active.get_current_target().arch["has_subgroup_matrix_multiply_accumulate"]:
         pytest.skip("Needs DPAS")
     M, N, K = 1, 1024, 4096
@@ -41,4 +42,10 @@ def test_small_m_gemm_a_tile_not_staged(a_km, device):
     kernel = small_m_gemm_kernel[(N // BN, )](a, b, c, M, N, K, BM, BN, BK, a_km, num_warps=4, num_stages=2,
                                               grf_mode="256")
     torch.testing.assert_close(c, torch.mm(a, b, out_dtype=torch.float32), atol=1e-2, rtol=1e-3)
-    assert "ttg.local_alloc" not in kernel.asm["ttgir"]
+    ttgir = kernel.asm["ttgir"]
+    if a_km:
+        assert "ttg.local_alloc" not in ttgir
+    else:
+        assert ttgir.count("ttg.local_alloc") == 1
+        assert "#ttg.shared_linear" in ttgir
+        assert "#ttg.swizzled_shared" not in ttgir
