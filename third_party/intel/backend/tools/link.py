@@ -293,6 +293,8 @@ if __name__ == "__main__":
         h_str = h_path.read_text()
         includes.append(h_path.name)
         parser.extract_linker_meta(h_str)
+    if parser.backend_name != "intel":
+        raise SystemExit(f"this is the XPU backend's linker; use triton.tools.link for '{parser.backend_name}' headers")
 
     # generate headers
     algo_decls = [make_algo_decls(name, meta) for name, meta in parser.kernels.items()]

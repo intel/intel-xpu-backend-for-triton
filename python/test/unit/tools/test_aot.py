@@ -455,8 +455,8 @@ def write_triton_kernels(dir, src, util_src):
 def _aot_tool(name):
     """The AOT tool to test: the XPU backend ships its own compile.py and link.py."""
     if is_xpu():
-        import triton.backends.intel.tools
-        return os.path.join(triton.backends.intel.tools.__path__[0], name)
+        import triton.backends.intel.tools as intel_tools
+        return os.path.join(intel_tools.__path__[0], name)
     return os.path.join(triton.tools.__path__[0], name)
 
 
@@ -548,12 +548,20 @@ def check_hasco_binary_str(tmp_dir: str, dtype: str):
 
 
 def test_linker_rejects_invalid_algo_id():
-    from triton.tools.link import (
-        KernelLinkerMeta,
-        make_func_pointers,
-        make_get_num_algos_def,
-        make_kernel_meta_const_dispatcher,
-    )
+    if is_xpu():
+        from triton.backends.intel.tools.link import (
+            KernelLinkerMeta,
+            make_func_pointers,
+            make_get_num_algos_def,
+            make_kernel_meta_const_dispatcher,
+        )
+    else:
+        from triton.tools.link import (
+            KernelLinkerMeta,
+            make_func_pointers,
+            make_get_num_algos_def,
+            make_kernel_meta_const_dispatcher,
+        )
 
     meta = KernelLinkerMeta(
         orig_kernel_name="kernel",
