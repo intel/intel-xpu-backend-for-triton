@@ -67,6 +67,33 @@ def TritonIntelGPUFoldFpToFp
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
 
+def TritonIntelGPUMarkFastMathReassocBarriers
+    : Pass<"tritonintelgpu-mark-fast-math-reassoc-barriers", "mlir::ModuleOp"> {
+  let summary = "Mark the fp8e4m3 -> fp16 upcasts that need a fast-math "
+                "reassociation barrier";
+
+  let description = [{
+    The software fp8e4m3 -> fp16 upcast rebiases with a multiply by 256.0.
+    Under TRITON_INTEL_FAST_MATH=1 (the `ttig.fast_math` module attribute)
+    every floating-point instruction gets `fast`, and LLVM and IGC would then
+    reassociate that multiply with a multiply of the converted value:
+    `x.to(f16) * s` becomes `x * (256 * s)`, which overflows fp16 for s >= 256.
+
+    In a `ttig.fast_math` module, this pass sets
+    `ttig.fast_math_reassoc_barrier` on each such `tt.fp_to_fp` whose result
+    reaches anything other than a DPAS dot, directly or through layout
+    conversions and shared memory; the lowering then passes the product through
+    an opaque copy. An upcast that only feeds DPAS dots feeds no such multiply
+    and keeps the faster sequence. The attribute is removed everywhere else.
+
+    It runs on TritonGPU IR right before the conversion to LLVM, so that the
+    lowering does not have to analyze other operations.
+  }];
+
+  let dependentDialects = ["mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
+}
+
 def TritonIntelGPUStageLargeFMADotsViaSLM
     : Pass<"tritonintelgpu-stage-large-fma-dots-via-slm", "mlir::ModuleOp"> {
   let summary =
@@ -273,9 +300,12 @@ def TritonIntelGPUPipeline : Pass<"tritonintelgpu-pipeline", "mlir::ModuleOp"> {
   let summary = "Pipeline loops";
 
   let description = [{
-    Apply software pipelinining to loops containing `tt.dot` operations.
-    The pass supports prefetching `tt.dot` operands. The `num-stages` argument controls
-    the prefetching and distance (i.e. the number of iterations to prefetch in advance).
+    Apply software pipelining to loops containing `tt.dot` or `tt.dot_scaled` operations.
+    The pass supports prefetching their A and B operands. The scales of a `tt.dot_scaled`
+    are not prefetched as dot operands, but on a module with `ttig.support_prefetch_256b`
+    (Xe3P and later) a `ttig.block_io` scale load can still be prefetched as an elementwise
+    load. The `num-stages` argument controls the prefetching and distance (i.e. the number
+    of iterations to prefetch in advance).
     On a device for which the prefetch cost model has constants (`device-arch`) and
     whose facts are given (`core-clock-khz`, `mem-clock-mhz`), the
     prefetch of one dot operand is dropped when the model predicts that demand-loading
