@@ -243,6 +243,11 @@ See [`python/triton/knobs.py`](python/triton/knobs.py) for the full list of conf
   putting a work-group barrier at the top of a loop that encloses a pipelined `tt.dot`
   loop. On by default: in a persistent kernel the barrier re-aligns the warps at every
   tile, which keeps their prefetches useful. It is also a kernel option (`tile_barrier`).
+- `TRITON_INTEL_DISABLE_GENISA_BATCHED_CLUSTER_REDUCE=0` and
+  `TRITON_INTEL_DISABLE_GENISA_BATCHED_INTERLEAVE_REDUCE=0` (Intel XPU) opt in to
+  vector GenISA clustered and full-wave interleaved reductions, respectively.
+  Both are disabled by default; `TRITON_INTEL_ENABLE_SIMD_REDUCE=1` must also
+  be set. These switches do not affect vector `WaveAll` or inline-vISA reductions.
 - `TRITON_INTEL_ENABLE_COOPERATION_FORWARDING=0` (Intel XPU) omits the
   `cooperation_forwarding` metadata used for the driver's cooperation scheduling hint.
   Enabled by default; disabling it does not change pipelining or generated barriers.
