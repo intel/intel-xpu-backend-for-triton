@@ -16,7 +16,7 @@ from .spirv_probes import PROBE_RESULT_MARKER
 
 def _get_probe_checker():
     dirname = os.path.dirname(os.path.realpath(__file__))
-    src = Path(os.path.join(dirname, "spirv_probes.c")).read_text()
+    src = Path(os.path.join(dirname, "spirv_probes.c")).read_text(encoding="utf-8")
     return compile_module_from_src(src=src, name="spirv_probes_impl")
 
 
