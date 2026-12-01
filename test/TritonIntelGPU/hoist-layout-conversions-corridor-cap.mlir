@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -tritonintelgpu-hoist-layout-conversions="grf-mode=256 corridor-op-cap=1" | FileCheck %s --check-prefixes=CHECK,CAP1
+// RUN: triton-opt %s -tritonintelgpu-hoist-layout-conversions="grf-mode=256 corridor-op-cap=1" -triton-intel-licm | FileCheck %s --check-prefixes=CHECK,CAP1
 // RUN: triton-opt %s -tritonintelgpu-hoist-layout-conversions="grf-mode=256" | FileCheck %s --check-prefixes=CHECK,NOCAP
 // RUN: env TRITON_INTEL_HLC_STATS=1 triton-opt %s -tritonintelgpu-hoist-layout-conversions="grf-mode=256 corridor-op-cap=1" 2>&1 | FileCheck %s --check-prefix=STATS-CAP1
 // RUN: env TRITON_INTEL_HLC_STATS=1 triton-opt %s -tritonintelgpu-hoist-layout-conversions="grf-mode=256" 2>&1 | FileCheck %s --check-prefix=STATS-NOCAP
@@ -11,6 +12,8 @@
 // COM: walked corridor (276 B/lane) fits, the capped charge does not, so the cap
 // COM: refuses it (a fallback). @corridor_cap_charge_within_budget has no
 // COM: epilogue, so the capped charge fits too and the hoist is taken either way.
+// COM: The refusal must survive triton-intel-licm, which the pipeline runs after
+// COM: this pass.
 
 #blk = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>

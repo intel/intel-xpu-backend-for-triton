@@ -197,6 +197,14 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.fast_math";
     }
 
+    /// Get the name of the attribute that marks a `tt.fp_to_fp` whose
+    /// fp8e4m3 -> fp16 upcast must keep its rebias multiply apart from the
+    /// multiplies of its result under fast math (set by
+    /// tritonintelgpu-mark-fast-math-reassoc-barriers).
+    static constexpr llvm::StringRef getFastMathReassocBarrierAttrName() {
+      return "ttig.fast_math_reassoc_barrier";
+    }
+
     /// Get the name of the attribute used to indicate whether rounded divide
     /// and sqrt operations are available.
     static constexpr llvm::StringRef getSupportRoundedDivideSqrtAttrName() {
