@@ -763,8 +763,9 @@ class XPULauncher(object):
 
         # Serialize KernelArguments for TritonKernelRunner
         self.serialize_kernel_args = knobs.intel.enable_dump_kernel_args
-        self.cache_dir = metadata.cache_dir
-        self.dump_dir = self._resolve_dump_dir(metadata.cache_dir)
+        if self.serialize_kernel_args:
+            self.cache_dir = get_cache_manager(metadata.hash).cache_dir
+            self.dump_dir = self._resolve_dump_dir(self.cache_dir)
         self.print_dump_kernel_args_info = knobs.intel.print_dump_kernel_args_info
         self.constants = constants
         self.signature = signature
