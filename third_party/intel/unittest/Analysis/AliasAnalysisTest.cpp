@@ -601,11 +601,9 @@ TEST_F(AliasAnalysisTest, DescriptorThroughSCFIfMismatch) {
 }
 
 TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithNoPointerIsPeer) {
-  // Verify that ops implementing MemoryEffectOpInterface with Read/Write
-  // effects (but not in the 9 modeled types) are tracked as universal peers.
-  // `tt.print` has MemWrite<GlobalMemory> and takes no pointer operands
-  // (only a string prefix + optional variadic scalar args), so it becomes
-  // a tracked op with a null pointer slot — a universal MayAlias peer.
+  // Verify that an op whose global-memory effect names no operand is tracked
+  // as a universal peer. `tt.print` declares MemWrite<GlobalMemory> on the
+  // whole op, so it may access any global memory.
   OwningOpRef<ModuleOp> module = createModule();
   auto ptrType = getPtrType(builder->getF32Type());
   auto funcOp =
@@ -640,8 +638,8 @@ TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithNoPointerIsPeer) {
 }
 
 TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithTwoPointersIsPeer) {
-  // No single pointer represents a tt.print of two pointers, so it is a
-  // universal peer.
+  // tt.print declares its write without an operand, so it is a universal
+  // peer even when it prints pointers.
   OwningOpRef<ModuleOp> module = createModule();
   auto ptrType = getPtrType(builder->getF32Type());
   auto funcOp =
