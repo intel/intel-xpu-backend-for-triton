@@ -46,13 +46,14 @@ static PyObject *g_intel_gpu_error_class = nullptr;
 static PyObject *g_out_of_resources_class = nullptr;
 
 extern "C" EXPORT_FUNC PyObject *set_intel_gpu_error_class(PyObject *cls) {
-  if (!PyExceptionClass_Check(cls)) {
+  if (cls == nullptr || !PyExceptionClass_Check(cls)) {
     PyErr_SetString(PyExc_TypeError, "expected an exception class");
     return NULL;
   }
   Py_INCREF(cls);
-  Py_XDECREF(g_intel_gpu_error_class);
+  PyObject *prev = g_intel_gpu_error_class;
   g_intel_gpu_error_class = cls;
+  Py_XDECREF(prev);
   Py_RETURN_NONE;
 }
 
@@ -1689,6 +1690,8 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
 
   if (launchFailed) {
     PyObject *exc_class = getIntelGPUErrorClass();
+    if (!exc_class)
+      PyErr_Clear();
     PyErr_Format(exc_class ? exc_class : PyExc_RuntimeError,
                  "Error during Intel kernel launch: %s", launchError.c_str());
     PyBuffer_Release(&signature);

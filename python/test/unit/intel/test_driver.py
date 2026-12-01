@@ -424,7 +424,7 @@ class _BlockModule(importlib.abc.MetaPathFinder):
         return None
 
 
-@pytest.mark.parametrize("errors_importable", [True, False])
+@pytest.mark.parametrize("errors_importable", [False, True])
 def test_load_binary_error_kernel_error(errors_importable, device, tmp_path: pathlib.Path, monkeypatch):
     ir = """
     module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.support_bf16_conversion, ttig.support_dpas, ttig.support_sg_2d_block, ttig.target_arch = "spir64"} {
