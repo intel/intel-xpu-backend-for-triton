@@ -267,8 +267,11 @@ public:
   bool hoistConvertIntoConditionals();
   void hoistConvertIntoConditionals(ttg::ConvertLayoutOp convertOp);
   void foldDotOperandConvertsIntoLoads();
-  void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
-                    ttg::ConvertLayoutOp convertOp, IRMapping &mapping);
+  // `yieldOverrides` maps a yield operand to its new value ahead of `mapping`.
+  void
+  rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+               ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
+               const DenseMap<OpOperand *, Value> *yieldOverrides = nullptr);
   void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
                     ttg::ConvertLayoutOp convertOp);
   LogicalResult
@@ -1305,10 +1308,10 @@ void LayoutRematerialization::updateRematMapping(
   }
 }
 
-void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
-                                           DenseMap<Value, Attribute> &layout,
-                                           ttg::ConvertLayoutOp convertOp,
-                                           IRMapping &mapping) {
+void LayoutRematerialization::rewriteSlice(
+    SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+    ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
+    const DenseMap<OpOperand *, Value> *yieldOverrides) {
   bool enableForLoopSupport = mlir::triton::tools::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
@@ -1477,7 +1480,11 @@ void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
       // results/arguments.
       std::sort(operandsToRewrite.begin(), operandsToRewrite.end());
       for (int operandIdx : operandsToRewrite) {
-        yieldOperands.push_back(mapping.lookup(yieldOp.getOperand(operandIdx)));
+        OpOperand &operand = yieldOp->getOpOperand(operandIdx);
+        Value newOperand =
+            yieldOverrides ? yieldOverrides->lookup(&operand) : Value();
+        yieldOperands.push_back(newOperand ? newOperand
+                                           : mapping.lookup(operand.get()));
       }
       scf::YieldOp::create(builder, op->getLoc(), yieldOperands);
       op->erase();
@@ -2837,14 +2844,17 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   // that succeeded into the branch and then rewrite the slice.
   IRMapping mapping;
   SmallVector<Operation *> newConverts;
-  auto hoistRemat = [&](OpBuilder &b, Value v, Attribute encoding) {
+  auto createConvert = [&](OpBuilder &b, Value v, Attribute encoding) {
     auto tensorType = cast<RankedTensorType>(v.getType());
     auto newType = tensorType.cloneWithEncoding(encoding);
     Value newCvt =
         ttg::ConvertLayoutOp::create(b, convertOp.getLoc(), newType, v);
 
     newConverts.push_back(newCvt.getDefiningOp());
-    mapping.map(v, newCvt);
+    return newCvt;
+  };
+  auto hoistRemat = [&](OpBuilder &b, Value v, Attribute encoding) {
+    mapping.map(v, createConvert(b, v, encoding));
     slice.remove(v);
   };
   for (Value v : terminals) {
@@ -2852,10 +2862,23 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     b.setInsertionPointAfter(v.getDefiningOp());
     hoistRemat(b, v, layout.at(v));
   }
+  // A branch convert dominates only its yield, so it overrides that operand and
+  // the yielded value stays in the rewritten slice for its other users.
+  SetVector<Value> sliceToRewrite = slice;
+  DenseMap<std::tuple<Operation *, Value, Attribute>, Value> lastConvert;
   for (auto [result, edge] : hoistAbove) {
     OpBuilder b(edge->getOwner());
-    hoistRemat(b, edge->get(), layout.at(result));
+    Value v = edge->get();
+    Attribute encoding = layout.at(result);
+    lastConvert[{edge->getOwner(), v, encoding}] =
+        createConvert(b, v, encoding);
+    slice.remove(v);
   }
+  // Edges sharing a yield, value and encoding take the group's last convert.
+  DenseMap<OpOperand *, Value> yieldOverrides;
+  for (auto [result, edge] : hoistAbove)
+    yieldOverrides[edge] =
+        lastConvert.at({edge->getOwner(), edge->get(), layout.at(result)});
 
   // Do not hoist a convert into conditionals if doing so would degrade a load
   // that currently rides the 2D block I/O hardware path (issue #7080).
@@ -2873,13 +2896,13 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   // branches where the convert would be eliminated.
   if (!isRematBeneficial(convertOp, slice, layout, /*newCvtCost=*/0,
                          convertCostCache)) {
-    // Clean up orphaned convert ops created by hoistRemat before returning.
+    // Clean up orphaned convert ops created by createConvert before returning.
     for (auto it = newConverts.rbegin(); it != newConverts.rend(); ++it)
       (*it)->erase();
     return;
   }
 
-  rewriteSlice(slice, layout, convertOp, mapping);
+  rewriteSlice(sliceToRewrite, layout, convertOp, mapping, &yieldOverrides);
 }
 
 bool backwardRematerialization(
