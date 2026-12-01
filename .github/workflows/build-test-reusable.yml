@@ -124,13 +124,14 @@ jobs:
           python_version: ${{ inputs.python_version }}
           use_pyenv: ${{ inputs.use_pyenv_python }}
 
-      # Build PyTorch here once, integration tests jobs should load it from cache.
+      # Build PyTorch here once, integration tests jobs load it from cache or install the uploaded wheel.
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
           ref: ${{ inputs.pytorch_ref }}
           mode: ${{ inputs.pytorch_mode }}
           lts: ${{ inputs.runner_label == 'lts' || inputs.driver_version == 'lts' }}
+          upload_artifact: pytorch-${{ inputs.python_version }}-${{ steps.artifact-label.outputs.name }}${{ inputs.runner_label != '' && inputs.driver_version == 'lts' && '-lts' || '' }}
 
       - name: Build Triton
         uses: ./.github/actions/setup-triton
@@ -230,7 +231,7 @@ jobs:
     # The AOT compiler (`ocloc`) must come from the same driver stack as on the GPU runners. `cpu` runners include the
     # LTS ones (`lts-cpu`) and labels cannot exclude them, so the rolling driver is pinned to one `cpu` runner by name.
     # FIXME: Replace it with a label for rolling CPU runners.
-    runs-on: ${{ fromJson(inputs.driver_version == 'lts' && format('["linux", "lts-cpu", "{0}"]', inputs.runner_version) || '["cpu", "name:triton-idc-3"]') }}
+    runs-on: ${{ fromJson((inputs.runner_label == 'lts' || inputs.driver_version == 'lts') && format('["linux", "lts-cpu", "{0}"]', inputs.runner_version) || '["cpu", "name:triton-idc-3"]') }}
     env:
       TRITON_XPU_GEN_NATIVE_CODE: 1
     defaults:
@@ -318,7 +319,6 @@ jobs:
           skiplist-name: regression
           pytest-targets: . --ignore=test_performance.py
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       - name: Warm intel compile cache
@@ -328,7 +328,6 @@ jobs:
           skiplist-name: intel
           pytest-targets: intel/
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       - name: Warm language compile cache
@@ -342,7 +341,6 @@ jobs:
             --ignore=language/test_subprocess.py --ignore=language/test_warp_specialization.py
             -k "not test_mxfp and not test_scaled_dot"
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       - name: Warm matmul compile cache
@@ -354,7 +352,6 @@ jobs:
             language/test_matmul.py
             -k "not test_mxfp and not test_preshuffle_scale_mxfp_cdna4 or test_mxfp8_mxfp4_matmul"
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       - name: Warm scaled_dot compile cache
@@ -364,7 +361,6 @@ jobs:
           skiplist-name: scaled_dot
           pytest-targets: language/test_core.py -k "test_scaled_dot"
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       - name: Warm gluon compile cache
@@ -375,7 +371,6 @@ jobs:
           skiplist-name: gluon
           pytest-targets: .
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       - name: Warm Triton Kernels compile cache
@@ -385,7 +380,6 @@ jobs:
           skiplist-name: triton_kernels
           pytest-targets: tests -k 'not test_mxfp'
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       - name: Warm Flash Attention tutorials compile cache
@@ -395,7 +389,6 @@ jobs:
           skiplist-name: tutorials
           pytest-targets: test_tutorials.py --tutorial06-mode fa_only
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
-          capture-workers: 4
           separate-cache: true
 
       # One artifact per suite, so that an integration-tests job downloads only the cache it uses. The cache
@@ -406,10 +399,16 @@ jobs:
             cache_dir="$RUNNER_TEMP/warmup-cache/$phase"
             [[ -d "$cache_dir" ]] || continue
             out="$RUNNER_TEMP/warmup/$phase"
+            # Without a trace there is nothing to pair the cache with in the completeness check.
+            traces=("$TRITON_CI_COMPILE_TRACE_DIR/warmup-$phase-"*)
+            if [[ ! -e "${traces[0]}" ]]; then
+              echo "::warning::No warmup trace for $phase, its compile cache is not uploaded"
+              continue
+            fi
             mkdir -p "$out/trace"
             echo "$cache_dir" > "$out/cache_dir"
             mv "$cache_dir" "$out/cache"
-            cp "$TRITON_CI_COMPILE_TRACE_DIR/warmup-$phase-"* "$out/trace/"
+            cp "${traces[@]}" "$out/trace/"
             du -sh "$out/cache" "$out/trace"
           done
 
@@ -525,6 +524,7 @@ jobs:
           ref: ${{ inputs.pytorch_ref }}
           mode: ${{ inputs.pytorch_mode }}
           lts: ${{ inputs.runner_label == 'lts' || inputs.driver_version == 'lts' }}
+          download_artifact: pytorch-${{ inputs.python_version }}-${{ needs.build.outputs.artifact-label }}${{ inputs.runner_label != '' && inputs.driver_version == 'lts' && '-lts' || '' }}
 
       - name: Download Triton wheels
         uses: actions/download-artifact@v8
@@ -589,6 +589,7 @@ jobs:
           [[ "$names" == *,* ]] && names="{$names}"
           echo "WARMUP_ARTIFACTS=triton-compile-cache-${{ inputs.python_version }}-${{ needs.build.outputs.artifact-label }}-$names" | tee -a $GITHUB_ENV
 
+      # `pattern` is matched with minimatch, so `name-{a,b}` selects the artifacts of several suites.
       - name: Download compile cache warmed on CPU
         if: ${{ inputs.warmup_on_cpu }}
         uses: actions/download-artifact@v8
@@ -604,8 +605,16 @@ jobs:
           mkdir -p "$cache_dir" "$TRITON_CI_COMPILE_TRACE_DIR"
           for phase in $WARMUP_PHASES; do
             part="$RUNNER_TEMP/warmup/triton-compile-cache-${{ inputs.python_version }}-${{ needs.build.outputs.artifact-label }}-$phase"
-            # A pattern that matches a single artifact extracts it straight into the path, several get a directory each.
-            [[ -d "$part" ]] || part="$RUNNER_TEMP/warmup"
+            if [[ ! -d "$part" ]]; then
+              # A pattern that matches a single artifact extracts it straight into the path, several get a directory each.
+              direct="$RUNNER_TEMP/warmup"
+              if [[ -f "$direct/cache_dir" && "$(basename "$(<"$direct/cache_dir")")" == "$phase" ]]; then
+                part="$direct"
+              else
+                echo "::warning::No compile cache was downloaded for $phase, nothing is prewarmed for it"
+                continue
+              fi
+            fi
             # Entries are keyed by content hash, so suites that compiled the same kernel agree on the files.
             cp -r "$part/cache/." "$cache_dir/"
             cp "$part/trace/"* "$TRITON_CI_COMPILE_TRACE_DIR/"
@@ -784,6 +793,8 @@ jobs:
   reports:
     name: Reports
     needs: integration-tests
+    # Explicit condition: the implicit success() would skip this job because warmup-cache (an ancestor) can be skipped
+    if: ${{ !cancelled() && needs.integration-tests.result == 'success' }}
     uses: ./.github/workflows/reports-reusable.yml
     with:
       python_version: ${{ inputs.python_version }}

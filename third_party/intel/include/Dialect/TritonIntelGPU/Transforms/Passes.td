@@ -17,7 +17,9 @@ def TritonIntelGPUAccelerateMatmul
 
   let description = [{
     Optimize the input/output layout of the `tl.dot` operation to make them
-    compatible with the Intel DPAS instruction requirements.
+    compatible with the Intel DPAS instruction requirements. With `fold-trans`,
+    first fold a `tt.trans` of a computed tile that feeds a dot as operand A
+    into its producers, so the tile is computed transposed.
   }];
 
   let dependentDialects = [
@@ -32,6 +34,9 @@ def TritonIntelGPUAccelerateMatmul
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
          "GRF mode the kernel is compiled with">,
+    Option<"foldTrans", "fold-trans", "bool", /*default*/"false",
+         "Fold a tt.trans of a computed tile that feeds a dot as operand A "
+         "into its producers">,
   ];
 }
 
@@ -60,6 +65,33 @@ def TritonIntelGPUFoldFpToFp
   }];
 
   let dependentDialects = ["mlir::triton::TritonDialect"];
+}
+
+def TritonIntelGPUMarkFastMathReassocBarriers
+    : Pass<"tritonintelgpu-mark-fast-math-reassoc-barriers", "mlir::ModuleOp"> {
+  let summary = "Mark the fp8e4m3 -> fp16 upcasts that need a fast-math "
+                "reassociation barrier";
+
+  let description = [{
+    The software fp8e4m3 -> fp16 upcast rebiases with a multiply by 256.0.
+    Under TRITON_INTEL_FAST_MATH=1 (the `ttig.fast_math` module attribute)
+    every floating-point instruction gets `fast`, and LLVM and IGC would then
+    reassociate that multiply with a multiply of the converted value:
+    `x.to(f16) * s` becomes `x * (256 * s)`, which overflows fp16 for s >= 256.
+
+    In a `ttig.fast_math` module, this pass sets
+    `ttig.fast_math_reassoc_barrier` on each such `tt.fp_to_fp` whose result
+    reaches anything other than a DPAS dot, directly or through layout
+    conversions and shared memory; the lowering then passes the product through
+    an opaque copy. An upcast that only feeds DPAS dots feeds no such multiply
+    and keeps the faster sequence. The attribute is removed everywhere else.
+
+    It runs on TritonGPU IR right before the conversion to LLVM, so that the
+    lowering does not have to analyze other operations.
+  }];
+
+  let dependentDialects = ["mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
 }
 
 def TritonIntelGPUStageLargeFMADotsViaSLM
@@ -268,20 +300,27 @@ def TritonIntelGPUPipeline : Pass<"tritonintelgpu-pipeline", "mlir::ModuleOp"> {
   let summary = "Pipeline loops";
 
   let description = [{
-    Apply software pipelinining to loops containing `tt.dot` operations.
-    The pass supports prefetching `tt.dot` operands. The `num-stages` argument controls
-    the prefetching and distance (i.e. the number of iterations to prefetch in advance).
+    Apply software pipelining to loops containing `tt.dot` or `tt.dot_scaled` operations.
+    The pass supports prefetching their A and B operands. The scales of a `tt.dot_scaled`
+    are not prefetched as dot operands, but on a module with `ttig.support_prefetch_256b`
+    (Xe3P and later) a `ttig.block_io` scale load can still be prefetched as an elementwise
+    load. The `num-stages` argument controls the prefetching and distance (i.e. the number
+    of iterations to prefetch in advance).
     On a device for which the prefetch cost model has constants (`device-arch`) and
     whose facts are given (`core-clock-khz`, `mem-clock-mhz`), the
     prefetch of one dot operand is dropped when the model predicts that demand-loading
     it is faster. The XPU backend passes those facts only when the `prefetch_cost_model`
     option (default `TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL`, off) is set.
+    With `tile-barrier`, a pipelined loop nested in a work-group-uniform `scf.for` puts a
+    `ttg.barrier none` at the top of that loop's body, so the warps of a persistent kernel
+    re-align at every tile instead of drifting apart.
   }];
 
   let dependentDialects = ["mlir::arith::ArithDialect",
                            "mlir::scf::SCFDialect",
                            "mlir::spirv::SPIRVDialect",
                            "mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::gpu::intel::TritonIntelGPUDialect"];
 
   let options = [
@@ -290,6 +329,8 @@ def TritonIntelGPUPipeline : Pass<"tritonintelgpu-pipeline", "mlir::ModuleOp"> {
            "number of pipeline stages">,
     Option<"useBarrier", "use-barrier", "bool", /*default*/"false",
            "generate barriers">,
+    Option<"tileBarrier", "tile-barrier", "bool", /*default*/"true",
+           "re-align the warps at each iteration of a loop enclosing a pipelined loop">,
     Option<"deviceArch", "device-arch", "std::string", /*default*/"\"\"",
            "device architecture, e.g. 'bmg' (empty if unknown)">,
     Option<"coreClockKhz", "core-clock-khz", "unsigned", /*default*/"0",
@@ -382,6 +423,9 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
     A load is not re-encoded when its reductions and the conversion of their results to a `tt.store` (reached
     through elementwise ops and at most one convert) need no shared memory in the current layout but would in
     the new one.
+    Nor is it re-encoded when, along any grid axis, the tiles read by programs pid and pid+1 are a power of two
+    above 256 KiB apart, or that distance is not a compile-time constant. Since that check only sees descriptor
+    loads, a function with a pointer `tt.load` tagged `ttig.block_io` is not re-encoded at all.
     Every tagged descriptor load in the function also needs zero padding, and with 16 lanes every value computed from a reduction must be f32 or i32 (an op the check
     does not recognize refuses too), since such kernels miscompile. These gates are function-wide: a function
     relays out all its eligible loads or none.
@@ -406,10 +450,11 @@ def TritonIntelGPUWidenLoadStoreEncoding : Pass<"tritonintelgpu-widen-load-store
 
   let description = [{
     On Xe3P (gated by the `ttig.support_256b_load_store` module attribute), this pass
-    rewrites `tt.load` and `tt.store` operations whose tensor uses a `BlockedEncodingAttr`
-    with a 128-bit-per-thread contiguous tile into a 256-bit-per-thread contiguous tile,
-    when pointer alignment, contiguity, and tensor shape allow it. Descriptor-based
-    loads/stores (`tt.descriptor_load`, `tt.descriptor_store`) and atomic ops
+    rewrites `tt.load`, `tt.store` and `ttig.descriptor_gather` operations whose tensor
+    uses a `BlockedEncodingAttr` with a 128-bit-per-thread contiguous tile into a
+    256-bit-per-thread contiguous tile, when alignment (of the pointer, or of the
+    descriptor and y offset for a gather), contiguity, and tensor shape allow it.
+    Descriptor loads/stores (`tt.descriptor_load`, `tt.descriptor_store`) and atomic ops
     (`tt.atomic_rmw`) are out of scope. The pass relies on the downstream
     `tritonintelgpu-remove-layout-conversions` pass to absorb any `ttg.convert_layout`
     ops introduced by the rewrite.
@@ -647,14 +692,19 @@ def TritonIntelGPUAnnotateCacheControl
 
 def TritonIntelGPULowerTo2DBlockLoad
     : Pass<"tritonintelgpu-lower-to-2d-block-load", "mlir::ModuleOp"> {
-  let summary = "Lower eligible loads to ttig.2d_block_load ops";
+  let summary = "Lower loads to ttig.2d_block_load ops or tt.load";
 
   let description = [{
     Converts eligible `tt.load` and `tt.descriptor_load` operations into
     `ttig.2d_block_load` operations with decomposed surface parameters. This
     separates the decision to use 2D block I/O from the LLVM lowering mechanics.
-    Loads that cannot be converted remain unchanged and are handled by existing
-    LLVM lowering patterns.
+    A `tt.load` that cannot be converted remains unchanged. A
+    `tt.descriptor_load` that cannot be converted, or every one when the module
+    lacks 2D block IO support, is lowered to a masked `tt.load` of a tensor of
+    pointers; one with no valid lowering (e.g. divergent padding) is an error.
+    After this pass every load is a 2D block load or a `tt.load`.
+    `TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD=1` leaves those descriptor
+    loads unchanged for the LLVM lowering instead.
   }];
 
   let dependentDialects = [
@@ -708,6 +758,23 @@ def TritonIntelGPULoopDistribute
   let dependentDialects = [
     "mlir::triton::TritonDialect",
     "mlir::scf::SCFDialect"
+  ];
+}
+
+def TritonIntelGPURewriteDescriptorGatherScatter
+    : Pass<"tritonintelgpu-rewrite-descriptor-gather-scatter", "mlir::ModuleOp"> {
+  let summary = "Rewrite tt descriptor gather/scatter to ttig descriptor gather/scatter";
+
+  let description = [{
+    Rewrites `tt.descriptor_gather` and `tt.descriptor_scatter` operations to
+    `ttig.descriptor_gather` and `ttig.descriptor_scatter` operations.
+    This pass is intended to run after descriptor-to-pointer rewriting.
+  }];
+
+  let dependentDialects = [
+    "mlir::triton::TritonDialect",
+    "mlir::triton::gpu::TritonGPUDialect",
+    "mlir::triton::gpu::intel::TritonIntelGPUDialect"
   ];
 }
 

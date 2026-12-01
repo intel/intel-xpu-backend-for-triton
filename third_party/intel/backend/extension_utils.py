@@ -4,7 +4,7 @@ This allows checking device capabilities during compilation without requiring
 a full PyTorch/SYCL runtime initialization.
 """
 
-from triton.backends.intel.driver import compile_module_from_src
+from .driver import compile_module_from_src
 
 import functools
 import os
@@ -20,7 +20,7 @@ def _get_extension_checker():
     without requiring full driver initialization.
     """
     dirname = os.path.dirname(os.path.realpath(__file__))
-    src = Path(os.path.join(dirname, "extension_utils.c")).read_text()
+    src = Path(os.path.join(dirname, "extension_utils.c")).read_text(encoding="utf-8")
     return compile_module_from_src(src=src, name="extension_utils_impl")
 
 

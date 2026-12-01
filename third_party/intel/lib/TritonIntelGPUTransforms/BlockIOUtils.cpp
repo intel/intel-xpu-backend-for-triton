@@ -7,13 +7,16 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Matchers.h"
+#include "triton/Analysis/Signedness.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 #include <numeric>
+#include <optional>
 
 #define DEBUG_TYPE "tritonintelgpu-block-io-utils"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -84,7 +87,7 @@ template <unsigned MAX_TILE_HEIGHT, unsigned MAX_BITS_WIDTH_TRANSPOSE>
 BlockIOTileSizeInfo
 getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                    unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
-                   bool oneMatrixPerLoadForBT) {
+                   bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
   if (elemSizeInBits > 64)
     return BlockIOTileSizeInfo::unknown();
 
@@ -134,10 +137,14 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                    : std::numeric_limits<unsigned>::max();
   bool transpose = fastChangeDim != memContiguousDim;
 
-  // Walk thru the register bases in incremental order to get the register
-  // index for the packed value for block io.
-  // TODO: improve the register packing order to support swizzled linear
-  // layout.
+  // Register bases drive both the tile geometry and the ordered list of packed
+  // register indices (regPackBases) that downstream lowering turns into the
+  // register mapping. Rather than assuming the bases are listed in canonical
+  // (increasing-stride) order, the growth phases below consume them by geometry
+  // (dim + stride) via the index built next. This makes the tile
+  // order-independent for swizzled / permuted-but-equivalent linear layouts
+  // (issue #7806). Genuine multi-dim (XOR) register bases are not trivially
+  // packable; as before, they are left for the leftover pass.
   const BaseType &basesOfRegister = getBase("register");
   int numElemPerPackedVal = 1;
   constexpr unsigned MAX_BITS_NORMAL = 64;
@@ -156,25 +163,54 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
       transpose ? MAX_BITS_WIDTH_TRANSPOSE : MAX_BITS_WIDTH_NORMAL;
 
   SetVector<unsigned> regPackBases;
+
+  // Index of trivial (single-non-zero-dim) register bases: dim -> stride ->
+  // regBaseIter. Non-trivial bases are intentionally excluded (they cannot be
+  // packed into a dense tile and fall through to the leftover pass).
+  //
+  // Two bases share a (dim, stride) only when the layout holds the same
+  // element in more than one register. Keeping the first one is safe: both are
+  // the same vector, so the tile is the same whichever is consumed, and the
+  // other falls through to the leftover pass, where it becomes an extra message
+  // that loads the same elements again -- redundant, but correct. The previous
+  // list-order walk behaved the same way.
+  DenseMap<unsigned, DenseMap<unsigned, unsigned>> regBaseByDimStride;
+  for (unsigned regBaseIter = 0; regBaseIter < basesOfRegister.size();
+       ++regBaseIter) {
+    const std::vector<int> &base = basesOfRegister[regBaseIter];
+    if (!validateBase(base))
+      continue;
+    unsigned baseDim = getFirstNonZeroDim(base);
+    regBaseByDimStride[baseDim].try_emplace(base[baseDim], regBaseIter);
+  }
+
+  // Look up an unconsumed trivial register base by geometry: the base along
+  // `dim` whose stride is exactly `stride`. Returns its regBaseIter, or
+  // nullopt if there is none or it was already consumed. Consuming bases by
+  // geometry (rather than by list position) is what makes the tile
+  // order-independent.
+  auto findRegBase = [&](unsigned dim,
+                         unsigned stride) -> std::optional<unsigned> {
+    auto dimIt = regBaseByDimStride.find(dim);
+    if (dimIt == regBaseByDimStride.end())
+      return std::nullopt;
+    auto strideIt = dimIt->second.find(stride);
+    if (strideIt == dimIt->second.end())
+      return std::nullopt;
+    if (regPackBases.contains(1 << strideIt->second))
+      return std::nullopt;
+    return strideIt->second;
+  };
+
   auto packRegister = [&](unsigned dim, unsigned maxPackNum) {
-    for (unsigned regBaseIter = 0; regBaseIter < basesOfRegister.size();
-         ++regBaseIter) {
-      if (numElemPerPackedVal >= maxPackNum) {
-        // Reached the maximum number of elements per packed value.
-        break;
-      }
-      const std::vector<int> &base = basesOfRegister[regBaseIter];
-      if (!validateBase(base))
-        continue; // Skip as the register can not be trivial packed.
-      int baseDim = getFirstNonZeroDim(base);
-      if (dim == baseDim) {
-        if (tileShape[dim] != base[dim])
-          continue; // Skip the register not in dense tile.
-        // The value can be loaded as packed value.
-        tileShape[dim] <<= 1;
-        numElemPerPackedVal <<= 1;
-        regPackBases.insert(1 << regBaseIter);
-      }
+    while (numElemPerPackedVal < static_cast<int>(maxPackNum)) {
+      std::optional<unsigned> regBaseIter = findRegBase(dim, tileShape[dim]);
+      if (!regBaseIter)
+        break; // No (further) register can be trivially packed along `dim`.
+      // The value can be loaded as a packed value.
+      tileShape[dim] <<= 1;
+      numElemPerPackedVal <<= 1;
+      regPackBases.insert(1 << *regBaseIter);
     }
   };
 
@@ -289,30 +325,22 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   if (!oneMatrixPerLoadForBT && transpose &&
       tileShape[memContiguousDim] == numElemPerPackedVal) {
     // Increase the tile shape along the col dimension for transpose case.
-    for (unsigned regBaseIter = 0; regBaseIter < basesOfRegister.size();
-         ++regBaseIter) {
-      if (regPackBases.contains(1 << regBaseIter))
-        continue; // Skip the register already packed.
-      const std::vector<int> &base = basesOfRegister[regBaseIter];
-      if (!validateBase(base))
-        continue; // Skip as the bases are not trivial.
-      int dim = getFirstNonZeroDim(base);
-      if (dim != fastChangeDim ||
-          tileShape[fastChangeDim] != base[fastChangeDim])
-        continue; // Skip the register not mapped to the row dim.
+    while (std::optional<unsigned> regBaseIter =
+               findRegBase(fastChangeDim, tileShape[fastChangeDim])) {
       if ((tileShape[fastChangeDim] << 1) > maxTileHeight)
         break; // The col dim is the height.
       if ((tileShape[fastChangeDim] << 1) > maskConstancyFastChangeDimLimit)
         break; // Should not exceed the mask constancy limit.
       tileShape[fastChangeDim] <<= 1;
-      regPackBases.insert(1 << regBaseIter);
+      regPackBases.insert(1 << *regBaseIter);
     }
   }
 
   // Note: we only walk thru register packing order by increasing the
   // tileHeight and vBlocks for simplicity. This may cause low efficiency in
   // block store for some cases because the block store doesn't support
-  // vBlocks > 1. Illustration of the tile shape and register packing:
+  // vBlocks > 1 (foldColumnBlockIntoRow handles the 16-bit SG16 case).
+  // Illustration of the tile shape and register packing:
   // clang-format off
   //                 vBlocks=2
   //                     ^
@@ -329,7 +357,8 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   // │    │    │    │    │    │    │    │    │
   // └────┴────┴────┴────┴────┴────┴────┴────┘
   // We will pack the R0 and R2 as the first matrix. R1 and R3 as the second matrix with vBlocks=2 for 2 matrixes.
-  // But the tile shape following maybe more efficient for block store because block store only supports vBlocks=1.
+  // Block store only supports vBlocks=1, so for 16-bit SG16 tiles foldColumnBlockIntoRow produces the tile shape below
+  // (lanes shown as in the layout; a folded store sends this register image to the GenISA block write unchanged).
   //               tileWidth=32
   //                     ^
   // ┌───────────────────┬───────────────────┐
@@ -344,17 +373,45 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   // clang-format on
 
   // Increase the tile shape along the row dimension. (Increase the
-  // tileHeight.)
-  for (unsigned regBaseIter = 0; regBaseIter < basesOfRegister.size();
-       ++regBaseIter) {
-    if (regPackBases.contains(1 << regBaseIter))
-      continue; // Skip the register already packed.
-    const std::vector<int> &base = basesOfRegister[regBaseIter];
-    if (!validateBase(base))
-      continue; // Skip as the bases are not trivial.
-    int dim = getFirstNonZeroDim(base);
-    if (rowDim < 0 && dim != fastChangeDim) {
-      rowDim = dim;
+  // tileHeight.) If rowDim is not yet known, discover it order-independently.
+  if (rowDim < 0) {
+    if (transpose) {
+      // A transposed tile walks its rows along the memory contiguous dim, and
+      // the check after the growth loop rejects any other row dim, so there is
+      // nothing to discover. Picking an inner dim here instead would only
+      // throw away a tile the transpose path can express.
+      rowDim = memContiguousDim;
+    } else {
+      // The row dim is the non-fastChange dim along which the row-growth loop
+      // below gets furthest, i.e. the one that gives the tallest tile and so
+      // the fewest messages. A dim whose mask constancy is not a power of 2
+      // would reject the tile, so it is not a candidate. Ties go to the inner
+      // (higher index) dim. If no dim grows past one row, rowDim is left to
+      // the fallback below, which picks the inner one as well.
+      int firstCandidateDim =
+          innerRowDimOnly ? std::max(0, static_cast<int>(rank) - 2) : 0;
+      unsigned bestHeight = 1;
+      for (int dim = static_cast<int>(rank) - 1; dim >= firstCandidateDim;
+           --dim) {
+        if (dim == fastChangeDim)
+          continue;
+        unsigned heightLimit = maxTileHeight;
+        if (maskAxisInfo) {
+          int64_t constancy = maskAxisInfo->getConstancy(dim);
+          if (!llvm::isPowerOf2_64(constancy))
+            continue;
+          heightLimit = std::min<int64_t>(heightLimit, constancy);
+        }
+        unsigned height = 1;
+        while ((height << 1) <= heightLimit && findRegBase(dim, height))
+          height <<= 1;
+        if (height > bestHeight) {
+          bestHeight = height;
+          rowDim = dim;
+        }
+      }
+    }
+    if (rowDim >= 0) {
       // The mask constancy has to be power of 2 for block IO.
       if (maskAxisInfo &&
           !llvm::isPowerOf2_64(maskAxisInfo->getConstancy(rowDim)))
@@ -362,20 +419,23 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
       if (maskAxisInfo)
         maskConstancyRowDimLimit = maskAxisInfo->getConstancy(rowDim);
     }
-    if (dim != rowDim || tileShape[rowDim] != base[rowDim])
-      continue; // Skip the register not mapped to the row dim.
-    if (!transpose) {
-      if ((tileShape[rowDim] << 1) > maxTileHeight)
-        break; // If the tile height is limited, we stop here.
-    } else {
-      if (((tileShape[rowDim] << 1) * elemSizeInBits) > MAX_BITS_WIDTH)
-        break; // The row is the width.
+  }
+  if (rowDim >= 0) {
+    while (std::optional<unsigned> regBaseIter =
+               findRegBase(rowDim, tileShape[rowDim])) {
+      if (!transpose) {
+        if ((tileShape[rowDim] << 1) > maxTileHeight)
+          break; // If the tile height is limited, we stop here.
+      } else {
+        if (((tileShape[rowDim] << 1) * elemSizeInBits) > MAX_BITS_WIDTH)
+          break; // The row is the width.
+      }
+      // The size should not exceed the mask constancy limit.
+      if ((tileShape[rowDim] << 1) > maskConstancyRowDimLimit)
+        break;
+      tileShape[rowDim] <<= 1;
+      regPackBases.insert(1 << *regBaseIter);
     }
-    // The size should not exceed the mask constancy limit.
-    if ((tileShape[rowDim] << 1) > maskConstancyRowDimLimit)
-      break;
-    tileShape[rowDim] <<= 1;
-    regPackBases.insert(1 << regBaseIter);
   }
 
   if (transpose) {
@@ -403,21 +463,13 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   // For the transpose case, increase the vBlocks along row dim to increase the
   // size of the tile width for prefetch.
   unsigned vBlocksDim = transpose ? rowDim : fastChangeDim;
-  for (unsigned regBaseIter = 0; regBaseIter < basesOfRegister.size();
-       ++regBaseIter) {
-    if (regPackBases.contains(1 << regBaseIter))
-      continue; // Skip the register already packed.
-    const std::vector<int> &base = basesOfRegister[regBaseIter];
-    if (!validateBase(base))
-      continue; // Skip as the bases are not trivial.
-    int dim = getFirstNonZeroDim(base);
-    if (dim != vBlocksDim || (tileShape[dim] * vBlocks) != base[dim])
-      continue;
+  while (std::optional<unsigned> regBaseIter =
+             findRegBase(vBlocksDim, tileShape[vBlocksDim] * vBlocks)) {
     if ((tileShape[vBlocksDim] * (vBlocks << 1)) >
         maskConstancyFastChangeDimLimit)
       break; // Should not exceed the mask constancy limit.
     vBlocks <<= 1;
-    regPackBases.insert(1 << regBaseIter);
+    regPackBases.insert(1 << *regBaseIter);
   }
   for (unsigned regBaseIter = 0; regBaseIter < basesOfRegister.size();
        ++regBaseIter) {
@@ -440,17 +492,16 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                              std::move(regPackBases));
 }
 
-BlockIOTileSizeInfo getBlockIOLoadTileSize(const LinearLayout &ll,
-                                           unsigned memContiguousDim,
-                                           unsigned elemSizeInBits,
-                                           AxisInfo *maskAxisInfo,
-                                           bool oneMatrixPerLoadForBT) {
+BlockIOTileSizeInfo
+getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
+                       unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
+                       bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
   constexpr unsigned MAX_TILE_HEIGHT_LOAD = 32;
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE = 8 * 4 * 8; // 8xd32. (and 4xd64)
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
           ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
-          oneMatrixPerLoadForBT);
+          oneMatrixPerLoadForBT, innerRowDimOnly);
 
   // Cap vBlocks for loads based on HW constraints.
   unsigned vBlocks = sizeInfo.vBlocks;
@@ -485,7 +536,8 @@ BlockIOTileSizeInfo getBlockIOStoreTileSize(const LinearLayout &ll,
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE =
       8 * 4 * 8; // the transpose store is not supported. This is a dummy input
   return getBlockIOTileSize<MAX_TILE_HEIGHT_STORE, MAX_BITS_WIDTH_TRANSPOSE>(
-      ll, memContiguousDim, elemSizeInBits, maskAxisInfo, false);
+      ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+      /*oneMatrixPerLoadForBT=*/false, /*innerRowDimOnly=*/false);
 }
 
 BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &ll,
@@ -498,7 +550,8 @@ BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &ll,
       64 * 8; // for prefetching, still 64 bytes for transpose case.
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
-          ll, memContiguousDim, elemSizeInBits, maskAxisInfo, false);
+          ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+          /*oneMatrixPerLoadForBT=*/false, /*innerRowDimOnly=*/false);
 
   // Cap vBlocks for prefetches based on HW constraints.
   unsigned vBlocks = sizeInfo.vBlocks;
@@ -751,10 +804,11 @@ FailureOr<LinearLayout> computeTransposeShuffleMapping(
 bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
                              unsigned elemSizeInBits,
                              RankedTensorType tensorType,
-                             bool oneMatrixPerLoadForBT,
-                             AxisInfo *maskAxisInfo) {
-  auto sizeInfo = getBlockIOLoadTileSize(ll, memContiguousDim, elemSizeInBits,
-                                         maskAxisInfo, oneMatrixPerLoadForBT);
+                             bool oneMatrixPerLoadForBT, AxisInfo *maskAxisInfo,
+                             bool innerRowDimOnly) {
+  auto sizeInfo =
+      getBlockIOLoadTileSize(ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
+                             oneMatrixPerLoadForBT, innerRowDimOnly);
   if (!sizeInfo.isValid())
     return false;
 
@@ -813,11 +867,47 @@ bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
   return true;
 }
 
+// Folds the first column v-block of a 16-wide, 16-bit SG16 store tile into a
+// 32-wide row by moving its register basis ahead of the row bases, so each
+// lane's registers are ordered [r0 blk0, r0 blk1, r1 blk0, ...].
+static bool foldColumnBlockIntoRow(const LinearLayout &ll,
+                                   BlockIOTileSizeInfo &sizeInfo,
+                                   unsigned elemSizeInBits, MLIRContext *ctx) {
+  constexpr int kSubGroupSize = 16;
+  StringAttr kRegister = StringAttr::get(ctx, "register");
+  if (elemSizeInBits != 16 || sizeInfo.vBlocks < 2 ||
+      !sizeInfo.regPackedBases ||
+      ll.getInDimSize(StringAttr::get(ctx, "lane")) != kSubGroupSize)
+    return false;
+
+  // The tile walk orders the bases [packed..., rows..., v-blocks..., rest...];
+  // a 16-column first v-block right after the rows means unpacked lanes.
+  const SetVector<unsigned> &bases = *sizeInfo.regPackedBases;
+  auto basisOf = [&](unsigned regBit) {
+    return ll.getBasis(kRegister, llvm::Log2_32(regBit));
+  };
+  unsigned numRows = 0;
+  while (numRows < bases.size() && basisOf(bases[numRows])[sizeInfo.rowDim] > 0)
+    ++numRows;
+  if (numRows == bases.size() ||
+      basisOf(bases[numRows])[sizeInfo.colDim] != kSubGroupSize)
+    return false;
+
+  SetVector<unsigned> reordered;
+  reordered.insert(bases[numRows]);
+  reordered.insert(bases.begin(), bases.end());
+  sizeInfo.regPackedBases = std::move(reordered);
+  sizeInfo.tileWidth *= 2;
+  return true;
+}
+
 bool validate2DBlockStoreTile(const LinearLayout &ll, unsigned memContiguousDim,
                               unsigned elemSizeInBits,
                               RankedTensorType tensorType,
                               AxisInfo *maskAxisInfo,
-                              BlockIOTileSizeInfo &sizeInfoOut) {
+                              BlockIOTileSizeInfo &sizeInfoOut,
+                              bool &foldedColumnBlockOut,
+                              bool allowColumnBlockFold) {
   // Compute the store tile geometry and reject configurations the 2D block
   // store cannot express. This mirrors the checks the store lowering applies;
   // keeping them here (rather than duplicated inline in each store lowering
@@ -839,6 +929,10 @@ bool validate2DBlockStoreTile(const LinearLayout &ll, unsigned memContiguousDim,
   // 2D block store does not support vnni packing.
   if (sizeInfo.vnni)
     return false;
+
+  foldedColumnBlockOut = allowColumnBlockFold &&
+                         foldColumnBlockIntoRow(ll, sizeInfo, elemSizeInBits,
+                                                tensorType.getContext());
 
   // The store always issues a single v-block per message.
   sizeInfo.vBlocks = 1;
@@ -964,14 +1058,17 @@ bool isDescriptorLoadLowerableTo2DBlock(
   }
   LinearLayout llEncoding = encoding.toLinearLayout(tensorTy.getShape());
   if (!validate2DBlockLoadTile(llEncoding, contiguousDim, elemSizeInBits,
-                               tensorTy, oneMatrixPerLoadForBT)) {
+                               tensorTy, oneMatrixPerLoadForBT,
+                               /*maskAxisInfo=*/nullptr,
+                               /*innerRowDimOnly=*/true)) {
     LDBG("Tile validation failed for descriptor load: " << *op);
     return false;
   }
 
   BlockIOTileSizeInfo sizeInfo =
       getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
-                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT);
+                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
+                             /*innerRowDimOnly=*/true);
 
   // For descriptor loads, the 2D block I/O tile must use only the inner 2
   // dims. Reject if rowDim or colDim falls in a batch dimension.
@@ -1078,15 +1175,18 @@ unsigned estimateLoadHWCost(RankedTensorType type, Operation *loadOp) {
 
   bool oneMatrixPerLoadForBT =
       loadOp->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
+  // Size the tile the way the lowering will: a descriptor load can only tile
+  // its inner two dims.
+  bool innerRowDimOnly = isa<triton::DescriptorLoadOp>(loadOp);
 
   if (!validate2DBlockLoadTile(ll, contiguousDim, elemSizeInBits, type,
                                oneMatrixPerLoadForBT,
-                               /*maskAxisInfo=*/nullptr))
+                               /*maskAxisInfo=*/nullptr, innerRowDimOnly))
     return estimateGatherCost(type);
 
-  BlockIOTileSizeInfo info =
-      getBlockIOLoadTileSize(ll, contiguousDim, elemSizeInBits,
-                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT);
+  BlockIOTileSizeInfo info = getBlockIOLoadTileSize(
+      ll, contiguousDim, elemSizeInBits,
+      /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT, innerRowDimOnly);
   if (!info.isValid())
     return estimateGatherCost(type);
 
@@ -1251,26 +1351,34 @@ varyingDims(Value v, ArrayRef<int64_t> tensorShape) {
   return dims;
 }
 
-/// A pitch-dim upper bound: `index < splat(bound)`.
+/// One side of a per-dimension boundary check.
 struct LimitCmp {
-  Value base; // null for a bare `arange`
-  Value bound;
+  bool isUpperBound;  // `index < bound` rather than `index >= 0`
+  Value base;         // null for a bare `arange`
+  OpFoldResult bound; // null for a lower bound
 };
 
 /// Match a single boundary-check conjunct along a dim of extent \p extent:
-/// `index < splat(bound)` or `splat(bound) > index`, where `index` is
-/// `base + arange(0, extent)` (see `matchBaseAndRange`). Signed only: the
-/// height formula assumes it.
-std::optional<LimitCmp> matchLimitCmp(Value conjunct, int64_t extent) {
+/// `index < splat(bound)` or `index >= 0`, either with the index on the
+/// left or swapped, where `index` is `base + arange(0, extent)` (see
+/// `matchBaseAndRange`). Signed only: an unsigned comparison means something
+/// else for a negative index, which is the case the lower bound covers.
+/// With \p allowConstBounds the bound may also be a splat constant.
+std::optional<LimitCmp> matchLimitCmp(Value conjunct, int64_t extent,
+                                      bool allowConstBounds) {
   Value cmpCandidate = stripExpandDims(peelBroadcasts(conjunct));
   auto cmpOp = cmpCandidate.getDefiningOp<arith::CmpIOp>();
   if (!cmpOp)
     return std::nullopt;
 
   Value index = cmpOp.getLhs(), bound = cmpOp.getRhs();
-  if (cmpOp.getPredicate() == arith::CmpIPredicate::sgt)
+  arith::CmpIPredicate pred = cmpOp.getPredicate();
+  if (pred == arith::CmpIPredicate::sgt || pred == arith::CmpIPredicate::sle) {
+    pred = pred == arith::CmpIPredicate::sgt ? arith::CmpIPredicate::slt
+                                             : arith::CmpIPredicate::sge;
     std::swap(index, bound);
-  else if (cmpOp.getPredicate() != arith::CmpIPredicate::slt)
+  }
+  if (pred != arith::CmpIPredicate::slt && pred != arith::CmpIPredicate::sge)
     return std::nullopt;
 
   std::optional<Value> base = matchBaseAndRange(index, extent);
@@ -1284,13 +1392,30 @@ std::optional<LimitCmp> matchLimitCmp(Value conjunct, int64_t extent) {
   if (*base && base->getType() != getElementTypeOrSelf(index.getType()))
     return std::nullopt;
 
+  if (pred == arith::CmpIPredicate::sge) {
+    // A lower bound is only recognised against zero: a non-zero one bounds a
+    // sub-range the hardware clamp cannot express.
+    Value zero = bound;
+    if (auto splatOp = zero.getDefiningOp<triton::SplatOp>())
+      zero = splatOp.getSrc();
+    if (!matchPattern(zero, m_Zero()))
+      return std::nullopt;
+    return LimitCmp{/*isUpperBound=*/false, *base, Value()};
+  }
+
   // computeRowLimitHeight handles i32 and i64 (e.g. an index promoted to i64
   // by `.to(tl.int64)`, issue #8565).
-  auto boundSplat = bound.getDefiningOp<triton::SplatOp>();
-  if (!boundSplat || !boundSplat.getSrc().getType().isInteger(32) &&
-                         !boundSplat.getSrc().getType().isInteger(64))
+  Type boundTy = getElementTypeOrSelf(bound.getType());
+  if (!boundTy.isInteger(32) && !boundTy.isInteger(64))
     return std::nullopt;
-  return LimitCmp{*base, boundSplat.getSrc()};
+  if (auto boundSplat = bound.getDefiningOp<triton::SplatOp>())
+    return LimitCmp{/*isUpperBound=*/true, *base, boundSplat.getSrc()};
+  DenseElementsAttr constBound;
+  if (allowConstBounds && matchPattern(bound, m_Constant(&constBound)) &&
+      constBound.isSplat())
+    return LimitCmp{/*isUpperBound=*/true, *base,
+                    constBound.getSplatValue<IntegerAttr>()};
+  return std::nullopt;
 }
 
 } // namespace
@@ -1312,7 +1437,8 @@ bool isZeroFillOther(Value other) {
 
 std::optional<BoundaryMaskInfo>
 matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
-                       unsigned contiguousDim, bool pitchDimIsBroadcast) {
+                       unsigned contiguousDim, bool pitchDimIsBroadcast,
+                       Operation *loadOp, bool allowConstBounds) {
   if (!mask || tensorShape.size() < 2 || !isZeroFillOther(other))
     return std::nullopt;
 
@@ -1323,7 +1449,8 @@ matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
   SmallVector<Value> conjuncts;
   collectConjuncts(mask, visited, conjuncts);
 
-  BoundaryMaskInfo info{pitchDim, {}, {}, {}};
+  BoundaryMaskInfo info{pitchDim, {}, {}, {}, {}, {}};
+  bool seenRowLower = false, seenColLower = false;
   for (Value conjunct : conjuncts) {
     std::optional<SmallVector<unsigned>> varying =
         varyingDims(conjunct, tensorShape);
@@ -1338,20 +1465,53 @@ matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
       continue;
     }
 
-    // Anything else has to be the bound along the pitch dim alone, the one
-    // the hardware clamps, and there can only be one.
-    if (dims.size() != 1 || dims.front() != pitchDim || info.rowBound)
+    // Anything else has to be a bound along exactly one of the two dims the
+    // hardware clamps.
+    if (dims.size() != 1)
       return std::nullopt;
+    unsigned dim = dims.front();
     std::optional<LimitCmp> limit =
-        matchLimitCmp(conjunct, tensorShape[pitchDim]);
+        matchLimitCmp(conjunct, tensorShape[dim], allowConstBounds);
     if (!limit)
       return std::nullopt;
-    info.rowBase = limit->base;
-    info.rowBound = limit->bound;
+
+    Value &base = (dim == pitchDim) ? info.rowBase : info.colBase;
+    OpFoldResult &bound = (dim == pitchDim) ? info.rowBound : info.colBound;
+    bool &seenLower = (dim == pitchDim) ? seenRowLower : seenColLower;
+    // A dim's two bounds must agree on where the index starts, or they are
+    // not the two halves of one boundary check.
+    if ((bound || seenLower) && base != limit->base)
+      return std::nullopt;
+    base = limit->base;
+    if (limit->isUpperBound) {
+      if (bound)
+        return std::nullopt;
+      bound = limit->bound;
+    } else {
+      if (seenLower)
+        return std::nullopt;
+      seenLower = true;
+    }
   }
 
-  // `base_height` cannot express a bound when every row is the same row.
-  if (!info.rowBound || pitchDimIsBroadcast)
+  // A lone lower bound has nothing for the surface to clamp to.
+  if ((seenRowLower && !info.rowBound) || (seenColLower && !info.colBound))
+    return std::nullopt;
+  if (!info.rowBound && !info.colBound)
+    return std::nullopt;
+  // `base_height` cannot express a row bound when every row is the same row.
+  if (info.rowBound && pitchDimIsBroadcast)
+    return std::nullopt;
+
+  // Both surfaces start at the tensor, so an index before it is read like any
+  // other. A lower bound is therefore only dropped where it is vacuous, i.e.
+  // where the index provably cannot be negative at the load. A null base is a
+  // bare `arange`, which starts at zero.
+  auto isNonNegative = [&](Value base) {
+    return !base || (loadOp && valueIsNonNegative(base, loadOp));
+  };
+  if ((seenRowLower && !isNonNegative(info.rowBase)) ||
+      (seenColLower && !isNonNegative(info.colBase)))
     return std::nullopt;
 
   return info;
@@ -1362,12 +1522,93 @@ std::optional<RowLimitMaskInfo> matchRowLimitMask(Value mask, Value other,
                                                   unsigned contiguousDim,
                                                   bool pitchDimIsBroadcast) {
   std::optional<BoundaryMaskInfo> m = matchBoundaryCheckMask(
-      mask, other, tensorShape, contiguousDim, pitchDimIsBroadcast);
-  if (!m || m->extraPreds.size() > 1)
+      mask, other, tensorShape, contiguousDim, pitchDimIsBroadcast,
+      /*loadOp=*/nullptr);
+  if (!m || m->colBound || m->extraPreds.size() > 1)
     return std::nullopt;
-  return RowLimitMaskInfo{m->boundedDim, m->rowBase, m->rowBound,
+  // Without `allowConstBounds` a bound is always a scalar.
+  return RowLimitMaskInfo{m->boundedDim, m->rowBase, cast<Value>(m->rowBound),
                           m->extraPreds.empty() ? Value()
                                                 : m->extraPreds.front()};
+}
+
+/// Whether \p v is a multiple of \p divisor: a constant by its value, a null
+/// one being a bare `arange`'s zero base. A scalar needs both checks, as in
+/// `isDescriptorIndexAligned`: the dataflow analysis trusts `tt.divisibility`
+/// hints, and `isDivisible` refuses some induction variables the analysis
+/// admits, so the conjunction only refuses more than either alone.
+static bool
+isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
+                     triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+  if (!v)
+    return true;
+  if (auto attr = dyn_cast<Attribute>(v))
+    return cast<IntegerAttr>(attr).getValue().srem(divisor) == 0;
+  auto scalar = cast<Value>(v);
+  const AxisInfo *axis = axisInfo.getAxisInfo(scalar);
+  int64_t div = axis ? axis->getDivisibility(0) : 1;
+  return div % divisor == 0 &&
+         isDivisible(triton::intel::getFinalValue(scalar), divisor);
+}
+
+bool colLimitIsHWCompatible(const BoundaryMaskInfo &info,
+                            triton::intel::ModuleAxisInfoAnalysis &axisInfo,
+                            unsigned elemSizeInBits) {
+  if (!info.colBound)
+    return true;
+  // The width is counted in bytes, so a sub-byte element has no exact one.
+  if (elemSizeInBits < 8 || elemSizeInBits % 8 != 0)
+    return false;
+  unsigned divisor =
+      get2DBlockIOWidthGranuleBytes(elemSizeInBits) / (elemSizeInBits / 8);
+  return isProvablyMultipleOf(info.colBound, divisor, axisInfo) &&
+         isProvablyMultipleOf(info.colBase, divisor, axisInfo);
+}
+
+StoreBoundaryClamp
+matchStoreBoundaryClamp(triton::StoreOp op, unsigned contiguousDim,
+                        std::optional<int64_t> pitchBytes,
+                        triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+  // Read on every call: a cached value would outlive a change to it.
+  if (triton::tools::getBoolEnv("TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
+    return {};
+  auto tensorTy = dyn_cast<RankedTensorType>(op.getValue().getType());
+  if (!tensorTy || !pitchBytes)
+    return {};
+  ArrayRef<int64_t> shape = tensorTy.getShape();
+  if (shape.size() < 2 || contiguousDim >= shape.size())
+    return {};
+  unsigned elemSizeInBits =
+      getIntOrFloatOrPtrBitWidth(tensorTy.getElementType());
+
+  // A message the clamp enables is new and needs pitch >= base_width, which is
+  // at most max(rowBytes, 64) plus 63 bytes of alignment compensation.
+  int64_t rowBytes = llvm::divideCeil(shape[contiguousDim] * elemSizeInBits, 8);
+  int64_t compensation = needs2DBlockIOAlignmentCompensation(op) ? 63 : 0;
+  if (*pitchBytes < std::max<int64_t>(rowBytes, 64) + compensation)
+    return {};
+
+  // A pitch is given only for a positive stride.
+  std::optional<BoundaryMaskInfo> m = matchBoundaryCheckMask(
+      op.getMask(), /*other=*/Value(), shape, contiguousDim,
+      /*pitchDimIsBroadcast=*/false, op, /*allowConstBounds=*/true);
+  if (!m || !m->extraPreds.empty())
+    return {};
+
+  // `INT_MAX` is `P - 1` modulo a power of two `P`, so a base that is a
+  // multiple of `P >= extent` leaves room for `base + arange(0, extent)`.
+  auto clampDim = [&](Value base, OpFoldResult bound,
+                      int64_t extent) -> std::optional<StoreDimClamp> {
+    if (!bound ||
+        !isProvablyMultipleOf(base, llvm::PowerOf2Ceil(extent), axisInfo))
+      return std::nullopt;
+    return StoreDimClamp{base, bound, extent};
+  };
+  StoreBoundaryClamp clamp;
+  clamp.row = clampDim(m->rowBase, m->rowBound, shape[m->boundedDim]);
+  if (colLimitIsHWCompatible(*m, axisInfo, elemSizeInBits))
+    clamp.col = clampDim(m->colBase, m->colBound, shape[contiguousDim]);
+  return clamp;
 }
 
 Value materializeExtraPred(OpBuilder &builder, Location loc, Value extraPred,
@@ -1417,6 +1658,15 @@ Value computeRowLimitHeight(OpBuilder &builder, Location loc, Value bound,
   Value clamped = arith::MinUIOp::create(builder, loc, diff64, extent64);
   clamped = arith::SelectOp::create(builder, loc, empty, zero64, clamped);
   return arith::TruncIOp::create(builder, loc, i32Ty, clamped);
+}
+
+Value computeColLimitWidth(OpBuilder &builder, Location loc, Value bound,
+                           Value colBase, int64_t colExtent,
+                           unsigned elemSizeInBytes) {
+  Value elems = computeRowLimitHeight(builder, loc, bound, colBase, colExtent);
+  Value elemBytes = arith::ConstantOp::create(
+      builder, loc, builder.getI32IntegerAttr(elemSizeInBytes));
+  return arith::MulIOp::create(builder, loc, elems, elemBytes);
 }
 
 } // namespace mlir::triton::gpu::intel

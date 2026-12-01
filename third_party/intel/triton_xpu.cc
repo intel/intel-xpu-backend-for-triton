@@ -64,8 +64,9 @@ static uint32_t findKernels(llvm::Module &M,
 }
 
 void init_triton_intel_passes_ttir(py::module_ &&m) {
-  ADD_PASS_WRAPPER_0("add_rewrite_tensor_descriptor_to_pointer",
-                     intel::createTritonRewriteTensorDescriptorToPointer);
+  ADD_PASS_OPTION_WRAPPER_1("add_rewrite_tensor_descriptor_to_pointer",
+                            intel::createTritonRewriteTensorDescriptorToPointer,
+                            int32_t);
   ADD_PASS_WRAPPER_0("add_remove_masks", intel::createTritonIntelRemoveMasks);
   ADD_PASS_WRAPPER_0("add_stride_versioning",
                      intel::createTritonIntelStrideVersioning);
@@ -78,6 +79,8 @@ void init_triton_intel_passes_ttir(py::module_ &&m) {
                      intel::createTritonIntelSimplifySignedArithmetic);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi",
                      intel::createTritonIntelGPUFoldTrueCmpI);
+  ADD_PASS_WRAPPER_0("add_triton_licm",
+                     intel::createTritonIntelLoopInvariantCodeMotion);
   ADD_FUNC_PASS_WRAPPER_0("add_prepare_if_combining",
                           intel::createTritonIntelGPUPrepareIfCombining);
   ADD_PASS_OPTION_WRAPPER_1("add_reassociate_dot_scale",
@@ -88,19 +91,27 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
   ADD_PASS_OPTION_WRAPPER_1(
       "add_to_llvmir", gpu::intel::createConvertTritonIntelGPUToLLVM, bool);
   ADD_PASS_WRAPPER_0("add_gen_to_llvm", createConvertTritonGENToLLVM);
-  ADD_PASS_OPTION_WRAPPER_1("add_accelerate_matmul",
+  ADD_PASS_OPTION_WRAPPER_2("add_accelerate_matmul",
                             gpu::intel::createTritonIntelGPUAccelerateMatmul,
-                            std::string);
+                            std::string, bool);
   ADD_PASS_WRAPPER_0("add_fold_fp_to_fp",
                      gpu::intel::createTritonIntelGPUFoldFpToFp);
+  ADD_PASS_WRAPPER_0(
+      "add_mark_fast_math_reassoc_barriers",
+      gpu::intel::createTritonIntelGPUMarkFastMathReassocBarriers);
   ADD_PASS_OPTION_WRAPPER_2(
       "add_stage_large_fma_dots_via_slm",
       gpu::intel::createTritonIntelGPUStageLargeFMADotsViaSLM, unsigned, bool);
   ADD_PASS_WRAPPER_0("add_rewrite_stack_ptr",
                      gpu::intel::createTritonIntelGPURewriteStackPtr);
-  ADD_PASS_OPTION_WRAPPER_5("add_pipeline",
-                            gpu::intel::createTritonIntelGPUPipeline, int, bool,
-                            std::string, unsigned, unsigned);
+  m.def("add_pipeline",
+        [](mlir::PassManager &pm, int numStages, bool useBarrier,
+           bool tileBarrier, std::string deviceArch, unsigned coreClockKhz,
+           unsigned memClockMhz) {
+          pm.addPass(gpu::intel::createTritonIntelGPUPipeline(
+              {numStages, useBarrier, tileBarrier, deviceArch, coreClockKhz,
+               memClockMhz}));
+        });
   ADD_PASS_WRAPPER_0("add_allocate_shared_memory",
                      gpu::intel::createIntelAllocateSharedMemory);
   ADD_PASS_WRAPPER_0("add_remove_layout_conversions",
@@ -131,10 +142,16 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
               &gpu::intel::TritonAnnotateModuleOptions::supportBF16Conversion)
       .def_rw("support_predicated_io",
               &gpu::intel::TritonAnnotateModuleOptions::supportPredicatedIO)
+      .def_rw("support_subgroup_bitcast_shuffle",
+              &gpu::intel::TritonAnnotateModuleOptions::
+                  supportSubgroupBitcastShuffle)
       .def_rw("support_subgroup_matrix_multiply_accumulate",
               &gpu::intel::TritonAnnotateModuleOptions::supportDPAS)
       .def_rw("support_subgroup_scaled_matrix_multiply_accumulate",
               &gpu::intel::TritonAnnotateModuleOptions::supportBlockScaleDPAS)
+      .def_rw("support_subgroup_scaled_matrix_multiply_accumulate_fp4",
+              &gpu::intel::TritonAnnotateModuleOptions::
+                  supportBlockScaleDPASWithFP4)
       .def_rw("support_f4_conversion",
               &gpu::intel::TritonAnnotateModuleOptions::supportF4Conversion)
       .def_rw("support_f8_conversion",
@@ -153,6 +170,8 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
       .def_rw("target_arch",
               &gpu::intel::TritonAnnotateModuleOptions::targetArch)
       .def_rw("is_lts", &gpu::intel::TritonAnnotateModuleOptions::isLTS)
+      .def_rw("store_l1_write_back",
+              &gpu::intel::TritonAnnotateModuleOptions::storeL1WriteBack)
       .def_rw("is_fast_math",
               &gpu::intel::TritonAnnotateModuleOptions::isFastMath)
       .def_rw("sub_32_dpas",
@@ -189,6 +208,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                      gpu::intel::createTritonIntelGPUAnnotateCacheControl);
   ADD_PASS_WRAPPER_0("add_widen_load_store_encoding",
                      gpu::intel::createTritonIntelGPUWidenLoadStoreEncoding);
+  ADD_PASS_WRAPPER_0(
+      "add_rewrite_tensor_descriptor_gather_scatter",
+      gpu::intel::createTritonIntelGPURewriteDescriptorGatherScatter);
 }
 
 void init_triton_intel_passes_arith(py::module_ &&m) {
@@ -411,6 +433,40 @@ void init_triton_intel(py::module_ &m) {
       return WalkResult::advance();
     });
     return result.wasInterrupted();
+  });
+
+  // Also clears the attribute, so a stale one is never kept.
+  m.def("set_use_genisa_2d_block_io", [](mlir::ModuleOp &mod, bool useGenISA) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getUseGenISA2DBlockIOAttrName();
+    if (!useGenISA)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
+  // Mirrors TRITON_INTEL_FAST_MATH, which set_fast_math applies to every
+  // input, on the module: Gluon and `.ttgir` inputs bypass annotate_module.
+  m.def("set_fast_math_attr", [](mlir::ModuleOp &mod, bool fastMath) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getFastMathAttrName();
+    if (!fastMath)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
+  // Also clears the attribute, so a stale one is never kept.
+  m.def("set_use_bf16_fpext", [](mlir::ModuleOp &mod, bool useFPExt) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getUseBF16FPExtAttrName();
+    if (!useFPExt)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
   });
 
   m.def("set_is_lts", [](mlir::ModuleOp &mod) {
