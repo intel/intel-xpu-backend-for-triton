@@ -343,7 +343,7 @@ class SpirvUtils:
     #
     # The type is not the only thing here that outlives an unload, so do not "fix" this by
     # moving `PyKernelArgType` into Python and restoring the unload: `load_binary` returns
-    # capsules whose destructors (`freeKernel`, `freeKernelBundle`) and whose name strings
+    # a module capsule whose destructor (`freeModule`) and whose name string
     # live in this module, and every `XPULauncher` holds callables from it. Unloading is safe
     # only once nothing reachable from Python can reference this module's code or storage.
     #
@@ -931,6 +931,22 @@ class XPUDriver(DriverBase):
     def build_proton_help_lib(self):
         dirname = os.path.dirname(os.path.realpath(__file__))
         return compile_module_from_src(src=Path(dirname).joinpath("proton_utils.cpp").read_text(), name="proton_utils")
+
+    def prepare_proton_session(self):
+        """What the XPU profiler needs from Python when a session starts: the SYCL queue and the path of its helper
+        library. proton/profile.py passes them to libproton.start() in tree, and the out-of-tree library
+        (third_party/proton/.../XpuptiRegistration.cpp) asks for them when it creates the profiler. If
+        TRITON_XPUPTI_LIB_PATH isn't set, it also points it at the intel-pti package.
+        Out of tree it runs under Proton's session lock, so it must not call Proton, and a start can hang while another
+        thread is in a Proton scope or op. Fixing that needs Proton to call registered factories outside the lock."""
+        try:
+            for f in importlib.metadata.files("intel-pti") or ():
+                if "libpti_view.so" in f.name:
+                    os.environ.setdefault("TRITON_XPUPTI_LIB_PATH", str(Path(f.locate()).parent.resolve()))
+                    break
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        return self.utils.get_sycl_queue(), str(self.build_proton_help_lib())
 
     def get_active_torch_device(self):
         import torch
