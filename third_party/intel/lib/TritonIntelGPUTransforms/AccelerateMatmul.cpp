@@ -341,9 +341,13 @@ public:
     // This pattern only handles tt.dot_scaled on targets with block scale
     // DPAS, which takes fp8 operands as they are even where the non-scaled
     // DPAS does not (#8986).
-    if constexpr (std::is_same_v<OpTy, tt::DotScaledOp>)
-      if (!dpasCap->supportsFP8)
-        dpasCap.emplace(dpasCap->executionSize, /*dpasSupportsFP8=*/true);
+    if constexpr (std::is_same_v<OpTy, tt::DotScaledOp>) {
+      if (!dpasCap->supportsFP8) {
+        // emplace destroys the current value before it constructs the new one.
+        unsigned executionSize = dpasCap->executionSize;
+        dpasCap.emplace(executionSize, /*dpasSupportsFP8=*/true);
+      }
+    }
 
     // Create a DPAS encoding for the requested number of warps.
     ArrayRef<int64_t> retShape = oldRetType.getShape();

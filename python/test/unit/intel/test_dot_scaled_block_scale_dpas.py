@@ -67,8 +67,7 @@ def _cri_target(fp8_dpas):
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("fp8_dpas", [True, False])
 def test_fp8_dot_scaled_lowers_to_block_scale_dpas(fp8_dpas):
-    # Block scale DPAS takes fp8 operands whether or not the target also reports fp8 DPAS. Without fp8 DPAS, this
-    # used to abort in the DPAS lowering with "Unsupported dpas type found: 13" (#8986). Compile only: no CRI needed.
+    # Block scale DPAS takes fp8 operands whether or not the target also reports fp8 DPAS (#8986).
     sig = {
         "A": "*fp8e4nv", "B": "*fp8e4nv", "A_scale": "*u8", "B_scale": "*u8", "C": "*bf16", "M": "i32", "N": "i32", "K":
         "i32", "BM": "constexpr", "BN": "constexpr", "BK": "constexpr"

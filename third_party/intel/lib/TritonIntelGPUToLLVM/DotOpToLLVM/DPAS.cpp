@@ -889,8 +889,8 @@ LogicalResult convertDPAS(OpTy op, typename OpTy::Adaptor adaptor,
   DotOpDPASConversionHelper helper(dpasLayout, rewriter, typeConverter,
                                    op.getLoc());
 
-  // The engine types must match the ones AccelerateMatmul assigned.
-  if (!ttgi::DPASAnalysisFactory::usesXe3PEngineTypes(mod))
+  // Same choice as createDPASAnalysis, whose canUseDPAS accepted this dot.
+  if (!ttgi::DPASAnalysisFactory::hasFP8OperandDPAS(mod))
     return helper.convertDot<OpTy, ttgi::DPASEngineTypeXe2>(op, adaptor);
 
   return helper.convertDot<OpTy, ttgi::DPASEngineTypeXe3P>(op, adaptor);
