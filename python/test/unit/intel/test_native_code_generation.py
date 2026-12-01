@@ -1,14 +1,61 @@
 import re
 import subprocess
 import os
+from types import SimpleNamespace
 
 import pytest
 import triton
 import triton.language as tl
+import triton.backends.intel.compiler as intel_compiler
 
 from triton._internal_testing import numpy_random, to_triton, is_xpu_cri
-from triton.backends.intel.compiler import (REBUILD_SPILL_BYTES_PER_THREAD, XPUBackend, accepts_default_grf,
-                                            extract_spill_size_from_zebin)
+from triton.backends.intel.compiler import (ATTENTION_IGC_OPTIONS, REBUILD_SPILL_BYTES_PER_THREAD, XPUBackend,
+                                            XPUOptions, accepts_default_grf, extract_spill_size_from_zebin)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("shader_dump", [False, True])
+def test_attention_igc_build_options(monkeypatch, fresh_knobs, tmp_path, enabled, shader_dump):
+    fresh_knobs.intel.gen_native_code = False
+    fresh_knobs.intel.dump_shader_info = shader_dump
+    fresh_knobs.intel.disable_igc_opt = False
+    options = XPUOptions(enable_attention_igc_opts=enabled, is_lts=False)
+    assert options.generate_native_code == (enabled or shader_dump)
+    assert options.hash() != XPUOptions(enable_attention_igc_opts=not enabled, is_lts=False).hash()
+
+    metadata = {
+        "target": SimpleNamespace(arch={"driver_version": "1.18.40885"}),
+        "cache_dir": str(tmp_path),
+        "max_grf_mode": "512",
+        "build_flags": "-existing-flag",
+    }
+    monkeypatch.setattr(intel_compiler, "intel", SimpleNamespace(translate_to_spirv=lambda *_: (b"spv", "kernel")))
+    monkeypatch.setattr(XPUBackend, "is_lts", staticmethod(lambda _: False))
+    monkeypatch.setattr(XPUBackend, "device_arch", "cri", raising=False)
+    assert XPUBackend.make_spv("llir", metadata, options) == b"spv"
+    for option in ATTENTION_IGC_OPTIONS:
+        assert (option in metadata["build_flags"]) is enabled
+    assert "-existing-flag" in metadata["build_flags"]
+
+    commands = []
+
+    def run_ocloc(command, **kwargs):
+        commands.append(command.copy())
+        with open(command[command.index("-o") + 1], "wb") as file:
+            file.write(b"zebin")
+
+    monkeypatch.setattr(intel_compiler.subprocess, "check_output", run_ocloc)
+    spill_sizes = iter((2048, 0))
+    monkeypatch.setattr(intel_compiler, "extract_spill_size_from_zebin", lambda _: next(spill_sizes))
+    assert XPUBackend.make_zebin(b"spv", metadata, options) == b"zebin"
+    assert len(commands) == 2
+    for command in commands:
+        flags = command[-1]
+        assert flags.count("-igc_opts") == int(enabled or shader_dump)
+        assert ("ShaderDumpEnable=1" in flags) is shader_dump
+        for option in ATTENTION_IGC_OPTIONS:
+            assert (option in flags) is enabled
+    assert "-cl-intel-512-GRF-per-thread" in metadata["build_flags"]
 
 
 def _igc_version() -> tuple[int, int] | None:

@@ -31,6 +31,17 @@ except ImportError:
 
 instrument = functools.partial(_instrument, backend="intel")
 
+ATTENTION_IGC_OPTIONS = (
+    "VectorizerSIMD32ExtendedLegality=1",
+    "AssumeFullMaskForClusterCandidates=1",
+    "VectorizerShareSIMD32Reciprocals=1",
+    "CodeSchedulingPredictCompactClusterPressure=1",
+)
+
+
+def _format_igc_options(options):
+    return "-igc_opts '," + ",".join(options) + "'"
+
 
 @dataclass
 class XPUOptions:
@@ -61,6 +72,8 @@ class XPUOptions:
     # Default TRITON_INTEL_PIPELINE_TILE_BARRIER (on); a kernel option, so it is part of the cache key.
     tile_barrier: bool = True
     enable_cooperation_forwarding: bool = True
+    # Experimental local-IGC options for SIMD32 attention.
+    enable_attention_igc_opts: bool = False
     # Opt-in (TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL when unset); a kernel option, so a triton.Config can autotune it.
     prefetch_cost_model: bool = False
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
@@ -95,7 +108,7 @@ class XPUOptions:
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
         if self.num_warps <= 0 or (self.num_warps & (self.num_warps - 1)) != 0:
             raise AssertionError("num_warps must be a power of 2")
-        self.generate_native_code = (knobs.intel.gen_native_code
+        self.generate_native_code = (self.enable_attention_igc_opts or knobs.intel.gen_native_code
                                      or knobs.intel.dump_shader_info) or self.generate_native_code
 
     def hash(self):
@@ -879,6 +892,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
         if knobs.intel.disable_igc_opt:
             metadata["build_flags"] += " -cl-opt-disable"
+        if options.enable_attention_igc_opts:
+            metadata["build_flags"] += " " + _format_igc_options(ATTENTION_IGC_OPTIONS)
         return spirv
 
     @classmethod
@@ -890,7 +905,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if knobs.intel.dump_shader_info:
             # The IGC (Intel Graphic Compiler) only parses the options at first time in JIT-ing the binary per process.
             # Have to use the `ocloc` to generate the binary in sub-process to work around the limitation.
-            shader_dump_opt = f" -igc_opts ',DumpToCustomDir={metadata['cache_dir']},ShaderDumpEnable=1'"
+            shader_dump_opt = _format_igc_options((f"DumpToCustomDir={metadata['cache_dir']}", "ShaderDumpEnable=1"))
 
         metadata["generate_native_code"] = options.generate_native_code
 
@@ -922,7 +937,16 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             base_build_flags = metadata["build_flags"]
             for grf_flag in retry_grf_mode_list:
                 metadata["build_flags"] = f"{base_build_flags} {grf_flag}".strip()
-                ocloc_cmd[-1] = metadata["build_flags"] + shader_dump_opt
+                ocloc_build_flags = metadata["build_flags"]
+                if shader_dump_opt:
+                    if options.enable_attention_igc_opts:
+                        attention_opts = _format_igc_options(ATTENTION_IGC_OPTIONS)
+                        dump_opts = (f"DumpToCustomDir={metadata['cache_dir']}", "ShaderDumpEnable=1")
+                        ocloc_build_flags = ocloc_build_flags.replace(
+                            attention_opts, _format_igc_options((*ATTENTION_IGC_OPTIONS, *dump_opts)))
+                    else:
+                        ocloc_build_flags += " " + shader_dump_opt
+                ocloc_cmd[-1] = ocloc_build_flags
                 try:
                     subprocess.check_output(ocloc_cmd, stderr=subprocess.STDOUT, text=True)
                     if options.grf_mode == "default":
