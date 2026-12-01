@@ -1,7 +1,7 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
 from .native import intel
-from .driver import compile_module_from_src, get_ocloc_version, has_spirv_2d_block_io, is_lts
+from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_extensions
@@ -75,6 +75,8 @@ class XPUOptions:
     is_lts: bool = True
     # Whether the SPIR-V 2D block I/O builtins can be used (#8858); see `has_spirv_2d_block_io`.
     has_spirv_2d_block_io: bool = True
+    # Whether bf16 -> f32 can be a plain `fpext`; see `has_bf16_fpext`.
+    has_bf16_fpext: bool = False
     # Whether these SPIR-V extensions are allowed; overwritten with the
     # ground-truth probe result in `parse_options`.
     allow_long_vector: bool = True
@@ -279,8 +281,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             # Try to find an arch-specific implementation in the .arch.<name> submodule.
             if not (dev_arch := knobs.intel.device_arch):
                 dirname = os.path.dirname(os.path.realpath(__file__))
-                parser = compile_module_from_src(src=Path(os.path.join(dirname, "arch_parser.c")).read_text(),
-                                                 name="arch_utils")
+                parser = compile_module_from_src(
+                    src=Path(os.path.join(dirname, "arch_parser.c")).read_text(encoding="utf-8"), name="arch_utils")
                 dev_arch = parser.parse_device_arch(target.arch.get('architecture', 0))
             mod_name = f"{__package__}.arch.{dev_arch}"
             try:
@@ -417,6 +419,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Like the probes above: `ocloc` consumes the SPIR-V of an AOT compile, the driver that of a JIT one.
         igc_version = (get_ocloc_version() if native else None) or self.target.arch.get("driver_version")
         options.has_spirv_2d_block_io = has_spirv_2d_block_io(igc_version)
+        options.has_bf16_fpext = has_bf16_fpext(igc_version)
         return options
 
     @staticmethod
@@ -555,7 +558,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm, opt.num_warps)
         passes.common.add_cse(pm)
         intel.passes.ttir.add_reassociate_dot_scale(pm, knobs.intel.fast_math)
-        passes.ttir.add_triton_licm(pm)
+        intel.passes.ttir.add_triton_licm(pm)
         intel.passes.ttir.add_remove_masks(pm)
         intel.passes.ttir.add_stride_versioning(pm)
         intel.passes.ttir.add_descriptor_versioning(pm)
@@ -652,7 +655,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         passes.ttgpuir.add_fuse_nested_loops(pm)
 
         passes.common.add_canonicalizer(pm)
-        passes.ttir.add_triton_licm(pm)
+        intel.passes.ttir.add_triton_licm(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
@@ -720,6 +723,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
+        intel.set_fast_math_attr(mod, knobs.intel.fast_math)
+        intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
         # nanoseconds.
@@ -759,6 +764,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
+        intel.passes.ttgpuir.add_mark_fast_math_reassoc_barriers(pm)
         intel.passes.ttgpuir.add_to_llvmir(pm, options.dynamic_shared_memory)
         intel.passes.ttgpuir.add_gen_to_llvm(pm)
         passes.common.add_canonicalizer(pm)

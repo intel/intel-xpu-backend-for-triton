@@ -6,8 +6,13 @@
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include <optional>
 
+namespace mlir {
+class DialectRegistry;
+} // namespace mlir
+
 namespace mlir::triton::AMD {
 void registerTargetInfo();
+void registerROCDLDialect(DialectRegistry &registry);
 
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
@@ -192,6 +197,9 @@ public:
   //   - CDNA4, CDNA5: all float types supported (CDNA5 adds PK_ADD_BF16)
   bool supportsBufferAtomicFadd(mlir::Type elementType) const {
     return targetFeatures.supportsBufferAtomicFadd(elementType);
+  }
+  bool supportsBufferAtomicFMinMax(mlir::Type elementType) const {
+    return targetFeatures.supportsBufferAtomicFMinMax(elementType);
   }
   // Returns the cache policy (cpol) immediate for buffer atomic instructions.
   // When hasUsers is true, sets SC0/TH_ATOMIC_RETURN to return pre-op value.

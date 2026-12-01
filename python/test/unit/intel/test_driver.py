@@ -1,7 +1,11 @@
+import gc
+import importlib.metadata
 import io
+import os
 import re
 import shutil
 import sys
+import weakref
 
 import pytest
 import torch
@@ -17,7 +21,7 @@ from triton.backends.intel import extension_utils
 from triton.backends.intel.compiler import REBUILD_SPILL_BYTES_PER_THREAD
 from triton.backends.compiler import GPUTarget
 from triton.backends.intel import compiler as intel_compiler
-from triton.backends.intel.driver import find_sycl_icpx, has_spirv_2d_block_io
+from triton.backends.intel.driver import find_sycl_icpx, has_bf16_fpext, has_spirv_2d_block_io
 from triton.backends.intel.errors import IntelGPUError
 from triton.runtime.errors import OutOfResources
 
@@ -282,6 +286,19 @@ def test_has_spirv_2d_block_io(version, expected):
     assert has_spirv_2d_block_io(version) is expected
 
 
+@pytest.mark.parametrize("version, expected", [
+    ("1.18.40196+8", False),  # compute-runtime 26.40.40196.8 (IGC 2.42.6), drops the abs of an fpext
+    ("1.18.40627", True),  # IGC 2.43.9, first verified
+    ("26.43.40627.1", True),  # an `ocloc` version
+    ("1.6.35096+9", False),  # LTS
+    ("garbage", False),  # unknown: keep the builtin
+    ("", False),
+    (None, False),
+])
+def test_has_bf16_fpext(version, expected):
+    assert has_bf16_fpext(version) is expected
+
+
 def _target_with_driver_version(version):
     target = driver.active.get_current_target()
     return GPUTarget(target.backend, {**target.arch, "driver_version": version}, target.warp_size)
@@ -310,6 +327,29 @@ def test_2d_block_io_lowering_follows_driver_version(device, fresh_knobs, versio
         assert genisa_loads > 0 and spirv_loads == 0
     else:
         assert spirv_loads > 0 and genisa_loads == 0
+
+
+@pytest.mark.parametrize("version, uses_fpext", [("1.18.40196+8", False),  # compute-runtime 26.40.40196.8 (IGC 2.42.6)
+                                                 ("1.18.40627", True),  # IGC 2.43.9
+                                                 ])
+def test_bf16_upcast_lowering_follows_driver_version(device, fresh_knobs, version, uses_fpext):
+    """bf16 -> f32 lowers to `fpext` only for a driver with IGC >= 2.43."""
+    fresh_knobs.intel.gen_native_code = False
+
+    @triton.jit
+    def _kernel(in_ptr, out_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        tl.store(out_ptr + offs, tl.load(in_ptr + offs).to(tl.float32))
+
+    src = triton.compiler.ASTSource(_kernel, signature={"in_ptr": "*bf16", "out_ptr": "*fp32", "BLOCK": "constexpr"},
+                                    constexprs={"BLOCK": 128})
+    llir = triton.compile(src, target=_target_with_driver_version(version)).asm["llir"]
+    fpexts = llir.count("fpext bfloat")
+    builtins = llir.count("ConvertBF16ToFINTEL")
+    if uses_fpext:
+        assert fpexts > 0 and builtins == 0
+    else:
+        assert builtins > 0 and fpexts == 0
 
 
 @pytest.mark.parametrize("native, ocloc_version, driver_version, expected", [
@@ -393,7 +433,7 @@ def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
                                             device)
 
 
-def test_load_binary_does_not_leak_kernel_capsule(device):
+def test_load_binary_does_not_leak_module(device):
 
     @triton.jit
     def _kernel(x_ptr):
@@ -403,7 +443,6 @@ def test_load_binary_does_not_leak_kernel_capsule(device):
     kernel = _kernel[(1, )](x)
 
     module = kernel.module
-    function = kernel.function
 
     # An object held by exactly one name, so the comparison does not depend on
     # whether `getrefcount` counts its own argument reference.
@@ -412,14 +451,86 @@ def test_load_binary_does_not_leak_kernel_capsule(device):
 
     assert sys.getrefcount(module) == baseline + 1, \
         "kernel.module capsule has a reference beyond the attribute and this local -- it leaked"
-    assert sys.getrefcount(function) == baseline + 1, \
-        "kernel.function capsule has a reference beyond the attribute and this local -- it leaked"
+
+
+@triton.jit
+def _add_one(x_ptr):
+    tl.store(x_ptr, tl.load(x_ptr) + 1)
+
+
+def _loaded(fn, device):
+    x = torch.zeros(1, dtype=torch.int32, device=device)
+    kernel = fn.warmup(x, grid=(1, ))
+    kernel._init_handles()
+    stream = driver.active.get_current_stream(driver.active.get_current_device())
+    return kernel, x, stream
+
+
+def test_kernel_handle_is_int(device):
+    kernel, _, _ = _loaded(_add_one, device)
+    assert type(kernel.function) is int and kernel.function != 0
+
+
+@pytest.mark.parametrize("handle, error, message", [(0, ValueError, "null kernel handle"), (None, TypeError, None)])
+def test_launch_rejects_bad_kernel_handle(device, handle, error, message):
+    kernel, x, stream = _loaded(_add_one, device)
+    signature = kernel.run.kernel_signature
+    refs = sys.getrefcount(signature)
+    entered = []
+    with pytest.raises(error, match=message):
+        kernel.run(1, 1, 1, stream, handle, kernel.packed_metadata, None, entered.append, None, x)
+    assert not entered, "the launch enter hook ran for a bad kernel handle"
+    assert sys.getrefcount(signature) == refs, "the rejected launch kept a reference to the kernel signature"
+    assert x.item() == 0
+
+
+def test_kernel_handle_valid_while_module_alive(device):
+
+    # Not `_add_one`: a failed test's traceback that holds its kernel would keep it alive.
+    @triton.jit
+    def _kernel(x_ptr):
+        tl.store(x_ptr, tl.load(x_ptr) + 1)
+
+    kernel, x, stream = _loaded(_kernel, device)
+    run, function, metadata = kernel.run, kernel.function, kernel.packed_metadata
+    module = kernel.module  # owns the kernel: `function` is valid only while it is alive
+    kernel_ref = weakref.ref(kernel)
+    _kernel.device_caches.clear()
+    del kernel
+    gc.collect()
+    assert kernel_ref() is None, "the CompiledKernel is still alive"
+    run(1, 1, 1, stream, function, metadata, None, None, None, x)
+    assert x.item() == 1
+    del module
 
 
 def test_wait_on_sycl_queue_error(device):
     # Pass an invalid (non-pointer) value to trigger conversion error
     with pytest.raises(RuntimeError, match=r"Failed to convert PyObject to void\* for queue.*"):
         driver.active.utils.wait_on_sycl_queue("invalid_queue_pointer")
+
+
+def test_prepare_proton_session(device, monkeypatch, tmp_path: pathlib.Path):
+    # What the out-of-tree XPU profiler (XpuptiRegistration.cpp) reads when a Proton session starts.
+    pti = tmp_path / "pti" / "libpti_view.so"
+
+    class File:
+        name = pti.name
+
+        def locate(self):
+            return pti
+
+    monkeypatch.setattr(importlib.metadata, "files", lambda dist: [File()])
+    # setenv records the original state first, so teardown also undoes what prepare_proton_session() sets
+    monkeypatch.setenv("TRITON_XPUPTI_LIB_PATH", "")
+    monkeypatch.delenv("TRITON_XPUPTI_LIB_PATH")
+    queue, path = driver.active.prepare_proton_session()
+    assert isinstance(queue, int) and queue != 0
+    assert pathlib.Path(path).is_file()
+    assert os.environ["TRITON_XPUPTI_LIB_PATH"] == str(pti.parent.resolve())
+    monkeypatch.setenv("TRITON_XPUPTI_LIB_PATH", str(tmp_path / "user"))
+    driver.active.prepare_proton_session()
+    assert os.environ["TRITON_XPUPTI_LIB_PATH"] == str(tmp_path / "user")
 
 
 def test_has_opencl_extension_error(device):
