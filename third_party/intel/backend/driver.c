@@ -39,33 +39,27 @@
 static std::vector<std::pair<sycl::device, ze_device_handle_t>>
     g_sycl_l0_device_list;
 
-// Cache for IntelGPUError exception class
+// IntelGPUError, set by `set_intel_gpu_error_class`: the backend's package
+// name differs between builds, so it is not imported here by name.
 static PyObject *g_intel_gpu_error_class = nullptr;
 // Cache for OutOfResources exception class (autotune-friendly)
 static PyObject *g_out_of_resources_class = nullptr;
 
+extern "C" EXPORT_FUNC PyObject *set_intel_gpu_error_class(PyObject *cls) {
+  if (!PyExceptionClass_Check(cls)) {
+    PyErr_SetString(PyExc_TypeError, "expected an exception class");
+    return NULL;
+  }
+  Py_INCREF(cls);
+  Py_XDECREF(g_intel_gpu_error_class);
+  g_intel_gpu_error_class = cls;
+  Py_RETURN_NONE;
+}
+
 static PyObject *getIntelGPUErrorClass() {
-  if (g_intel_gpu_error_class != nullptr) {
-    return g_intel_gpu_error_class;
-  }
-
-  PyObject *module = PyImport_ImportModule("triton.backends.intel.errors");
-  if (module == nullptr) {
-    PyErr_SetString(PyExc_ImportError,
-                    "cannot import triton.backends.intel.errors");
-    return NULL;
-  }
-
-  g_intel_gpu_error_class = PyObject_GetAttrString(module, "IntelGPUError");
-  Py_DECREF(module);
-
-  if (g_intel_gpu_error_class == nullptr) {
-    PyErr_SetString(
-        PyExc_AttributeError,
-        "cannot find IntelGPUError in triton.backends.intel.errors");
-    return NULL;
-  }
-
+  if (g_intel_gpu_error_class == nullptr)
+    PyErr_SetString(PyExc_RuntimeError,
+                    "set_intel_gpu_error_class was not called");
   return g_intel_gpu_error_class;
 }
 

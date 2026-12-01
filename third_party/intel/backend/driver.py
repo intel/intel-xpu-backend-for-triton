@@ -22,6 +22,7 @@ from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
 from triton.backends.driver import expand_signature, get_kernel_argument_layout, wrap_handle_tensordesc_impl
 from . import native
+from .errors import IntelGPUError
 
 # A hard-coded cache version that can be updated when we know that the cached file is invalid and
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
@@ -290,6 +291,10 @@ class SpirvUtils:
         self.shared_library.init_PyKernelArgType.restype = ctypes.py_object
         self.shared_library.init_PyKernelArgType.argtypes = tuple()
 
+        self.shared_library.set_intel_gpu_error_class.restype = ctypes.py_object
+        self.shared_library.set_intel_gpu_error_class.argtypes = (ctypes.py_object, )
+        self.shared_library.set_intel_gpu_error_class(IntelGPUError)
+
     def __getattribute__(self, name):
         if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "get_last_selected_build_flags",
                     "sycl_queue_memset", "build_signature_metadata", "init_PyKernelArgType"):
@@ -319,7 +324,6 @@ class SpirvUtils:
         try:
             return self.shared_library.load_binary(args)
         except Exception as e:
-            from .errors import IntelGPUError
             from triton.runtime.errors import OutOfResources
             if isinstance(e, OutOfResources):
                 raise

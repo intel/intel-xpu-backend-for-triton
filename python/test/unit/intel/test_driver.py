@@ -1,3 +1,4 @@
+import importlib.abc
 import importlib.metadata
 import io
 import os
@@ -410,7 +411,19 @@ def test_load_binary_error_device_error(device, tmp_path: pathlib.Path):
                                             device_count)
 
 
-def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
+class _BlockModule(importlib.abc.MetaPathFinder):
+
+    def __init__(self, name):
+        self.name = name
+
+    def find_spec(self, name, path=None, target=None):
+        if name == self.name:
+            raise ModuleNotFoundError(f"blocked: {name}")
+        return None
+
+
+@pytest.mark.parametrize("errors_importable", [True, False])
+def test_load_binary_error_kernel_error(errors_importable, device, tmp_path: pathlib.Path, monkeypatch):
     ir = """
     module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.support_bf16_conversion, ttig.support_dpas, ttig.support_sg_2d_block, ttig.target_arch = "spir64"} {
       tt.func public @empty_func() {
@@ -424,6 +437,11 @@ def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
     kernel = triton.compile(str(temp_file))
 
     device = driver.active.get_current_device()
+
+    if not errors_importable:
+        # `driver.c` raises the class `driver.py` hands it, so the backend's package name does not matter.
+        monkeypatch.delitem(sys.modules, IntelGPUError.__module__)
+        monkeypatch.setattr(sys, "meta_path", [_BlockModule(IntelGPUError.__module__), *sys.meta_path])
 
     with pytest.raises(IntelGPUError, match=r".*ZE_RESULT_ERROR_INVALID_KERNEL_NAME.*"):
         _ = driver.active.utils.load_binary("invalid name", kernel.kernel, kernel.metadata.shared,
