@@ -452,9 +452,17 @@ def write_triton_kernels(dir, src, util_src):
     return kernel_path
 
 
+def _aot_tool(name):
+    """The AOT tool to test: the XPU backend ships its own compile.py and link.py."""
+    if is_xpu():
+        import triton.backends.intel.tools
+        return os.path.join(triton.backends.intel.tools.__path__[0], name)
+    return os.path.join(triton.tools.__path__[0], name)
+
+
 def _compile_kernel(dir, signature, kernel_name, out_name, out_path, num_warps, grid, generate_native_code, kernel_path,
                     target=None):
-    compiler_path = os.path.join(triton.tools.__path__[0], "compile.py")
+    compiler_path = _aot_tool("compile.py")
     cmd_args = [
         sys.executable, compiler_path, "-n", kernel_name, "--signature", signature, "--out-name", out_name, "-o",
         out_path, "-w",
@@ -507,7 +515,7 @@ def compile_aot_kernels(dir, kernel_path, dtype, BM, BN, BK, generate_native_cod
 
 
 def link_aot_kernels(dir):
-    linker_path = os.path.join(triton.tools.__path__[0], "link.py")
+    linker_path = _aot_tool("link.py")
 
     # link all desired configs
     h_files = glob.glob(os.path.join(dir, "*.h"))
