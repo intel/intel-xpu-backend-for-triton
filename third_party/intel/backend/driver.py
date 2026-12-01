@@ -377,7 +377,7 @@ class SpirvUtils:
     #
     # The type is not the only thing here that outlives an unload, so do not "fix" this by
     # moving `PyKernelArgType` into Python and restoring the unload: `load_binary` returns
-    # capsules whose destructors (`freeKernel`, `freeKernelBundle`) and whose name strings
+    # a module capsule whose destructor (`freeModule`) and whose name string
     # live in this module, and every `XPULauncher` holds callables from it. Unloading is safe
     # only once nothing reachable from Python can reference this module's code or storage.
     #
@@ -539,7 +539,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
     if cache_path is None:
         with tempfile.TemporaryDirectory() as tmpdir:
             src_path = os.path.join(tmpdir, "main.cpp")
-            with open(src_path, "w") as f:
+            with open(src_path, "w", encoding="utf-8") as f:
                 f.write(src)
             extra_compiler_args = []
             if COMPILATION_HELPER.libsycl_dir:
@@ -610,8 +610,8 @@ class XPUUtils(object):
         dirname = os.path.dirname(os.path.realpath(__file__))
         # we save `spirv_utils` module so that the destructor is not called prematurely, which will unload the dll
         # and can cause `Fatal Python error: Segmentation fault`
-        mod = compile_module_from_src(src=Path(os.path.join(dirname, "driver.c")).read_text(), name="spirv_utils",
-                                      eventless_submit=self._use_eventless_submit())
+        mod = compile_module_from_src(src=Path(os.path.join(dirname, "driver.c")).read_text(encoding="utf-8"),
+                                      name="spirv_utils", eventless_submit=self._use_eventless_submit())
         global PyKernelArg
         global ARG_CONSTEXPR
         global ARG_KERNEL
@@ -941,8 +941,8 @@ class XPUDriver(DriverBase):
         def update_device_arch(dev_property):
             if not (arch := knobs.intel.device_arch):
                 dirname = os.path.dirname(os.path.realpath(__file__))
-                parser = compile_module_from_src(src=Path(os.path.join(dirname, "arch_parser.c")).read_text(),
-                                                 name="arch_utils")
+                parser = compile_module_from_src(
+                    src=Path(os.path.join(dirname, "arch_parser.c")).read_text(encoding="utf-8"), name="arch_utils")
                 arch = parser.parse_device_arch(dev_property["architecture"])
             dev_property["arch"] = arch
 
@@ -963,7 +963,24 @@ class XPUDriver(DriverBase):
 
     def build_proton_help_lib(self):
         dirname = os.path.dirname(os.path.realpath(__file__))
-        return compile_module_from_src(src=Path(dirname).joinpath("proton_utils.cpp").read_text(), name="proton_utils")
+        return compile_module_from_src(src=Path(dirname).joinpath("proton_utils.cpp").read_text(encoding="utf-8"),
+                                       name="proton_utils")
+
+    def prepare_proton_session(self):
+        """What the XPU profiler needs from Python when a session starts: the SYCL queue and the path of its helper
+        library. proton/profile.py passes them to libproton.start() in tree, and the out-of-tree library
+        (third_party/proton/.../XpuptiRegistration.cpp) asks for them when it creates the profiler. If
+        TRITON_XPUPTI_LIB_PATH isn't set, it also points it at the intel-pti package.
+        Out of tree it runs under Proton's session lock, so it must not call Proton, and a start can hang while another
+        thread is in a Proton scope or op. Fixing that needs Proton to call registered factories outside the lock."""
+        try:
+            for f in importlib.metadata.files("intel-pti") or ():
+                if "libpti_view.so" in f.name:
+                    os.environ.setdefault("TRITON_XPUPTI_LIB_PATH", str(Path(f.locate()).parent.resolve()))
+                    break
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        return self.utils.get_sycl_queue(), str(self.build_proton_help_lib())
 
     def get_active_torch_device(self):
         import torch

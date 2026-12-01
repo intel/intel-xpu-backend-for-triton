@@ -9,6 +9,7 @@ add_triton_library(TritonIntelGPUTransforms
   FoldFpToFp.cpp
   HoistLayoutConversions.cpp
   LowerTo2DBlockLoad.cpp
+  MarkFastMathReassocBarriers.cpp
   MaterializeBlockPointer.cpp
   OptimizeDotOperands.cpp
   OptimizeReductionLocality.cpp
