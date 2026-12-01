@@ -94,6 +94,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                             std::string, bool);
   ADD_PASS_WRAPPER_0("add_fold_fp_to_fp",
                      gpu::intel::createTritonIntelGPUFoldFpToFp);
+  ADD_PASS_WRAPPER_0(
+      "add_mark_fast_math_reassoc_barriers",
+      gpu::intel::createTritonIntelGPUMarkFastMathReassocBarriers);
   ADD_PASS_OPTION_WRAPPER_2(
       "add_stage_large_fma_dots_via_slm",
       gpu::intel::createTritonIntelGPUStageLargeFMADotsViaSLM, unsigned, bool);
@@ -436,6 +439,18 @@ void init_triton_intel(py::module_ &m) {
     constexpr llvm::StringRef name =
         TritonIntelGPUDialect::getUseGenISA2DBlockIOAttrName();
     if (!useGenISA)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
+  // Mirrors TRITON_INTEL_FAST_MATH, which set_fast_math applies to every
+  // input, on the module: Gluon and `.ttgir` inputs bypass annotate_module.
+  m.def("set_fast_math_attr", [](mlir::ModuleOp &mod, bool fastMath) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getFastMathAttrName();
+    if (!fastMath)
       mod->removeAttr(name);
     else if (!mod->hasAttr(name))
       mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
