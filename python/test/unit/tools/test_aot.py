@@ -466,7 +466,7 @@ def _compile_kernel(dir, signature, kernel_name, out_name, out_path, num_warps, 
     cmd_args = [
         sys.executable, compiler_path, "-n", kernel_name, "--signature", signature, "--out-name", out_name, "-o",
         out_path, "-w",
-        str(num_warps), "-g", grid, *(["-gnc"] if generate_native_code else [])
+        str(num_warps), "-g", grid, *(["-gnc"] if generate_native_code and is_xpu() else [])
     ]
     if target:
         cmd_args.extend(["-t", "%s:%s:%i" % (target.backend, target.arch, target.warp_size)])
