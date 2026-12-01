@@ -84,10 +84,22 @@ bool isSyncedViaAsyncWait(Operation *op) {
 }
 
 namespace {
+// TODO (akhilgoe): This is similar to 499fef53942f7b879700e3e8e4518cb2d77aaadc.
+// Drop this fallback in the next update. Keeping this now to avoid breaking
+// current and future builds with different LLVM versions.
+template <typename DomainAttr = LLVM::AliasScopeDomainAttr>
+DomainAttr createAliasScopeDomain(MLIRContext *ctx, StringAttr id,
+                                  StringAttr description) {
+  if constexpr (requires(DomainAttr attr) { attr.getDisjointScopes(); })
+    return DomainAttr::get(ctx, id, /*disjointScopes=*/false, description);
+  else
+    return DomainAttr::get(ctx, id, description);
+}
+
 LLVM::AliasScopeDomainAttr getLoadScopeDomain(MLIRContext *ctx) {
   Builder b(ctx);
-  return b.getAttr<LLVM::AliasScopeDomainAttr>(
-      b.getStringAttr("amdg.AsyncOps"),
+  return createAliasScopeDomain(
+      ctx, b.getStringAttr("amdg.AsyncOps"),
       b.getStringAttr(
           "Domain to hold alias scopes to specify aliasing information between "
           "AsyncCopyGlobalToLocal, BufferLoadToLocal and LocalLoad ops"));
