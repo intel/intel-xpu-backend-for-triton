@@ -286,12 +286,22 @@ def test_absent_device_keeps_passed_facts():
         extension_utils.query_device_facts.cache_clear()
 
 
-def test_unbuildable_checker_keeps_passed_clock(monkeypatch):
+def test_find_sycl_dpclang_without_dpclang(monkeypatch):
+    # With pkg-config but no dpclang++ the finder must report no SYCL, so `find_sycl` raises its AssertionError.
+    from triton.backends.intel import driver
+
+    monkeypatch.setattr(driver.shutil, "which", lambda name: "/usr/bin/pkg-config" if name == "pkg-config" else None)
+    assert driver.find_sycl_dpclang(["inc"]) == (["inc"], [])
+
+
+# What a checker that cannot be built (`find_sycl`) or loaded (`ctypes.PyDLL`) raises.
+@pytest.mark.parametrize("error", [AssertionError("sycl headers not found"), OSError("cannot open shared object")])
+def test_unbuildable_checker_keeps_passed_clock(error, monkeypatch):
     # An offline compile answers the extensions from the knob; a checker that cannot be built must not fail the target.
     from triton.backends.intel import extension_utils
 
     def unbuildable():
-        raise AssertionError("sycl headers not found")
+        raise error
 
     monkeypatch.setenv("TRITON_INTEL_DEVICE_EXTENSIONS", "cl_intel_subgroup_2d_block_io")
     monkeypatch.setattr(extension_utils, "_get_extension_checker", unbuildable)

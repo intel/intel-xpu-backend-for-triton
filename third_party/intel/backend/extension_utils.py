@@ -110,7 +110,7 @@ def query_device_facts(device_id: int | None) -> dict:
     facts = query_device_extensions(device_id)
     try:
         mhz = _get_extension_checker().get_max_clock_frequency(device_id)
-    except (RuntimeError, AssertionError, ImportError):
+    except (RuntimeError, AssertionError, ImportError, OSError):
         # The checker could not be built or loaded, e.g. an offline compile with TRITON_INTEL_DEVICE_EXTENSIONS.
         mhz = None
     if mhz is None:
