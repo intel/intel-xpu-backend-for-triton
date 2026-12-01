@@ -304,7 +304,7 @@ Use `--latest-wf-run` to select a workflow by preset name (default: `nightly`):
 | `build-test` | `build-test-reusable.yml` |
 | `wheels` | `wheels.yml` |
 | `wheels-triton` | `wheels-triton.yml` |
-| `wheels-pytorch` | `wheels-pytorch.yml` |
+| `wheels-pytorch` | `wheels-pytorch-windows.yml` |
 
 #### Notes
 
