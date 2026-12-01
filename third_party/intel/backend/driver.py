@@ -99,6 +99,8 @@ def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
         return include_dir, []
 
     dpclang = shutil.which(knobs.intel.sycl_compiler if knobs.intel.sycl_compiler else "dpclang++")
+    if dpclang is None:
+        return include_dir, []
     cmd = [dpclang, "-E", "-dM", "-"]
 
     major = None

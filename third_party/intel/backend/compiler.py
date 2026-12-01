@@ -180,7 +180,7 @@ GRF_MODES = {"cri": ("128", "160", "192", "256", "512")}
 DEFAULT_GRF_MODES = ("128", "256")
 # The modes a large-GRF retry can select: `-cl-intel-<n>-GRF-per-thread` exists only for these, and `driver.c` and
 # `RegisterPressureAnalysis` read no other `max_grf_mode`.
-RETRY_GRF_MODES = ("128", "256", "512")
+RETRY_GRF_MODES = tuple(mode for mode in GRF_MODE_BUILD_FLAGS if mode != 'auto')
 
 
 def grf_modes_for(device_arch: str | None) -> tuple[str, ...]:

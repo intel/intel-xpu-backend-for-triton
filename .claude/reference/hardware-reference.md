@@ -48,7 +48,8 @@ largest one its automatic escalation paths (spill-triggered ocloc retry,
 target accepts `'128'`, `'256'` (largest `'256'`). The backend exposes them as
 `properties['grf_modes']` and `properties['max_grf_mode']`; a target dict that
 carries `max_grf_mode` overrides the largest mode, which must be one of
-`grf_modes`. `get_max_grf_mode()`/`get_grf_modes()`
+`grf_modes` that has a retry build flag (`'128'`, `'256'`, `'512'`), so CRI's
+`'160'` and `'192'` are rejected. `get_max_grf_mode()`/`get_grf_modes()`
 are deprecated lookups on the same table. Off LTS an explicit mode is requested
 through the kernel's `SPV_INTEL_maximum_registers` execution mode rather than
 the build flags above; `'160'` and `'192'` have no build flag and are therefore
