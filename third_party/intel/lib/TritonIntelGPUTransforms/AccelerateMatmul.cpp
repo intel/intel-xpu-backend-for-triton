@@ -1,6 +1,6 @@
 // clang-format off
 // copied-from: lib/Dialect/TritonGPU/Transforms/AccelerateMatmul.cpp
-// copied-from-sha256: ed1e79d1b32b688807f62189319ef3fe0ff03005968e7748f90426a5f38bee67
+// copied-from-sha256: 88ea170db0273f649113207895fccf10a57b2367048ae824b71632b84267d4d7
 // clang-format on
 #include "Dialect/TritonIntelGPU/IR/Attributes.h"
 #include "Dialect/TritonIntelGPU/Transforms/DecomposeScaledBlocked.h"
