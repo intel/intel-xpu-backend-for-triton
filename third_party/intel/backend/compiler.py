@@ -60,6 +60,7 @@ class XPUOptions:
     use_barrier: bool = False
     # Default TRITON_INTEL_PIPELINE_TILE_BARRIER (on); a kernel option, so it is part of the cache key.
     tile_barrier: bool = True
+    enable_cooperation_forwarding: bool = True
     # Opt-in (TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL when unset); a kernel option, so a triton.Config can autotune it.
     prefetch_cost_model: bool = False
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
@@ -404,6 +405,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
         if "tile_barrier" not in args:
             args["tile_barrier"] = knobs.intel.pipeline_tile_barrier
+        if "enable_cooperation_forwarding" not in args:
+            args["enable_cooperation_forwarding"] = knobs.intel.enable_cooperation_forwarding
         options = XPUOptions(**args)
 
         # Ground-truth probe of whichever side actually consumes this
@@ -753,7 +756,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
         metadata["shared"] = src.get_int_attr("ttg.shared")
         pipeline_info = intel.get_pipelined_prefetch(src)
-        if pipeline_info is not None:
+        if options.enable_cooperation_forwarding and pipeline_info is not None:
             metadata["cooperation_forwarding"] = pipeline_info["barrier"]
         # Shared memory is now allocated statically (see `initSharedMemory` in
         # TritonGPUToLLVM.cpp), so an oversized request fails the SPIR-V module

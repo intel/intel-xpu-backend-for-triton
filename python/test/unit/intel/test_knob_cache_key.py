@@ -78,6 +78,7 @@ KNOBS_REFLECTED_IN_OPTIONS = {
     "disable_optimize_load_masks": "optimize_load_masks",
     "dynamic_shared_memory": "dynamic_shared_memory",
     "enable_code_sinking": "code_sinking",
+    "enable_cooperation_forwarding": "enable_cooperation_forwarding",
     "enable_loop_distribution": "loop_distribute",
     "enable_prefetch_cost_model": "prefetch_cost_model",
     "enable_sub_32_dpas": "sub_32_dpas",

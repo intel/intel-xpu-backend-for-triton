@@ -17,10 +17,17 @@ from triton.runtime.errors import OutOfResources
         (", ttig.pipelined_prefetch = {barrier = true}", {"cooperation_forwarding": True}),
     ],
 )
-def test_pipeline_metadata_make_llir(annotation, expected, tmp_path: pathlib.Path):
+@pytest.mark.parametrize("enabled", [None, "0", "1"])
+def test_pipeline_metadata_make_llir(annotation, expected, enabled, fresh_knobs, monkeypatch, tmp_path: pathlib.Path):
     from triton._C.libtriton import intel, ir
     from triton.backends.compiler import GPUTarget
     from triton.backends.intel.compiler import XPUBackend, XPUOptions
+
+    monkeypatch.delenv("TRITON_INTEL_ENABLE_COOPERATION_FORWARDING", raising=False)
+    if enabled is not None:
+        monkeypatch.setenv("TRITON_INTEL_ENABLE_COOPERATION_FORWARDING", enabled)
+    enable_forwarding = fresh_knobs.intel.enable_cooperation_forwarding
+    assert enable_forwarding is (enabled != "0")
 
     source = tmp_path / "pipeline.ttgir"
     source.write_text(f'''module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32,
@@ -35,10 +42,13 @@ def test_pipeline_metadata_make_llir(annotation, expected, tmp_path: pathlib.Pat
     module = ir.parse_mlir_module(str(source), context)
     module.context = context
     metadata = {"target": GPUTarget("xpu", {}, 16), "enable_fp_fusion": True}
-    XPUBackend.make_llir(module, metadata, XPUOptions(extern_libs={}))
+    options = XPUOptions(extern_libs={}, enable_cooperation_forwarding=enable_forwarding)
+    XPUBackend.make_llir(module, metadata, options)
 
     assert metadata["shared"] == 0
-    assert {key: metadata[key] for key in ("cooperation_forwarding", ) if key in metadata} == expected
+    assert {key: metadata[key]
+            for key in ("cooperation_forwarding", )
+            if key in metadata} == (expected if enable_forwarding else {})
 
 
 @pytest.mark.parametrize("annotation", [

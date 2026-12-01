@@ -616,6 +616,8 @@ class intel_knobs(base_knobs):
     enable_prefetch_cost_model: env_bool = env_bool("TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL", False)
     # Default for the `tile_barrier` option: re-align a persistent kernel's warps at every tile (issue #8719).
     pipeline_tile_barrier: env_bool = env_bool("TRITON_INTEL_PIPELINE_TILE_BARRIER", True)
+    # Forward pipeline barrier information as the driver's cooperation scheduling hint.
+    enable_cooperation_forwarding: env_bool = env_bool("TRITON_INTEL_ENABLE_COOPERATION_FORWARDING", True)
     fast_math: _env_fast_math = _env_fast_math()
 
     enable_dump_spirv_kernel_args: env_opt_str = env_opt_str("TRITON_XPU_ENABLE_DUMP_SPIRV_KERNEL_ARGS")
