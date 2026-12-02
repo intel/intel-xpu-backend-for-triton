@@ -122,8 +122,9 @@ private:
                                   int distance, unsigned segmentsPerScan,
                                   unsigned numSegments) {
     unsigned mask = segmentsPerScan - 1;
-    // One op per statement, so that the order of the ops does not depend on
-    // the order in which C++ evaluates arguments.
+    // No call takes more than one argument that creates an op, so that the
+    // order of the ops does not depend on the order in which C++ evaluates
+    // arguments.
     Value maskVal = b.i32_val(mask);
     Value shiftedIndex = b.sub(index, b.i32_val(distance));
     Value shifted = b.and_(shiftedIndex, maskVal);
@@ -297,7 +298,8 @@ private:
     auto totals = extractSegmentTotals(values, segmentRegs, reverse);
     Value storePred;
     if (segmentLaneMask) {
-      // One op per statement, as in shiftWithinSegment.
+      // No call takes more than one argument that creates an op, as in
+      // shiftWithinSegment.
       Value expected = b.i32_val(reverse ? 0 : segmentLaneMask);
       Value segmentLane = b.and_(laneId, b.i32_val(segmentLaneMask));
       storePred = b.icmp_eq(segmentLane, expected);

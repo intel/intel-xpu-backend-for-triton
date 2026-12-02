@@ -43,8 +43,8 @@ Value TargetInfo::ballot(RewriterBase &rewriter, Location loc, Type type,
   Value threadId = getThreadId(rewriter, loc);
   int numThreadPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
   Value laneId = b.and_(threadId, b.i32_val(numThreadPerWarp - 1));
-  // One op per statement, so that the order of the ops does not depend on the
-  // order in which C++ evaluates arguments.
+  // No call takes more than one argument that creates an op, so that the order
+  // of the ops does not depend on the order in which C++ evaluates arguments.
   Value zero = b.i32_val(0);
   Value one = b.i32_val(1);
   Value bit = b.select(cmp, one, zero);
@@ -92,8 +92,8 @@ Value TargetInfo::getGlobalTimer(RewriterBase &rewriter, Location loc) const {
   int64_t coreClockRate = clockRateAttr.getInt();
   int64_t nsPerMs = 1000000;
   int64_t g = std::gcd(nsPerMs, coreClockRate);
-  // One op per statement, so that the order of the ops does not depend on the
-  // order in which C++ evaluates arguments.
+  // No call takes more than one argument that creates an op, so that the order
+  // of the ops does not depend on the order in which C++ evaluates arguments.
   Value den = b.i64_val(coreClockRate / g);
   Value num = b.mul(ticks, b.i64_val(nsPerMs / g));
   return b.udiv(num, den);
@@ -245,7 +245,7 @@ std::pair<Value, Value> TargetInfo::shuffleUp(RewriterBase &rewriter,
   // The SPIR-V lowering of `gpu.shuffle` does not compute its `valid` result,
   // so derive the bounds predicate from the lane id.
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  // One op per statement, as in ballot.
+  // No call takes more than one argument that creates an op, as in ballot.
   Value bound = b.i32_val(delta);
   Value laneId = getLaneId(rewriter, loc);
   Value sourceInBounds = b.icmp_sge(laneId, bound);
@@ -258,7 +258,7 @@ std::pair<Value, Value> TargetInfo::shuffleDown(RewriterBase &rewriter,
   // As for shuffleUp, derive the bounds predicate from the lane id.
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   unsigned warpSize = triton::gpu::lookupThreadsPerWarp(rewriter);
-  // One op per statement, as in ballot.
+  // No call takes more than one argument that creates an op, as in ballot.
   Value bound = b.i32_val(warpSize - delta);
   Value laneId = getLaneId(rewriter, loc);
   Value sourceInBounds = b.icmp_ult(laneId, bound);
