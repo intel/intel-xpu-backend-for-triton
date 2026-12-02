@@ -122,7 +122,11 @@ private:
                                   int distance, unsigned segmentsPerScan,
                                   unsigned numSegments) {
     unsigned mask = segmentsPerScan - 1;
-    Value shifted = b.and_(b.sub(index, b.i32_val(distance)), b.i32_val(mask));
+    // One op per statement, so that the order of the ops does not depend on
+    // the order in which C++ evaluates arguments.
+    Value maskVal = b.i32_val(mask);
+    Value shiftedIndex = b.sub(index, b.i32_val(distance));
+    Value shifted = b.and_(shiftedIndex, maskVal);
     if (segmentsPerScan == numSegments)
       return shifted;
     return b.or_(b.and_(index, b.i32_val(~mask)), shifted);
@@ -292,9 +296,12 @@ private:
     // Zero lane bases still describe the common address of each segment.
     auto totals = extractSegmentTotals(values, segmentRegs, reverse);
     Value storePred;
-    if (segmentLaneMask)
-      storePred = b.icmp_eq(b.and_(laneId, b.i32_val(segmentLaneMask)),
-                            b.i32_val(reverse ? 0 : segmentLaneMask));
+    if (segmentLaneMask) {
+      // One op per statement, as in shiftWithinSegment.
+      Value expected = b.i32_val(reverse ? 0 : segmentLaneMask);
+      Value segmentLane = b.and_(laneId, b.i32_val(segmentLaneMask));
+      storePred = b.icmp_eq(segmentLane, expected);
+    }
     // 1. Register efficient path: Load totals incrementally and accumulate
     // within each thread with a short register lifetime
     if (helper.getInterWarpScanType() ==

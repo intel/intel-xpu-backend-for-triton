@@ -981,10 +981,13 @@ struct TritonMatrix2DBlockLoadLowering
     auto [ptr, baseWidth, offsetX] =
         computeAlignedBasePtrWidthAndOffset(op, rewriter);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    // One op per statement, so that the order of the ops does not depend on
+    // the order in which C++ evaluates arguments.
+    Value one = b.i32_val(1);
+    Value zero = b.i32_val(0);
+    Value undef = b.undef(vecType);
+    Value withX = b.insert_element(vecType, undef, offsetX, zero);
+    Value byteCoord = b.insert_element(vecType, withX, op.getY(), one);
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
@@ -1067,10 +1070,13 @@ struct TritonMatrix2DBlockStoreLowering
                                i32_ty,      vecType};
     fnName = intel::mangle(fnName, argTypes);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    // One op per statement, so that the order of the ops does not depend on
+    // the order in which C++ evaluates arguments.
+    Value one = b.i32_val(1);
+    Value zero = b.i32_val(0);
+    Value undef = b.undef(vecType);
+    Value withX = b.insert_element(vecType, undef, offsetX, zero);
+    Value byteCoord = b.insert_element(vecType, withX, op.getY(), one);
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
@@ -1143,10 +1149,13 @@ struct TritonMatrix2DBlockPrefetchLowering
                                i32_ty, i32_ty, i32_ty, vecType};
     fnName = intel::mangle(fnName, argTypes);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    // One op per statement, so that the order of the ops does not depend on
+    // the order in which C++ evaluates arguments.
+    Value one = b.i32_val(1);
+    Value zero = b.i32_val(0);
+    Value undef = b.undef(vecType);
+    Value withX = b.insert_element(vecType, undef, offsetX, zero);
+    Value byteCoord = b.insert_element(vecType, withX, op.getY(), one);
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
