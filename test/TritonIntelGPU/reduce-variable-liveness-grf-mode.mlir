@@ -38,8 +38,8 @@
 // COM: `TritonAnnotateModule` from the backend's `properties['max_grf_mode']`) and pins
 // COM: that it does not raise the "default"/"auto" budget.
 // COM:
-// COM: The sixth module sets `ttig.grf_register_size = 64` as well (the 64-byte
-// COM: registers of PVC/BMG/CRI, see compiler.py's `get_grf_register_size()`),
+// COM: The sixth module sets `ttig.grf_register_size = 64` as well (64-byte
+// COM: registers, stamped from the backend's `properties['grf_register_size']`),
 // COM: which doubles every budget above. Modules 1-5 have no such attribute and
 // COM: get the 32-byte fallback the budgets above are computed with.
 

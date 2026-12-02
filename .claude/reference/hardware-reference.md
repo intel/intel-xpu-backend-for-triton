@@ -28,8 +28,9 @@ Key performance characteristics per Xe-core:
 ### GRF Register Specifications
 - **Register width**: 4 bytes times the smallest sub-group size (the native SIMD
   width): 32 bytes on DG2, MTL and ARL (SIMD8); 64 bytes on PVC, BMG, LNL, PTL, NVL
-  and CRI (SIMD16). See `get_grf_register_size()` in
-  `third_party/intel/backend/compiler.py`.
+  and CRI (SIMD16). The backend exposes it as `properties['grf_register_size']`
+  (`grf_register_size_for` in `third_party/intel/backend/compiler.py`); a target
+  dict that carries `grf_register_size` overrides it, and the value must be 32 or 64.
 
 ### GRF Modes
 
@@ -100,7 +101,7 @@ Capabilities queried via Level Zero and set as module attributes:
 | `has_predicated_io` | `ttig.support_predicated_io` | Predicated load/store |
 | `has_256b_prefetch` | `ttig.support_prefetch_256b` | 256-byte 2D block prefetch |
 | `max_grf_mode` (derived from `GRF_MODES`, `properties['max_grf_mode']`) | `ttig.max_grf_mode` | Largest GRF mode ("256"/"512") this target's automatic escalation paths select; read by `AccelerateMatmul` (`getMaxGRFEntries`) to bound the GRF a `'default'` or `'auto'` kernel can end up with |
-| `grf_register_size` (derived, `get_grf_register_size()`) | `ttig.grf_register_size` | Width in bytes of one GRF register (32 or 64); read by `RegisterPressureAnalysis` to turn a GRF mode's register count into a byte budget (32 if absent or not 32/64) |
+| `grf_register_size` (derived from `sub_group_sizes`, `properties['grf_register_size']`) | `ttig.grf_register_size` | Width in bytes of one GRF register (32 or 64); read by `RegisterPressureAnalysis` to turn a GRF mode's register count into a byte budget (32 if absent or not 32/64) |
 | `l1_store_write_bypass` (derived: `device_arch == "bmg"`) | `ttig.store_l1_write_back` | Driver default L1 store policy is write-bypass (BMG): narrow-row 2D block stores are written back through L1, unless `TRITON_INTEL_DISABLE_STORE_L1_WRITE_BACK` is set |
 
 ### DPAS Hardware Constants

@@ -149,7 +149,8 @@ def _accepted_grf_modes(backend):
 
 
 def test_options_match_across_entry_points():
-    fields = ("max_grf_mode", "is_lts", "core_clock_rate", "local_mem_size", "has_spirv_2d_block_io")
+    fields = ("max_grf_mode", "is_lts", "core_clock_rate", "local_mem_size", "has_spirv_2d_block_io",
+              "grf_register_size")
     backends = {name: _backend(t) for name, t in _targets().items()}
     ref = backends["driver"]
     ref_opts = ref.parse_options({})
@@ -185,6 +186,15 @@ def test_explicit_max_grf_mode_wins_and_is_validated():
     assert _backend(GPUTarget("xpu", {**cap, "max_grf_mode": "128"}, 32)).properties["max_grf_mode"] == "128"
     with pytest.raises(AssertionError, match="invalid max_grf_mode override"):
         _backend(GPUTarget("xpu", {**cap, "max_grf_mode": "64"}, 32))
+
+
+def test_explicit_grf_register_size_wins_and_is_validated():
+    cap = _torch_cap()
+    # The size the device does not derive, so the override is what the properties show.
+    other = 32 if _backend(_driver().get_current_target()).properties["grf_register_size"] == 64 else 64
+    assert _backend(GPUTarget("xpu", {**cap, "grf_register_size": other}, 32)).properties["grf_register_size"] == other
+    with pytest.raises(AssertionError, match="invalid grf_register_size"):
+        _backend(GPUTarget("xpu", {**cap, "grf_register_size": 48}, 32))
 
 
 def test_max_grf_mode_override_needs_a_retry_flag(monkeypatch, fresh_driver_target):

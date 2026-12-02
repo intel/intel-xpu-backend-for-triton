@@ -87,9 +87,8 @@ class XPUOptions:
     # Largest GRF mode the backend's automatic escalation will ever select
     # for this target, from `properties['max_grf_mode']` (see `GRF_MODES`).
     max_grf_mode: str = "256"
-    # Width in bytes of one GRF register on this target (32 or 64); see
-    # `get_grf_register_size`, the single source of truth for this value
-    # (`parse_options` always sets it, so this default is not used).
+    # Width in bytes of one GRF register on this target (32 or 64), from
+    # `properties['grf_register_size']` (see `grf_register_size_for`).
     grf_register_size: int = 64
 
     def __post_init__(self):
@@ -182,8 +181,8 @@ def extract_spill_size_from_zebin(file):
 # `properties['max_grf_mode']` for every entry point.
 GRF_MODES = {"cri": ("128", "160", "192", "256", "512")}
 DEFAULT_GRF_MODES = ("128", "256")
-# The modes a large-GRF retry can select: `-cl-intel-<n>-GRF-per-thread` exists only for these, and `driver.c` and
-# `RegisterPressureAnalysis` read no other `max_grf_mode`.
+# The modes a large-GRF retry can select: `-cl-intel-<n>-GRF-per-thread` exists only for these, and `driver.c`
+# reads no other `max_grf_mode`.
 RETRY_GRF_MODES = tuple(mode for mode in GRF_MODE_BUILD_FLAGS if mode != 'auto')
 
 
@@ -210,29 +209,11 @@ def get_grf_modes(arch: dict) -> tuple[str, ...]:
     return grf_modes_for(arch.get("arch"))
 
 
-def get_grf_register_size(arch: dict) -> int:
-    """
-    Returns the width in bytes of one GRF register on the target.
-
-    A GRF register holds one 32-bit value per lane of the native SIMD width,
-    which is the smallest sub-group size the device reports: 8 lanes (32 B) on
-    Xe-HPG and Xe-LPG (DG2, MTL, ARL), 16 lanes (64 B) on PVC, Xe2 and later.
-    This is derived from the device's `sub_group_sizes` rather than its `arch`
-    string, which `arch_parser.c` leaves empty for SKUs it does not list.
-
-    `parse_target` calls this once per target to populate
-    `dev_prop['grf_register_size']` (a driver- or out-of-tree-arch-module-supplied
-    override wins, as for `max_grf_mode`), from which it reaches
-    `annotate_module`'s `ttig.grf_register_size` module attribute, read by
-    `RegisterPressureAnalysis` to turn a GRF mode's register count into bytes.
-
-    Arguments:
-      arch: the `target.arch` dict for the current device.
-
-    Returns:
-      4 bytes times the smallest entry of `arch["sub_group_sizes"]`.
-    """
-    return 4 * min(arch["sub_group_sizes"])
+# A GRF register holds one 32-bit value per lane of the native SIMD width, the smallest sub-group size: 32 B on DG2,
+# MTL and ARL, 64 B on PVC, Xe2 and later. Keyed on `sub_group_sizes`, a device fact, not on the arch name, which
+# `arch_parser.c` leaves empty for SKUs it does not list. `parse_target` turns it into `properties['grf_register_size']`.
+def grf_register_size_for(sub_group_sizes) -> int:
+    return 4 * min(sub_group_sizes)
 
 
 def accepts_default_grf(spill_size, is_lts):
@@ -405,13 +386,16 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             raise AssertionError(f"invalid max_grf_mode override {dev_prop['max_grf_mode']!r}: must be one of "
                                  f"{retry_modes} on {self.device_arch}")
         # Width in bytes of one GRF register on this target; see
-        # `get_grf_register_size`. Validated here for the same reason as
-        # `max_grf_mode`: `RegisterPressureAnalysis` silently falls back to 32
-        # for anything other than 32 or 64.
-        dev_prop['grf_register_size'] = tgt_prop.get('grf_register_size', get_grf_register_size(tgt_prop))
-        if dev_prop['grf_register_size'] not in (32, 64):
-            raise AssertionError(f"invalid grf_register_size {dev_prop['grf_register_size']!r} on "
-                                 f"{self.device_arch}: must be 32 or 64")
+        # `grf_register_size_for`. A driver- or out-of-tree arch-module-supplied
+        # override wins, as for `max_grf_mode`, and is validated here for the
+        # same reason: `RegisterPressureAnalysis` silently falls back to 32 for
+        # anything other than 32 or 64.
+        if (grf_register_size := tgt_prop.get('grf_register_size')) is None:
+            grf_register_size = grf_register_size_for(dev_prop['sub_group_sizes'])
+        dev_prop['grf_register_size'] = grf_register_size
+        if grf_register_size not in (32, 64):
+            raise AssertionError(f"invalid grf_register_size {grf_register_size!r}: must be one of (32, 64) on "
+                                 f"{self.device_arch}")
         return dev_prop
 
     def parse_options(self, opts) -> Any:

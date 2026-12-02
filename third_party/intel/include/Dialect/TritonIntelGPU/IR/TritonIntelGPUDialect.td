@@ -253,9 +253,10 @@ def TritonIntelGPU_Dialect : Dialect {
     /// Get the name of the attribute holding the width in bytes of one GRF
     /// register on the device (32 or 64), the unit RegisterPressureAnalysis
     /// multiplies a GRF mode's register count by to get its byte budget.
-    /// Mirrors compiler.py's `get_grf_register_size()`. Absent when unknown
-    /// (e.g. a hand-written test module, or a `-triton-annotate-module`
-    /// invocation that didn't set `grf-register-size`).
+    /// Mirrors the backend's `properties['grf_register_size']`. Absent when
+    /// unknown (e.g. a hand-written test module, or a
+    /// `-triton-annotate-module` invocation that didn't set
+    /// `grf-register-size`).
     static constexpr llvm::StringRef getGRFRegisterSizeAttrName() {
       return "ttig.grf_register_size";
     }

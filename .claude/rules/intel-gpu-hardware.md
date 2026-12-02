@@ -111,7 +111,8 @@ prefetch behind) when the loop body's **peak** register pressure, from
 `RegisterPressureAnalysis::peakPressure(loop)`, is at or above the **per-lane**
 GRF budget, `getPerLaneGRFBudgetInBytes(grfMode, mod)`.
 The budget is the mode's register count times the target's register width
-(`ttig.grf_register_size`, 4 B times the smallest sub-group size: 64 B on
+(`ttig.grf_register_size`, stamped from `properties['grf_register_size']`:
+4 B times the smallest sub-group size, 64 B on
 PVC/BMG/LNL/PTL/NVL/CRI, 32 B on DG2/MTL/ARL, 32 B if the attribute is absent or
 not 32/64). At `threads-per-warp = 16` with 64 B registers that is 512 B/lane
 for `'128'`, 1024 for `'256'`, and 2048 for `'512'` (half that with 32 B

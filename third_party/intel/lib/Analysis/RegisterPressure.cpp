@@ -46,8 +46,8 @@ unsigned RegisterPressureAnalysis::getPerThreadSizeInBytes(Type type) {
 /// `ttig.grf_register_size` attribute (e.g. a hand-written test module that
 /// never went through TritonAnnotateModule). 32 B preserves the behaviour from
 /// before the attribute existed; every compile through the Python pipeline
-/// stamps the target's real size (see `get_grf_register_size()` in
-/// third_party/intel/backend/compiler.py).
+/// stamps the target's real size (the Intel backend's
+/// `properties['grf_register_size']`).
 static constexpr unsigned DefaultGRFRegisterSizeBytes = 32;
 
 static unsigned getGRFRegisterSizeBytes(ModuleOp mod) {

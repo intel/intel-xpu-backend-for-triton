@@ -187,9 +187,9 @@ public:
   /// one register file).
   ///
   /// The budget is the mode's register count times the target's register
-  /// width, read from `mod`'s `ttig.grf_register_size` attribute (see
-  /// `get_grf_register_size()` in third_party/intel/backend/compiler.py),
-  /// or 32 bytes if the attribute is absent or not 32 or 64.
+  /// width, read from `mod`'s `ttig.grf_register_size` attribute (stamped
+  /// from the backend's `properties['grf_register_size']`), or 32 bytes if
+  /// the attribute is absent or not 32 or 64.
   ///
   /// Explicit sizes ("128", "160", "192", "256", "512") map to their exact
   /// budget. "default" and "auto" map to the 128-register budget: on BMG, PVC
