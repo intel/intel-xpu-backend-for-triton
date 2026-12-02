@@ -1,4 +1,5 @@
 #include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Support/DebugStringHelper.h"
@@ -538,7 +539,9 @@ void Fp4ToFpOp::build(OpBuilder &builder, OperationState &state,
 
 OpFoldResult MemDescTransOp::fold(FoldAdaptor adaptor) {
   // transpose(x, order=[0, 1, ...]) -> x
-  if (isIota(getOrder())) {
+  // The result layout only needs to be equivalent to the source layout, so
+  // fold only when the types are identical.
+  if (isIota(getOrder()) && getSrc().getType() == getType()) {
     return getSrc();
   }
 
@@ -1757,6 +1760,20 @@ ParseResult BarrierOp::parse(OpAsmParser &parser, OperationState &result) {
 LogicalResult BarrierOp::verify() {
   if (isWarp() && getAddrSpace() != AddrSpace::Local)
     return emitOpError("warp scope supports only the local address space");
+  return success();
+}
+
+LogicalResult WarpIdOp::canonicalize(WarpIdOp op, PatternRewriter &rewriter) {
+  if (maybeLookupNumWarps(op) != 1)
+    return failure();
+  auto func = op->getParentOfType<FunctionOpInterface>();
+  if (!func)
+    return failure();
+  Operation *zero = func->getDialect()->materializeConstant(
+      rewriter, rewriter.getI32IntegerAttr(0), op.getType(), op.getLoc());
+  if (!zero)
+    return failure();
+  rewriter.replaceOp(op, zero->getResults());
   return success();
 }
 

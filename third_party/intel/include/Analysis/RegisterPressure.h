@@ -195,8 +195,8 @@ public:
     ///
     /// The ceiling is per-target: only "cri" reaches 512-register mode, every
     /// other target (including BMG and PVC) caps at 256-register mode (see
-    /// `get_max_grf_mode()` in third_party/intel/backend/compiler.py, the
-    /// single source of truth for this policy). That value is mirrored onto
+    /// `GRF_MODES` in third_party/intel/backend/compiler.py, the single source
+    /// of truth for this policy). That value is mirrored onto
     /// the module as the `ttig.max_grf_mode` attribute (stamped by
     /// TritonAnnotateModule) and read back here when resolving this case for
     /// both `'default'` and `'auto'`.

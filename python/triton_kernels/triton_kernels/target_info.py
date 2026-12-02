@@ -8,6 +8,7 @@ from triton.language.target_info import (
     is_hip_cdna3,
     is_hip_cdna4,
     is_xpu,
+    # Deprecated, kept for out-of-tree importers: key XPU code paths on the backend's properties instead.
     is_xpu_cri,
     is_hip_cdna5,
 )

@@ -7,7 +7,7 @@ from functools import partial
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_compile_warmup, is_xpu
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 
 # ---------------------------------------------------------------------------
@@ -17,8 +17,8 @@ from triton._internal_testing import is_compile_warmup, is_xpu
                          [[256, 64], [256, 32], [128, 32], [128, 16], [128, 8], [64, 64], [64, 32], [32, 32], [16, 64]])
 @pytest.mark.parametrize("dtype_str", ["float32", "float16", "int8"])
 @pytest.mark.skipif(not is_xpu(), reason="Block descriptor tests are specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 @pytest.mark.enable_warmup
 def test_block_tdesc_load_dpas_layout(M, N, dtype_str, device, tmp_path: pathlib.Path):
     """Load A and B matrices through tensor descriptors with DPAS dot_op encoding.
@@ -125,8 +125,7 @@ def test_block_tdesc_load_dpas_layout(M, N, dtype_str, device, tmp_path: pathlib
 @pytest.mark.parametrize("TRANSPOSE_B", [True, False])
 @pytest.mark.skipif(not is_xpu(), reason="Block descriptor tests are specific to the XPU backend")
 @pytest.mark.xfail(
-    not (triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io']
-         and triton.runtime.driver.active.get_current_target().arch['has_subgroup_matrix_multiply_accumulate']),
+    not (xpu_properties()['has_2d_block_io'] and xpu_properties()['has_subgroup_matrix_multiply_accumulate']),
     reason="Block loads and/or DPAS not supported on this architecture", run=False)
 @pytest.mark.enable_warmup
 def test_block_tdesc_dot_product(BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP_SIZE_M, TRANSPOSE_A, TRANSPOSE_B,
@@ -253,8 +252,7 @@ def test_block_tdesc_dot_product(BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not is_xpu(), reason="Block descriptor tests are specific to the XPU backend")
 @pytest.mark.xfail(
-    not (triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io']
-         and triton.runtime.driver.active.get_current_target().arch['has_subgroup_matrix_multiply_accumulate']),
+    not (xpu_properties()['has_2d_block_io'] and xpu_properties()['has_subgroup_matrix_multiply_accumulate']),
     reason="Block loads and/or DPAS not supported on this architecture", run=False)
 @pytest.mark.parametrize("threads_per_warp", [16, 32])
 def test_block_tdesc_column_major_load(threads_per_warp, device, tmp_path: pathlib.Path):
@@ -381,8 +379,8 @@ ROW_LIMIT_BOUNDS = [
     # overflow-safe i64 height runs; every row is valid.
     [(2**33, True)])
 @pytest.mark.skipif(not is_xpu(), reason="Row-limit zero fill is specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 @pytest.mark.enable_warmup
 def test_row_limit_zero_fill(bound, i64, device):
     BM, BK, num_tiles = 32, 64, 4
@@ -432,8 +430,8 @@ def row_limit_dot_rank3_kernel(a_ptr, eye_ptr, out_ptr, bound, batch_bound, K: t
 @pytest.mark.parametrize("bound", [70, 64, 33, 3, 0, 128])
 @pytest.mark.parametrize("batch_bound", [2, 1, 0])
 @pytest.mark.skipif(not is_xpu(), reason="Row-limit zero fill is specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 @pytest.mark.enable_warmup
 def test_row_limit_zero_fill_rank3(bound, batch_bound, device):
     BB, BM, BK, num_tiles = 2, 32, 64, 4
