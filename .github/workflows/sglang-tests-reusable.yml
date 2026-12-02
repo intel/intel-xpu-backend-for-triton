@@ -90,6 +90,7 @@ jobs:
         with:
           lts: ${{ inputs.runner_label == 'lts' }}
           upload_artifact: pytorch-sglang-${{ inputs.python_version }}-${{ inputs.runner_label || 'default' }}
+          upload_retention_days: 10
 
       - name: Build Triton wheel
         run: |
