@@ -46,7 +46,7 @@ def test_scaled_dot_in_loop(monkeypatch, dtype, fast_math, device):
     scale = 0.125
     out = torch.empty(M, N, dtype=torch.float32, device=device)
     kernel[(1, )](q, k, out, scale, NUM_ITERS=NUM_ITERS, M=M, N=N, K=K)
-    ref = sum(q.float() @ k[i].float() for i in range(NUM_ITERS)) * scale
+    ref = (q.float() @ k.float()).sum(dim=0) * scale
     # Under fast math the bf16 operand is scaled before the dot and rounded to bf16.
     tol = 2e-2 if fast_math and dtype == torch.bfloat16 else 1e-3
     torch.testing.assert_close(out, ref, rtol=tol, atol=tol)
