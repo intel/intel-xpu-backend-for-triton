@@ -55,11 +55,33 @@ public:
     if (failed(selectTargetOperand(dotOp, scale, rewriter, target, opIdx)))
       return failure();
 
+    if (failed(checkScaledTypes(dotOp, target, scale, rewriter)))
+      return failure();
+
     return rewriteWithScaledOperand(mulOp, dotOp, target, opIdx, scale,
                                     rewriter);
   }
 
 private:
+  // Step 4b: The rewrite widens the target operand and the scale with
+  // arith.extf and narrows the product back with arith.truncf, which only
+  // lower for the standard float types (an fp8 value is an integer in LLVM).
+  // Scaling an fp8 operand inside fp8 would also lose precision and overflow.
+  LogicalResult checkScaledTypes(tt::DotOp dotOp, Value target,
+                                 const ScaleInfo &scale,
+                                 PatternRewriter &rewriter) const {
+    auto isStandardFloat = [](Type ty) {
+      return ty.isF16() || ty.isBF16() || ty.isF32() || ty.isF64();
+    };
+    if (!isStandardFloat(getElementTypeOrSelf(target.getType())))
+      return rewriter.notifyMatchFailure(
+          dotOp, "scaled operand is not f16, bf16, f32 or f64");
+    if (!isStandardFloat(scale.elemTy))
+      return rewriter.notifyMatchFailure(dotOp,
+                                         "scale is not f16, bf16, f32 or f64");
+    return success();
+  }
+
   // Step 1: Identify which mulOp operand is the dot result and which is the
   // scale. Fails if neither operand is a DotOp result, or if both are.
   LogicalResult findDotAndScale(arith::MulFOp mulOp, PatternRewriter &rewriter,
