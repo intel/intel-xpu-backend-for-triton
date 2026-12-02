@@ -521,6 +521,10 @@ void init_triton_intel(py::module_ &m) {
                     FMF.setAllowContract(true);
                 }
                 inst.setFastMathFlags(FMF);
+                // setFastMathFlags only adds flags: also clear a `ninf` set by
+                // a lowering (the fast sin/cos intrinsics are emitted `fast`).
+                if (fastMath && !keep)
+                  inst.setHasNoInfs(false);
               }
             }
           }

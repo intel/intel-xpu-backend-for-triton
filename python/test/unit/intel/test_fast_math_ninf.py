@@ -110,3 +110,25 @@ def test_fast_math_flags(monkeypatch, device):
     compiled, _, _ = _run_merge_splits(monkeypatch, True, device)
     flags = _fp_flags(compiled.asm["llir"])
     assert flags == {"reassoc nnan nsz arcp contract afn "}, flags
+
+
+@triton.jit
+def sin_cos_to_fp8_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + offs)
+    tl.store(out_ptr + offs, (tl.sin(x) + tl.cos(x)).to(tl.float8e4nv))
+
+
+def test_fast_math_flags_of_lowered_instructions(monkeypatch, device):
+    # Some lowerings emit instructions with `fast` already (the fast sin/cos
+    # intrinsics under fast math); fast math must clear their `ninf` as well.
+    _set_fast_math(monkeypatch, True)
+    kernel = triton.jit(sin_cos_to_fp8_kernel.fn)
+    x = torch.randn(256, dtype=torch.float32, device=device)
+    out = torch.empty(256, dtype=torch.float8_e4m3fn, device=device)
+    llir = kernel[(1, )](x, out, BLOCK=256).asm["llir"]
+    # LLVM merges the sin and cos of the same value into one llvm.sincos call.
+    assert re.search(r"@llvm\.(sin|cos|sincos)\.f32", llir), "no sin/cos intrinsic in the LLVM IR"
+    flagged = re.findall(r"= (?:tail )?[a-z]+ ((?:(?:reassoc|nnan|ninf|nsz|arcp|contract|afn|fast) )+)", llir)
+    assert flagged, "no instruction with fast-math flags in the LLVM IR"
+    assert not [f for f in flagged if "ninf" in f or "fast" in f], set(flagged)
