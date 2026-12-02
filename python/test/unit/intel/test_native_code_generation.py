@@ -6,8 +6,8 @@ import pytest
 import triton
 import triton.language as tl
 
-from triton._internal_testing import numpy_random, to_triton, is_xpu_cri
-from triton.backends.intel.compiler import (REBUILD_SPILL_BYTES_PER_THREAD, XPUBackend, accepts_default_grf,
+from triton._internal_testing import numpy_random, to_triton, xpu_properties
+from triton.backends.intel.compiler import (REBUILD_SPILL_BYTES_PER_THREAD, accepts_default_grf,
                                             extract_spill_size_from_zebin)
 
 
@@ -68,9 +68,9 @@ def test_accepts_default_grf(spill_size, is_lts, accepted):
 
 
 def test_auto_large_grf(device, tmp_path):
-    # CRI's larger register file only spills past the large-GRF upgrade at a
-    # bigger tile; other targets already spill at 2048.
-    SIZE = 4096 if is_xpu_cri() else 2048
+    # A target that escalates to 512 GRFs only spills past the large-GRF upgrade
+    # at a bigger tile; the 256-GRF ones already spill at 2048.
+    SIZE = 4096 if xpu_properties()["max_grf_mode"] == "512" else 2048
 
     @triton.jit
     def kernel(X, SIZE: tl.constexpr):
@@ -82,9 +82,9 @@ def test_auto_large_grf(device, tmp_path):
     # Triton XPU chooses large GRF mode once the spill frame reaches
     # `REBUILD_SPILL_BYTES_PER_THREAD` bytes per hardware thread.
     k = kernel[(1, )](x, SIZE=SIZE, num_warps=1, generate_native_code=True, grf_mode='default')
-    # CRI's auto-GRF upgrade targets 512-GRF; other targets use 256 (see the
+    # The auto-GRF upgrade targets the kernel's own max_grf_mode (see the
     # retry_grf_mode_list branch in the Intel backend compiler).
-    large_grf_flag = "-cl-intel-512-GRF-per-thread" if is_xpu_cri() else "-cl-intel-256-GRF-per-thread"
+    large_grf_flag = f"-cl-intel-{k.metadata.max_grf_mode}-GRF-per-thread"
     if large_grf_flag in k.metadata.build_flags:
         return  # the rebuild fired, which is the whole assertion
 
@@ -101,7 +101,7 @@ def test_auto_large_grf(device, tmp_path):
     spill_slots = spill_size // (4 * k.metadata.threads_per_warp)
     # The gate differs by driver line (issue #8106), so ask the predicate the
     # backend itself uses rather than re-deriving the rolling rule here.
-    is_lts = XPUBackend.is_lts(k.metadata.target.arch.get("driver_version"))
+    is_lts = k.metadata.is_lts
     threshold = "any spill" if is_lts else f"{REBUILD_SPILL_BYTES_PER_THREAD} B/thread"
     observed = (f"{spill_size} B/thread, i.e. {spill_slots} dword-equivalents/lane at "
                 f"SIMD{k.metadata.threads_per_warp}; rebuild at {threshold}")
@@ -123,8 +123,7 @@ def test_explicit_grf_mode_uses_maximum_registers(device, grf_mode, generate_nat
 
     SIZE = 128
     x = to_triton(numpy_random(SIZE, dtype_str="int32"), device=device, dst_type="int32")
-    if grf_mode in ("160", "192", "512") and not is_xpu_cri():
-        # Only CRI accepts 160-, 192- and 512-GRF modes; see `get_grf_modes`.
+    if grf_mode != "auto" and grf_mode not in xpu_properties()["grf_modes"]:
         with pytest.raises(RuntimeError, match=f"Unknown grf_mode: {grf_mode}"):
             kernel[(1, )](x, SIZE=SIZE, num_warps=4, grf_mode=grf_mode, generate_native_code=generate_native_code)
         return
