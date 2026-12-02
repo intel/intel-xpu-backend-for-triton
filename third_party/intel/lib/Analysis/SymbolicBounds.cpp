@@ -653,9 +653,10 @@ static Operation *numberingScope(Operation *root) {
 SymbolicBoundsProver::SymbolicBoundsProver(const DataFlowSolver &solver,
                                            DominanceInfo &domInfo,
                                            Operation *root,
-                                           ScalarHandling scalars)
+                                           ScalarHandling scalars,
+                                           WrapHandling wraps)
     : solver(solver), domInfo(domInfo), root(root), scalars(scalars),
-      scope(numberingScope(root)) {
+      wraps(wraps), scope(numberingScope(root)) {
   // Number every value in pre-order, from 1, so the symbol sort is total over
   // distinct values and reproducible across processes: a block's arguments as
   // the walk enters it, then each operation's results in result order. 0 is
@@ -936,7 +937,9 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
         obligations.push_back({Obligation::NonNegative, def, in, 0});
         return in;
       })
-      .Case<arith::DivSIOp>([&](auto op) {
+      .Case<arith::DivSIOp, arith::DivUIOp>([&](auto op) {
+        constexpr bool isUnsigned =
+            std::is_same_v<decltype(op), arith::DivUIOp>;
         std::optional<int64_t> c = getFoldedConstant(op.getRhs());
         if (!c || *c <= 0)
           return giveUp(); // non-positive or non-constant divisor
@@ -966,16 +969,23 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
         if (info.dividend.overflowed())
           return giveUp();
         info.dividendObligations.assign(divObls.begin(), divObls.end());
+        AffineForm num = info.dividend;
         if (info.isCdiv) {
           // The `X + c - 1` addition is not traversed - the facts are stated
           // about X - so its wrap obligation would otherwise be lost, yet
           // using those facts depends on it.
-          AffineForm num = info.dividend.add(AffineForm::constant(*c - 1));
+          num = info.dividend.add(AffineForm::constant(*c - 1));
           if (num.overflowed())
             return giveUp();
           info.dividendObligations.push_back({Obligation::Wrap,
                                               dividend.getDefiningOp(), num,
                                               bitWidth(dividend.getType())});
+        }
+        if constexpr (isUnsigned) {
+          // Equal to divsi exactly when the dividend is non-negative.
+          obligations.append(info.dividendObligations.begin(),
+                             info.dividendObligations.end());
+          obligations.push_back({Obligation::NonNegative, def, num, 0});
         }
         // A dividend cut off by the depth cap is opaque, and the entry would
         // outlive this query: a later, shallower one would then use it.
@@ -1737,6 +1747,8 @@ bool SymbolicBoundsProver::isLoopIvPlusSmallConstant(arith::AddIOp add,
 
 bool SymbolicBoundsProver::dischargeTier1(const Obligation &o, QueryContext ctx,
                                           CandidateSet &cs) {
+  if (o.kind == Obligation::Wrap && wraps == WrapHandling::AssumeNoSignedWrap)
+    return true;
   Bounds b = bound(o.expr, ctx, cs);
   mergePreconditions(cs, b);
   if (b.exhausted) {
