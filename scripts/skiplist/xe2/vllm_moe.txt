@@ -189,3 +189,4 @@ tests/kernels/moe/test_triton_moe_no_act_mul.py::test_supported_apply_moe_activa
 # Wrong results on B60 for the two largest-M test_fused_moe cases: https://github.com/intel/intel-xpu-backend-for-triton/issues/8811
 tests/kernels/moe/test_moe.py::test_fused_moe[False-True-dtype0-1-6-8-32768-2048-511]
 tests/kernels/moe/test_moe.py::test_fused_moe[False-True-dtype0-1-6-8-40000-1024-1024]
+# glob trigger test, do not merge
