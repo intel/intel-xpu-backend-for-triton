@@ -7,7 +7,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 
 @triton.jit
@@ -57,8 +57,8 @@ def _masked_matmul_bt(a_ptr, b_ptr, c_ptr, M, N, K, stride_am: tl.constexpr, str
 @pytest.mark.parametrize("M, N, K", [(1022, 1008, 240), (256, 256, 256), (65, 66, 48)])
 @pytest.mark.parametrize("transpose_b", [False, True])
 @pytest.mark.skipif(not is_xpu(), reason="Block load tests are specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 def test_boundary_check_mask_matmul(M, N, K, transpose_b, device):
     torch.manual_seed(0)
     BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 32
@@ -86,8 +86,8 @@ def test_boundary_check_mask_matmul(M, N, K, transpose_b, device):
 # row pitch (128 bytes) clears the minimum while its width (32 bytes) does not,
 # and the clamp still has to zero-fill the tile's remaining 16 columns.
 @pytest.mark.skipif(not is_xpu(), reason="Block load tests are specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 def test_boundary_check_mask_narrow_surface(device):
     torch.manual_seed(0)
     M, N, K, K_PAD = 1022, 1008, 16, 64
@@ -170,7 +170,7 @@ def test_boundary_check_mask_negative_index(on_row, lower, device):
     # the clamps produced the result above. Only the column case shows it: a
     # column-varying mask that is not absorbed gets no 2D block load at all,
     # while a row-varying one still gets a masked one.
-    if not on_row and not lower and triton.runtime.driver.active.get_current_target().arch['has_2d_block_io']:
+    if not on_row and not lower and xpu_properties()['has_2d_block_io']:
         llir = compiled.asm["llir"]
         load_count = llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
         assert load_count > 0, "boundary-check mask was not absorbed into a 2D block load"

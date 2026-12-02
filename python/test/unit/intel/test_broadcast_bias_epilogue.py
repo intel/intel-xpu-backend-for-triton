@@ -9,7 +9,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 
 @triton.jit
@@ -77,8 +77,8 @@ def _has_dpas_and_2d_block_io():
     # Evaluated at collection time: on other backends the target's arch is not a dict.
     if not is_xpu():
         return False
-    arch = triton.runtime.driver.active.get_current_target().arch
-    return arch.get('has_2d_block_io', False) and arch.get('has_subgroup_matrix_multiply_accumulate', False)
+    props = xpu_properties()
+    return props['has_2d_block_io'] and props['has_subgroup_matrix_multiply_accumulate']
 
 
 def _bias_load_feeds_dot_in_dpas(ttgir):
@@ -128,9 +128,10 @@ def test_broadcast_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, 
 
 
 @pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="the bias is loaded in the DPAS encoding")
-@pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K, num_warps", [(64, 64, 64, 16), (64, 64, 64, 4), (64, 256, 64, 16)])
+@pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K, num_warps, bias_messages",
+                         [(64, 64, 64, 16, 1), (64, 64, 64, 4, 2), (64, 256, 64, 16, 2)])
 @pytest.mark.parametrize("M, N, K", [(256, 256, 128), (65, 129, 64), (200, 300, 96), (256, 300, 96)])
-def test_row_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, device, with_allocator):
+def test_row_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, bias_messages, device, with_allocator):
     torch.manual_seed(0)
     n_pitch = triton.cdiv(N, 8) * 8
     a = torch.randn((M, K), dtype=torch.float16, device=device)
@@ -140,10 +141,17 @@ def test_row_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, device
     bias = torch.randn((triton.cdiv(N, BLOCK_N) * BLOCK_N, ), dtype=torch.float16, device=device)[:N]
 
     grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(M, BLOCK_M))
-    _addmm_broadcast_bias_kernel[grid](a, b, c, bias, M, N, K, a.stride(0), b.stride(0), c.stride(0), stride_bias_m=0,
-                                       BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, DESC_STORE=True,
-                                       ROW_BIAS=True, num_warps=num_warps, num_stages=2)
+    kernel = _addmm_broadcast_bias_kernel[grid](a, b, c, bias, M, N, K, a.stride(0), b.stride(0), c.stride(0),
+                                                stride_bias_m=0, BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+                                                DESC_STORE=True, ROW_BIAS=True, num_warps=num_warps, num_stages=2)
     torch.testing.assert_close(c.float(), torch.addmm(bias, a, b).float(), atol=5e-2, rtol=1e-2)
+    # Height-1 2D block loads come only from the bias row; its messages at identical offsets must share one load.
+    # LTS and IGC < 2.38 emit GenISA calls instead: element bits, tile width/height, v-blocks, transpose, VNNI.
+    spirv_h1 = r"Subgroup2DBlockLoadINTELiiiiPU3AS1viiiDv2_iPv\(i32 2, i32 \d+, i32 1, i32 1,"
+    genisa_h1 = (r"GenISA\.LSC2DBlockRead\.[\w.]+\(i64 [^,]+(?:, i32 [^,]+){5}, "
+                 r"i32 16, i32 \d+, i32 1, i32 1, i1 false, i1 false,")
+    llir = kernel.asm["llir"]
+    assert len(re.findall(spirv_h1, llir)) + len(re.findall(genisa_h1, llir)) == bias_messages
 
 
 @pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="the bias is loaded in the DPAS encoding")
