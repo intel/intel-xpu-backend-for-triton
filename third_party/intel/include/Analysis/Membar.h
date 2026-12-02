@@ -4,18 +4,19 @@
 #include "triton/Analysis/Allocation.h"
 
 namespace mlir {
-class Operation;
-struct AllocationSlice;
+namespace triton::membar {
+struct SMemAccess;
+}
 namespace intel {
 /// Intel-specific callback to filter operations that need no barriers between
 /// each other.
 ///
 /// This is useful as the granularity to check whether barriers are needed is
 /// quite coarse. The filter will return true if no barrier is needed between
-/// `lhsOp` and `rhsOp`.
-bool membarFilter(Operation *lhsOp, Operation *rhsOp, bool /*lhsOpIsRead*/,
-                  bool /*rhsOpIsRead*/, Allocation *allocation,
-                  const AllocationSlice &, const AllocationSlice &);
+/// the operations that issue `source` and `sink`.
+bool membarFilter(const triton::membar::SMemAccess &source,
+                  const triton::membar::SMemAccess &sink,
+                  Allocation & /*allocation*/);
 } // namespace intel
 } // namespace mlir
 

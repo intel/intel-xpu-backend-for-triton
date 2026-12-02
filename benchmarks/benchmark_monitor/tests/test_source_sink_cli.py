@@ -139,6 +139,14 @@ def test_cli_end_to_end_with_real_gate(tmp_path):
     assert data["verdicts"][0]["key"]["benchmark"] == "softmax" and data["verdicts"][0]["n_history"] == 11
 
 
+def test_cli_unreadable_report_is_an_error_not_a_traceback(tmp_path, capsys):
+    (tmp_path / "a-report.csv").write_bytes(b"benchmark,tflops\n\xff\xfe,1\n")  # not UTF-8
+    assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]) == 2
+    (tmp_path / "a-report.csv").write_text("benchmark,tflops\n" + "x" * 200_000 + ",1\n")  # csv.Error: field limit
+    assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]) == 2
+    assert capsys.readouterr().err.count("error:") == 2
+
+
 def test_cli_errors_exit_2(tmp_path, capsys):
     base = ["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]
     assert main(base + ["--catalog", str(tmp_path / "missing.yaml")]) == 2  # unreadable catalog

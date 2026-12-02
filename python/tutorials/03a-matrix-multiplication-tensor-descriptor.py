@@ -93,19 +93,28 @@ import torch
 import triton
 import triton.language as tl
 
+# The GRF modes the backend lists for this device. The autotuner does not skip a config whose mode the device
+# rejects, so such configs are filtered out here.
+GRF_MODES = triton.compiler.make_backend(triton.runtime.driver.active.get_current_target()).properties['grf_modes']
+GRF_160_AUTOTUNE_CONFIGS = [
+    triton.Config({'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '160'},
+                  num_stages=4, num_warps=32)
+]
+
 
 @triton.autotune(
     configs=[
+        # 256-row tiles, 2-4 stages: 256x256 at 256 GRF, 256x128 at 256 and 128 GRF.
+        triton.Config({'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': n, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': m},
+                      num_stages=s, num_warps=w)
+        for s in [2, 3, 4]
+        for (n, m, w) in [(256, '256', 32), (128, '256', 32), (128, '128', 64)]
+    ] + [
+        # Smaller tiles for the small and awkward sizes, all at 128 GRF.
         triton.Config(
-            {'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '256'},
-            num_stages=s, num_warps=32) for s in [1, 2, 3]
-    ] + [
-        triton.Config({'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': m},
-                      num_stages=s, num_warps=w) for s in [2, 3, 4] for (m, w) in ([('256', 32), ('128', 64)])
-    ] + [
-        triton.Config({'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': m},
-                      num_stages=s, num_warps=32) for s in [2] for m in ['256', '128']
-    ],
+            {'BLOCK_SIZE_M': bm, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '128'},
+            num_stages=s, num_warps=32) for (bm, s) in [(64, 2), (64, 4), (128, 4)]
+    ] + [c for c in GRF_160_AUTOTUNE_CONFIGS if c.kwargs['grf_mode'] in GRF_MODES],
     key=['M', 'N', 'K'],
 )
 @triton.jit

@@ -1,6 +1,6 @@
 // Pins `getGRFBytesPerHardwareThread`'s `UnknownGRFSizeAssumption::Largest`
 // resolution table end to end: every `ttig.max_grf_mode` value the Python
-// producer (`get_max_grf_mode` in compiler.py) can stamp, the values it
+// producer (`GRF_MODES` in compiler.py) can stamp, the values it
 // deliberately does not, and the `num_warps > 32` exception. A lit test
 // exercising the same table through `ReduceVariableLiveness`'s sink decision
 // cannot distinguish an explicit "512" from an absent attribute (both

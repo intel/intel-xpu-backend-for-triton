@@ -45,7 +45,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton._internal_testing import is_compile_warmup, is_xpu
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 
 def expected_fp16_for_byte(byte: int) -> int:
@@ -171,7 +171,7 @@ def test_fp8e4m3fn_to_fp16_dot_operand(op_idx, num_warps, k, block_io, device, t
     src_ty = f"{src_shape[0]}x{src_shape[1]}xf8E4M3FN"
     fp8_ty = f"{shape[0]}x{shape[1]}xf8E4M3FN"
     f16_ty = f"{shape[0]}x{shape[1]}xf16"
-    support_block_io = triton.runtime.driver.active.get_current_target().arch['has_2d_block_io']
+    support_block_io = xpu_properties()['has_2d_block_io']
 
     ir = f"""
     #dpas = #ttig.dpas<{{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [{num_warps}, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}}>

@@ -66,6 +66,8 @@ def is_xpu():
     return target is not None and target.backend == "xpu"
 
 
+# Arch-name check on the driver-only 'arch' key: prefer the backend's properties or the compiled kernel's
+# attributes (#8904). Kept for triton_kernels and out-of-tree callers.
 @constexpr_function
 def is_xpu_cri():
     target = current_target()
