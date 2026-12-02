@@ -24,6 +24,7 @@
 #include "intel/include/TritonGENToLLVM/Passes.h"
 #include "intel/include/TritonIntelGPUToLLVM/Passes.h"
 #include "intel/lib/Target/LLVMIR/LLVMPasses.h"
+#include "intel/lib/TritonIntelGPUTransforms/Pipeliner/PrefetchCostModel.h"
 
 #include "intel/include/Target/SPIRV/SPIRVTranslation.h"
 #include "triton/Tools/LLVMOptions.h"
@@ -487,6 +488,18 @@ void init_triton_intel(py::module_ &m) {
                    builder.getI32IntegerAttr(clockRate));
     }
   });
+
+  // Whether the pipeliner's prefetch cost model has constants for this device
+  // and these facts, i.e. whether `prefetch_cost_model=True` can drop a
+  // prefetch. Same arguments and units as `add_pipeline`.
+  m.def("prefetch_cost_model_calibrated",
+        [](const std::string &deviceArch, unsigned coreClockKhz,
+           unsigned memClockMhz) {
+          namespace pc = mlir::triton::gpu::intel::prefetchcost;
+          return pc::getDevice(deviceArch, {.coreClockHz = coreClockKhz * 1e3,
+                                            .memClockHz = memClockMhz * 1e6})
+              .has_value();
+        });
 
   // Set fast-math flags on floating-point instructions.
   // The fastMath parameter is resolved by the Python layer from
