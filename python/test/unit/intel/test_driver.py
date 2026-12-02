@@ -1,3 +1,4 @@
+import gc
 import importlib.machinery
 import importlib.metadata
 import importlib.util
@@ -9,6 +10,7 @@ import struct
 import subprocess
 import sys
 import types
+import weakref
 
 import pytest
 import torch
@@ -20,7 +22,7 @@ import pathlib
 from elftools.elf.elffile import ELFFile
 from triton.runtime import build
 from triton.runtime.driver import driver
-from triton._internal_testing import is_xpu_cri
+from triton._internal_testing import xpu_properties
 from triton.backends.intel import driver as intel_driver
 from triton.backends.intel import extension_utils
 from triton.backends.intel import sycl_runtime
@@ -35,9 +37,9 @@ from triton.runtime.errors import OutOfResources
 def test_auto_grf(device, monkeypatch, capfd, fresh_knobs):
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
-    # CRI's larger (512-GRF) register file needs a bigger tile to spill; other
-    # targets already spill at 8K.
-    BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+    # A target that escalates to 512 GRFs needs a bigger tile to spill; the
+    # 256-GRF ones already spill at 8K.
+    BLOCK = 1024 * 32 if xpu_properties()["max_grf_mode"] == "512" else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
     @triton.jit
@@ -78,7 +80,7 @@ def test_packed_metadata_reflects_auto_grf_retry(device, monkeypatch, capfd, fre
     """
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
-    BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+    BLOCK = 1024 * 32 if xpu_properties()["max_grf_mode"] == "512" else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
     @triton.jit
@@ -114,9 +116,9 @@ def test_n_spills_reported_per_lane(device, monkeypatch, capfd, warp_size, fresh
     """
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
-    # Same fixture size as test_auto_grf: CRI's larger (512-GRF) register file
-    # needs a bigger tile to spill; other targets already spill at 8K.
-    BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+    # Same fixture size as test_auto_grf: a target that escalates to 512 GRFs
+    # needs a bigger tile to spill; the 256-GRF ones already spill at 8K.
+    BLOCK = 1024 * 32 if xpu_properties()["max_grf_mode"] == "512" else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
     # Known-spilling fixture, shared with test_auto_grf.
@@ -1049,21 +1051,24 @@ def test_bf16_upcast_lowering_follows_driver_version(device, fresh_knobs, versio
         assert builtins > 0 and fpexts == 0
 
 
-@pytest.mark.parametrize("native, ocloc_version, driver_version, expected", [
-    (False, "26.18.38308.1", "1.17.39122+11", True),  # JIT: the driver's IGC consumes the SPIR-V
-    (False, "26.27.39122.11", "1.15.38308+1", False),
-    (True, "26.18.38308.1", "1.17.39122+11", False),  # AOT: `ocloc`'s IGC does
-    (True, "26.27.39122.11", "1.15.38308+1", True),
-    (True, None, "1.15.38308+1", False),  # no usable `ocloc`: fall back to the driver
-    (True, None, "1.17.39122+11", True),
+@pytest.mark.parametrize("option, native, ocloc_version, driver_version, expected", [
+    ("has_spirv_2d_block_io", False, "26.18.38308.1", "1.17.39122+11", True),  # JIT: the driver's IGC compiles
+    ("has_spirv_2d_block_io", False, "26.27.39122.11", "1.15.38308+1", False),
+    ("has_spirv_2d_block_io", True, "26.18.38308.1", "1.17.39122+11", False),  # AOT: `ocloc`'s IGC does
+    ("has_spirv_2d_block_io", True, "26.27.39122.11", "1.15.38308+1", True),
+    ("has_spirv_2d_block_io", True, None, "1.15.38308+1", False),  # no usable `ocloc`: fall back to the driver
+    ("has_spirv_2d_block_io", True, None, "1.17.39122+11", True),
+    ("has_bf16_fpext", False, "26.43.40627.1", "1.18.40196+8", False),
+    ("has_bf16_fpext", True, "26.43.40627.1", "1.18.40196+8", True),
+    ("has_bf16_fpext", True, None, "1.18.40196+8", False),
+    ("has_bf16_fpext", True, None, "1.18.40627", True),
 ])
-def test_has_spirv_2d_block_io_option_source(device, monkeypatch, fresh_knobs, native, ocloc_version, driver_version,
-                                             expected):
+def test_igc_option_source(device, monkeypatch, fresh_knobs, option, native, ocloc_version, driver_version, expected):
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setattr(intel_compiler, "get_ocloc_version", lambda: ocloc_version)
     backend = intel_compiler.XPUBackend(_target_with_driver_version(driver_version))
     options = backend.parse_options({"generate_native_code": native})
-    assert options.has_spirv_2d_block_io is expected
+    assert getattr(options, option) is expected
 
 
 def test_get_properties_error(device):
@@ -1130,7 +1135,7 @@ def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
                                             device)
 
 
-def test_load_binary_does_not_leak_kernel_capsule(device):
+def test_load_binary_does_not_leak_module(device):
 
     @triton.jit
     def _kernel(x_ptr):
@@ -1140,7 +1145,6 @@ def test_load_binary_does_not_leak_kernel_capsule(device):
     kernel = _kernel[(1, )](x)
 
     module = kernel.module
-    function = kernel.function
 
     # An object held by exactly one name, so the comparison does not depend on
     # whether `getrefcount` counts its own argument reference.
@@ -1149,8 +1153,57 @@ def test_load_binary_does_not_leak_kernel_capsule(device):
 
     assert sys.getrefcount(module) == baseline + 1, \
         "kernel.module capsule has a reference beyond the attribute and this local -- it leaked"
-    assert sys.getrefcount(function) == baseline + 1, \
-        "kernel.function capsule has a reference beyond the attribute and this local -- it leaked"
+
+
+@triton.jit
+def _add_one(x_ptr):
+    tl.store(x_ptr, tl.load(x_ptr) + 1)
+
+
+def _loaded(fn, device):
+    x = torch.zeros(1, dtype=torch.int32, device=device)
+    kernel = fn.warmup(x, grid=(1, ))
+    kernel._init_handles()
+    stream = driver.active.get_current_stream(driver.active.get_current_device())
+    return kernel, x, stream
+
+
+def test_kernel_handle_is_int(device):
+    kernel, _, _ = _loaded(_add_one, device)
+    assert type(kernel.function) is int and kernel.function != 0
+
+
+@pytest.mark.parametrize("handle, error, message", [(0, ValueError, "null kernel handle"), (None, TypeError, None)])
+def test_launch_rejects_bad_kernel_handle(device, handle, error, message):
+    kernel, x, stream = _loaded(_add_one, device)
+    signature = kernel.run.kernel_signature
+    refs = sys.getrefcount(signature)
+    entered = []
+    with pytest.raises(error, match=message):
+        kernel.run(1, 1, 1, stream, handle, kernel.packed_metadata, None, entered.append, None, x)
+    assert not entered, "the launch enter hook ran for a bad kernel handle"
+    assert sys.getrefcount(signature) == refs, "the rejected launch kept a reference to the kernel signature"
+    assert x.item() == 0
+
+
+def test_kernel_handle_valid_while_module_alive(device):
+
+    # Not `_add_one`: a failed test's traceback that holds its kernel would keep it alive.
+    @triton.jit
+    def _kernel(x_ptr):
+        tl.store(x_ptr, tl.load(x_ptr) + 1)
+
+    kernel, x, stream = _loaded(_kernel, device)
+    run, function, metadata = kernel.run, kernel.function, kernel.packed_metadata
+    module = kernel.module  # owns the kernel: `function` is valid only while it is alive
+    kernel_ref = weakref.ref(kernel)
+    _kernel.device_caches.clear()
+    del kernel
+    gc.collect()
+    assert kernel_ref() is None, "the CompiledKernel is still alive"
+    run(1, 1, 1, stream, function, metadata, None, None, None, x)
+    assert x.item() == 1
+    del module
 
 
 def test_wait_on_sycl_queue_error(device):
