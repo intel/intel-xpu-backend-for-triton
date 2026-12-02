@@ -465,6 +465,42 @@ def TritonIntelGPUWidenLoadStoreEncoding : Pass<"tritonintelgpu-widen-load-store
                            "mlir::triton::gpu::intel::TritonIntelGPUDialect"];
 }
 
+def TritonIntelGPUShareDescriptorVectorWidth
+    : Pass<"tritonintelgpu-share-descriptor-vector-width", "mlir::ModuleOp"> {
+  let summary = "Widen pointer loads to the vector width of related descriptor loads and stores";
+
+  let description = [{
+    Meant to run right after `tritongpu-coalesce`, which gives a pointer load the widest per-thread
+    width among its related pointer accesses but leaves descriptor ops out. This pass re-encodes a
+    `tt.load` of a tensor of pointers with a `BlockedEncodingAttr` to the widest
+    `sizePerThread[order[0]]` of its related `tt.descriptor_load` results and `tt.descriptor_store`
+    sources. A descriptor load is related if its result and the load's result reach a common value,
+    and a descriptor store, a sink, if the load's result reaches its source. Values reach forward
+    only, through `ttg.convert_layout` and elementwise ops without memory effects or regions whose
+    tensors are all blocked, with int or float elements, and share their shape, order, CGA layout,
+    warp count and lanes per warp. Every other op stops them, such as pointer arithmetic, memory
+    ops, `tt.dot` and `tt.broadcast`, and so does every block argument, including a loop-carried
+    value. As Coalesce does, the pass caps that width by the load's extent along `order[0]` and by
+    its elements per thread, and it rewrites the load only if the result is wider than the load's
+    own width.
+    A load whose pointer is a block argument (looking through the one `ttg.convert_layout` Coalesce
+    inserts) keeps its width, and stores are never rewritten. `tt.descriptor_gather`,
+    `tt.descriptor_scatter` and `tt.descriptor_reduce` do not contribute a width. The pass relies on
+    `tritonintelgpu-remove-layout-conversions` to fold the `ttg.convert_layout` ops it adds.
+  }];
+
+  let options = [
+    Option<"maxOrigins", "max-origins", "unsigned", /*default*/"16",
+           "Maximum number of candidate loads (narrower than a descriptor "
+           "load or store of the same shape and order) that may reach one "
+           "value; past it the function is left unchanged. The default, 16, "
+           "is a bound, not a tuned value">,
+  ];
+
+  let dependentDialects = ["mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
+}
+
 def TritonIntelGPUOptimizeReductionLocality
     : Pass<"tritonintelgpu-optimize-reduction-locality", "mlir::ModuleOp"> {
   let summary = "Minimize number of reductions within sub-groups";
