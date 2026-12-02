@@ -287,10 +287,6 @@ class _LauncherMetadata(threading.local):
 
 _launcher_metadata = _LauncherMetadata()
 
-# The loader reports the flags it settled on through a process-wide getter, so a load and that read must not
-# interleave with another thread's load.
-_load_binary_lock = threading.Lock()
-
 
 def _load_binary_args(args):
     """Return the loader's (name, kernel, shared, build_flags, is_spv, device, max_grf_mode) and the launcher. Core's
@@ -321,7 +317,6 @@ class SpirvUtils:
             getattr(self.shared_library, method).argtypes = (ctypes.py_object, )
         self.shared_library.get_device_properties.restype = ctypes.py_object
         self.shared_library.get_device_properties.argtypes = (ctypes.c_int, )
-        self.shared_library.get_last_selected_build_flags.restype = ctypes.py_object
 
         self.shared_library.build_signature_metadata.restype = ctypes.py_object
         self.shared_library.build_signature_metadata.argtypes = (ctypes.py_object, )
@@ -330,8 +325,8 @@ class SpirvUtils:
         self.shared_library.init_PyKernelArgType.argtypes = tuple()
 
     def __getattribute__(self, name):
-        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "get_last_selected_build_flags",
-                    "sycl_queue_memset", "build_signature_metadata", "init_PyKernelArgType"):
+        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "sycl_queue_memset",
+                    "build_signature_metadata", "init_PyKernelArgType"):
             shared_library = super().__getattribute__("shared_library")
             return getattr(shared_library, name)
 
@@ -357,9 +352,7 @@ class SpirvUtils:
         # No per-launch overhead on the success path.
         args, launcher = _load_binary_args(args)
         try:
-            with _load_binary_lock:
-                loaded = self.shared_library.load_binary(args)
-                build_flags = self.shared_library.get_last_selected_build_flags()
+            *loaded, build_flags = self.shared_library.load_binary(args)
         except Exception as e:
             from .errors import IntelGPUError
             from triton.runtime.errors import OutOfResources
@@ -372,7 +365,7 @@ class SpirvUtils:
         if launcher is not None:
             # A SPIR-V kernel that spills is retried with more GRFs: the launcher's dumps record the flags it ended with.
             launcher.build_flags = build_flags
-        return loaded
+        return tuple(loaded)
 
     # Deliberately no `__del__`: `spirv_utils` must never be unloaded.
     #
@@ -643,7 +636,6 @@ class XPUUtils(object):
         self._dram = {}
         self.device_count = mod.init_devices(self.get_sycl_queue())
         self.wait_on_sycl_queue = mod.wait_on_sycl_queue
-        self.get_last_selected_build_flags = mod.get_last_selected_build_flags
         self.sycl_queue_memset = mod.sycl_queue_memset
         self.unload_module = lambda module: None
         self.launch = mod.launch

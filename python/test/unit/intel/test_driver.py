@@ -587,6 +587,38 @@ def test_load_binary_core_call_uses_this_threads_launcher(device):
     driver.active.utils.load_binary(*args)
 
 
+def test_concurrent_loads_record_their_own_build_flags(device, fresh_knobs):
+    """Each load hands its own launcher the flags it settled on, also while other threads load: a spilling kernel's
+    launchers get the auto-GRF retry's flag, a non-spilling kernel's keep their compile flags."""
+    fresh_knobs.intel.gen_native_code = False
+    max_grf_mode = xpu_properties()["max_grf_mode"]
+    BLOCK = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
+    large_grf_flag = f"-cl-intel-{max_grf_mode}-GRF-per-thread"
+
+    @triton.jit
+    def _spilling_kernel(z, BLOCK: tl.constexpr):
+        off = tl.arange(0, BLOCK)
+        a = tl.load(z + off)
+        tl.store(z + off, a + tl.sum(a, axis=0, keep_dims=True))
+
+    z = torch.empty(BLOCK, dtype=torch.int32, device=device)
+    spilling = _spilling_kernel.warmup(z, BLOCK=BLOCK, grid=(1, ), num_warps=2)
+    plain = _add_one.warmup(z, grid=(1, ))
+    assert large_grf_flag not in spilling.metadata.build_flags
+
+    def load(kernel):
+        launcher = driver.active.launcher_cls(kernel.src, kernel.metadata)
+        driver.active.utils.load_binary(kernel.name, kernel.kernel, kernel.metadata.shared,
+                                        driver.active.get_current_device())
+        return launcher.build_flags
+
+    kernels = [spilling, plain] * 4
+    with ThreadPoolExecutor(max_workers=len(kernels)) as pool:
+        flags = list(pool.map(load, kernels))
+    assert all(large_grf_flag in f for f in flags[::2]), flags
+    assert flags[1::2] == [plain.metadata.build_flags] * 4
+
+
 def test_wait_on_sycl_queue_error(device):
     # Pass an invalid (non-pointer) value to trigger conversion error
     with pytest.raises(RuntimeError, match=r"Failed to convert PyObject to void\* for queue.*"):
