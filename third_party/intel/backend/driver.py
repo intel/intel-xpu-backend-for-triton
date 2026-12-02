@@ -906,6 +906,12 @@ def _grf_mode_of(metadata):
     return match.group(1) if match else "default"
 
 
+def _has_launch_hooks():
+    """Whether a launch hook is registered. The knobs hold hook chains, but code may also assign a function or None."""
+    hooks = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
+    return any(getattr(hook, "calls", hook) for hook in hooks)
+
+
 class _BenchmarkState(threading.local):
     """State of the autotune benchmarker, one copy per thread so that concurrent benchmarks do not share it."""
     # GRF mode of the L2 flush kernel.
@@ -1056,8 +1062,7 @@ class XPUDriver(DriverBase):
 
     def clear_cache(self, cache):
         grf_mode = self._benchmark_state.flush_grf_mode
-        hooked = knobs.runtime.launch_enter_hook.calls or knobs.runtime.launch_exit_hook.calls
-        if grf_mode == "default" or hooked:
+        if grf_mode == "default" or _has_launch_hooks():
             # A launch hook (for example the profiler) would treat the flush kernel as a kernel of the user.
             cache.zero_()
         else:
