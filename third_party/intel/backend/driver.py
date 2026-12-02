@@ -272,8 +272,8 @@ class ArchParser:
                 ctypes.windll.kernel32.FreeLibrary(handle)
 
 
-# The compile metadata of the kernels whose launcher was created on this thread and whose binary is not loaded yet,
-# by kernel name. Core's CompiledKernel._init_handles creates the launcher from the metadata, then calls
+# The compile metadata and the launcher of the kernels whose launcher was created on this thread and whose binary is
+# not loaded yet, by kernel name. Core's CompiledKernel._init_handles creates the launcher from the metadata, then calls
 # load_binary(name, kernel, shared, device), which lacks the build flags, the binary kind and the GRF mode the loader
 # needs (see SpirvUtils.load_binary). If core raises in between, the record stays until the kernel's next launcher
 # replaces it.
@@ -285,16 +285,21 @@ class _LauncherMetadata(threading.local):
 
 _launcher_metadata = _LauncherMetadata()
 
+# The loader reports the flags it settled on through a process-wide getter, so a load and that read must not
+# interleave with another thread's load.
+_load_binary_lock = threading.Lock()
+
 
 def _load_binary_args(args):
-    """Return the loader's (name, kernel, shared, build_flags, is_spv, device, max_grf_mode). Core's four-argument
-    call is completed from the metadata this thread's launcher recorded; other forms pass through."""
+    """Return the loader's (name, kernel, shared, build_flags, is_spv, device, max_grf_mode) and the launcher. Core's
+    four-argument call is completed from the metadata this thread's launcher recorded; other forms pass through, with
+    no launcher."""
     pending = _launcher_metadata.pending
     if len(args) != 4:
         pending.pop(args[0] if args else None, None)
-        return args
+        return args, None
     name, kernel, shared, device = args
-    metadata = pending.pop(name, None)
+    metadata, launcher = pending.pop(name, (None, None))
     if metadata is None:
         raise RuntimeError(f"load_binary('{name}'): no compile metadata recorded on this thread; create the kernel's "
                            "launcher (driver.active.launcher_cls) first")
@@ -303,7 +308,8 @@ def _load_binary_args(args):
     legacy_arch = getattr(metadata.target, "arch", None)
     if max_grf_mode is None and isinstance(legacy_arch, dict) and legacy_arch.get("arch") == "cri":
         max_grf_mode = "512"
-    return (name, kernel, shared, metadata.build_flags, not metadata.generate_native_code, device, max_grf_mode)
+    return (name, kernel, shared, metadata.build_flags, not metadata.generate_native_code, device,
+            max_grf_mode), launcher
 
 
 class SpirvUtils:
@@ -351,9 +357,11 @@ class SpirvUtils:
         # IGC build log carries a PTSS marker, OutOfResources is raised
         # directly so triton.runtime.autotuner can skip the offending tile.
         # No per-launch overhead on the success path.
-        args = _load_binary_args(args)
+        args, launcher = _load_binary_args(args)
         try:
-            return self.shared_library.load_binary(args)
+            with _load_binary_lock:
+                loaded = self.shared_library.load_binary(args)
+                build_flags = self.shared_library.get_last_selected_build_flags()
         except Exception as e:
             from .errors import IntelGPUError
             from triton.runtime.errors import OutOfResources
@@ -363,6 +371,10 @@ class SpirvUtils:
                 raise IntelGPUError("Error during Intel load_binary: " + str(e)) from e
             else:
                 raise e
+        if launcher is not None:
+            # A SPIR-V kernel that spills is retried with more GRFs: the launcher's dumps record the flags it ended with.
+            launcher.build_flags = build_flags
+        return loaded
 
     # Deliberately no `__del__`: `spirv_utils` must never be unloaded.
     #
@@ -724,7 +736,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
     return wrap_handle_tensordesc_impl(launcher, signature, tensordesc_meta, _make_intel_tensordesc_arg)
 
 
-def serialize_args(args, constants, signature, dir_path):
+def serialize_args(args, constants, signature, dir_path, build_flags):
     import torch
     import numbers
     os.makedirs(dir_path, exist_ok=True)
@@ -738,7 +750,7 @@ def serialize_args(args, constants, signature, dir_path):
         binary_ext = "zebin" if is_native_binary else "spv"
         args_dict['binary_name'] = f"{arg.name}.{binary_ext}"
         args_dict['is_native_binary'] = is_native_binary
-        args_dict['build_flags'] = arg.build_flags
+        args_dict['build_flags'] = build_flags
 
     cnt = 0
     args_dict = {"gridX": int(args[cnt]), "gridY": int(args[cnt + 1]), "gridZ": int(args[cnt + 2])}
@@ -810,8 +822,10 @@ class XPULauncher(object):
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
         self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
+        # load_binary replaces them with the flags the loader settled on.
+        self.build_flags = metadata.build_flags
         # Last, so that a launcher whose construction fails leaves no record.
-        _launcher_metadata.pending[metadata.name] = metadata
+        _launcher_metadata.pending[metadata.name] = (metadata, self)
 
     def _resolve_dump_dir(self, cache_dir):
         dump_dir_root = knobs.intel.dump_kernel_args_dir
@@ -895,7 +909,7 @@ class XPULauncher(object):
                     f"Triton kernel dump info: kernel_name={kernel_metadata.name}, cache_dir={self.cache_dir}, dump_dir={self.dump_dir}"
                 )
             serialize_args((gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
-                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir)
+                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir, self.build_flags)
 
         if self.dump_launch_params:
             # This function does not cover all cases, for example when the arguments are tuple,

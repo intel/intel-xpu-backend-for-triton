@@ -1,6 +1,7 @@
 import gc
 import importlib.metadata
 import io
+import json
 import os
 import re
 import shutil
@@ -62,17 +63,17 @@ def test_auto_grf(device, monkeypatch, capfd, fresh_knobs):
     assert retried.group(1) == selected.group(1)
 
 
-def test_packed_metadata_reflects_auto_grf_retry(device, monkeypatch, capfd, fresh_knobs):
-    """`packed_metadata` must track the GRF mode `load_binary` actually settled on.
+def test_kernel_args_dump_reflects_auto_grf_retry(device, monkeypatch, capfd, tmp_path, fresh_knobs):
+    """The kernel argument dump must record the GRF mode `load_binary` actually settled on.
 
-    `__getitem__` launches with `packed_metadata`, and `serialize_args` (the
-    TritonKernelRunner repro dump) reads `build_flags` off that same object, not off
-    `metadata`. If the two fall out of sync after a JIT auto-GRF retry (issue
-    #5529), the dumped repro replays the pre-retry, un-escalated flags and can
-    build a different binary than the one Triton actually ran.
+    The dump is the TritonKernelRunner repro: if it kept the requested flags after a JIT
+    auto-GRF retry (issue #5529), the repro would replay the pre-retry, un-escalated
+    flags and could build a different binary than the one Triton actually ran.
     """
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
+    monkeypatch.setenv("TRITON_XPU_ENABLE_DUMP_KERNEL_ARGS", "1")
+    monkeypatch.setenv("TRITON_XPU_DUMP_KERNEL_ARGS_DIR", str(tmp_path))
     BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
@@ -83,10 +84,12 @@ def test_packed_metadata_reflects_auto_grf_retry(device, monkeypatch, capfd, fre
         result = tl.sum(a, axis=0, keep_dims=True)
         tl.store(z + off, a + result)
 
-    k = _kernel[(1, )](z_tri, BLOCK=BLOCK, num_warps=2)
+    _kernel[(1, )](z_tri, BLOCK=BLOCK, num_warps=2)
 
     assert "retrying with large GRF mode" in capfd.readouterr().out
-    assert k.packed_metadata.build_flags == k.metadata.build_flags
+    large_grf_flag = "-cl-intel-512-GRF-per-thread" if is_xpu_cri() else "-cl-intel-256-GRF-per-thread"
+    [dump] = tmp_path.glob("*/args_data.json")
+    assert large_grf_flag in json.loads(dump.read_text())["build_flags"]
 
 
 @pytest.mark.parametrize("warp_size", [16, 32])
