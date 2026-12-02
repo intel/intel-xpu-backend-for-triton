@@ -9,7 +9,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 
 @triton.jit
@@ -77,8 +77,8 @@ def _has_dpas_and_2d_block_io():
     # Evaluated at collection time: on other backends the target's arch is not a dict.
     if not is_xpu():
         return False
-    arch = triton.runtime.driver.active.get_current_target().arch
-    return arch.get('has_2d_block_io', False) and arch.get('has_subgroup_matrix_multiply_accumulate', False)
+    props = xpu_properties()
+    return props['has_2d_block_io'] and props['has_subgroup_matrix_multiply_accumulate']
 
 
 def _bias_load_feeds_dot_in_dpas(ttgir):

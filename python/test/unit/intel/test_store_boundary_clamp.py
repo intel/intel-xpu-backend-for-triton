@@ -12,7 +12,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import default_alloc_fn, is_xpu
+from triton._internal_testing import default_alloc_fn, is_xpu, xpu_properties
 
 BM, BN, BK, K = 64, 128, 32, 64
 GUARD = 256  # sentinel bytes before the output: more than a 64-byte shift plus 63 bytes of alignment compensation
@@ -190,8 +190,8 @@ def _skip_unsupported_sub_group(sg):
         pytest.skip(f"sub-group size {sg} is not in the device's sub-group sizes {sizes}")
 
 
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block stores not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block stores not supported on this architecture",
+                   run=False)
 @pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
 @pytest.mark.parametrize("arm", list(ARMS))
 @pytest.mark.parametrize("case", CASES, ids=lambda c: "-".join(map(str, c)))
@@ -208,8 +208,8 @@ def test_store_boundary_clamp(case, arm, device, tmp_path, monkeypatch, with_all
 
 # Not contract validation: each keeps the scalar path. Pitches 304 and 256 (rows only) are below the 256 row bytes
 # plus 63 of alignment compensation.
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block stores not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block stores not supported on this architecture",
+                   run=False)
 @pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
 @pytest.mark.parametrize("N, M, stride, res", [(136, 128, 152, 0), (120, 128, 120, 4), (131, 128, 160, 0),
                                                (128, 135, 128, 4)])

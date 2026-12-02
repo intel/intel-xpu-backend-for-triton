@@ -9,7 +9,8 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton import language as tl
 from triton._internal_testing import (is_blackwell, is_blackwell_ultra, is_compile_warmup, is_cuda, is_hip,
-                                      is_hip_cdna3, is_hip_cdna4, is_hip_cdna5, is_hopper, is_interpreter, is_xpu)
+                                      is_hip_cdna3, is_hip_cdna4, is_hip_cdna5, is_hopper, is_interpreter, is_xpu,
+                                      xpu_properties)
 
 try:
     from triton.experimental.gluon.language.nvidia.ampere import mma_v2
@@ -2257,10 +2258,10 @@ def test_dot_explicit_and_implicit_upcasts_match(device, src_type, mid_type, m, 
         if src_type == "e4m3" and capability < 9:
             pytest.skip("E4M3 requires Hopper or newer")
     if is_xpu():
-        arch = triton.runtime.driver.active.get_current_target().arch
-        if not arch.get("has_subgroup_matrix_multiply_accumulate", False):
+        props = xpu_properties()
+        if not props["has_subgroup_matrix_multiply_accumulate"]:
             pytest.xfail("dot acceleration requires DPAS support")
-        if src_type == "e4m3" and not arch.get("has_subgroup_matrix_multiply_accumulate_bfloat8", False):
+        if src_type == "e4m3" and not props["has_subgroup_matrix_multiply_accumulate_bfloat8"]:
             pytest.xfail("E4M3 DPAS requires Xe3P or newer")
 
     M = m
@@ -2317,8 +2318,8 @@ def test_bf16_dot_sharding(device, homomorphic_casts, fresh_knobs):
     if is_cuda() and torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("dot acceleration requires Ampere or newer")
     if is_xpu():
-        arch = triton.runtime.driver.active.get_current_target().arch
-        if not arch.get("has_subgroup_matrix_multiply_accumulate", False):
+        props = xpu_properties()
+        if not props["has_subgroup_matrix_multiply_accumulate"]:
             pytest.xfail("dot acceleration requires DPAS support")
 
     M = N = K = 64

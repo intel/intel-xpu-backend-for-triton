@@ -35,7 +35,6 @@ import triton.language as tl
 
 import triton.backends.intel.compiler as intel_compiler
 from triton._internal_testing import xpu_properties
-from triton.backends.intel.driver import is_lts
 from triton.backends.intel.errors import IntelGPUError
 
 pytestmark = pytest.mark.skipif(
@@ -205,7 +204,7 @@ def test_spill_gate_rebuilds_at_1024_bytes_per_thread(monkeypatch, fresh_triton_
     spill. The gate compares bytes, so `WARP_SIZE` does not enter into it.
     """
     # On LTS any positive spill rebuilds (issue #8106), so 960 B would retry too.
-    if is_lts(torch.xpu.get_device_capability(torch.xpu.current_device()).get("driver_version")):
+    if xpu_properties()['is_lts']:
         pytest.skip("rolling-only: the LTS gate rebuilds on any spill")
 
     monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")

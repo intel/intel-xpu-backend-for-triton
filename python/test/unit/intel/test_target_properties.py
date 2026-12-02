@@ -7,6 +7,7 @@ GRF policy, must not depend on which entry point built the target.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import warnings
@@ -16,8 +17,9 @@ import pytest
 import torch
 
 import triton
+import triton.language as tl
 from triton.backends.compiler import GPUTarget
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 pytestmark = pytest.mark.skipif(not is_xpu(), reason="XPU backend properties")
 
@@ -211,6 +213,61 @@ def test_parse_target_wrapper_keeps_its_keys(monkeypatch):
     for name, target in _targets().items():
         props = _backend(target).properties
         assert props["wrapper_key"] == props["device_arch"], name
+
+
+# Tests key the native paths on these kernel module attributes, so each must follow its property.
+MODULE_ATTRS = {
+    "has_2d_block_io": "support_2d_block_io",
+    "has_subgroup_matrix_multiply_accumulate": "support_subgroup_matrix_multiply_accumulate",
+    "has_subgroup_matrix_multiply_accumulate_bfloat8": "support_subgroup_matrix_multiply_accumulate_bf8",
+    "has_subgroup_scaled_matrix_multiply_accumulate": "support_subgroup_scaled_matrix_multiply_accumulate",
+    "has_subgroup_scaled_matrix_multiply_accumulate_fp4": "support_subgroup_scaled_matrix_multiply_accumulate_fp4",
+}
+
+
+@triton.jit
+def _copy_kernel(X, Y):
+    tl.store(Y, tl.load(X))
+
+
+def test_module_attributes_follow_properties(device):
+    props = xpu_properties()
+    x = torch.zeros(1, device=device)
+    ttgir = _copy_kernel.warmup(x, torch.empty_like(x), grid=(1, )).asm["ttgir"]
+    for key, attr in MODULE_ATTRS.items():
+        assert bool(re.search(rf"ttig\.{attr}\b", ttgir)) == props[key], key
+    assert int(re.search(r'ttig\.min_sg_size"? = (\d+)', ttgir).group(1)) == min(props["sub_group_sizes"])
+    alignment = re.search(r'ttig\.2d_block_io_base_alignment"? = (\d+)', ttgir)
+    assert int(alignment.group(1)) == props["block_io_base_alignment"]
+
+
+def _ttgir(target):
+    backend = _backend(target)
+    options = backend.parse_options({})
+    src = triton.compiler.ASTSource(fn=_copy_kernel, signature={"X": "*fp32", "Y": "*fp32"}, constexprs={})
+    context = triton._C.libtriton.ir.context()
+    triton._C.libtriton.ir.load_dialects(context)
+    backend.load_dialects(context)
+    mod = src.make_ir(target, options, backend.get_codegen_implementation(options), backend.get_module_map(), context)
+    stages = {}
+    backend.add_stages(stages, options, src.language)
+    metadata = {}
+    return str(stages["ttgir"](stages["ttir"](mod, metadata), metadata))
+
+
+@pytest.mark.parametrize("key", sorted(MODULE_ATTRS))
+def test_module_attribute_follows_flipped_property(key, monkeypatch):
+    # The current device leaves some properties False; flip each one so every attribute is seen present and absent.
+    # No `device_id` and no extensions knob: either would override the flipped extension keys.
+    monkeypatch.delenv("TRITON_INTEL_DEVICE_EXTENSIONS", raising=False)
+    cap = {k: v for k, v in _driver().get_current_target().arch.items() if k != "device_id"}
+    cap[key] = not _backend(GPUTarget("xpu", cap, 32)).properties[key]
+    target = GPUTarget("xpu", cap, 32)
+    props = _backend(target).properties
+    assert props[key] == cap[key]
+    ttgir = _ttgir(target)
+    for k, attr in MODULE_ATTRS.items():
+        assert bool(re.search(rf"ttig\.{attr}\b", ttgir)) == props[k], k
 
 
 def test_absent_device_keeps_passed_facts():
