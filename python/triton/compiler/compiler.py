@@ -516,10 +516,6 @@ class CompiledKernel:
         # Backends that don't define them (e.g. NVIDIA/CUDA) use the plain load_binary signature.
         if hasattr(self.metadata, "build_flags"):
             max_grf_mode = getattr(self.metadata, "max_grf_mode", None)
-            # Metadata without max_grf_mode implies a "cri" target retries at 512 GRFs.
-            legacy_arch = getattr(self.metadata.target, "arch", None)
-            if max_grf_mode is None and isinstance(legacy_arch, dict) and legacy_arch.get("arch") == "cri":
-                max_grf_mode = "512"
             self.module, self.function, self.n_regs, self.n_spills, self.n_max_threads = driver.active.utils.load_binary(
                 self.name, self.kernel, shared, self.metadata.build_flags, not self.metadata.generate_native_code,
                 device, max_grf_mode)

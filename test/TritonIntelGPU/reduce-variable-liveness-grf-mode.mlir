@@ -50,7 +50,7 @@
 // COM:
 // COM: The fifth module below sets the `ttig.max_grf_mode` module attribute
 // COM: directly (the attribute `TritonAnnotateModule` would normally stamp from
-// COM: Python-side device info, see compiler.py's `get_max_grf_mode()`), since
+// COM: the backend's `properties['max_grf_mode']`, see `GRF_MODES` in compiler.py), since
 // COM: this lit test builds MLIR directly and never runs the Python compiler
 // COM: pipeline that would otherwise populate it. It pins the target-aware
 // COM: resolution of `UnknownGRFSizeAssumption::Largest` for "default" and "auto":
@@ -218,8 +218,8 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // COM: Peak 644 B/lane, the same shape as @mid_pressure_gate above, but this module
 // COM: also sets `ttig.max_grf_mode = "256"`, the attribute `TritonAnnotateModule`
-// COM: stamps from the "cri"-vs-everything-else policy in compiler.py's
-// COM: `get_max_grf_mode()`. With it set, "default" resolves
+// COM: stamps from the backend's `properties['max_grf_mode']` (`GRF_MODES` in
+// COM: compiler.py). With it set, "default" resolves
 // COM: `UnknownGRFSizeAssumption::Largest` to the 512 B/lane budget of an explicit
 // COM: "256" mode instead of the 1024 B/lane fallback the four modules above get
 // COM: (they have no such attribute): 644 is at or above 512, so the A load now

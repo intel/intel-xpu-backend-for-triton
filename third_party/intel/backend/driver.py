@@ -99,6 +99,8 @@ def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
         return include_dir, []
 
     dpclang = shutil.which(knobs.intel.sycl_compiler if knobs.intel.sycl_compiler else "dpclang++")
+    if dpclang is None:
+        return include_dir, []
     cmd = [dpclang, "-E", "-dM", "-"]
 
     major = None
@@ -365,9 +367,14 @@ class ExtensionUtils:
         self.shared_library.check_extension.argtypes = (ctypes.c_int, ctypes.c_char_p)
         self.shared_library.get_device_id.restype = ctypes.py_object
         self.shared_library.get_device_id.argtypes = (ctypes.c_int, )
+        self.shared_library.get_max_clock_frequency.restype = ctypes.py_object
+        self.shared_library.get_max_clock_frequency.argtypes = (ctypes.c_int, )
 
     def check_extension(self, device_id: int, extension: bytes) -> bool:
         return self.shared_library.check_extension(device_id, extension)
+
+    def get_max_clock_frequency(self, device_id: int) -> int | None:
+        return self.shared_library.get_max_clock_frequency(device_id)
 
     def get_device_id(self, device_idx: int) -> int:
         return self.shared_library.get_device_id(device_idx)
@@ -503,7 +510,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
     if cache_path is None:
         with tempfile.TemporaryDirectory() as tmpdir:
             src_path = os.path.join(tmpdir, "main.cpp")
-            with open(src_path, "w") as f:
+            with open(src_path, "w", encoding="utf-8") as f:
                 f.write(src)
             extra_compiler_args = []
             if COMPILATION_HELPER.libsycl_dir:
@@ -574,8 +581,8 @@ class XPUUtils(object):
         dirname = os.path.dirname(os.path.realpath(__file__))
         # we save `spirv_utils` module so that the destructor is not called prematurely, which will unload the dll
         # and can cause `Fatal Python error: Segmentation fault`
-        mod = compile_module_from_src(src=Path(os.path.join(dirname, "driver.c")).read_text(), name="spirv_utils",
-                                      eventless_submit=self._use_eventless_submit())
+        mod = compile_module_from_src(src=Path(os.path.join(dirname, "driver.c")).read_text(encoding="utf-8"),
+                                      name="spirv_utils", eventless_submit=self._use_eventless_submit())
         global PyKernelArg
         global ARG_CONSTEXPR
         global ARG_KERNEL
@@ -896,25 +903,23 @@ class XPUDriver(DriverBase):
     @lru_cache
     def _construct_target(self, device):
         import torch
-        from .extension_utils import query_device_extensions
+        from .extension_utils import query_device_facts
 
-        dev_property = torch.xpu.get_device_capability(device)
+        # Copy: torch returns a shared dict, which Inductor also builds its targets from.
+        dev_property = dict(torch.xpu.get_device_capability(device))
 
         def update_device_arch(dev_property):
             if not (arch := knobs.intel.device_arch):
                 dirname = os.path.dirname(os.path.realpath(__file__))
-                parser = compile_module_from_src(src=Path(os.path.join(dirname, "arch_parser.c")).read_text(),
-                                                 name="arch_utils")
+                parser = compile_module_from_src(
+                    src=Path(os.path.join(dirname, "arch_parser.c")).read_text(encoding="utf-8"), name="arch_utils")
                 arch = parser.parse_device_arch(dev_property["architecture"])
             dev_property["arch"] = arch
 
-        # All GPUs with the same device_id have the same extensions, so we just
-        # need to query any GPU device
-        device_id = dev_property.get("device_id")
-        extensions = query_device_extensions(device_id)
-        dev_property.update(extensions)
+        # The same query as `XPUBackend.parse_target` runs for targets built elsewhere (Inductor, AOT), so both
+        # get the same facts; queried keys win over torch's.
+        dev_property.update(query_device_facts(dev_property.get("device_id")))
         dev_property["__intel_already_queried_extensions__"] = True
-        dev_property["core_clock_rate"] = self.utils.get_device_properties(device).get("sm_clock_rate", 0)
         update_device_arch(dev_property)
 
         return GPUTarget("xpu", dev_property, warp_size=32)
@@ -925,7 +930,8 @@ class XPUDriver(DriverBase):
 
     def build_proton_help_lib(self):
         dirname = os.path.dirname(os.path.realpath(__file__))
-        return compile_module_from_src(src=Path(dirname).joinpath("proton_utils.cpp").read_text(), name="proton_utils")
+        return compile_module_from_src(src=Path(dirname).joinpath("proton_utils.cpp").read_text(encoding="utf-8"),
+                                       name="proton_utils")
 
     def prepare_proton_session(self):
         """What the XPU profiler needs from Python when a session starts: the SYCL queue and the path of its helper

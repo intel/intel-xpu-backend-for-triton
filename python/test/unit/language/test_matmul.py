@@ -175,8 +175,8 @@ def test_simple_matmul(dtype_src_str, dtype_dst_str, BLOCK_M, BLOCK_N, BLOCK_K, 
                     pytest.xfail("Skipping unsupported case")
     if "float32" == dtype_src_str and NUM_CTAS > 1:
         pytest.skip("FMA matmul not supported for multiple CTAs")
-    if (BLOCK_M < 64 or (BLOCK_M == 64 and BLOCK_N == 16)) and NUM_CTAS > 1:
-        pytest.skip("multi-CTAs is broken for mmav2")
+    if NUM_CTAS > 1 and BLOCK_N == 16 and (not is_blackwell() or dtype_src_str == "float64"):
+        pytest.skip("Multi-CTA BLOCK_N=16 coverage is limited to Blackwell TF32, FP16, and FP8 inputs")
     if not is_xpu() and EPILOGUE_SUBTILE and (is_hip() or NUM_CTAS > 1 or BLOCK_N >= 512):
         pytest.skip("creates convert layout too big to fit in smem")
     M, N, K = 1024, 512, 256
@@ -1373,7 +1373,12 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
         if not (with_a_scale and with_b_scale):
             pytest.xfail("None aScale/bScale is only tested on AMD backend for now")
     elif is_xpu():
-        pytest.xfail("XPU does not natively support scaled fp4 matmul")
+        # Without the block scaled DPAS, K-packed mxfp4 x mxfp4 is emulated with plain DPAS.
+        if not pack_along_k or scale_type != "float8_e8m0fnu" or not (with_a_scale and with_b_scale):
+            pytest.xfail("XPU does not natively support scaled fp4 matmul")
+        if BLOCK_M == 128 and BLOCK_N == 256:
+            # The accumulator spills with 4 warps, and IGC before 2.43.9 miscompiles the spills (#8517).
+            pytest.xfail("IGC miscompiles the spills of the emulated fp4 dot before 2.43.9")
 
     NUM_STAGES = 1
     torch.manual_seed(42)

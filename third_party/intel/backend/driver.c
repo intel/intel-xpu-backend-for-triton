@@ -537,7 +537,7 @@ struct BuildFlags {
 
   // Appends the `-cl-intel-<n>-GRF-per-thread` flag for GRF mode `mode`
   // ("128", "256" or "512"). The mode is decided by the Python compiler
-  // backend (see `get_max_grf_mode` in compiler.py); an unrecognised value
+  // backend (see `GRF_MODES` in compiler.py); an unrecognised value
   // falls back to 256, the mode every currently-supported target other than
   // "cri" auto-escalates to.
   void addGRFSizeFlag(const char *mode) {
@@ -621,7 +621,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   }
 
   // Largest GRF mode this target auto-escalates to, decided in Python
-  // (`get_max_grf_mode` in compiler.py, carried via `metadata["max_grf_mode"]`)
+  // (`GRF_MODES` in compiler.py, carried via `metadata["max_grf_mode"]`)
   // and handed over rather than re-derived here: this retry runs per-kernel at
   // JIT time and has no access to the module attributes the compile-time
   // consumers read. Default "256" preserves this call's own pre-existing
@@ -728,7 +728,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
 
       if (PyErr_Occurred()) {
         if (firstBuildFailed) {
-          // Retry also failed — propagate the original error.
+          // Retry also failed - propagate the original error.
           PyErr_Restore(orig_type, orig_value, orig_tb);
           return NULL;
         } else {
@@ -743,7 +743,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
         }
       } else {
         if (firstBuildFailed) {
-          // Retry succeeded — discard the saved original error.
+          // Retry succeeded - discard the saved original error.
           Py_XDECREF(orig_type);
           Py_XDECREF(orig_value);
           Py_XDECREF(orig_tb);
@@ -783,7 +783,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       }
     } catch (const std::exception &e) {
       if (firstBuildFailed) {
-        // Retry also failed — propagate the original error.
+        // Retry also failed - propagate the original error.
         PyErr_Restore(orig_type, orig_value, orig_tb);
         return NULL;
       }
