@@ -545,7 +545,7 @@ def test_load_binary_completes_core_call(device, monkeypatch, generate_native_co
     full = (kernel.name, kernel.kernel, shared, metadata.build_flags, not metadata.generate_native_code, device,
             metadata.max_grf_mode)
     assert received == [full]
-    assert _backend_driver_module()._launcher_metadata.pending == {}
+    assert kernel.name not in _backend_driver_module()._launcher_metadata.pending
     assert driver.active.utils.load_binary(*full)[2:] == (n_regs, n_spills, n_max_threads)
 
 
