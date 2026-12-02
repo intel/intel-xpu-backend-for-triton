@@ -147,8 +147,8 @@ def _confirmed_families(sup: SuppressionResult) -> list[str]:
         tops, total = d["top_cases"], d["n_cases"]
         more = f", ... and {total - len(tops)} more" if total > len(tops) else ""
         family, source, night, first = d["family"], d["source"], d["night"], d["first_night"]
-        rows.append(f"{family} ({source}): storm night {night}, first {first}, {total} cases; top: " + ", ".join(tops) +
-                    more)
+        rows.append(f"{family} ({source}): storm night {first}, confirmed {night}, {total} cases; top: " +
+                    ", ".join(tops) + more)
     return rows
 
 

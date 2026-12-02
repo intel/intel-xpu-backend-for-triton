@@ -363,7 +363,7 @@ def test_confirmed_families_in_markdown_and_json(tmp_path):
     MarkdownSink(out).emit(_families_report())
     text = out.getvalue()
     assert "## Confirmed families (1)" in text
-    assert "flash-attn (micro): storm night 2026-11-20, first 2026-11-01, 5 cases" in text  # 10 series, 5 cases
+    assert "flash-attn (micro): storm night 2026-11-01, confirmed 2026-11-20, 5 cases" in text  # 10 series, 5 cases
     assert "flash-attn-0 / b580 / triton" in text and "flash-attn-3" not in text and "... and 2 more" in text
     path = tmp_path / "f.json"
     JsonSink(path).emit(_families_report())
@@ -402,7 +402,7 @@ def test_storm_scenario_renders_one_confirmed_family(tmp_path):
     MarkdownSink(out).emit(report)
     text = out.getvalue()
     assert "## Confirmed families (1)" in text
-    assert "gemm (micro): storm night 2026-11-10, first 2026-11-09, 12 cases" in text
+    assert "gemm (micro): storm night 2026-11-09, confirmed 2026-11-10, 12 cases" in text
     path = tmp_path / "s.json"
     JsonSink(path).emit(report)
     fams = json.loads(path.read_text())["suppression"]["confirmed_families"]
