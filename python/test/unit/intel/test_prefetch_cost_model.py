@@ -8,6 +8,8 @@ import torch
 
 import triton
 import triton.language as tl
+from triton._C.libtriton import intel
+from triton._internal_testing import xpu_properties
 from triton.backends.intel.compiler import XPUBackend
 from triton.compiler.compiler import make_backend
 
@@ -35,8 +37,13 @@ def _prefetch_count(ttgir, arg):
     return len(re.findall(rf"ttig\.descriptor_prefetch {re.escape(desc.group(1))}\[", ttgir))
 
 
-@pytest.mark.skipif(triton.runtime.driver.active.get_current_target().arch.get("arch") != "bmg",
-                    reason="the prefetch cost model has constants for BMG only")
+def _cost_model_calibrated():
+    p = xpu_properties()
+    arch = p["device_arch"]  # arch-name-ok: passed to the compiler's own table, which is keyed on the name
+    return intel.prefetch_cost_model_calibrated(arch, p["core_clock_rate"], p["memory_clock_rate"])
+
+
+@pytest.mark.skipif(not _cost_model_calibrated(), reason="the prefetch cost model has no constants for this device")
 @pytest.mark.parametrize("enabled", [False, True])
 def test_prefetch_cost_model_drops_a(enabled, device):
     M, N, K = 256, 256, 28672  # 224 iterations at SPLIT_K=4, long enough for the model to drop A
@@ -49,6 +56,17 @@ def test_prefetch_cost_model_drops_a(enabled, device):
     ttgir = kernel.asm["ttgir"]
     assert _prefetch_count(ttgir, "B") > 0
     assert (_prefetch_count(ttgir, "A") == 0) == enabled
+
+
+@pytest.mark.parametrize("arch, core_clock_khz, memory_clock_mhz, expected", [
+    ("bmg", 2400000, 19000, True),
+    ("pvc", 2400000, 19000, False),
+    ("bmg", 0, 19000, False),
+    ("bmg", 2400000, 0, False),
+])
+def test_prefetch_cost_model_calibrated(arch, core_clock_khz, memory_clock_mhz, expected):
+    # The binding the skip above relies on: only BMG has constants, and only with both clocks known.
+    assert intel.prefetch_cost_model_calibrated(arch, core_clock_khz, memory_clock_mhz) is expected
 
 
 @pytest.mark.parametrize("env, option, expected", [
