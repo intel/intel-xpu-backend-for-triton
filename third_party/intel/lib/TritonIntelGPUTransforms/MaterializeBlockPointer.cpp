@@ -612,8 +612,9 @@ private:
 
     // Drop tt.flatten on the loop defining a runtime pitch for a nested load,
     // or fusion moves the stride into an scf.if and loses the pitch (#8687).
+    // A volatile or .cv load never becomes a 2D block load, so it keeps fusion.
     if constexpr (std::is_same_v<OpType, tt::LoadOp>)
-      if (contiguousDim && strideInfo)
+      if (contiguousDim && strideInfo && !ttgi::isVolatileOrCVLoad(op))
         if (Value pitch = strideInfo->getStrideValue(
                 *contiguousDim == rank - 1 ? rank - 2 : rank - 1)) {
           auto outer = pitch.getParentRegion()->getParentOfType<scf::ForOp>();
