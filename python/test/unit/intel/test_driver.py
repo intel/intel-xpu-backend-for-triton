@@ -16,7 +16,7 @@ import pathlib
 
 from elftools.elf.elffile import ELFFile
 from triton.runtime.driver import driver
-from triton._internal_testing import is_xpu_cri
+from triton._internal_testing import xpu_properties
 from triton.backends.intel import extension_utils
 from triton.backends.intel.compiler import REBUILD_SPILL_BYTES_PER_THREAD
 from triton.backends.compiler import GPUTarget
@@ -29,9 +29,9 @@ from triton.runtime.errors import OutOfResources
 def test_auto_grf(device, monkeypatch, capfd, fresh_knobs):
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
-    # CRI's larger (512-GRF) register file needs a bigger tile to spill; other
-    # targets already spill at 8K.
-    BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+    # A target that escalates to 512 GRFs needs a bigger tile to spill; the
+    # 256-GRF ones already spill at 8K.
+    BLOCK = 1024 * 32 if xpu_properties()["max_grf_mode"] == "512" else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
     @triton.jit
@@ -72,7 +72,7 @@ def test_packed_metadata_reflects_auto_grf_retry(device, monkeypatch, capfd, fre
     """
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
-    BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+    BLOCK = 1024 * 32 if xpu_properties()["max_grf_mode"] == "512" else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
     @triton.jit
@@ -108,9 +108,9 @@ def test_n_spills_reported_per_lane(device, monkeypatch, capfd, warp_size, fresh
     """
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
-    # Same fixture size as test_auto_grf: CRI's larger (512-GRF) register file
-    # needs a bigger tile to spill; other targets already spill at 8K.
-    BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+    # Same fixture size as test_auto_grf: a target that escalates to 512 GRFs
+    # needs a bigger tile to spill; the 256-GRF ones already spill at 8K.
+    BLOCK = 1024 * 32 if xpu_properties()["max_grf_mode"] == "512" else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
     # Known-spilling fixture, shared with test_auto_grf.
@@ -352,21 +352,24 @@ def test_bf16_upcast_lowering_follows_driver_version(device, fresh_knobs, versio
         assert builtins > 0 and fpexts == 0
 
 
-@pytest.mark.parametrize("native, ocloc_version, driver_version, expected", [
-    (False, "26.18.38308.1", "1.17.39122+11", True),  # JIT: the driver's IGC consumes the SPIR-V
-    (False, "26.27.39122.11", "1.15.38308+1", False),
-    (True, "26.18.38308.1", "1.17.39122+11", False),  # AOT: `ocloc`'s IGC does
-    (True, "26.27.39122.11", "1.15.38308+1", True),
-    (True, None, "1.15.38308+1", False),  # no usable `ocloc`: fall back to the driver
-    (True, None, "1.17.39122+11", True),
+@pytest.mark.parametrize("option, native, ocloc_version, driver_version, expected", [
+    ("has_spirv_2d_block_io", False, "26.18.38308.1", "1.17.39122+11", True),  # JIT: the driver's IGC compiles
+    ("has_spirv_2d_block_io", False, "26.27.39122.11", "1.15.38308+1", False),
+    ("has_spirv_2d_block_io", True, "26.18.38308.1", "1.17.39122+11", False),  # AOT: `ocloc`'s IGC does
+    ("has_spirv_2d_block_io", True, "26.27.39122.11", "1.15.38308+1", True),
+    ("has_spirv_2d_block_io", True, None, "1.15.38308+1", False),  # no usable `ocloc`: fall back to the driver
+    ("has_spirv_2d_block_io", True, None, "1.17.39122+11", True),
+    ("has_bf16_fpext", False, "26.43.40627.1", "1.18.40196+8", False),
+    ("has_bf16_fpext", True, "26.43.40627.1", "1.18.40196+8", True),
+    ("has_bf16_fpext", True, None, "1.18.40196+8", False),
+    ("has_bf16_fpext", True, None, "1.18.40627", True),
 ])
-def test_has_spirv_2d_block_io_option_source(device, monkeypatch, fresh_knobs, native, ocloc_version, driver_version,
-                                             expected):
+def test_igc_option_source(device, monkeypatch, fresh_knobs, option, native, ocloc_version, driver_version, expected):
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setattr(intel_compiler, "get_ocloc_version", lambda: ocloc_version)
     backend = intel_compiler.XPUBackend(_target_with_driver_version(driver_version))
     options = backend.parse_options({"generate_native_code": native})
-    assert options.has_spirv_2d_block_io is expected
+    assert getattr(options, option) is expected
 
 
 def test_get_properties_error(device):

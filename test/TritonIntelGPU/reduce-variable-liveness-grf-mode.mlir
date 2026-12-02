@@ -35,7 +35,7 @@
 // COM: 64-byte registers.
 // COM:
 // COM: The fifth module below sets `ttig.max_grf_mode = "512"` (stamped by
-// COM: `TritonAnnotateModule` from compiler.py's `get_max_grf_mode()`) and pins
+// COM: `TritonAnnotateModule` from the backend's `properties['max_grf_mode']`) and pins
 // COM: that it does not raise the "default"/"auto" budget.
 // COM:
 // COM: The sixth module sets `ttig.grf_register_size = 64` as well (the 64-byte

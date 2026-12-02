@@ -242,7 +242,7 @@ def TritonIntelGPU_Dialect : Dialect {
     /// "256" or "512") the backend's automatic escalation paths target for
     /// the device, i.e. the register-mode ceiling `AccelerateMatmul` assumes
     /// for a "default" or "auto" kernel when sizing DPAS layouts. Mirrors the
-    /// same per-target policy compiler.py's `get_max_grf_mode()` computes
+    /// same per-target policy compiler.py's `GRF_MODES` table holds
     /// (only "cri" gets 512-register mode; every other target caps at
     /// 256). Absent when unknown (e.g. a hand-written test module, or a
     /// `-triton-annotate-module` invocation that didn't set `max-grf-mode`).
