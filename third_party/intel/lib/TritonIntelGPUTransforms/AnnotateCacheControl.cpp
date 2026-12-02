@@ -281,11 +281,9 @@ static bool storePtrIsSkipped(Value storePtr, const tti::AliasAnalysis &alias,
 /// accumulator buffer even though the load's own pointer is read-only.
 /// Walks through scf.for/scf.if/scf.while via `propagateThroughSCF`.
 ///
-/// This filter is retained because the alias analysis (P3) cannot replace it:
-/// the filter tracks data flow, not pointer aliasing. See
-/// `annotate-cc-rewrite.md` §"What stays and why" — tests m, p, r have the
-/// pattern `load %X; ...; store %DW, derived_from_load` where `%X` and `%DW`
-/// are distinct args with disjoint root sets.
+/// This filter tracks data flow, not pointer aliasing: it catches the pattern
+/// `load %X; ...; store %DW, derived_from_load` (tests m, p, r) by the value
+/// stored, independent of whether `%X` and `%DW` may alias.
 static bool valueFlowsToSkippedStore(Value root,
                                      const tti::AliasAnalysis &alias,
                                      const SetVector<BlockArgument> &skipped) {

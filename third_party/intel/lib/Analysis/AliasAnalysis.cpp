@@ -369,7 +369,7 @@ AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
     if (mOp == queryOp)
       continue;
     // Null qPtr or null peer ptr: one side has no resolvable pointer, so
-    // MayAlias conservatively. Otherwise consult the dataflow snapshot.
+    // MayAlias conservatively.
     if (!qPtr || !mPtr || mayAlias(qPtr, mPtr))
       peers.push_back(mOp);
   }
@@ -379,19 +379,8 @@ AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
 }
 
 bool AliasAnalysis::mayAlias(Value a, Value b) const {
-  auto itA = pointerRoots.find(a);
-  auto itB = pointerRoots.find(b);
-  // A pointer with no entry is treated as Unknown (it was never seeded).
-  bool aUnknown = itA == pointerRoots.end() || itA->second.unknown;
-  bool bUnknown = itB == pointerRoots.end() || itB->second.unknown;
-  if (aUnknown || bUnknown)
-    return true;
-  const DenseSet<Value> &ra = itA->second.roots;
-  const DenseSet<Value> &rb = itB->second.roots;
-  for (const Value &v : ra)
-    if (rb.count(v))
-      return true;
-  return false;
+  // Every pair MayAlias: see the class comment.
+  return true;
 }
 
 AliasAnalysis::PointerRootsResult

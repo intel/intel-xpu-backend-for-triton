@@ -44,9 +44,10 @@ namespace mlir::triton::intel {
 ///   - an "unknown" marker, meaning the origin is opaque (e.g., passes
 ///     through `arith.select`, or any producer not in the passthrough set).
 ///
-/// Two pointers MayAlias iff either has the unknown marker, or their root
-/// sets intersect. An unknown pointer conservatively MayAlias every tracked
-/// pointer.
+/// Every two tracked pointers MayAlias: distinct entry-block pointer arguments
+/// can point into one buffer, and the analysis has no offset or range
+/// reasoning to prove two pointers disjoint. The root sets are exposed through
+/// `getPointerRoots` for callers that reason about arguments themselves.
 ///
 /// If the dataflow solver fails to initialize, every query conservatively
 /// returns the full set of memory-effect ops in the function (minus self).
@@ -96,9 +97,8 @@ public:
   PointerRootsResult getPointerRoots(mlir::Value ptr) const;
 
 private:
-  /// Returns true if the snapshots for pointers `a` and `b` may alias.
-  /// Either snapshot being `unknown` (opaque origin or missing from the map)
-  /// forces MayAlias; otherwise their root sets must intersect.
+  /// Returns true if pointers `a` and `b` may alias. Always true today: see
+  /// the class comment.
   bool mayAlias(mlir::Value a, mlir::Value b) const;
 
   /// `true` when dataflow initialization failed — forces every query to return
