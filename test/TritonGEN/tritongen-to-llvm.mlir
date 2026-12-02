@@ -406,6 +406,35 @@ module attributes {ttig.support_subgroup_bitcast_shuffle} {
 
 // -----
 
+// The builtin takes at most 16 elements per side, so wider shuffles are split
+// into consecutive chunks. Shapes it cannot express keep the GenISA intrinsic.
+module attributes {ttig.support_subgroup_bitcast_shuffle} {
+  // CHECK-LABEL: llvm.func @triton_gen.sub_group_bitcast_shuffle_spirv_split(
+  // CHECK-SAME:    [[VAL:%.*]]: vector<32xi8>
+  llvm.func @triton_gen.sub_group_bitcast_shuffle_spirv_split(%val : vector<32xi8>) -> vector<8xi32> {
+    // CHECK: [[C0:%.*]] = llvm.shufflevector [[VAL]], [[VAL]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi8>
+    // CHECK: [[R0:%.*]] = llvm.call spir_funccc @_Z42__spirv_SubgroupBitcastShuffleINTEL_Ruint4Dv16_c([[C0]]) {{.*}} : (vector<16xi8>) -> vector<4xi32>
+    // CHECK: [[E0:%.*]] = llvm.extractelement [[R0]]
+    // CHECK: [[C1:%.*]] = llvm.shufflevector [[VAL]], [[VAL]] [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] : vector<32xi8>
+    // CHECK: [[R1:%.*]] = llvm.call spir_funccc @_Z42__spirv_SubgroupBitcastShuffleINTEL_Ruint4Dv16_c([[C1]]) {{.*}} : (vector<16xi8>) -> vector<4xi32>
+    // CHECK: [[E4:%.*]] = llvm.extractelement [[R1]]
+    // CHECK: llvm.insertelement [[E0]], {{.*}} : vector<8xi32>
+    // CHECK: llvm.mlir.constant(4 : i32)
+    // CHECK-NEXT: llvm.insertelement [[E4]], {{.*}} : vector<8xi32>
+    %0 = triton_gen.sub_group_bitcast_shuffle %val : vector<32xi8> -> vector<8xi32>
+    llvm.return %0 : vector<8xi32>
+  }
+
+  // CHECK-LABEL: llvm.func @triton_gen.sub_group_bitcast_shuffle_genisa_fallback(
+  llvm.func @triton_gen.sub_group_bitcast_shuffle_genisa_fallback(%val : vector<20xi32>) -> vector<80xi8> {
+    // CHECK: llvm.call spir_funccc @llvm.genx.GenISA.SubgroupBitcastShuffle.v80i8.v20i32(%arg0)
+    %0 = triton_gen.sub_group_bitcast_shuffle %val : vector<20xi32> -> vector<80xi8>
+    llvm.return %0 : vector<80xi8>
+  }
+}
+
+// -----
+
 llvm.func @triton_gen.sub_group_gather_load(%addrs: vector<32xi64>, %preds: vector<32xi1>) -> vector<1xi64> {
   // CHECK-LABEL: llvm.func @triton_gen.sub_group_gather_load(
   // Predicated-off channels are zeroed after the load, from a predicate computed before it.

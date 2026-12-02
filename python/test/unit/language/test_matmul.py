@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor, fp8e8m0_to_float32
 import re
-from triton._internal_testing import is_compile_warmup, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna, is_hip_cdna5, is_xpu, xpu_properties, is_rubin, is_blackwell
+from triton._internal_testing import is_compile_warmup, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna, is_hip_cdna5, is_xpu, is_xpu_cri, xpu_properties, is_rubin, is_blackwell
 
 pytestmark = pytest.mark.enable_warmup
 
@@ -1362,16 +1362,19 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
             pytest.skip("CDNA4 only supports E8M0 scale")
         if (nonKDim == 16 and BLOCK_K < 128) or (nonKDim == 32 and BLOCK_K < 64):
             pytest.skip(f"CDNA4 does not support {BLOCK_K=} for scaled mfma {nonKDim=} variants")
-    elif is_xpu():
-        props = xpu_properties()
-        if not (props['has_subgroup_scaled_matrix_multiply_accumulate']
-                and props['has_subgroup_scaled_matrix_multiply_accumulate_fp4']):
-            pytest.xfail("XPU does not natively support scaled fp4 matmul")
+    elif is_xpu_cri():
         # E4M3 scales (NVFP4) are decomposed: the block scaled DPAS only takes E8M0 scales (#8881).
         if not pack_along_k:
             pytest.xfail("Packing along M, N is not supported on XPU")
         if not (with_a_scale and with_b_scale):
             pytest.xfail("None aScale/bScale is only tested on AMD backend for now")
+    elif is_xpu():
+        # Without the block scaled DPAS, K-packed mxfp4 x mxfp4 is emulated with plain DPAS.
+        if not pack_along_k or scale_type != "float8_e8m0fnu" or not (with_a_scale and with_b_scale):
+            pytest.xfail("XPU does not natively support scaled fp4 matmul")
+        if BLOCK_M == 128 and BLOCK_N == 256:
+            # The accumulator spills with 4 warps, and IGC before 2.43.9 miscompiles the spills (#8517).
+            pytest.xfail("IGC miscompiles the spills of the emulated fp4 dot before 2.43.9")
 
     NUM_STAGES = 1
     torch.manual_seed(42)

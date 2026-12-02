@@ -57,6 +57,7 @@ TEST:
     --sglang-gdn
     --sglang-kda
     --sglang-spec
+    --sglang-memory
     --sglang-e2e
     --install-sglang
     --install-sgl-kernel-xpu
@@ -122,6 +123,7 @@ TEST_SGLANG_MAMBA=false
 TEST_SGLANG_GDN=false
 TEST_SGLANG_KDA=false
 TEST_SGLANG_SPEC=false
+TEST_SGLANG_MEMORY=false
 TEST_SGLANG_E2E=false
 INSTALL_SGLANG=false
 INSTALL_SGL_KERNEL_XPU=false
@@ -331,6 +333,11 @@ while (( $# != 0 )); do
       ;;
     --sglang-spec)
       TEST_SGLANG_SPEC=true
+      TEST_DEFAULT=false
+      shift
+      ;;
+    --sglang-memory)
+      TEST_SGLANG_MEMORY=true
       TEST_DEFAULT=false
       shift
       ;;
@@ -1010,6 +1017,7 @@ run_sglang_tests() {
   run_sglang_gdn_tests
   run_sglang_kda_tests
   run_sglang_spec_tests
+  run_sglang_memory_tests
   run_sglang_e2e_tests
 }
 
@@ -1111,6 +1119,19 @@ run_sglang_spec_tests() {
   TRITON_TEST_SUITE=sglang_spec \
     run_pytest_command -vvv \
       test/registered/spec/dspark/test_dspark_kernel_parity.py
+}
+
+run_sglang_memory_tests() {
+  echo "********************************************************"
+  echo "******  Running SGLang memory tests              *******"
+  echo "********************************************************"
+
+  enter_sglang_test_env
+  # Paged KV allocator kernels (alloc_extend_kernel, alloc_decode_kernel) against
+  # a scalar oracle. sglang-test-fix.patch makes the test device-agnostic.
+  TRITON_TEST_SUITE=sglang_memory \
+    run_pytest_command -vvv \
+      test/registered/kernels/ops/memory/test_paged_allocator.py
 }
 
 run_sglang_e2e_tests() {
@@ -1678,6 +1699,9 @@ test_triton() {
   fi
   if [ "$TEST_SGLANG_SPEC" == true ]; then
     run_sglang_spec_tests
+  fi
+  if [ "$TEST_SGLANG_MEMORY" == true ]; then
+    run_sglang_memory_tests
   fi
   if [ "$TEST_SGLANG_E2E" == true ]; then
     run_sglang_e2e_tests

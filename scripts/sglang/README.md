@@ -33,6 +33,7 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 | `--sglang-gdn` | `registered/attention/test_chunk_gated_delta_rule.py` |
 | `--sglang-kda` | `registered/attention/test_kda_kernels.py` |
 | `--sglang-spec` | `registered/spec/dspark/test_dspark_kernel_parity.py` |
+| `--sglang-memory` | `registered/kernels/ops/memory/test_paged_allocator.py` |
 | `--sglang-e2e` | `registered/xpu/test_xpu_basic.py` |
 
 Two things to know before editing this:
@@ -131,6 +132,18 @@ fork silently picks the NVIDIA kernels instead of failing.
 | `expand_prefill_causally`, `build_page_table_positions`, `build_causal_swa_page_indices` | `kernels/ops/attention/dsv4/attn_metadata_kernels.py` |
 | `dspark_accept`, `dspark_attn_metadata`, `dspark_draft_model`, `dspark_schedule`, `dspark_verify_window` | `kernels/ops/speculative/dspark/` |
 
+`--sglang-memory`. The paged KV allocator, used whenever `page_size > 1`. The
+test checks every output slot against a scalar oracle, with sentinels for
+out-of-range writes, over batch sizes 1-513 (below, at and above the kernels'
+256-wide `BLOCK_BS`), page sizes 1/16/128 and int32/int64 lengths, and asserts that
+a growing batch does not compile a new variant. Upstream gates it on `torch.cuda.is_available()`
+and hardcodes `device="cuda"`; `sglang-test-fix.patch` switches both to
+`get_device_module()`/`get_device()` and adds `register_xpu_ci`:
+
+| Kernels | Source |
+|---|---|
+| `alloc_extend_kernel`, `alloc_decode_kernel` | `kernels/ops/memory/allocator.py` |
+
 `--sglang-e2e`. The only suite that runs a real forward pass, so the only one
 that reaches these two - every other suite builds `ForwardBatch` directly and
 passes `positions` in by hand, bypassing `ForwardBatch.init_new`:
@@ -165,6 +178,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 | `--sglang-gdn` | 30 passed, 1 skipped upstream | 9s |
 | `--sglang-kda` | 1 passed, 19 skipped upstream | 18s |
 | `--sglang-spec` | 1 passed, 20 subtests | 35s |
+| `--sglang-memory` | 2 passed, 120 subtests | 38s |
 | `--sglang-e2e` | not measured locally - needs model weights and a server launch | - |
 
 ## Known gaps
@@ -248,7 +262,7 @@ Matrix entries, one report artifact each, aggregated by the `reports` job:
 | `sglang-quant` | `--sglang-quant` |
 | `sglang-moe` | `--sglang-moe` |
 | `sglang-mamba` | `--sglang-mamba` |
-| `sglang-rest` | `--sglang-gdn`, `--sglang-kda`, `--sglang-spec` |
+| `sglang-rest` | `--sglang-gdn`, `--sglang-kda`, `--sglang-spec`, `--sglang-memory` |
 | `sglang-e2e` | `--sglang-e2e` |
 
 The short suites share `sglang-rest`, like `vllm-rest`. `sglang-e2e` gets its own
@@ -280,6 +294,7 @@ bash scripts/test-triton.sh --sglang-mamba --skip-pip-install --skip-pytorch-ins
 bash scripts/test-triton.sh --sglang-gdn --skip-pip-install --skip-pytorch-install
 bash scripts/test-triton.sh --sglang-kda --skip-pip-install --skip-pytorch-install
 bash scripts/test-triton.sh --sglang-spec --skip-pip-install --skip-pytorch-install
+bash scripts/test-triton.sh --sglang-memory --skip-pip-install --skip-pytorch-install
 bash scripts/test-triton.sh --sglang-e2e --skip-pip-install --skip-pytorch-install
 ```
 
