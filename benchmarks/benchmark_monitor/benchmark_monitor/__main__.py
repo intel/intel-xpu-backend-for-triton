@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import sys
 from pathlib import Path
 from collections import defaultdict
@@ -31,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     try:
         return _run(args)
-    except (CatalogError, OSError) as exc:
+    except (CatalogError, OSError, UnicodeDecodeError, csv.Error) as exc:  # reports are read lazily in _run
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
