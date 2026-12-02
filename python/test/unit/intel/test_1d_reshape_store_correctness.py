@@ -16,7 +16,7 @@ from numpy.random import RandomState
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu, numpy_random, to_triton, to_numpy
+from triton._internal_testing import is_xpu, numpy_random, to_triton, to_numpy, xpu_properties
 
 
 @triton.jit
@@ -113,7 +113,7 @@ def test_1d_reshape_strided_store(W, S, XBLOCK, num_warps, expect_block_store, d
     """
     # On devices without 2D block IO the optimization is not emitted; override
     # the parametrized expectation so the numeric checks still run.
-    if not triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False):
+    if not xpu_properties()['has_2d_block_io']:
         expect_block_store = False
 
     num_rows = 1024
@@ -483,7 +483,7 @@ def test_1d_reshape_strided_load_multi_warp_base(W, S, XBLOCK, num_warps, dtype_
     # Pin that the 1D->2D reshape actually fired.  Without this the test would
     # keep passing if the optimization were disabled, and would no longer guard
     # anything.  Skip the check on devices that have no 2D block I/O.
-    if triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False):
+    if xpu_properties()['has_2d_block_io']:
         assert _has_block_load(kernel.asm["llir"]), \
             f"1D->2D load reshape did not fire for W={W} S={S} XBLOCK={XBLOCK} num_warps={num_warps}"
 
@@ -575,7 +575,7 @@ def test_1d_reshape_strided_load_with_other_issue7928(device):
     # optimization stopped firing.  A masked load is reshaped and tagged but
     # lowers to a predicated gather, so assert on the TTGIR tag, not on an
     # emitted block-load message.
-    if triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False):
+    if xpu_properties()['has_2d_block_io']:
         assert _reshaped_to_block_io(kernel.asm["ttgir"]), \
             "1D->2D load reshape did not fire"
 
@@ -669,7 +669,7 @@ def test_1d_reshape_strided_load_partial_mask_with_other(xnumel, device):
     # optimization stopped firing.  A masked load is reshaped and tagged but
     # lowers to a predicated gather, so assert on the TTGIR tag, not on an
     # emitted block-load message.
-    if triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False):
+    if xpu_properties()['has_2d_block_io']:
         assert _reshaped_to_block_io(kernel.asm["ttgir"]), \
             "1D->2D load reshape did not fire"
 
@@ -772,7 +772,7 @@ def test_1d_reshape_strided_load_nonsplat_other(device):
     # optimization stopped firing.  A masked load is reshaped and tagged but
     # lowers to a predicated gather, so assert on the TTGIR tag, not on an
     # emitted block-load message.
-    if triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False):
+    if xpu_properties()['has_2d_block_io']:
         assert _reshaped_to_block_io(kernel.asm["ttgir"]), \
             "1D->2D load reshape did not fire"
 

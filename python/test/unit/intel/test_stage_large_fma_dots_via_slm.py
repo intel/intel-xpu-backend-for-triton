@@ -67,7 +67,7 @@ def test_arl_s_64x128x128_no_ptss_overflow(M, N, K, device):
     with the SLM-staging pass, K=128 is tiled at 32 and the per-thread live
     set stays bounded.
     """
-    if not is_xpu_arl_s():
+    if not is_xpu_arl_s():  # arch-name-ok: PTSS overflow reproduces only on ARL-S
         pytest.skip("PTSS overflow only reproducible on ARL-S iGPU")
 
     torch.manual_seed(0)

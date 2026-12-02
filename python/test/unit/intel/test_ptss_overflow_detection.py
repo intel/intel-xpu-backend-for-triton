@@ -28,6 +28,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
+from triton._internal_testing import xpu_properties
 
 from triton.runtime.errors import OutOfResources
 
@@ -45,8 +46,7 @@ def _has_ocloc() -> bool:
 def _has_dpas() -> bool:
     """Return True on hardware where FMA fallback isn't exercised."""
     try:
-        target = triton.runtime.driver.active.get_current_target()
-        return bool(target.arch.get("has_subgroup_matrix_multiply_accumulate", False))
+        return bool(xpu_properties()["has_subgroup_matrix_multiply_accumulate"])
     except Exception:
         return False
 

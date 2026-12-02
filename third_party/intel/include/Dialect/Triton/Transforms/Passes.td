@@ -14,10 +14,20 @@ include "mlir/Pass/PassBase.td"
 def TritonRewriteTensorDescriptorToPointer : Pass</*cli-arg*/"triton-intel-rewrite-tensor-descriptor-to-pointer", /*Op*/"mlir::ModuleOp"> {
   let summary = "Rewrite load/stores of tensor descriptors into pointer load/stores";
   let description = [{
-    This pass rewrites all load/store semantics initiated by a `tt.make_tensor_descriptor` into pointer semantics. After
-    this pass, `tt.make_tensor_descriptor`  will disappear, and it generates logics to compute the pointer/mask/other
-    for each load/store.
+    This pass rewrites tensor descriptor accesses into pointer semantics, generating the pointer/mask/other for each
+    rewritten load/store. Accesses the backend lowers directly from the descriptor can stay native instead, with their
+    `tt.make_tensor_descriptor`: loads and stores on a descriptor the pass can trace to its definition, and gathers
+    admitted by the native-gather rules, which later become `ttig.descriptor_gather`. With
+    TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1 the pass rewrites every gather. Scatters admitted by the
+    native-scatter rules stay native too and later become `ttig.descriptor_scatter`; with
+    TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_SCATTER=1 the pass rewrites every scatter.
   }];
+  let options = [
+    Option<"numWarps", "num-warps", "int32_t", /*default*/"4",
+           "number of warps, which sizes a native descriptor gather's per-warp tile">,
+    Option<"nativeGatherClasses", "native-gather-classes", "bool", /*default*/"true",
+           "keep native descriptor gathers only in the measured tile classes">,
+  ];
 
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
@@ -187,6 +197,17 @@ def TritonIntelSimplifySignedArithmetic
   ];
 }
 
+def TritonIntelLoopInvariantCodeMotion
+    : Pass<"triton-intel-licm", "mlir::ModuleOp"> {
+  let summary = "Core's triton-licm, leaving ops marked tt.no_licm in their loop";
+  let description = [{
+    A copy of core's triton-licm (lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp) that does not move
+    an op carrying the `tt.no_licm` attribute out of its loop. TritonIntelGPUHoistLayoutConversions stamps that
+    attribute on the layout conversions it decides to leave in place.
+  }];
+  let dependentDialects = ["mlir::triton::TritonDialect"];
+}
+
 def TritonIntelGPUFoldTrueCmpI
     : Pass<"triton-intel-fold-true-cmpi", "mlir::ModuleOp"> {
   let summary = "Fold provably true/false arith.cmpi to constants";
@@ -228,7 +249,7 @@ def TritonIntelReassociateDotScale
     invariant code motion opportunity: the dot must be inside a loop, the dot
     itself loop-variant, the scalar and the chosen operand loop-invariant, and
     the other operand loop-variant. After the rewrite the scaled operand is
-    hoisted out of the loop by `triton-licm`.
+    hoisted out of the loop by `triton-intel-licm`.
 
     The transformation requires a zero accumulator: the algebra
     `c * (a @ b) = (c * a) @ b` only holds when the dot accumulator is zero.

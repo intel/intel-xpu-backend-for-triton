@@ -1039,8 +1039,9 @@ struct TritonMatrix2DBlockStoreLowering
                   ConversionPatternRewriter &rewriter) const override {
     create2DBlockAsserts(op, rewriter, emitter);
 
-    if (!isSPVBuiltinAvailable(op)) {
-      // Fallback to GenISA interface.
+    if (op->hasAttr("triton_gen.genisa_row_layout") ||
+        !isSPVBuiltinAvailable(op)) {
+      // Row-oriented payloads and LTS use the GenISA interface.
       rewriter.replaceOp(op, createGenISA2DBlockWrite(op, rewriter));
       return success();
     }
@@ -1279,7 +1280,8 @@ struct TritonSubGroupBlockWriteLowering
         /*errnoMem=*/LLVM::ModRefInfo::NoModRef,
         /*targetMem0=*/LLVM::ModRefInfo::NoModRef,
         /*targetMem1=*/LLVM::ModRefInfo::NoModRef);
-    auto funcAttrs = intel::noUnwindWillReturnAttrs;
+    // A sub-group collective: LLVM must not move it into divergent code.
+    auto funcAttrs = intel::convergentNoUnwindWillReturnAttrs;
     funcAttrs.memEffectsAttr = memAttr;
     LLVM::CallOp call = intel::createDeviceFunctionCall(
         rewriter, funcName, void_ty(ctx), {ptrTy, type},
@@ -1364,12 +1366,17 @@ struct TritonSubGroupGatherLoadLowering
     if (!typeSyntax)
       llvm_unreachable("Unsupported scalar type");
 
+    // Predicated-off channels are zeroed after the load: `RET` has no
+    // early-clobber, so it must not be written before the inputs are read.
     constexpr StringLiteral asmFormat = R"({
   .decl RET v_type=G type={0} num_elts=32 align=wordx32 alias=<$0, 0>
   .decl ADDR v_type=G type=uq num_elts=32 align=wordx32 alias=<$1, 0>
   .decl PRED v_type=P num_elts=32
+  .decl NPRED v_type=P num_elts=32
   cmp.eq (M1_NM, 32) PRED 0x1:b $2(0, 0)<1;1,0>
+  cmp.ne (M1_NM, 32) NPRED 0x1:b $2(0, 0)<1;1,0>
   (PRED) lsc_load.ugm (M1_NM, 32)  RET:d{1}  flat[ADDR]:a64
+  (NPRED) mov (M1_NM, 32) RET(0, 0)<1> 0x0:{0}
 })";
     std::string asmText =
         llvm::formatv(asmFormat.data(), *typeSyntax, loadBits).str();
@@ -1462,8 +1469,11 @@ struct TritonSubGroupBitcastShuffleLowering
     auto mod = op->getParentOfType<mlir::ModuleOp>();
     if (mod->hasAttr(intel::TritonIntelGPUDialect::
                          getSupportSubgroupBitcastShuffleAttrName())) {
-      rewriter.replaceOp(op, createSPIRVBuiltin(op, rewriter));
-      return success();
+      if (unsigned numChunks = getNumSPIRVChunks(op.getValue().getType(),
+                                                 op.getResult().getType())) {
+        rewriter.replaceOp(op, createSPIRVBuiltin(op, numChunks, rewriter));
+        return success();
+      }
     }
 
     Type inputType = op.getValue().getType();
@@ -1487,14 +1497,66 @@ private:
     return type.getNumElements() == 1 ? type.getElementType() : Type(type);
   }
 
+  static constexpr unsigned maxSPIRVVectorSize = 16;
+
+  // The op concatenates component k of every lane before component k + 1, so
+  // the n-th input chunk holds exactly the bits of the n-th result chunk when
+  // the chunks have the same number of bits. Both vectors can therefore be
+  // split into equal consecutive chunks. Returns the number of chunks that fit
+  // the builtin (a power of two, as packLLVector requires), or
+  // 0 if there is none.
+  static unsigned getNumSPIRVChunks(VectorType inputType,
+                                    VectorType resultType) {
+    auto hasSupportedWidth = [](VectorType type) {
+      return llvm::is_contained({8u, 16u, 32u, 64u},
+                                type.getElementTypeBitWidth());
+    };
+    if (!hasSupportedWidth(inputType) || !hasSupportedWidth(resultType))
+      return 0;
+    int64_t numIn = inputType.getNumElements();
+    int64_t numRes = resultType.getNumElements();
+    int64_t numChunks =
+        llvm::divideCeil(std::max(numIn, numRes), maxSPIRVVectorSize);
+    if (!llvm::isPowerOf2_64(numChunks) || numIn % numChunks ||
+        numRes % numChunks || !llvm::isPowerOf2_64(numIn / numChunks) ||
+        !llvm::isPowerOf2_64(numRes / numChunks))
+      return 0;
+    return numChunks;
+  }
+
   static Value createSPIRVBuiltin(TritonGEN::SubGroupBitcastShuffleOp op,
+                                  unsigned numChunks,
                                   ConversionPatternRewriter &rewriter) {
-    auto b = TritonLLVMOpBuilder(op.getLoc(), rewriter);
+    Location loc = op.getLoc();
+    Value input = op.getValue();
     VectorType resultType = op.getResult().getType();
-    Type spvInputType = getSPIRVType(op.getValue().getType());
+    if (numChunks == 1)
+      return createSPIRVCall(loc, input, resultType, rewriter);
+
+    int32_t inChunkSize = op.getValue().getType().getNumElements() / numChunks;
+    auto resChunkType = VectorType::get(resultType.getNumElements() / numChunks,
+                                        resultType.getElementType());
+    SmallVector<Value> resultElems;
+    for (unsigned i = 0; i < numChunks; ++i) {
+      auto mask = llvm::to_vector(
+          llvm::seq<int32_t>(i * inChunkSize, (i + 1) * inChunkSize));
+      Value chunk =
+          LLVM::ShuffleVectorOp::create(rewriter, loc, input, input, mask);
+      llvm::append_range(
+          resultElems,
+          unpackLLVector(loc,
+                         createSPIRVCall(loc, chunk, resChunkType, rewriter),
+                         rewriter));
+    }
+    return packLLVector(loc, resultElems, rewriter);
+  }
+
+  static Value createSPIRVCall(Location loc, Value input, VectorType resultType,
+                               ConversionPatternRewriter &rewriter) {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Type spvInputType = getSPIRVType(cast<VectorType>(input.getType()));
     Type spvResultType = getSPIRVType(resultType);
 
-    Value input = op.getValue();
     if (spvInputType != input.getType())
       input = b.bitcast(input, spvInputType);
 
