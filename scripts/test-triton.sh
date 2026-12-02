@@ -1091,10 +1091,18 @@ run_sglang_gdn_tests() {
   echo "********************************************************"
 
   enter_sglang_test_env
-  # Gated delta rule (fla kernels, with XPU overrides upstream).
+  # Gated delta rule (fla kernels, with XPU overrides upstream), plus the other
+  # Triton kernels of the Qwen3.5 hybrid layers: the GDN projection splits and
+  # gated RMSNorm, and the QK norm and sigmoid output gate of the attention
+  # layers. sglang-test-fix.patch makes them device-agnostic.
   TRITON_TEST_SUITE=sglang_gdn \
     run_pytest_command -vvv \
-      test/registered/attention/test_chunk_gated_delta_rule.py
+      test/registered/attention/test_chunk_gated_delta_rule.py \
+      test/registered/attention/test_gdn_fused_split_head_ratios.py \
+      test/registered/attention/test_gdn_prefill_layout.py \
+      test/registered/kernels/ops/attention/test_gdn_mis_output.py \
+      test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py \
+      test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
 }
 
 run_sglang_kda_tests() {
