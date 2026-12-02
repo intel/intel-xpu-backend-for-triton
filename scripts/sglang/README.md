@@ -163,7 +163,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 | `--sglang-moe` | 110 passed | 46s |
 | `--sglang-mamba` | 940 passed, 16 skipped upstream | 19s |
 | `--sglang-gdn` | 30 passed, 1 skipped upstream | 9s |
-| `--sglang-kda` | 1 passed, 19 skipped upstream | 18s |
+| `--sglang-kda` | 16 passed, 5 skipped (4 CUDA-only, 1 ROCm-only) | 190s |
 | `--sglang-spec` | 1 passed, 20 subtests | 35s |
 | `--sglang-e2e` | not measured locally - needs model weights and a server launch | - |
 
@@ -211,7 +211,11 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   lever for that; it moves the cost to the first call per configuration and
   needs `icpx` at test time, which the CI shell already provides via
   `setvars.sh`.
-- **CUDA-only tests.** Three of four `test_kda_kernels.py` classes skip themselves.
+- **CUDA-only KDA tests.** Four `test_kda_kernels.py` tests skip on XPU: SGLang
+  turns packed decode off on XPU (`supports_packed_decode`, and
+  `supports_packed_decode_safe_gate` is `is_cuda()`), and `match_cutedsl_decode`
+  emits PTX inline asm. The Triton packed-decode kernel itself is covered by the
+  direct `TestKDAPackedDecode` cases.
 - **e2e is smoke only.** `--sglang-e2e` asserts throughput, not numerics, so a
   subtly wrong position id or token-pool write still passes. No SGLang test
   checks those two kernels against a reference.
