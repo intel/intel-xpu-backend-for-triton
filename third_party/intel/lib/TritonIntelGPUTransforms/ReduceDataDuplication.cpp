@@ -8,6 +8,7 @@
 #include "mlir/Support/LLVM.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/GenericSwizzling.h"
@@ -60,7 +61,7 @@ Attribute getSwizzledLinearEncoding(RankedTensorType srcType,
                                     unsigned alignment) {
   MLIRContext *ctx = srcType.getContext();
   // The generic lowering widens sub-byte elements to i8 first.
-  unsigned bitwidth = srcType.getElementTypeBitWidth();
+  unsigned bitwidth = getIntOrFloatOrPtrBitWidth(srcType.getElementType());
   if (bitwidth < 8)
     return {};
   LinearLayout srcLayout = toLinearLayout(srcType);
@@ -100,7 +101,7 @@ int getNumLocalLdSt(RankedTensorType srcType, RankedTensorType dstType,
   MLIRContext *ctx = srcType.getContext();
   auto kReg = StringAttr::get(ctx, "register");
   LinearLayout shared = toLinearLayout(srcType.getShape(), sharedEnc);
-  int bitwidth = srcType.getElementTypeBitWidth();
+  int bitwidth = getIntOrFloatOrPtrBitWidth(srcType.getElementType());
   int numInsts = 0;
   for (RankedTensorType type : {srcType, dstType}) {
     LinearLayout regs = toLinearLayout(type);
@@ -167,11 +168,15 @@ public:
       // reads along another dimension, such as a K-contiguous A tile read
       // along M, loads it one element at a time (#8890). Use the layout the
       // generic lowering would pick from both layouts instead when it takes
-      // far fewer shared memory instructions. Below 1.5x fewer, as for the
-      // operands of flash attention's backward pass, it can be slower: it
-      // trades vector stores for wider loads. DPAS sources and FMA operands
-      // (StageLargeFMADotsViaSLM reads large ones from this buffer) keep the
-      // swizzled layout.
+      // at least 1.5x fewer shared memory instructions. With a small gain it
+      // can be slower, as it trades vector stores for wider loads. The cutoff
+      // sits between the gains measured on PVC: up to 1.13x for flash
+      // attention's backward pass, where the generic layout was up to 4%
+      // slower, and at least 1.65x for gemm-tensor-of-ptr and gemm-grouped,
+      // where it matched skipping the buffer. Gains in between, such as some
+      // gemm-grouped autotuning candidates at 1.38-1.42x, were not measured
+      // on their own. DPAS sources and FMA operands (StageLargeFMADotsViaSLM
+      // reads large ones from this buffer) keep the swizzled layout.
       if (!isa<triton::gpu::intel::DpasEncodingAttr>(srcEncoding) &&
           isa<triton::gpu::intel::DpasEncodingAttr>(dstDotOp.getParent())) {
         if (Attribute linearEnc = getSwizzledLinearEncoding(
