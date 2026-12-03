@@ -308,10 +308,19 @@ static void execute(LoopSplit &split) {
 
 static void mergeDroppedColumns(UnalignedWidthLoad l, bool guarded) {
   tt::DescriptorLoadOp op = l.load;
-  // Select at the DPAS operand, so the load is still rematerialized there.
+  // Select at the DPAS operand, so the load is still rematerialized there and
+  // a transpose of it still folds into a column-major load.
   Value tile = op.getResult();
+  bool transposed = false;
   for (Value v = tile; v.hasOneUse();) {
-    auto cvt = dyn_cast<ttg::ConvertLayoutOp>(*v.user_begin());
+    Operation *user = *v.user_begin();
+    if (auto trans = dyn_cast<tt::TransOp>(user);
+        trans && !transposed && trans.getOrder() == ArrayRef<int32_t>{1, 0}) {
+      v = trans.getResult();
+      transposed = true;
+      continue;
+    }
+    auto cvt = dyn_cast<ttg::ConvertLayoutOp>(user);
     if (!cvt)
       break;
     v = cvt.getResult();
@@ -321,6 +330,8 @@ static void mergeDroppedColumns(UnalignedWidthLoad l, bool guarded) {
     }
   }
   bool feedsDpas = tile != op.getResult();
+  // The tile dimension that holds the load's columns.
+  unsigned colDim = feedsDpas && transposed ? 0 : 1, rowDim = 1 - colDim;
   SmallVector<OpOperand *> uses(llvm::make_pointer_range(tile.getUses()));
   auto tileTy = cast<RankedTensorType>(tile.getType());
   auto encoding = cast<ttg::DistributedEncodingTrait>(tileTy.getEncoding());
@@ -350,7 +361,7 @@ static void mergeDroppedColumns(UnalignedWidthLoad l, bool guarded) {
   };
 
   Value row = op.getIndices()[0], col = op.getIndices()[1];
-  RankedTensorType colTy = slice(1, elemTy);
+  RankedTensorType colTy = slice(colDim, elemTy);
 
   RankedTensorType rowsTy;
   Attribute loadEnc;
@@ -386,7 +397,7 @@ static void mergeDroppedColumns(UnalignedWidthLoad l, bool guarded) {
   // At the load, so no write in between is crossed.
   b.setInsertionPointAfter(op);
   if (guarded) {
-    Value above = ab.sgt(col, cst(l.prefix - tileTy.getShape()[1]));
+    Value above = ab.sgt(col, cst(l.prefix - op.getType().getShape()[1]));
     Value below = ab.slt(col, cst(l.width));
     auto ifOp = scf::IfOp::create(
         b, ab._and(below, above),
@@ -409,7 +420,7 @@ static void mergeDroppedColumns(UnalignedWidthLoad l, bool guarded) {
 
   if (feedsDpas)
     b.setInsertionPointAfterValue(tile);
-  Value tileCols = range(slice(0, i32Ty), col);
+  Value tileCols = range(slice(rowDim, i32Ty), col);
   Value patched = tile;
   auto patch = [&](int64_t k, Value column) {
     Value isCol = tt::BroadcastOp::create(
@@ -418,9 +429,9 @@ static void mergeDroppedColumns(UnalignedWidthLoad l, bool guarded) {
             b,
             arith::CmpIOp::create(b, arith::CmpIPredicate::eq, tileCols,
                                   splat(tileCols.getType(), cst(l.prefix + k))),
-            0));
+            rowDim));
     Value vals = tt::BroadcastOp::create(
-        b, tileTy, tt::ExpandDimsOp::create(b, column, 1));
+        b, tileTy, tt::ExpandDimsOp::create(b, column, colDim));
     patched = ab.select(isCol, vals, patched);
   };
 
