@@ -722,7 +722,8 @@ def test_benchmarker_flushes_in_kernel_grf_mode(device, monkeypatch, grf_mode):
 
 def test_benchmarker_flushes_in_auto_upgraded_grf_mode(device, monkeypatch):
     # The kernel of test_auto_grf spills on the default GRF mode and is rebuilt with more GRF.
-    BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+    max_grf_mode = xpu_properties()["max_grf_mode"]
+    BLOCK = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
     z = torch.zeros(BLOCK, dtype=torch.int32, device=device)
 
     @triton.jit
@@ -733,7 +734,7 @@ def test_benchmarker_flushes_in_auto_upgraded_grf_mode(device, monkeypatch):
         tl.store(z + off, a + result)
 
     used = _flush_grf_modes_used(monkeypatch, lambda: _kernel[(1, )](z, BLOCK=BLOCK, num_warps=2))
-    assert used == {"512" if is_xpu_cri() else "256"}
+    assert used == {max_grf_mode}
 
 
 @pytest.mark.parametrize("grf_mode, warm", [("default", False), ("256", True)])
