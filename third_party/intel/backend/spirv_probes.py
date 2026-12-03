@@ -124,30 +124,6 @@ def _run_probe_worker(device_id: int, probe_spirv: bytes) -> tuple[bool | None, 
     return _run_probe_worker_batch(device_id, (probe_spirv, ))[0]
 
 
-@functools.lru_cache(maxsize=None)
-def has_spirv_capability(device_id: int, probe_spirv: bytes) -> bool | None:
-    """
-    Ground-truth probe for a SPIR-V capability/extension, via the driver's own JIT.
-
-    Unlike `has_device_extension`, which only checks what the driver
-    *advertises*, this feeds `probe_spirv` -- a minimal SPIR-V module
-    declaring only the capability/extension under test -- to `zeModuleCreate`,
-    the same call `load_binary` makes for a real kernel, so a rolling driver
-    that hasn't advertised a newly-landed capability yet is still measured
-    correctly.
-
-    Args:
-        device_id: Device ID to query (from sycl::ext::intel::info::device::device_id)
-        probe_spirv: a minimal SPIR-V module declaring only the capability/extension to test.
-
-    Returns:
-        True/False if the driver accepted/rejected the probe module (a crash or
-        hang counts as rejected), or None if the probe could not run (no such
-        device, or the helper failed before probing).
-    """
-    return _run_probe_worker(device_id, probe_spirv)[0]
-
-
 def _spirv_words(*words):
     return b''.join(struct.pack('<I', w) for w in words)
 

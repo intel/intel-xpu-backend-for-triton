@@ -6,6 +6,7 @@ missing library and where the LLVM IR probes are translated to SPIR-V.
 
 import os
 import re
+import runpy
 import signal
 import struct
 import subprocess
@@ -311,6 +312,13 @@ def test_worker_that_cannot_start_is_inconclusive(monkeypatch):
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
     monkeypatch.setattr(spirv_probes.subprocess, "run", MagicMock(side_effect=OSError("cannot fork")))
     assert spirv_probes._run_probe_worker_batch(5, (b"spv", )) == [(None, False)]
+
+
+def test_worker_markers_match_the_parser():
+    # The helper can't import `spirv_probes`, so it keeps its own copy of the markers.
+    worker = runpy.run_path(spirv_probes._WORKER_SCRIPT)
+    markers = ("PROBE_READY_MARKER", "PROBE_RESULT_MARKER")
+    assert [worker[name] for name in markers] == [getattr(spirv_probes, name) for name in markers]
 
 
 @pytest.mark.parametrize("library_path", ["missing", "build_fails"])
