@@ -49,15 +49,15 @@ namespace mlir::triton::intel {
 /// reasoning to prove two pointers disjoint. The root sets are exposed through
 /// `getPointerRoots` for callers that reason about arguments themselves.
 ///
-/// If the dataflow solver fails to initialize, every query conservatively
-/// returns the full set of memory-effect ops in the function (minus self).
+/// If the dataflow solver fails to initialize, `getPointerRoots` reports
+/// every pointer as `NotTracked`.
 class AliasAnalysis {
 public:
   explicit AliasAnalysis(triton::FuncOp func);
 
-  /// Returns all memory-effect ops in the same function whose pointer operand
-  /// may alias `queryOp`'s pointer, in program order. Excludes `queryOp`
-  /// itself. An empty result means no aliasing peer was found.
+  /// Returns every other tracked op in the same function, in program order:
+  /// any two tracked ops may alias (see the class comment). Excludes
+  /// `queryOp` itself.
   /// `queryOp` must be a tracked op. Tracked ops fall into two categories:
   ///   1. "Modeled" types — `tt.load`, `tt.store`, `tt.atomic_rmw`,
   ///      `tt.atomic_cas`, and any `tt.descriptor_*` op.
@@ -97,15 +97,6 @@ public:
   PointerRootsResult getPointerRoots(mlir::Value ptr) const;
 
 private:
-  /// Returns true if pointers `a` and `b` may alias. Always true today: see
-  /// the class comment.
-  bool mayAlias(mlir::Value a, mlir::Value b) const;
-
-  /// `true` when dataflow initialization failed — forces every query to return
-  /// the full memOps list (minus self). This is a correctness fallback, not
-  /// policy.
-  bool pessimizeAll = false;
-
   /// Snapshot of the dataflow lattice element for a tracked pointer.
   struct RootSnapshot {
     /// Set of root SSA values this pointer may resolve to. Only meaningful
