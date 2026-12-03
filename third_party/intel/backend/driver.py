@@ -100,6 +100,8 @@ def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
         return include_dir, []
 
     dpclang = shutil.which(knobs.intel.sycl_compiler if knobs.intel.sycl_compiler else "dpclang++")
+    if dpclang is None:
+        return include_dir, []
     cmd = [dpclang, "-E", "-dM", "-"]
 
     major = None
@@ -366,9 +368,14 @@ class ExtensionUtils:
         self.shared_library.check_extension.argtypes = (ctypes.c_int, ctypes.c_char_p)
         self.shared_library.get_device_id.restype = ctypes.py_object
         self.shared_library.get_device_id.argtypes = (ctypes.c_int, )
+        self.shared_library.get_max_clock_frequency.restype = ctypes.py_object
+        self.shared_library.get_max_clock_frequency.argtypes = (ctypes.c_int, )
 
     def check_extension(self, device_id: int, extension: bytes) -> bool:
         return self.shared_library.check_extension(device_id, extension)
+
+    def get_max_clock_frequency(self, device_id: int) -> int | None:
+        return self.shared_library.get_max_clock_frequency(device_id)
 
     def get_device_id(self, device_idx: int) -> int:
         return self.shared_library.get_device_id(device_idx)
@@ -917,9 +924,10 @@ class XPUDriver(DriverBase):
             return GPUTarget("xpu", offline["arch"], warp_size=offline["warp_size"])
 
         import torch
-        from .extension_utils import query_device_extensions
+        from .extension_utils import query_device_facts
 
-        dev_property = torch.xpu.get_device_capability(device)
+        # Copy: torch returns a shared dict, which Inductor also builds its targets from.
+        dev_property = dict(torch.xpu.get_device_capability(device))
 
         def update_device_arch(dev_property):
             if not (arch := knobs.intel.device_arch):
@@ -929,13 +937,10 @@ class XPUDriver(DriverBase):
                 arch = parser.parse_device_arch(dev_property["architecture"])
             dev_property["arch"] = arch
 
-        # All GPUs with the same device_id have the same extensions, so we just
-        # need to query any GPU device
-        device_id = dev_property.get("device_id")
-        extensions = query_device_extensions(device_id)
-        dev_property.update(extensions)
+        # The same query as `XPUBackend.parse_target` runs for targets built elsewhere (Inductor, AOT), so both
+        # get the same facts; queried keys win over torch's.
+        dev_property.update(query_device_facts(dev_property.get("device_id")))
         dev_property["__intel_already_queried_extensions__"] = True
-        dev_property["core_clock_rate"] = self.utils.get_device_properties(device).get("sm_clock_rate", 0)
         update_device_arch(dev_property)
 
         return GPUTarget("xpu", dev_property, warp_size=32)

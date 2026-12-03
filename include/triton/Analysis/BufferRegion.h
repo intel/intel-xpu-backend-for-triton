@@ -289,9 +289,11 @@ enum class AllocationOrigin { Any, Same, Different };
 
 /// Prove disjointness only if every candidate pair is disjoint. Missing views
 /// and unnormalized allocation frames may overlap, never denote empty storage.
+/// lhsAllocation restricts the source to one allocation's views.
 bool mayOverlap(const BufferRegionFootprint *lhs,
                 const BufferRegionFootprint *rhs,
-                AllocationOrigin origin = AllocationOrigin::Any);
+                AllocationOrigin origin = AllocationOrigin::Any,
+                Operation *lhsAllocation = nullptr);
 
 enum class RW { Read, Write };
 
@@ -355,10 +357,9 @@ public:
   }
 
   /// Return an immutable footprint covering every possible view, owned by this
-  /// analysis. Call after solver convergence. Return null for unknown geometry
-  /// or views outside allocationFrame, when set.
-  const BufferRegionFootprint *
-  getFootprint(Value value, FunctionOpInterface allocationFrame = {});
+  /// analysis. Call after solver convergence. Return null for unknown geometry.
+  /// Views retain their original allocation frames.
+  const BufferRegionFootprint *getFootprint(Value value);
 
   /// Describe an operation's allocated shared scratch, including cross-CTA
   /// accesses.

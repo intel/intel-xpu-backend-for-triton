@@ -35,7 +35,3 @@ apply_patch() {
 echo "Applying PyTorch patches in $REPO_ROOT"
 
 # put your patch applies here
-
-# Inductor's layout-conflict fallback raises KeyError for an extern choice that has no timing.
-# https://github.com/pytorch/pytorch/issues/205677
-apply_patch patch/205677.patch

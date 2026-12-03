@@ -537,7 +537,7 @@ struct BuildFlags {
 
   // Appends the `-cl-intel-<n>-GRF-per-thread` flag for GRF mode `mode`
   // ("128", "256" or "512"). The mode is decided by the Python compiler
-  // backend (see `get_max_grf_mode` in compiler.py); an unrecognised value
+  // backend (see `GRF_MODES` in compiler.py); an unrecognised value
   // falls back to 256, the mode every currently-supported target other than
   // "cri" auto-escalates to.
   void addGRFSizeFlag(const char *mode) {
@@ -621,14 +621,12 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   }
 
   // Largest GRF mode this target auto-escalates to, decided in Python
-  // (`get_max_grf_mode` in compiler.py, carried via `metadata["max_grf_mode"]`)
+  // (`GRF_MODES` in compiler.py, carried via `metadata["max_grf_mode"]`)
   // and handed over rather than re-derived here: this retry runs per-kernel at
   // JIT time and has no access to the module attributes the compile-time
   // consumers read. Default "256" preserves this call's own pre-existing
   // behaviour on a missing argument (it previously resolved to "unknown",
-  // which already selected 256) -- the same absence-preserves-status-quo
-  // principle as `RegisterPressure.cpp`'s divergent 512 default; see that
-  // file's comment if either fallback's rationale ever changes.
+  // which already selected 256).
   const char *resolvedMaxGRFMode =
       (maxGRFMode != nullptr && maxGRFMode[0] != '\0') ? maxGRFMode : "256";
 

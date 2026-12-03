@@ -7,8 +7,7 @@ import pathlib
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_compile_warmup, is_xpu, is_xpu_cri
-from triton.backends.intel.compiler import XPUBackend
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 
 @pytest.mark.parametrize("M, N",
@@ -202,7 +201,7 @@ def _has_2d_block_io():
     """Check if current device supports 2D block I/O."""
     if not is_xpu():
         return False
-    return triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False)
+    return xpu_properties()['has_2d_block_io']
 
 
 def _count_2d_block_loads(llir):
@@ -487,8 +486,10 @@ def test_tdesc_store_negative_col_misaligned_base(dtype_str, col, runtime, stays
     if is_compile_warmup():
         return
     if dtype_str == "float16":  # int8 tiles are wider, so whether they straddle is not asserted
-        if is_xpu_cri():
-            pytest.xfail("`stays_2d` assumes a 64-byte message (span 32 for float16); CRI's span differs")
+        alignment = re.search(r"ttig\.2d_block_io_base_alignment = (\d+)", kernel.asm["ttgir"])
+        if alignment and int(alignment.group(1)) <= 4:
+            pytest.xfail("`stays_2d` models the 64-byte base-alignment compensation, which the kernel's "
+                         "base alignment (<= 4) skips")
         assert (_count_2d_calls(kernel.asm["llir"], "Store") > 0) == stays_2d
 
 
@@ -534,7 +535,7 @@ def test_tdesc_wide_row_store(dtype_str, desc, BM, BN, num_warps, device, with_a
     llir = kernel.asm["llir"]
     assert kernel.metadata.threads_per_warp == 16
     assert _count_2d_calls(llir, "Store") > 0, "the store must stay on 2D block I/O"
-    if XPUBackend.is_lts(kernel.metadata.target.arch.get("driver_version")):
+    if kernel.metadata.is_lts:
         assert "SubgroupBitcastShuffle" not in llir
         return
     assert "SubgroupBitcastShuffle" not in llir
