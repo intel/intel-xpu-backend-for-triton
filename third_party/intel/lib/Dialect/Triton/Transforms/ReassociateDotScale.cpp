@@ -76,6 +76,8 @@ private:
     if (!isStandardFloat(getElementTypeOrSelf(target.getType())))
       return rewriter.notifyMatchFailure(
           dotOp, "scaled operand is not f16, bf16, f32 or f64");
+    // Defensive: the scale has the dot result's type, which tl.dot never makes
+    // fp8, but tt.dot does not forbid it.
     if (!isStandardFloat(scale.elemTy))
       return rewriter.notifyMatchFailure(dotOp,
                                          "scale is not f16, bf16, f32 or f64");
