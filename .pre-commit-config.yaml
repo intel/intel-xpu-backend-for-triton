@@ -73,6 +73,18 @@ repos:
       pass_filenames: false
       always_run: true
 
+    # Tests, tutorials, benchmarks and tools key XPU code paths on what the compiler decides (the backend's
+    # properties or the compiled kernel), not on the arch name (#8904). A line that must check the name says why
+    # with `# arch-name-ok: <reason>`.
+    - id: no-xpu-arch-name-checks
+      name: No XPU arch-name checks outside the compiler
+      language: pygrep
+      entry: >-
+        ^(?!.*# arch-name-ok:\s*\S).*(?:\bis_xpu_(?:cri|bmg|pvc|dg2|lnl|mtl|arl_[hs]|ptl_[hu]|xe2|xe3p?)\(\)|\[['"]arch['"]\]|\.get\(['"]arch['"]|\[['"]device_arch['"]\]|\.get\(['"]device_arch['"]|\bdevice_arch\s*(?:==|!=|in\b))
+      files: ^(python/test|python/tutorials|benchmarks|utils)/.*\.py$
+      # Tests the per-arch table itself, whose input is the name.
+      exclude: ^python/test/unit/intel/test_target_properties\.py$
+
   - repo: https://github.com/pycqa/pylint
     rev: v3.3.6
     hooks:

@@ -92,10 +92,11 @@ import torch
 
 import triton
 import triton.language as tl
-from triton.language.target_info import is_xpu_cri
 
-# Only CRI accepts the 160 GRF mode.
-CRI_AUTOTUNE_CONFIGS = [
+# The GRF modes the backend lists for this device. The autotuner does not skip a config whose mode the device
+# rejects, so such configs are filtered out here.
+GRF_MODES = triton.compiler.make_backend(triton.runtime.driver.active.get_current_target()).properties['grf_modes']
+GRF_160_AUTOTUNE_CONFIGS = [
     triton.Config({'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '160'},
                   num_stages=4, num_warps=32)
 ]
@@ -113,7 +114,7 @@ CRI_AUTOTUNE_CONFIGS = [
         triton.Config(
             {'BLOCK_SIZE_M': bm, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '128'},
             num_stages=s, num_warps=32) for (bm, s) in [(64, 2), (64, 4), (128, 4)]
-    ] + (CRI_AUTOTUNE_CONFIGS if is_xpu_cri() else []),
+    ] + [c for c in GRF_160_AUTOTUNE_CONFIGS if c.kwargs['grf_mode'] in GRF_MODES],
     key=['M', 'N', 'K'],
 )
 @triton.jit

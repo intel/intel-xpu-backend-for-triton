@@ -8,7 +8,7 @@ import pathlib
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_compile_warmup, is_xpu
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 
 @pytest.fixture(autouse=True)
@@ -123,8 +123,7 @@ layouts = [
 @pytest.mark.parametrize("dtype_str", ["float32", "float16", "int8"])
 @pytest.mark.parametrize("layout", layouts)
 @pytest.mark.parametrize("transpose", [True, False])
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture")
 @pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
 @pytest.mark.enable_warmup
 def test_block_io(M, N, dtype_str, layout, transpose, device, tmp_path: pathlib.Path):
@@ -136,7 +135,7 @@ def test_block_io(M, N, dtype_str, layout, transpose, device, tmp_path: pathlib.
 
     ty = {"float32": "f32", "float16": "f16", "bfloat16": "i16", "int8": "i8"}[dtype_str]
 
-    support_block_io = triton.runtime.driver.active.get_current_target().arch['has_2d_block_io']
+    support_block_io = xpu_properties()['has_2d_block_io']
 
     block_io = "\"column_major\"" if transpose else "\"row_major\""
 
@@ -218,8 +217,7 @@ def test_block_io(M, N, dtype_str, layout, transpose, device, tmp_path: pathlib.
 @pytest.mark.parametrize("layout",
                          [DpasLayout(8, 8, 16, 1, 16, [1, 4], [1, 2]),
                           DpasLayout(8, 8, 16, 1, 32, [4, 1], [2, 2])])
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture")
 @pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
 @pytest.mark.enable_warmup
 def test_block_io_masked_dpas_c(dtype_str, layout, device, tmp_path: pathlib.Path):
@@ -227,7 +225,7 @@ def test_block_io_masked_dpas_c(dtype_str, layout, device, tmp_path: pathlib.Pat
     ty = {"float32": "f32", "float16": "f16", "bfloat16": "i16", "int8": "i8"}[dtype_str]
     zero = "0.000000e+00" if ty.startswith("f") else "0"
     s0, s1 = "#ttg.slice<{dim = 0, parent = #layout}>", "#ttg.slice<{dim = 1, parent = #layout}>"
-    support_block_io = triton.runtime.driver.active.get_current_target().arch['has_2d_block_io']
+    support_block_io = xpu_properties()['has_2d_block_io']
     ir = f"""
     #layout = {layout}
     module attributes {{{"ttig.support_2d_block_io," if support_block_io else ""} "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = {int(np.prod(warps_per_cta(layout)))} : i32, ttg.target = "xpu", "ttg.threads-per-warp" = {int(np.prod(layout.threads_per_warp))} : i32}} {{
@@ -282,15 +280,14 @@ def test_block_io_masked_dpas_c(dtype_str, layout, device, tmp_path: pathlib.Pat
 @pytest.mark.parametrize("shape", [[64, 64, 32], [128, 128, 16], [4, 64, 64, 32]])
 @pytest.mark.parametrize("dtype_str", ["float32", "float16", "int8"])
 @pytest.mark.parametrize("block_io", ["row_major", "column_major"])
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture")
 @pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
 @pytest.mark.enable_warmup
 def test_block_io_nd(shape, dtype_str, block_io, device, tmp_path: pathlib.Path):
     rank = len(shape)
     ty = {"float32": "f32", "float16": "f16", "bfloat16": "i16", "int8": "i8"}[dtype_str]
     torch_dtype = getattr(torch, dtype_str)
-    support_block_io = triton.runtime.driver.active.get_current_target().arch['has_2d_block_io']
+    support_block_io = xpu_properties()['has_2d_block_io']
 
     # A column_major load reads along the tile's second-to-last dimension, so that
     # dimension has to vary fastest and, below 32 bits, pack to d32 per lane, or the
@@ -401,8 +398,7 @@ def expected_oob_tile(src, pad_value):
 
 
 @pytest.mark.parametrize("padding", ["zero", "nan"])
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture")
 @pytest.mark.skipif(not is_xpu(), reason="Block load tests are specific to the XPU backend")
 def test_block_io_nd_out_of_bounds(padding, device, tmp_path: pathlib.Path):
     ty, torch_dtype = "f16", torch.float16
@@ -476,8 +472,8 @@ def test_block_io_nd_out_of_bounds(padding, device, tmp_path: pathlib.Path):
 # A rank-reducing block store must apply its batch index and drop an out-of-range one (issue #8516).
 # An odd plane stride would misalign the rebased 2D block message, so that store stays generic.
 @pytest.mark.parametrize("stride_kind, batch", [("aligned", 1), ("aligned", 5), ("aligned", -1), ("odd", 1)])
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block stores not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block stores not supported on this architecture",
+                   run=False)
 @pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
 def test_block_io_rank_reduced_store(batch, stride_kind, device, tmp_path: pathlib.Path):
     M, N, planes = 32, 32, 4
@@ -545,8 +541,8 @@ def _rank_reduced_store_kernel(src_ptr, dst_ptr, B, stride_b, batch, M: tl.const
 
 # A runtime plane stride without a divisibility hint is trusted under the 16-byte descriptor contract, which keeps
 # the rebase 4-byte aligned; plane 3 starts 48 bytes past a 64-byte boundary (#8516).
-@pytest.mark.xfail(not torch.xpu.get_device_capability()['has_subgroup_2d_block_io'],
-                   reason="Block stores not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block stores not supported on this architecture",
+                   run=False)
 @pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
 def test_block_io_rank_reduced_store_runtime_stride(device, with_allocator):
     B, M, N, batch = 4, 32, 64, 3
