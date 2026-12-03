@@ -458,9 +458,11 @@ module {
     tt.return %result : tensor<128x128xf32>
   }
 
+  // COM: The rewrite would insert the arith.extf and the reassoc multiply in the
+  // COM: loop body before the dot, so check for them there.
   // CHECK: scf.for
-  // CHECK: %[[DOT:.*]] = tt.dot %{{.*}}, %{{.*}}, %{{.*}} : tensor<128x64xf8E4M3FN> * tensor<64x128xf8E4M3FN> -> tensor<128x128xf32>
-  // CHECK: arith.mulf %{{.*}}, %[[DOT]]
   // CHECK-NOT: arith.extf
   // CHECK-NOT: arith.mulf {{.*}} fastmath<reassoc>
+  // CHECK: %[[DOT:.*]] = tt.dot %{{.*}}, %{{.*}}, %{{.*}} : tensor<128x64xf8E4M3FN> * tensor<64x128xf8E4M3FN> -> tensor<128x128xf32>
+  // CHECK: arith.mulf %{{.*}}, %[[DOT]]
 }
