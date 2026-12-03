@@ -260,11 +260,14 @@ def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkey
     assert len(list((tmp_path / "cache" / "spirv_probes").iterdir())) == n_probes
 
 
-# "slow" times out while still reporting, so a fresh helper retries probe 2; in "hang" the fresh helper gets nowhere
-# on probe 2 either, so it is skipped.
-@pytest.mark.parametrize("crash, expected_spawns, third_probe, n_cached", [("abort", [8, 5], False, 8),
-                                                                           ("segfault", [8, 5], False, 7),
-                                                                           ("exit", [8, 5], False, 7),
+# A crash on probe 2 runs it once more in a fresh helper: "once" then gets a verdict, "twice" ends that helper too,
+# which is a definitive "unsupported" (IGC exits with code 10 on a disabled extension). "slow" times out while still
+# reporting, so a fresh helper retries probe 2; in "hang" the fresh helper gets nowhere on probe 2 either, so it is
+# skipped and not cached.
+@pytest.mark.parametrize("crash, expected_spawns, third_probe, n_cached", [("abort_once", [8, 6], True, 8),
+                                                                           ("exit_once", [8, 6], True, 8),
+                                                                           ("abort_twice", [8, 6, 5], False, 8),
+                                                                           ("exit_twice", [8, 6, 5], False, 8),
                                                                            ("slow", [8, 6], True, 8),
                                                                            ("hang", [8, 6, 5], False, 7)])
 def test_batched_worker_crash_resumes_at_next_probe(monkeypatch, tmp_path, crash, expected_spawns, third_probe,
@@ -272,19 +275,23 @@ def test_batched_worker_crash_resumes_at_next_probe(monkeypatch, tmp_path, crash
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
     monkeypatch.setattr(spirv_probes, "_llvm_ir_to_spirv", lambda ir: f"SPV:{hash(ir)}".encode())
     spawns = []
+    kind, _, times = crash.partition("_")
+    returncode = {"abort": -signal.SIGABRT, "exit": 10}.get(kind)
 
     def fake_run(cmd, input, **kwargs):
         spawns.append(len(_unpack_batch(input)))
         assert len(spawns) <= len(expected_spawns), "a helper that makes no progress must not respawn forever"
         if len(spawns) == 2 and crash == "hang":
             raise subprocess.TimeoutExpired(cmd, 60, output=f"{READY}\n".encode())
+        if len(spawns) == 2 and times == "twice":
+            return _helper_run(returncode, READY)(cmd)  # probe 2 ends the fresh helper too
         if len(spawns) > 1:
             return _answer_all_true(cmd, input)
         # The first helper reports probes 0 and 1, then probe 2 takes it down.
         lines = (READY, "SPIRV_PROBE_RESULT:0:True", "SPIRV_PROBE_RESULT:1:False")
         if crash in ("slow", "hang"):
             raise subprocess.TimeoutExpired(cmd, 60, output="".join(f"{line}\n" for line in lines).encode())
-        return _helper_run({"abort": -signal.SIGABRT, "segfault": -signal.SIGSEGV, "exit": 2}[crash], *lines)(cmd)
+        return _helper_run(returncode, *lines)(cmd)
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
     backend = compiler.XPUBackend(_make_target(ROLLING, device_id=88))

@@ -10,7 +10,6 @@ probe is actually run.
 import functools
 import hashlib
 import os
-import signal
 import struct
 import subprocess
 import sys
@@ -75,12 +74,12 @@ def _parse_worker_output(stdout: bytes | None) -> tuple[bool, dict[int, tuple[bo
 def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> list[tuple[bool | None, bool]]:
     """Run JIT probes one by one in a helper subprocess, isolating crashes.
 
-    Returns a list of `(result, definitive)` matching `probes_spv`. A probe that crashes the helper, or on which a fresh
-    helper times out before reporting anything, counts as unsupported, and a new helper resumes at the next probe. A
-    helper that times out after reporting results was slow rather than stuck, so a new one retries the probe it was on.
-    Only a verdict, or an abort while probing (how some drivers reject a module), is definitive; anything else may be
-    transient (a timeout, another signal or exit code, a setup failure before `PROBE_READY_MARKER`), so callers never
-    persist it.
+    Returns a list of `(result, definitive)` matching `probes_spv`. A verdict is definitive. A probe that ends the
+    helper (an abort, or an exit as IGC does for a disabled SPIR-V extension) runs once more in a fresh helper; ending
+    that one too is a definitive "unsupported", and a new helper resumes at the next probe. A probe on which a fresh
+    helper times out before reporting anything counts as unsupported, not definitively. A helper that times out after
+    reporting results was slow rather than stuck, so a new one retries the probe it was on. A setup failure before
+    `PROBE_READY_MARKER` leaves the rest inconclusive. Callers persist only definitive results.
     """
     n = len(probes_spv)
     results: list[tuple[bool | None, bool]] = [(None, False)] * n
@@ -89,7 +88,7 @@ def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> li
         dll_dirs = _worker_dll_dirs()
     except Exception:
         return results  # Like a worker setup failure: inconclusive, and the caller falls back.
-    start = 0
+    start, rerun = 0, -1  # `rerun`: the probe that ended the last helper, running once more in a fresh one
     while start < n:
         payload = b''.join(struct.pack('<I', len(spv)) + spv for spv in probes_spv[start:])
         try:
@@ -114,7 +113,10 @@ def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> li
         if returncode is None and rel:
             start = crashed  # Timed out while still reporting: retry from here with a fresh budget.
             continue
-        results[crashed] = (False, returncode == -signal.SIGABRT)
+        if returncode is not None and crashed != rerun:
+            start = rerun = crashed  # Ended the helper: once more in a fresh one, to tell a verdict from a one-off.
+            continue
+        results[crashed] = (False, returncode is not None)
         start = crashed + 1
     return results
 
@@ -356,8 +358,8 @@ def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes
 
     The result depends only on the driver build, the device and the probe module, which form the key. Without a
     `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
-    `(result, definitive)`; only definitive results (a verdict, or an abort while probing) are persisted, so a failure
-    that may be transient can't permanently disable a feature.
+    `(result, definitive)`; only definitive results (a verdict, or a probe that ended two helpers in a row) are
+    persisted, so a one-off failure can't permanently disable a feature.
     """
     cached = _disk_cache_read(driver_version, device_id, probe)
     if cached is not None:
