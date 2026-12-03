@@ -118,10 +118,20 @@ struct LLVMDILocalVariablePass
       return;
 
     unsigned numElems = body.size();
+    LLVM::DITypeAttr elemDIType = convertValueType(context, elemTy);
+    // With one element per thread, describe the variable as a scalar.
+    if (numElems == 1) {
+      auto var = LLVM::DILocalVariableAttr::get(
+          context, scope, name, file, 0, 0, 0, elemDIType, LLVM::DIFlags::Zero);
+      Value elem = widenBool(builder, loc, getElement(builder, loc, value, 0));
+      LLVM::DbgValueOp::create(builder, loc, elem, var,
+                               LLVM::DIExpressionAttr::get(context));
+      return;
+    }
+
     auto subrange = LLVM::DISubrangeAttr::get(
         context, builder.getI64IntegerAttr(numElems), /*lowerBound=*/nullptr,
         /*upperBound=*/nullptr, /*stride=*/nullptr);
-    LLVM::DITypeAttr elemDIType = convertValueType(context, elemTy);
     auto arrayType = LLVM::DICompositeTypeAttr::get(
         context, llvm::dwarf::DW_TAG_array_type, StringAttr::get(context, ""),
         file, /*line=*/0, /*scope=*/nullptr, elemDIType, LLVM::DIFlags::Zero,
