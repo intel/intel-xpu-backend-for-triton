@@ -132,6 +132,7 @@ jobs:
           mode: ${{ inputs.pytorch_mode }}
           lts: ${{ inputs.runner_label == 'lts' || inputs.driver_version == 'lts' }}
           upload_artifact: pytorch-${{ inputs.python_version }}-${{ steps.artifact-label.outputs.name }}${{ inputs.runner_label != '' && inputs.driver_version == 'lts' && '-lts' || '' }}
+          upload_retention_days: 10
 
       - name: Build Triton
         uses: ./.github/actions/setup-triton

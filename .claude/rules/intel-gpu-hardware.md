@@ -32,7 +32,8 @@ Each hardware thread has a private register file. **Do not guess** GRF register 
    `spillMemSize` (JIT) — both are **bytes per hardware thread**
 3. If the spill reaches **1024 B per hardware thread** → recompile with the
    largest GRF mode this target auto-escalates to (256-GRF on every non-`cri`
-   target; 512-GRF on `cri` — see `get_max_grf_mode()` in `compiler.py`)
+   target; 512-GRF on `cri`; see the `GRF_MODES` table in `compiler.py`,
+   exposed as `properties['max_grf_mode']`)
 4. Normalize to **dword-equivalents per lane** (`bytes / (4 × sub-group size)`) for
    *reporting* `n_spills`, the unit CUDA/HIP use and external consumers threshold on
 
@@ -63,7 +64,7 @@ symmetric there.
 
 ### Constraints
 - **256-GRF and 512-GRF require `num_warps ≤ 32`** (256-GRF halves, and 512-GRF quarters, the hardware threads available per subslice — see the occupancy column in `.claude/reference/hardware-reference.md`'s GRF mode table — capping the launchable work-group size below what `num_warps > 32` needs)
-- `grf_mode` options: `'default'`, `'auto'`, `'128'`, `'256'`; CRI also accepts `'160'`, `'192'` and `'512'` (`get_grf_modes()` in `compiler.py`)
+- `grf_mode` options: `'default'`, `'auto'`, `'128'`, `'256'`; CRI also accepts `'160'`, `'192'` and `'512'` (`GRF_MODES` in `compiler.py`, exposed as `properties['grf_modes']`)
 
 ## Subgroups and SIMD Execution
 
