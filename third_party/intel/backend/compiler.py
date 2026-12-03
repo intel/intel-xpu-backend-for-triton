@@ -108,6 +108,10 @@ class XPUOptions:
         key = '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
+    def sinks_in_loop_loads(self) -> bool:
+        """Whether ReduceVariableLiveness runs and sinks in-loop dot operand loads."""
+        return self.reduce_variable_liveness and self.in_loop_sink
+
 
 # The largest rebuild threshold that keeps every *accepted* kernel strictly below
 # PyTorch inductor's `spill_threshold` -- 16 dword-equivalents per lane by default off
@@ -648,7 +652,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttgpuir.add_remove_layout_conversions(pm)
         intel.passes.ttgpuir.add_fold_fp_to_fp(pm)
         intel.passes.ttgpuir.add_optimize_dot_operands(pm)
-        intel.passes.ttgpuir.add_hoist_layout_conversions(pm, opt.grf_mode)
+        intel.passes.ttgpuir.add_hoist_layout_conversions(pm, opt.grf_mode, opt.sinks_in_loop_loads())
         if os.environ.get("TRITON_INTEL_ANNOTATE_LATENCIES", "0") == "1":
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
             passes.ttgpuir.add_schedule_loops(pm)

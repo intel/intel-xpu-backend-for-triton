@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from triton._internal_testing import is_xpu, xpu_properties
+from triton._internal_testing import is_xpu
 from triton.backends.intel.compiler import grf_register_size_for
 
 
@@ -36,5 +36,7 @@ def test_module_attribute(device):
     x = torch.arange(16, dtype=torch.float32, device=device)
     y = torch.empty_like(x)
     k = _copy[(1, )](x, y, BLOCK=16)
-    assert k.metadata.grf_register_size == xpu_properties()["grf_register_size"]
-    assert f"ttig.grf_register_size = {k.metadata.grf_register_size} : i32" in k.asm["ttgir"]
+    # Derived from the driver's sub-group sizes, not from `parse_target`, so a wrong width fails.
+    expected = 4 * min(triton.runtime.driver.active.get_current_target().arch["sub_group_sizes"])
+    assert k.metadata.grf_register_size == expected
+    assert f"ttig.grf_register_size = {expected} : i32" in k.asm["ttgir"]

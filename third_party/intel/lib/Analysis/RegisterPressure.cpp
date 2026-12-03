@@ -170,6 +170,10 @@ unsigned RegisterPressureAnalysis::pressureContribution(Value value) const {
   return it->second;
 }
 
+bool RegisterPressureAnalysis::isRegisterView(Operation *op) {
+  return isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(op);
+}
+
 /// The value whose registers \p value occupies: up its chain of views and of
 /// `sameRegisters` entries to the first value that is neither.
 static Value getRegisterRoot(Value value,
@@ -180,8 +184,7 @@ static Value getRegisterRoot(Value value,
       continue;
     }
     Operation *defOp = value.getDefiningOp();
-    if (!defOp ||
-        !isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(defOp))
+    if (!defOp || !RegisterPressureAnalysis::isRegisterView(defOp))
       return value;
     value = defOp->getOperand(0);
   }

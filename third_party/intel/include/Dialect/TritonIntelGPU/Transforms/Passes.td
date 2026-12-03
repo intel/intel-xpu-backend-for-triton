@@ -181,7 +181,9 @@ def TritonIntelGPUHoistLayoutConversions
     * delta <= 0: the hoist is taken with no budget test. No point rises, so a
       refusal buys back no register and only keeps the conversion in the loop.
       This applies only to a source the allocation count (see Counting) charges
-      in full; any other is decided as delta > 0.
+      in full and with no view (`tt.splat`, `tt.broadcast`, `tt.expand_dims`)
+      still read at or after the point the conversion lands, through which
+      that count keeps charging the source; any other is decided as delta > 0.
     * delta > 0: the hoist is taken iff the peak over the corridor and the
       *new program point* (where source and result are both live) fits the
       per-lane GRF budget. It is projected without mutating IR: each corridor
@@ -195,7 +197,7 @@ def TritonIntelGPUHoistLayoutConversions
     corridor, new-point and group-trial figures use the allocation count
     (`RegisterPressureOptions::modelAllocation`), which also charges an
     in-loop descriptor load ReduceVariableLiveness is predicted to sink only
-    from the use it sinks to.
+    from the use it sinks to (from its load when `in-loop-sink` is false).
 
     Candidates in one loop are decided cheapest delta first (a hoist can lower
     the pressure a later one sees), and loops last-to-first (so no later hoist
@@ -254,12 +256,14 @@ def TritonIntelGPUHoistLayoutConversions
     back exactly; subsets are not tried and groups are not retried. Refusals
     are then stamped and counted once, under the reason first given.
 
-    Cost. The analysis is built on the first candidate with delta > 0 or the
+    Cost. The analysis is built on the first candidate with delta > 0, the
+    first delta <= 0 candidate a live view sends to the projection, or the
     first group trial, and rebuilt when a later one needs it after an accepted
     hoist; its query caches live for one build. Each group trial spends one
-    `peak-rebuild-cap` unit. A function with candidates and a descriptor load
-    read only as A or B by dots of its block also builds one plain analysis up
-    front, to predict ReduceVariableLiveness's sinks.
+    `peak-rebuild-cap` unit. Unless `in-loop-sink` is false, a function with
+    candidates and a descriptor load read only as A or B by dots of its block
+    also builds one plain analysis up front, to predict
+    ReduceVariableLiveness's sinks.
 
     ### Non-goals, all deliberate
 
@@ -276,6 +280,10 @@ def TritonIntelGPUHoistLayoutConversions
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
            "GRF mode ('default', 'auto', '128', '256' or '512')">,
+    Option<"inLoopSink", "in-loop-sink", "bool", /*default*/"true",
+           "Whether ReduceVariableLiveness will sink in-loop dot operand "
+           "loads; when false, the count charges every load from its "
+           "definition.">,
     Option<"corridorOpCap", "corridor-op-cap", "unsigned", /*default*/"512",
            "Maximum corridor length (see the description) the peak projection "
            "prices op by op; past it the hoist is charged conservatively.">,

@@ -775,6 +775,36 @@ static DenseMap<Value, Operation *> predictInLoopSinks(FunctionOpInterface func,
   return sunkLoads;
 }
 
+/// True if a view of \p cvtOp's source (a chain of
+/// `RegisterPressureAnalysis::isRegisterView` ops) is read at or after the
+/// first point the hoisted result newly spans, the operation after
+/// `hoistAnchor` (its block's front when there is none). A reader outside that
+/// block counts as such a read. The allocation count charges the source there
+/// through the view, so the plain delta's credit for the source does not hold.
+static bool isSourceHeldByLiveView(ttg::ConvertLayoutOp cvtOp,
+                                   scf::ForOp forOp) {
+  Operation *anchor = hoistAnchor(cvtOp, forOp);
+  Block *block = anchor ? anchor->getBlock() : forOp->getBlock();
+  Operation *first = anchor ? anchor->getNextNode() : &block->front();
+  SmallVector<Value> views;
+  auto addViewsOf = [&](Value value) {
+    for (Operation *user : value.getUsers())
+      if (ttg::intel::RegisterPressureAnalysis::isRegisterView(user))
+        views.push_back(user->getResult(0));
+  };
+  addViewsOf(cvtOp.getSrc());
+  while (!views.empty()) {
+    Value view = views.pop_back_val();
+    for (Operation *user : view.getUsers()) {
+      Operation *ancestor = block->findAncestorOpInBlock(*user);
+      if (!first || !ancestor || !ancestor->isBeforeInBlock(first))
+        return true;
+    }
+    addViewsOf(view);
+  }
+  return false;
+}
+
 /// Decides each hoist against the per-lane GRF budget at the points its result
 /// newly spans, and owns the whole-function pressure analysis those points are
 /// priced with, plus the bookkeeping that keeps it honest while hoists mutate
@@ -784,8 +814,9 @@ static DenseMap<Value, Operation *> predictInLoopSinks(FunctionOpInterface func,
 /// (`RegisterPressureOptions::modelAllocation`): a delta > 0 hoist asks whether
 /// it fits, which the plain count, one copy per live value, overstates. The
 /// delta (`substitutionDelta`) keeps the plain count, so it shows that no
-/// point rises only for a source this analysis charges in full; a hoist of any
-/// other source is decided as delta > 0.
+/// point rises only for a source this analysis charges in full and no view of
+/// which is live past the landing; a hoist of any other source is decided as
+/// delta > 0.
 ///
 /// The analysis is rebuilt after each accepted hoist rather than corrected by
 /// an accumulated term: a hoist moves the very points a later candidate's
@@ -793,13 +824,16 @@ static DenseMap<Value, Operation *> predictInLoopSinks(FunctionOpInterface func,
 /// moving operations for the same reason.)
 class FunctionPeakGate {
 public:
-  FunctionPeakGate(FunctionOpInterface func, uint64_t budget,
+  /// \p inLoopSink: whether ReduceVariableLiveness runs and sinks in-loop
+  /// loads; when false, no load is predicted sunk.
+  FunctionPeakGate(FunctionOpInterface func, uint64_t budget, bool inLoopSink,
                    unsigned corridorOpCap, unsigned rebuildCap)
       : func(func), budget(budget), corridorOpCap(corridorOpCap),
         rebuildCap(rebuildCap) {
     countOptions.modelAllocation = true;
-    countOptions.sunkLoads =
-        predictInLoopSinks(func, static_cast<unsigned>(budget));
+    if (inLoopSink)
+      countOptions.sunkLoads =
+          predictInLoopSinks(func, static_cast<unsigned>(budget));
   }
 
   /// Decides whether to hoist \p cvtOp out of \p forOp, \p delta being its
@@ -815,9 +849,15 @@ public:
     // reason.
     if (delta <= 0 && ttg::intel::RegisterPressureAnalysis::isChargedInFull(
                           cvtOp.getSrc(), countOptions)) {
-      LDBG("Hoisting: thisHoist=" << delta << " B/lane raises no point");
-      lastBound = std::numeric_limits<uint64_t>::max();
-      return PeakVerdict::Accept;
+      // The plain delta credits the source, but the allocation count still
+      // charges it wherever a view of it is live, past the landing included.
+      if (!isSourceHeldByLiveView(cvtOp, forOp)) {
+        LDBG("Hoisting: thisHoist=" << delta << " B/lane raises no point");
+        lastBound = std::numeric_limits<uint64_t>::max();
+        return PeakVerdict::Accept;
+      }
+      LDBG("Pricing hoist: thisHoist="
+           << delta << " B/lane, but a view keeps the source live");
     }
 
     if (!refreshAnalysis()) {
@@ -1110,7 +1150,8 @@ struct FunctionHoistState {
 /// candidate sharing its source with a sibling only retires that source once
 /// the sibling has left.
 ///
-/// `FunctionPeakGate::decide` takes a candidate whose delta raises no point;
+/// `FunctionPeakGate::decide` takes a candidate whose delta raises no point
+/// and no view of whose source is live past the landing;
 /// any other must fit the budget at every point its result newly spans.
 /// Hoisting relocates the point where source and result are simultaneously
 /// live from inside the loop into the straight-line code above it, which a
@@ -1296,7 +1337,8 @@ class TritonIntelGPUHoistLayoutConversionsPass
       if (func != gatedFunc) {
         settleFunction();
         gatedFunc = func;
-        peakGate.emplace(func, grfBudget, corridorOpCap, peakRebuildCap);
+        peakGate.emplace(func, grfBudget, inLoopSink, corridorOpCap,
+                         peakRebuildCap);
       }
       hoistCvtDotOpsOutOfLoop(forOp, loopCandidates, analysis, *peakGate,
                               state);

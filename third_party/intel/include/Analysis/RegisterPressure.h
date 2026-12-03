@@ -172,6 +172,10 @@ public:
   /// across uniform lanes. Static so a caller can ask before building one.
   static bool isChargedInFull(Value value, const RegisterPressureOptions &opts);
 
+  /// True if \p op is a view `modelAllocation` charges as its operand's
+  /// registers (tt.splat, tt.broadcast, tt.expand_dims).
+  static bool isRegisterView(Operation *op);
+
   /// Returns the per-thread register pressure in bytes from the values live-in
   /// to the given block (i.e. defined outside and used inside). Honors
   /// excludeRematerializable. Returns 0 for a block with no liveness info

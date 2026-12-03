@@ -1,5 +1,6 @@
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=128" | FileCheck %s --check-prefix=TWIN
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=256" | FileCheck %s --check-prefix=SINK
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=256 in-loop-sink=false" | FileCheck %s --check-prefix=NOSINK
 
 // COM: The budget rule counts registers as the backend shares them
 // COM: (RegisterPressureOptions::modelAllocation). Budgets: 256 B/lane at
@@ -52,8 +53,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: range (608 at %t1) is at or above the budget, so that pass moves it down
 // COM: to %d. The hoisted conversion newly spans %ld and %t1, where %ld is not
 // COM: loaded yet once sunk: the corridor peaks at 484 (at %ld) <= 512 and the
-// COM: hoist is taken. Charging %ld there gives 544 > 512: refused. %src, %bal
-// COM: and %bal2 are read after the loop, so %src earns no credit.
+// COM: hoist is taken. Charging %ld there gives 544 > 512: refused, as with
+// COM: in-loop-sink=false, where ReduceVariableLiveness leaves %ld in place.
+// COM: %src, %bal and %bal2 are read after the loop, so %src earns no credit.
 
 #blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas2 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -71,6 +73,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     // SINK-NEXT: scf.for
     // SINK-NOT: ttg.convert_layout
     // SINK: tt.return
+    // NOSINK-LABEL: tt.func @load_sunk_by_rvl_not_charged
+    // NOSINK: arith.addf
+    // NOSINK-NEXT: scf.for
+    // NOSINK: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %acc0) -> (tensor<128x16xf32, #dpas2>) : i32 {
       %ld = tt.descriptor_load %desc[%iv, %c0_i32] : !tt.tensordesc<128x16xf16> -> tensor<128x16xf16, #dot_a2>
       %t1 = arith.addf %acc, %acc : tensor<128x16xf32, #dpas2>
@@ -96,6 +102,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 #dot_b3 = #ttg.dot_op<{opIdx = 1, parent = #dpas3, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // TWIN-LABEL: tt.func @view_source_hoist_needs_the_budget
+  // NOSINK-LABEL: tt.func @view_source_hoist_needs_the_budget
   // SINK-LABEL: tt.func @view_source_hoist_needs_the_budget
   tt.func @view_source_hoist_needs_the_budget(%x: tensor<1x16xf16, #blocked3>, %argB: tensor<16x16xf16, #dot_b3>, %acc0: tensor<128x16xf32, #dpas3>, %f1: tensor<128x16xf32, #dpas3>) -> (tensor<128x16xf32, #dpas3>, tensor<128x16xf32, #dpas3>) {
     %c0_i32 = arith.constant 0 : i32
@@ -122,6 +129,151 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
+// COM: A source held through a live view: %src is a function argument, so the
+// COM: conversion lands just before the loop, after %v = expand_dims %src. The
+// COM: plain count credits %src there (delta 0), but the allocation count still
+// COM: charges %src through %v, which the loop reads: every point the result
+// COM: newly spans rises by 64 B/lane, so the hoist is decided on the budget.
+// COM: They peak at 352, over 256 (refused) and within 512 (hoisted).
+
+#blocked5 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 4, 1], order = [2, 1, 0]}>
+#slice5 = #ttg.slice<{dim = 0, parent = #blocked5}>
+#dpas5 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
+#dot_a5 = #ttg.dot_op<{opIdx = 0, parent = #dpas5, kWidth = 1}>
+#dot_b5 = #ttg.dot_op<{opIdx = 1, parent = #dpas5, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // TWIN-LABEL: tt.func @source_held_through_a_live_view
+  // SINK-LABEL: tt.func @source_held_through_a_live_view
+  tt.func @source_held_through_a_live_view(%src: tensor<128x16xf16, #slice5>, %argB: tensor<16x16xf16, #dot_b5>, %acc0: tensor<128x16xf32, #dpas5>, %w0: tensor<1x128x16xf16, #blocked5>) -> (tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %v = tt.expand_dims %src {axis = 0 : i32} : tensor<128x16xf16, #slice5> -> tensor<1x128x16xf16, #blocked5>
+    // TWIN: tt.expand_dims
+    // TWIN-NEXT: scf.for
+    // TWIN: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // SINK: tt.expand_dims
+    // SINK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // SINK-NEXT: scf.for
+    // SINK-NOT: ttg.convert_layout
+    // SINK: tt.return
+    %r:2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0, %w = %w0) -> (tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>) : i32 {
+      %t1 = arith.addf %a, %a : tensor<128x16xf32, #dpas5>
+      %cvt = ttg.convert_layout %src : tensor<128x16xf16, #slice5> -> tensor<128x16xf16, #dot_a5>
+      %d = tt.dot %cvt, %argB, %t1, inputPrecision = tf32 : tensor<128x16xf16, #dot_a5> * tensor<16x16xf16, #dot_b5> -> tensor<128x16xf32, #dpas5>
+      %w2 = arith.addf %w, %v : tensor<1x128x16xf16, #blocked5>
+      scf.yield %d, %w2 : tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>
+    }
+    tt.return %r#0, %r#1 : tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>
+  }
+}
+
+// -----
+
+// COM: As @source_held_through_a_live_view, but the loop reads a view of the
+// COM: view (%v2 = broadcast %v): %src is still charged through it, so the
+// COM: hoist is decided on the budget.
+
+#blocked5 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 4, 1], order = [2, 1, 0]}>
+#slice5 = #ttg.slice<{dim = 0, parent = #blocked5}>
+#dpas5 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
+#dot_a5 = #ttg.dot_op<{opIdx = 0, parent = #dpas5, kWidth = 1}>
+#dot_b5 = #ttg.dot_op<{opIdx = 1, parent = #dpas5, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // TWIN-LABEL: tt.func @source_held_through_a_view_chain
+  // SINK-LABEL: tt.func @source_held_through_a_view_chain
+  tt.func @source_held_through_a_view_chain(%src: tensor<128x16xf16, #slice5>, %argB: tensor<16x16xf16, #dot_b5>, %acc0: tensor<128x16xf32, #dpas5>, %w0: tensor<2x128x16xf16, #blocked5>) -> (tensor<128x16xf32, #dpas5>, tensor<2x128x16xf16, #blocked5>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %v = tt.expand_dims %src {axis = 0 : i32} : tensor<128x16xf16, #slice5> -> tensor<1x128x16xf16, #blocked5>
+    %v2 = tt.broadcast %v : tensor<1x128x16xf16, #blocked5> -> tensor<2x128x16xf16, #blocked5>
+    // TWIN: tt.broadcast
+    // TWIN-NEXT: scf.for
+    // TWIN: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // SINK: tt.broadcast
+    // SINK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // SINK-NEXT: scf.for
+    %r:2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0, %w = %w0) -> (tensor<128x16xf32, #dpas5>, tensor<2x128x16xf16, #blocked5>) : i32 {
+      %t1 = arith.addf %a, %a : tensor<128x16xf32, #dpas5>
+      %cvt = ttg.convert_layout %src : tensor<128x16xf16, #slice5> -> tensor<128x16xf16, #dot_a5>
+      %d = tt.dot %cvt, %argB, %t1, inputPrecision = tf32 : tensor<128x16xf16, #dot_a5> * tensor<16x16xf16, #dot_b5> -> tensor<128x16xf32, #dpas5>
+      %w2 = arith.addf %w, %v2 : tensor<2x128x16xf16, #blocked5>
+      scf.yield %d, %w2 : tensor<128x16xf32, #dpas5>, tensor<2x128x16xf16, #blocked5>
+    }
+    tt.return %r#0, %r#1 : tensor<128x16xf32, #dpas5>, tensor<2x128x16xf16, #blocked5>
+  }
+}
+
+// -----
+
+// COM: As @source_held_through_a_live_view, but %v is read only after the
+// COM: loop: it holds %src through the loop all the same, so the hoist is
+// COM: decided on the budget.
+
+#blocked5 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 4, 1], order = [2, 1, 0]}>
+#slice5 = #ttg.slice<{dim = 0, parent = #blocked5}>
+#dpas5 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
+#dot_a5 = #ttg.dot_op<{opIdx = 0, parent = #dpas5, kWidth = 1}>
+#dot_b5 = #ttg.dot_op<{opIdx = 1, parent = #dpas5, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // TWIN-LABEL: tt.func @source_held_by_a_view_read_after_the_loop
+  // SINK-LABEL: tt.func @source_held_by_a_view_read_after_the_loop
+  tt.func @source_held_by_a_view_read_after_the_loop(%src: tensor<128x16xf16, #slice5>, %argB: tensor<16x16xf16, #dot_b5>, %acc0: tensor<128x16xf32, #dpas5>, %bal: tensor<128x16xf32, #dpas5>) -> (tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>, tensor<128x16xf32, #dpas5>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %v = tt.expand_dims %src {axis = 0 : i32} : tensor<128x16xf16, #slice5> -> tensor<1x128x16xf16, #blocked5>
+    // TWIN: tt.expand_dims
+    // TWIN-NEXT: scf.for
+    // TWIN: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // SINK: tt.expand_dims
+    // SINK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // SINK-NEXT: scf.for
+    %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas5>) : i32 {
+      %t1 = arith.addf %a, %a : tensor<128x16xf32, #dpas5>
+      %cvt = ttg.convert_layout %src : tensor<128x16xf16, #slice5> -> tensor<128x16xf16, #dot_a5>
+      %d = tt.dot %cvt, %argB, %t1, inputPrecision = tf32 : tensor<128x16xf16, #dot_a5> * tensor<16x16xf16, #dot_b5> -> tensor<128x16xf32, #dpas5>
+      scf.yield %d : tensor<128x16xf32, #dpas5>
+    }
+    tt.return %r, %v, %bal : tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>, tensor<128x16xf32, #dpas5>
+  }
+}
+
+// -----
+
+// COM: As @source_held_through_a_live_view, but %v is read only before the
+// COM: loop: no view holds %src past the landing, the hoist raises no point
+// COM: and is taken with no budget test, at grf-mode=128 too.
+
+#blocked5 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 4, 1], order = [2, 1, 0]}>
+#slice5 = #ttg.slice<{dim = 0, parent = #blocked5}>
+#dpas5 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
+#dot_a5 = #ttg.dot_op<{opIdx = 0, parent = #dpas5, kWidth = 1}>
+#dot_b5 = #ttg.dot_op<{opIdx = 1, parent = #dpas5, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // TWIN-LABEL: tt.func @view_read_only_before_the_loop
+  tt.func @view_read_only_before_the_loop(%src: tensor<128x16xf16, #slice5>, %argB: tensor<16x16xf16, #dot_b5>, %acc0: tensor<128x16xf32, #dpas5>, %bal: tensor<128x16xf32, #dpas5>) -> (tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>, tensor<128x16xf32, #dpas5>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %v = tt.expand_dims %src {axis = 0 : i32} : tensor<128x16xf16, #slice5> -> tensor<1x128x16xf16, #blocked5>
+    %u = arith.addf %v, %v : tensor<1x128x16xf16, #blocked5>
+    // TWIN: arith.addf
+    // TWIN-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // TWIN-NEXT: scf.for
+    %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas5>) : i32 {
+      %t1 = arith.addf %a, %a : tensor<128x16xf32, #dpas5>
+      %cvt = ttg.convert_layout %src : tensor<128x16xf16, #slice5> -> tensor<128x16xf16, #dot_a5>
+      %d = tt.dot %cvt, %argB, %t1, inputPrecision = tf32 : tensor<128x16xf16, #dot_a5> * tensor<16x16xf16, #dot_b5> -> tensor<128x16xf32, #dpas5>
+      scf.yield %d : tensor<128x16xf32, #dpas5>
+    }
+    tt.return %r, %u, %bal : tensor<128x16xf32, #dpas5>, tensor<1x128x16xf16, #blocked5>, tensor<128x16xf32, #dpas5>
+  }
+}
+
+// -----
+
 // COM: @load_sunk_by_rvl_not_charged plus an FMA tt.dot in the loop.
 // COM: ReduceVariableLiveness sinks no dot operand in a loop that holds a
 // COM: non-DPAS dot, so %ld is charged from its load: 544 > 512 at %t1, refused.
@@ -134,6 +286,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 #fma_a4 = #ttg.dot_op<{opIdx = 0, parent = #fma4}>
 #fma_b4 = #ttg.dot_op<{opIdx = 1, parent = #fma4}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // TWIN-LABEL: tt.func @load_not_sunk_past_an_fma_dot
   // SINK-LABEL: tt.func @load_not_sunk_past_an_fma_dot
   tt.func @load_not_sunk_past_an_fma_dot(%desc: !tt.tensordesc<128x16xf16>, %arg0: tensor<128x16xf16, #blocked4>, %argB: tensor<16x16xf16, #dot_b4>, %acc0: tensor<128x16xf32, #dpas4>, %bal: tensor<128x16xf32, #dpas4>, %bal2: tensor<128x16xf16, #dot_a4>) -> (tensor<128x16xf32, #dpas4>, tensor<128x16xf16, #blocked4>, tensor<128x16xf32, #dpas4>, tensor<128x16xf16, #dot_a4>) {
     %c0_i32 = arith.constant 0 : i32
