@@ -217,7 +217,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 | `--sglang-moe` | 110 passed | 46s |
 | `--sglang-mamba` | 940 passed, 16 skipped upstream | 19s |
 | `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 30 passed, 1 skipped upstream; the other five files: 147 passed, 5 skipped | 9s + 19s |
-| `--sglang-kda` | 1 passed, 19 skipped upstream | 18s |
+| `--sglang-kda` | 16 passed, 5 skipped (4 CUDA-only, 1 ROCm-only) | 190s |
 | `--sglang-spec` | 1 passed, 20 subtests | 35s |
 | `--sglang-memory` | 2 passed, 120 subtests | 38s |
 | `--sglang-diffusion` | 60 passed | 41s |
@@ -267,7 +267,11 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   lever for that; it moves the cost to the first call per configuration and
   needs `icpx` at test time, which the CI shell already provides via
   `setvars.sh`.
-- **CUDA-only tests.** Three of four `test_kda_kernels.py` classes skip themselves.
+- **CUDA-only KDA tests.** Four `test_kda_kernels.py` tests skip on XPU: SGLang
+  turns packed decode off on XPU (`supports_packed_decode`, and
+  `supports_packed_decode_safe_gate` is `is_cuda()`), and `match_cutedsl_decode`
+  emits PTX inline asm. The Triton packed-decode kernel itself is covered by the
+  direct `TestKDAPackedDecode` cases.
 - **`_rotary_embedding_kernel`** (`kernels/ops/diffusion/rope/rotary_triton.py`,
   the Wan DiT RoPE, #9050) has no SGLang test to enable: upstream only tests
   its torch fallback (`unit/utils/test_diffusion_torch_fallback.py`, CPU). The
