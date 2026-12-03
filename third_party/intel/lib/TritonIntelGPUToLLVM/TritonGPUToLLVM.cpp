@@ -197,6 +197,12 @@ struct ConvertTritonGPUToLLVM
 
     fixUpLoopAnnotation(mod);
 
+    // `tl.assume` facts are consumed by the Triton passes and the lowering
+    // above. Handing them on to LLVM lets O3 turn `srem` into `urem` and fold
+    // `urem(pid * N + i, N)` to `i`, which collapses the kernel into a single
+    // basic block that IGC on Xe2 schedules incorrectly (issue #9084).
+    mod.walk([](LLVM::AssumeOp assumeOp) { assumeOp.erase(); });
+
     mod.walk([&](LLVM::LLVMFuncOp funcOp) {
       for (unsigned i = 0; i < funcOp.getNumArguments(); ++i) {
         funcOp.removeArgAttr(i, "tt.divisibility");
