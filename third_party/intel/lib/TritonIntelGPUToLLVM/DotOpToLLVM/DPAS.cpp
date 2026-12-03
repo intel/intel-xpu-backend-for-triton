@@ -488,25 +488,27 @@ public:
     // byte e / 2.
     unsigned repClusterN = dpasEncoding.getRepCluster()[1];
     size_t numElems = 2 * bytes.size();
-    size_t elemsPerOperand = numElems / (repN * repK * repClusterN);
-    std::map<std::array<unsigned, 3>, unsigned> firstElem;
-    unsigned offset = 0;
-    for (unsigned i = 0; i < repN; ++i)
-      for (unsigned j = 0; j < repK; ++j)
-        for (unsigned r = 0; r < repClusterN; ++r) {
-          firstElem[{0, i * repClusterN + r, j}] = offset;
-          offset += elemsPerOperand;
-        }
+    size_t numOperands = size_t(repN) * repK * repClusterN;
+    if (numOperands == 0 || numElems % numOperands != 0)
+      llvm::report_fatal_error("emulated mixed mxfp4 dot: the B operand does "
+                               "not split into whole DPAS operands");
+    size_t elemsPerOperand = numElems / numOperands;
+    // The first element of B operand (n, k), n = i * repClusterN + r: the
+    // operands are ordered by i, then k, then r.
+    auto firstElem = [&](unsigned n, unsigned k) -> size_t {
+      unsigned i = n / repClusterN, r = n % repClusterN;
+      return ((size_t(i) * repK + k) * repClusterN + r) * elemsPerOperand;
+    };
     Fp4Decoder decoder{rewriter, loc, op.getFastMath()};
     ValueTable hb;
     VectorType halfVecTy = vec_ty(i16_ty, elemsPerOperand);
     auto getB = [&](unsigned b, unsigned n, unsigned k) -> Value {
       if (auto it = hb.find({b, n, k}); it != hb.end())
         return it->second;
-      unsigned first = firstElem.at({b, n, k});
+      size_t first = firstElem(n, k);
       Value vec = LLVM::UndefOp::create(rewriter, loc, halfVecTy);
       for (unsigned e = 0; e < elemsPerOperand; ++e) {
-        unsigned idx = first + e;
+        size_t idx = first + e;
         Value byte = bytes[idx / 2];
         Value val = decoder.decode(byte, idx % 2,
                                    scales.empty() ? Value() : scales[idx / 2]);
@@ -1393,7 +1395,8 @@ LogicalResult convertDPAS(OpTy op, typename OpTy::Adaptor adaptor,
          (isa<DotOperandEncodingAttr>(BTensorTy.getEncoding()) ||
           (std::is_same_v<OpTy, DotScaledOp> &&
            isa<triton::gpu::LinearEncodingAttr>(BTensorTy.getEncoding()))) &&
-         "Both $a and %b should be DotOperand layout.");
+         "$a should have a DotOperand layout, and $b a DotOperand layout or, "
+         "for an emulated mixed tt.dot_scaled, a linear one.");
   assert(isa<DpasEncodingAttr>(CTensorTy.getEncoding()) &&
          isa<DpasEncodingAttr>(DTensorTy.getEncoding()) &&
          "Currently, we only support $c and $d with a dpas layout.");
