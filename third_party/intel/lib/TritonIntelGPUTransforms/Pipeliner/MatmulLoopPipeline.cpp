@@ -33,7 +33,7 @@ namespace ttg = mlir::triton::gpu;
 namespace ttgi = mlir::triton::gpu::intel;
 namespace prefetchcost = mlir::triton::gpu::intel::prefetchcost;
 
-static ttg::DotOperandEncodingAttr allTransitiveUsesHaveDotEncoding(Value val);
+static Attribute allTransitiveUsesHaveDotEncoding(Value val);
 
 namespace {
 
@@ -445,7 +445,7 @@ static void appendToYield(scf::ForOp forOp, ArrayRef<Value> newOperands) {
   yieldOp->erase();
 }
 
-static ttg::DotOperandEncodingAttr getDotEncodingFromUser(Operation *user) {
+static Attribute getDotEncodingFromUser(Operation *user) {
   if (user->getNumResults() != 1)
     return nullptr;
 
@@ -455,25 +455,31 @@ static ttg::DotOperandEncodingAttr getDotEncodingFromUser(Operation *user) {
     return nullptr;
 
   Attribute layout = tensorType.getEncoding();
-  return isa<ttg::SharedEncodingTrait, ttg::BlockedEncodingAttr>(layout)
-             ? allTransitiveUsesHaveDotEncoding(res)
-             : llvm::dyn_cast_or_null<ttg::DotOperandEncodingAttr>(layout);
+  if (isa<ttg::SharedEncodingTrait, ttg::BlockedEncodingAttr,
+          ttg::LinearEncodingAttr>(layout))
+    return allTransitiveUsesHaveDotEncoding(res);
+  return llvm::dyn_cast_or_null<ttg::DotOperandEncodingAttr>(layout);
 }
 
-/// If all the transitive uses of the given value are used by a convert to the
-/// same dot operand encoding, return the encoding. Otherwise return nullptr.
-static ttg::DotOperandEncodingAttr allTransitiveUsesHaveDotEncoding(Value val) {
-  ttg::DotOperandEncodingAttr attr{nullptr};
+/// If all the transitive uses of the given value are the A or B operand of a
+/// dot in the same layout, return that layout. Otherwise return nullptr.
+static Attribute allTransitiveUsesHaveDotEncoding(Value val) {
+  Attribute attr;
   LDBG("Checking users of " << val);
   for (Operation *user : val.getUsers()) {
-    // A tt.dot_scaled takes its A and B operands in the same dot-operand
-    // layouts as a tt.dot; its scale operands have a linear layout and are
-    // rejected by the cast below.
-    ttg::DotOperandEncodingAttr dotAttr =
-        isa<triton::DotOp, triton::DotScaledOp>(user)
-            ? dyn_cast<ttg::DotOperandEncodingAttr>(
-                  cast<RankedTensorType>(val.getType()).getEncoding())
-            : getDotEncodingFromUser(user);
+    Attribute encoding = cast<RankedTensorType>(val.getType()).getEncoding();
+    Attribute dotAttr;
+    if (isa<triton::DotOp>(user)) {
+      dotAttr = dyn_cast<ttg::DotOperandEncodingAttr>(encoding);
+    } else if (auto scaledDot = dyn_cast<triton::DotScaledOp>(user)) {
+      // A tt.dot_scaled takes its A and B operands in dot-operand layouts, or,
+      // for the packed mxfp4 B of an emulated mixed dot, a linear one; its
+      // scales are not followed.
+      if (val == scaledDot.getA() || val == scaledDot.getB())
+        dotAttr = encoding;
+    } else {
+      dotAttr = getDotEncodingFromUser(user);
+    }
     if (!dotAttr || (attr != nullptr && attr != dotAttr)) {
       LDBG("no dot attribute found for user: " << *user);
       return nullptr;
