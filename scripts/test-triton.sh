@@ -1259,26 +1259,13 @@ run_vllm_mrv2_tests() {
   # test_hybrid_chunked_prefill.py is end-to-end (loads a model) and is the only
   # test reaching the MRv2 rope/mrope position and spec-decode bookkeeping kernels.
   # It runs its engine in-process and leaves device memory allocated, so keep it last.
-  TRITON_TEST_SUITE=vllm_mrv2 \
-    run_pytest_command -vvv \
-      tests/v1/worker/test_gpu_model_runner.py \
-      tests/v1/worker/test_gpu_input_batch_v2.py \
-      tests/v1/worker/test_gpu_model_runner_v2_eplb.py \
-      tests/v1/sample/test_logprobs.py \
-      tests/v1/worker/test_gpu_gumbel_sample.py \
-      tests/v1/worker/test_gpu_logits_processors.py \
-      tests/v1/worker/test_gpu_bad_words.py \
-      tests/v1/worker/test_gpu_batch_shard.py \
-      tests/v1/worker/test_gpu_trace_replay.py \
-      tests/v1/worker/test_gpu_thinking_budget.py \
-      tests/v1/worker/test_kv_block_zeroer.py \
-      tests/v1/worker/test_prompt_embeds_state.py \
-      tests/v1/test_outputs.py \
-      tests/models/language/pooling/test_classification.py::test_bert_model_runner_v2 \
-      tests/entrypoints/openai/chat_completion/test_logprob_token_ids.py \
-      tests/watermarking/test_watermarking.py \
-      tests/v1/kv_connector/unit/test_nixl_connector.py \
-      tests/v1/e2e/test_hybrid_chunked_prefill.py
+  # THROWAWAY (#8406 repro): only the hybrid file, 3 times, to check intermittency.
+  rc=0
+  for i in 1 2 3; do
+    TRITON_TEST_SUITE=vllm_mrv2 \
+      run_pytest_command -vvv tests/v1/e2e/test_hybrid_chunked_prefill.py || rc=1
+  done
+  return $rc
 }
 
 

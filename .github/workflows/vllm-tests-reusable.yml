@@ -134,17 +134,7 @@ jobs:
       fail-fast: false
       matrix:
         suite:
-          - vllm-spec-decode
           - vllm-mrv2
-          - vllm-moe
-          - vllm-triton-attn
-          - vllm-mamba
-          - vllm-quant
-          - vllm-kda
-          - vllm-tdesc
-          - vllm-rest
-          # Currently vllm-omni suite only installs the framework, no tests are running yet
-          - vllm-omni
     runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "gpu", "{0}"]', inputs.runner_label)) }}
     timeout-minutes: 360
     defaults:
@@ -339,13 +329,3 @@ jobs:
         with:
           name: test-reports-${{ matrix.suite }}
           path: reports
-
-  reports:
-    needs: tests
-    if: always()
-    uses: ./.github/workflows/reports-reusable.yml
-    with:
-      artifact_pattern: test-reports-vllm-*
-      python_version: ${{ inputs.python_version }}
-      runner_label: ${{ inputs.runner_label }}
-      use_pyenv_python: ${{ inputs.use_pyenv_python }}

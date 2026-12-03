@@ -7,13 +7,7 @@ on:
     branches:
       - main
     paths:
-      - .github/workflows/vllm-tests*.yml
-      - .github/actions/install-vllm/**
-      - scripts/vllm/**
-      - scripts/skiplist/xe2/vllm_*.txt
-      - .github/pins/pytorch.txt
-      - scripts/patch-pytorch.sh
-      - scripts/patch/**
+      - throwaway/never-matches
   schedule:
     # Daily 9:05PM PST (UTC-8) or 10:05PM PDT (UTC-7)
     - cron: "5 5 * * *"
