@@ -1189,6 +1189,7 @@ run_liger_install() {
     cd Liger-Kernel
     git checkout "$(<../benchmarks/third_party/liger/liger-pin.txt)"
     echo "Liger-Kernels commit: '$(git rev-parse HEAD)'"
+    # liger-fix.patch is anchored to the commit in liger-pin.txt; regenerate it when the pin changes
     git apply ../benchmarks/third_party/liger/liger-fix.patch --allow-empty
     cd ..
   fi
@@ -1196,7 +1197,8 @@ run_liger_install() {
   if ! pip list | grep "liger_kernel" ; then
     # Liger requires transformers<5.0
     # https://github.com/linkedin/Liger-Kernel/issues/978
-    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets -e Liger-Kernel
+    # pillow: without it the multimodal tests (llava, mllama, paligemma, gemma3) fail or are skipped
+    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets pillow -e Liger-Kernel
   fi
 }
 
@@ -1208,6 +1210,8 @@ run_liger_tests() {
 
   run_liger_install
   run_test_deps_install
+  # Needed for --skip-from-file with scripts/skiplist/*/liger.txt
+  pip install 'pytest-skip>=0.3.0'
   TRITON_TEST_SUITE=liger \
     run_pytest_command -vvv Liger-Kernel/test/
 }
