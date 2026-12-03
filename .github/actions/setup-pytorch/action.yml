@@ -285,6 +285,11 @@ runs:
     - name: Build PyTorch (Windows)
       if: ${{ runner.os == 'Windows' && steps.pytorch-cache.outputs.status == 'miss' && inputs.mode == 'source' && steps.find-wheel.outputs.found != 'true' }}
       shell: pwsh
+      # PyTorch's CMake clones torch-xpu-ops here; check out its symlinks as plain files too (see Clone PyTorch repository)
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.symlinks
+        GIT_CONFIG_VALUE_0: 'false'
       run: |
         if (Test-Path .venv\Scripts\activate.ps1) { .venv\Scripts\activate.ps1 }
         Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
