@@ -20,15 +20,17 @@ import threading
 # Generous bound on how long a probe child may run before it's assumed hung.
 _PROBE_TIMEOUT_SECONDS = 60
 
-# Prefix the worker puts on its result line, so the parent can pick the
-# answer out of stdout even if some unrelated library the worker imports
-# also writes to stdout.
+# Markers the worker prints to stdout so the parent can distinguish setup
+# failures (before `PROBE_READY_MARKER`) from per-probe results even if an
+# unrelated library also writes to stdout.
+PROBE_READY_MARKER = 'SPIRV_PROBE_READY'
 PROBE_RESULT_MARKER = 'SPIRV_PROBE_RESULT:'
 
 # Standalone script (not `-m`): the worker must not import the `triton` package, see its docstring.
 _WORKER_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), '_spirv_probe_worker.py')
 
 _probe_library_lock = threading.Lock()
+_JIT_MEMO: dict[tuple[int | None, str | None, bytes], bool] = {}
 
 
 @functools.lru_cache(maxsize=None)
@@ -41,47 +43,88 @@ def _build_probe_library() -> str:
 def _probe_library_path() -> str:
     """Path of the built `spirv_probes.c` library, which the worker loads directly.
 
-    `lru_cache` doesn't lock the call it wraps, and probes run concurrently, so serialize the (first) build to
+    `lru_cache` doesn't lock the call it wraps, and probes may run concurrently, so serialize the (first) build to
     avoid several threads compiling the same library at once.
     """
     with _probe_library_lock:
         return _build_probe_library()
 
 
-@functools.lru_cache(maxsize=None)
-def _run_probe_worker(device_id: int, probe_spirv: bytes) -> tuple[bool | None, bool]:
-    """Runs one JIT probe in the helper subprocess.
+def _worker_dll_dirs() -> list[str]:
+    """The SYCL runtime's DLL directories, which the worker must register itself on Windows (there is no rpath)."""
+    if os.name != 'nt':
+        return []
+    from .driver import COMPILATION_HELPER  # deferred, like the library build
+    return list(COMPILATION_HELPER.libsycl_dir or [])
 
-    Returns `(result, definitive)`. `definitive` means the answer is a property of the driver build, device and
-    module, so callers may persist it: a clean True/False report, or the worker exiting on its own with a non-zero
-    status / aborting (how the driver typically rejects an unsupported extension). A timeout, being killed by another
-    signal, or a missing report is `False`/`None` for this process's safety but may be transient (busy GPU, load,
-    OOM kill), so callers must not persist it.
+
+def _parse_worker_output(stdout: bytes | None) -> tuple[bool, dict[int, tuple[bool | None, bool]]]:
+    """Parse worker stdout into `(saw_ready, {index: (result, definitive)})`."""
+    lines = (stdout or b'').decode(errors='replace').splitlines()
+    if PROBE_READY_MARKER not in lines:
+        return False, {}
+    parsed = {}
+    for line in lines[lines.index(PROBE_READY_MARKER) + 1:]:
+        idx, sep, value = line.removeprefix(PROBE_RESULT_MARKER).partition(':')
+        if line.startswith(PROBE_RESULT_MARKER) and sep and idx.isdecimal():
+            result = {'True': True, 'False': False}.get(value)
+            parsed[int(idx)] = (result, result is not None)
+    return True, parsed
+
+
+def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> list[tuple[bool | None, bool]]:
+    """Run JIT probes one by one in a helper subprocess, isolating crashes.
+
+    Returns a list of `(result, definitive)` matching `probes_spv`. A probe that crashes the helper, or on which a fresh
+    helper times out before reporting anything, counts as unsupported, and a new helper resumes at the next probe. A
+    helper that times out after reporting results was slow rather than stuck, so a new one retries the probe it was on.
+    Only a verdict, or an abort while probing (how some drivers reject a module), is definitive; anything else may be
+    transient (a timeout, another signal or exit code, a setup failure before `PROBE_READY_MARKER`), so callers never
+    persist it.
     """
-    # An unsupported extension can abort the whole process instead of
-    # returning a clean error, so the probe runs in a dedicated helper
-    # subprocess (`_spirv_probe_worker`, not `multiprocessing`, which would
-    # re-execute the caller's own `__main__` to bootstrap) -- an abort then
-    # only costs that child.
+    n = len(probes_spv)
+    results: list[tuple[bool | None, bool]] = [(None, False)] * n
     try:
-        proc = subprocess.run(
-            [sys.executable, '-I', _WORKER_SCRIPT,
-             _probe_library_path(), str(device_id)], input=probe_spirv, capture_output=True,
-            timeout=_PROBE_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        return False, False  # Hung: treat like a crash.
-    if proc.returncode != 0:
-        # Exited with an error or aborted: the capability is unsafe to use. Other signals (e.g. an OOM kill) say
-        # nothing about the module.
-        return False, proc.returncode > 0 or proc.returncode == -signal.SIGABRT
-    lines = proc.stdout.decode(errors='replace').splitlines()
-    marker_line = next((line for line in lines if line.startswith(PROBE_RESULT_MARKER)), None)
-    if marker_line is None:
-        return None, False  # Worker didn't get far enough to report.
-    result = {'True': True, 'False': False}.get(marker_line.removeprefix(PROBE_RESULT_MARKER))
-    return result, result is not None
+        library_path = _probe_library_path()
+        dll_dirs = _worker_dll_dirs()
+    except Exception:
+        return results  # Like a worker setup failure: inconclusive, and the caller falls back.
+    start = 0
+    while start < n:
+        payload = b''.join(struct.pack('<I', len(spv)) + spv for spv in probes_spv[start:])
+        try:
+            proc = subprocess.run([sys.executable, '-I', _WORKER_SCRIPT, library_path,
+                                   str(device_id), *dll_dirs], input=payload, capture_output=True,
+                                  timeout=_PROBE_TIMEOUT_SECONDS)
+            stdout, returncode = proc.stdout, proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout, returncode = exc.stdout, None
+        except OSError:
+            break  # The helper could not start: inconclusive.
+        saw_ready, parsed = _parse_worker_output(stdout)
+        if not saw_ready:
+            break  # Failed or hung during setup, before any probe ran: inconclusive, and a new helper would too.
+        rel = 0
+        while rel in parsed and start + rel < n:
+            results[start + rel] = parsed[rel]
+            rel += 1
+        crashed = start + rel
+        if crashed >= n or returncode == 0:
+            break  # All reported, or a clean exit that left the rest unreported (inconclusive).
+        if returncode is None and rel:
+            start = crashed  # Timed out while still reporting: retry from here with a fresh budget.
+            continue
+        results[crashed] = (False, returncode == -signal.SIGABRT)
+        start = crashed + 1
+    return results
 
 
+def _run_probe_worker(device_id: int, probe_spirv: bytes) -> tuple[bool | None, bool]:
+    """Runs one JIT probe in the helper subprocess."""
+    return _run_probe_worker_batch(device_id, (probe_spirv, ))[0]
+
+
+@functools.lru_cache(maxsize=None)
 def has_spirv_capability(device_id: int, probe_spirv: bytes) -> bool | None:
     """
     Ground-truth probe for a SPIR-V capability/extension, via the driver's own JIT.
@@ -98,8 +141,9 @@ def has_spirv_capability(device_id: int, probe_spirv: bytes) -> bool | None:
         probe_spirv: a minimal SPIR-V module declaring only the capability/extension to test.
 
     Returns:
-        True/False if the driver accepted/rejected the probe module, or None
-        if the device isn't found.
+        True/False if the driver accepted/rejected the probe module (a crash or
+        hang counts as rejected), or None if the probe could not run (no such
+        device, or the helper failed before probing).
     """
     return _run_probe_worker(device_id, probe_spirv)[0]
 
@@ -192,13 +236,12 @@ def _capability_probe(capability: int, extension: str) -> bytes:
 
 # Capability ids: this project's vendored `spirv_internal.hpp` / `spirv.hpp`.
 _16BIT_ATOMICS_PROBE_SPV = _capability_probe(6260, 'SPV_INTEL_16bit_atomics')  # AtomicInt16CompareExchangeINTEL
-_SIGMOID_PROBE_SPV = _capability_probe(6167, 'SPV_INTEL_sigmoid')  # SigmoidINTEL
 _SCALED_DPAS_PROBE_SPV = _capability_probe(
     6263, 'SPV_INTEL_subgroup_scaled_matrix_multiply_accumulate')  # SubgroupScaledMatrixMultiplyAccumulateINTEL
 
 # Instruction-level probes. Some capabilities have no SPIR-V capability of their own (BF8 DPAS is an operand mask on
-# an existing instruction, 256B prefetch is just a wider tile), so these probe modules contain the real call, as
-# emitted by the TritonGEN lowering, and are accepted only if the compiler (IGC) builds them.
+# an existing instruction), so these probe modules contain the real call, as emitted by the lowering, and are
+# accepted only if the compiler (IGC) builds them.
 _LLVM_HEADER = ('target datalayout = "e-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-'
                 'v1024:1024-n8:16:32:64"\ntarget triple = "spir64-unknown-unknown"\n')
 
@@ -215,15 +258,26 @@ define spir_kernel void @probe(ptr addrspace(1) %o, <8 x i16> %a, <8 x i32> %b, 
 """
 
 
-def _prefetch_probe_ir(elem_bytes: int, width: int, height: int, v_blocks: int) -> str:
-    fn = '_Z36__spirv_Subgroup2DBlockPrefetchINTELiiiiPU3AS1viiiDv2_i'
-    return _LLVM_HEADER + f"""
-declare spir_func void @{fn}(i32, i32, i32, i32, ptr addrspace(1), i32, i32, i32, <2 x i32>) nounwind
-define spir_kernel void @probe(ptr addrspace(1) %p, i32 %bw, i32 %bh, i32 %pitch, <2 x i32> %xy) {{
-  call spir_func void @{fn}(i32 {elem_bytes}, i32 {width}, i32 {height}, i32 {v_blocks}, ptr addrspace(1) %p, i32 %bw, i32 %bh, i32 %pitch, <2 x i32> %xy)
-  ret void
-}}
-"""
+def _builtin_calls_probe_ir(*calls: tuple[str, str, str, str]) -> str:
+    """A kernel making each `(builtin, result type, argument type, kernel argument type)` call once.
+
+    Each call gets its own kernel argument (bitcast to the argument type if that differs) and its own output, so no
+    call is dead and the module builds only if every builtin does.
+    """
+    decls, params, body = [], [], []
+    for i, (fn, ret_ty, arg_ty, kernel_arg_ty) in enumerate(calls):
+        decls.append(f'declare spir_func {ret_ty} @{fn}({arg_ty}) nounwind willreturn memory(none)')
+        params += [f'ptr addrspace(1) %o{i}', f'{kernel_arg_ty} %w{i}']
+        arg = f'%w{i}'
+        if kernel_arg_ty != arg_ty:
+            body.append(f'  %v{i} = bitcast {kernel_arg_ty} %w{i} to {arg_ty}')
+            arg = f'%v{i}'
+        body += [
+            f'  %r{i} = call spir_func {ret_ty} @{fn}({arg_ty} {arg})',
+            f'  store {ret_ty} %r{i}, ptr addrspace(1) %o{i}'
+        ]
+    return (_LLVM_HEADER + '\n'.join(decls) + f'\ndefine spir_kernel void @probe({", ".join(params)}) {{\n' +
+            '\n'.join(body) + '\n  ret void\n}\n')
 
 
 _translate_lock = threading.Lock()
@@ -233,7 +287,8 @@ _translate_lock = threading.Lock()
 def _llvm_ir_to_spirv(llvm_ir: str) -> bytes:
     from .native import intel  # deferred: only needed by instruction-level probes
     # Probes run on concurrent threads and the translator keeps global (LLVM `cl::opt`/writer) state, so serialize it.
-    # It runs in-process, but only on these fixed, known-good IR strings, and only on a disk-cache miss.
+    # It runs in-process, but only on these fixed, known-good IR strings. Its output keys the probe's caches, so a
+    # different translator (or `TRITON_USE_SPIRV_BACKEND`) probes again.
     with _translate_lock:
         spirv, _ = intel.translate_to_spirv(llvm_ir, False, {})
     return bytes(spirv)
@@ -241,12 +296,24 @@ def _llvm_ir_to_spirv(llvm_ir: str) -> bytes:
 
 # BF8 DPAS: k=32, E5M2 A/B operands (0x10000 | 0x20000).
 _BF8_DPAS_IR = _dpas_probe_ir(32, 0x10000 | 0x20000)
-# 256B prefetch: 4 blocks x 16 x 4B per row.
-_PREFETCH_256B_IR = _prefetch_probe_ir(4, 16, 1, 4)
+# FP8 conversions: every builtin the lowering calls when `has_f8_conversions` is set (ElementwiseOpToLLVM.cpp).
+_F8_CONVERSIONS_IR = _builtin_calls_probe_ir(
+    ('_Z43__builtin_spirv_ClampConvertFP16ToE4M3INTELDv16_Dh', '<16 x i8>', '<16 x half>', '<16 x half>'),
+    ('_Z43__builtin_spirv_ClampConvertFP16ToE5M2INTELDv16_Dh', '<16 x i8>', '<16 x half>', '<16 x half>'),
+    ('_Z43__builtin_spirv_ClampConvertBF16ToE4M3INTELDv16_DF16b', '<16 x i8>', '<16 x bfloat>', '<16 x i16>'),
+    ('_Z43__builtin_spirv_ClampConvertBF16ToE5M2INTELDv16_DF16b', '<16 x i8>', '<16 x bfloat>', '<16 x i16>'),
+    ('_Z36__builtin_spirv_ConvertE4M3ToFP16EXTDv2_c', '<2 x half>', '<2 x i8>', 'i16'),
+    ('_Z36__builtin_spirv_ConvertE5M2ToFP16EXTDv4_c', '<4 x half>', '<4 x i8>', 'i32'),
+)
+# FP4 conversions: the builtins the lowering calls when `has_f4_conversions` is set (Fp4ToFpOpToLLVM.cpp).
+_F4_CONVERSIONS_IR = _builtin_calls_probe_ir(
+    ('_Z36__builtin_spirv_ConvertE2M1ToFP16EXTDv8_i', '<8 x half>', '<8 x i4>', 'i32'),
+    ('_Z36__builtin_spirv_ConvertE2M1ToBF16EXTDv16_i', '<16 x bfloat>', '<16 x i4>', 'i64'),
+)
 
 
 def _ocloc_builds(device_arch: str, spirv: bytes) -> bool:
-    """Whether the `ocloc` on PATH builds `spirv` for `device_arch`."""
+    """Whether the `ocloc` on PATH builds `spirv` for `device_arch`. Fails closed if `ocloc` cannot run."""
     with tempfile.TemporaryDirectory() as temp_dir:
         spv = os.path.join(temp_dir, 'probe.spv')
         with open(spv, 'wb') as f:
@@ -257,66 +324,120 @@ def _ocloc_builds(device_arch: str, spirv: bytes) -> bool:
                 os.path.join(temp_dir, 'probe.o'), '-spirv_input', '-device', device_arch
             ], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
-            return True  # No usable `ocloc`: `make_zebin` reports it.
+            return False  # Opt-in feature probes fail closed when `ocloc` is unavailable or times out.
     return proc.returncode == 0
 
 
 _ocloc_builds_cached = functools.lru_cache(maxsize=None)(_ocloc_builds)
 
 
-def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes | str, compute) -> bool:
-    """Memoize a JIT probe result on disk, so a warm process doesn't re-spawn the probe subprocesses.
-
-    The result depends only on the driver build, the device and the probe module, which form the key. Without a
-    `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
-    `(result, definitive)`; only definitive results are persisted, so a transient failure (timeout, crash, device
-    not found) can't permanently disable a feature.
-    """
+def _disk_cache_path(driver_version: str | None, device_id: int | None, probe: bytes) -> str | None:
     if not driver_version or device_id is None:
-        return compute()[0]
+        return None
     from triton import knobs  # deferred: keeps this module importable standalone
-    data = probe.encode() if isinstance(probe, str) else probe
-    key = hashlib.sha256(b'\0'.join([str(driver_version).encode(), str(device_id).encode(), data])).hexdigest()
-    path = os.path.join(knobs.cache.dir, 'spirv_probes', key)
+    key = hashlib.sha256(b'\0'.join([str(driver_version).encode(), str(device_id).encode(), probe])).hexdigest()
+    return os.path.join(knobs.cache.dir, 'spirv_probes', key)
+
+
+def _disk_cache_read(driver_version: str | None, device_id: int | None, probe: bytes) -> bool | None:
+    path = _disk_cache_path(driver_version, device_id, probe)
+    if path is None:
+        return None
     try:
         with open(path) as f:
             value = f.read()
         if value in ('True', 'False'):
             return value == 'True'
-    except OSError:
+    except (OSError, ValueError):  # unreadable, or not text: a miss
         pass
-    result, definitive = compute()
-    if not definitive:
-        return result
+    return None
+
+
+def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: bytes, result: bool) -> None:
+    path = _disk_cache_path(driver_version, device_id, probe)
+    if path is None:
+        return
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f'{path}.{os.getpid()}.tmp'
+        tmp = f'{path}.{os.getpid()}.{threading.get_ident()}.tmp'
         with open(tmp, 'w') as f:
             f.write(str(result))
         os.replace(tmp, path)  # atomic: concurrent processes never see a partial file
     except OSError:
         pass
+
+
+def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes, compute) -> bool:
+    """Memoize a JIT probe result on disk, so a warm process doesn't re-spawn the probe subprocesses.
+
+    The result depends only on the driver build, the device and the probe module, which form the key. Without a
+    `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
+    `(result, definitive)`; only definitive results (a verdict, or an abort while probing) are persisted, so a failure
+    that may be transient can't permanently disable a feature.
+    """
+    cached = _disk_cache_read(driver_version, device_id, probe)
+    if cached is not None:
+        return cached
+    result, definitive = compute()
+    if definitive:
+        _disk_cache_write(driver_version, device_id, probe, result)
     return result
 
 
-def _jit_probe(device_id: int | None, probe_spv: bytes) -> tuple[bool, bool]:
-    if device_id is None:
-        return False, False
-    result, definitive = _run_probe_worker(device_id, probe_spv)
-    return bool(result), definitive
-
-
-@functools.lru_cache(maxsize=None)  # also in-process: `parse_options` consults these on every kernel compile
 def _jit_accepts(device_id: int | None, driver_version: str | None, probe_spv: bytes) -> bool:
-    return _disk_cached(driver_version, device_id, probe_spv, lambda: _jit_probe(device_id, probe_spv))
+    if device_id is None:
+        return False
+    key = (device_id, driver_version, probe_spv)
+    if key not in _JIT_MEMO:
+        _JIT_MEMO[key] = bool(
+            _disk_cached(driver_version, device_id, probe_spv, lambda: _run_probe_worker(device_id, probe_spv)))
+    return _JIT_MEMO[key]
 
 
-def _builds(native: bool, device_arch: str, device_id: int | None, probe_ir: str,
+# Mapping from `parse_target` capability keys to their JIT probe (SPIR-V bytes, or LLVM IR that is translated first).
+_TARGET_JIT_PROBES: dict[str, bytes | str] = {
+    'has_16bit_atomics': _16BIT_ATOMICS_PROBE_SPV,
+    'has_subgroup_scaled_matrix_multiply_accumulate': _SCALED_DPAS_PROBE_SPV,
+    'has_subgroup_matrix_multiply_accumulate_bfloat8': _BF8_DPAS_IR,
+    'has_f8_conversions': _F8_CONVERSIONS_IR,
+    'has_f4_conversions': _F4_CONVERSIONS_IR,
+}
+# Baseline `parse_options` JIT probes warmed alongside target probes so a cold process spawns one worker total.
+_OPTION_JIT_PROBES: tuple[bytes, ...] = (
+    _LONG_VECTOR_PROBE_SPV,
+    _MAX_REGISTERS_PROBE_SPV,
+    _SUBGROUP_BITCAST_SHUFFLE_PROBE_SPV,
+)
+
+
+def warm_jit_probes(device_id: int | None, driver_version: str | None, target_names: list[str]) -> None:
+    """Resolve all uncached JIT probes (target probes plus the baseline option probes) in a single worker."""
+    if device_id is None:
+        return
+    probes = [_TARGET_JIT_PROBES[n] for n in target_names if n in _TARGET_JIT_PROBES] + list(_OPTION_JIT_PROBES)
+    uncached = []
+    for spv in dict.fromkeys(_llvm_ir_to_spirv(p) if isinstance(p, str) else p for p in probes):
+        key = (device_id, driver_version, spv)
+        if key not in _JIT_MEMO:
+            cached = _disk_cache_read(driver_version, device_id, spv)
+            if cached is None:
+                uncached.append(spv)
+            else:
+                _JIT_MEMO[key] = cached
+    if uncached:
+        for spv, (result, definitive) in zip(uncached, _run_probe_worker_batch(device_id, tuple(uncached))):
+            if definitive:
+                _disk_cache_write(driver_version, device_id, spv, result)
+            _JIT_MEMO[(device_id, driver_version, spv)] = bool(result)
+
+
+def _builds(native: bool, device_arch: str, device_id: int | None, probe: bytes | str,
             driver_version: str | None = None) -> bool:
-    """Whether the compiler (`ocloc` if `native`, else the driver's JIT) builds `probe_ir`."""
+    """Whether the compiler (`ocloc` if `native`, else the driver's JIT) builds `probe` (SPIR-V, or LLVM IR)."""
+    spv = _llvm_ir_to_spirv(probe) if isinstance(probe, str) else probe
     if native:
-        return _ocloc_builds_cached(device_arch, _llvm_ir_to_spirv(probe_ir))
-    return _disk_cached(driver_version, device_id, probe_ir, lambda: _jit_probe(device_id, _llvm_ir_to_spirv(probe_ir)))
+        return _ocloc_builds_cached(device_arch, spv)
+    return _jit_accepts(device_id, driver_version, spv)
 
 
 def _ocloc_accepts_extension(device_arch: str, extension: str, probe_spv: bytes) -> bool:
@@ -389,32 +510,16 @@ def accepts_subgroup_bitcast_shuffle(native: bool, device_arch: str, device_id: 
     return _jit_accepts(device_id, driver_version, _SUBGROUP_BITCAST_SHUFFLE_PROBE_SPV)
 
 
-def _accepts(native: bool, device_arch: str, device_id: int | None, extension: str, probe_spv: bytes,
-             driver_version: str | None = None) -> bool:
-    if native:
-        return _ocloc_accepts_extension_cached(device_arch, extension, probe_spv)
-    return _jit_accepts(device_id, driver_version, probe_spv)
-
-
-_ocloc_accepts_extension_cached = functools.lru_cache(maxsize=None)(_ocloc_accepts_extension)
-
-
 def accepts_16bit_atomics(native: bool, device_arch: str, device_id: int | None,
                           driver_version: str | None = None) -> bool:
     """Whether `SPV_INTEL_16bit_atomics` is safe to emit for this compile."""
-    return _accepts(native, device_arch, device_id, 'SPV_INTEL_16bit_atomics', _16BIT_ATOMICS_PROBE_SPV, driver_version)
-
-
-def accepts_sigmoid(native: bool, device_arch: str, device_id: int | None, driver_version: str | None = None) -> bool:
-    """Whether `SPV_INTEL_sigmoid` is safe to emit for this compile."""
-    return _accepts(native, device_arch, device_id, 'SPV_INTEL_sigmoid', _SIGMOID_PROBE_SPV, driver_version)
+    return _builds(native, device_arch, device_id, _16BIT_ATOMICS_PROBE_SPV, driver_version)
 
 
 def accepts_scaled_dpas(native: bool, device_arch: str, device_id: int | None,
                         driver_version: str | None = None) -> bool:
     """Whether `SPV_INTEL_subgroup_scaled_matrix_multiply_accumulate` is safe to emit for this compile."""
-    return _accepts(native, device_arch, device_id, 'SPV_INTEL_subgroup_scaled_matrix_multiply_accumulate',
-                    _SCALED_DPAS_PROBE_SPV, driver_version)
+    return _builds(native, device_arch, device_id, _SCALED_DPAS_PROBE_SPV, driver_version)
 
 
 def accepts_bf8_dpas(native: bool, device_arch: str, device_id: int | None, driver_version: str | None = None) -> bool:
@@ -422,7 +527,13 @@ def accepts_bf8_dpas(native: bool, device_arch: str, device_id: int | None, driv
     return _builds(native, device_arch, device_id, _BF8_DPAS_IR, driver_version)
 
 
-def accepts_256b_prefetch(native: bool, device_arch: str, device_id: int | None,
-                          driver_version: str | None = None) -> bool:
-    """Whether a 2D block prefetch of 256 bytes per row builds for this compile."""
-    return _builds(native, device_arch, device_id, _PREFETCH_256B_IR, driver_version)
+def accepts_f8_conversions(native: bool, device_arch: str, device_id: int | None,
+                           driver_version: str | None = None) -> bool:
+    """Whether the FP8 <-> FP16/BF16 conversion builtins build for this compile."""
+    return _builds(native, device_arch, device_id, _F8_CONVERSIONS_IR, driver_version)
+
+
+def accepts_f4_conversions(native: bool, device_arch: str, device_id: int | None,
+                           driver_version: str | None = None) -> bool:
+    """Whether the FP4 (E2M1) -> FP16/BF16 conversion builtins build for this compile."""
+    return _builds(native, device_arch, device_id, _F4_CONVERSIONS_IR, driver_version)

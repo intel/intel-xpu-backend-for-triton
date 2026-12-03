@@ -5,9 +5,9 @@ from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, 
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
-from .spirv_probes import (accepts_16bit_atomics, accepts_256b_prefetch, accepts_bf8_dpas, accepts_long_vector,
-                           accepts_maximum_registers, accepts_scaled_dpas, accepts_sigmoid,
-                           accepts_subgroup_bitcast_shuffle)
+from .spirv_probes import (accepts_16bit_atomics, accepts_bf8_dpas, accepts_f4_conversions, accepts_f8_conversions,
+                           accepts_long_vector, accepts_maximum_registers, accepts_scaled_dpas,
+                           accepts_subgroup_bitcast_shuffle, warm_jit_probes)
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import OutOfResources
@@ -23,6 +23,7 @@ import signal
 import re
 import os
 import subprocess
+import threading
 import warnings
 from pathlib import Path
 from elftools.elf.elffile import ELFFile
@@ -33,6 +34,10 @@ except ImportError:
     XPUBackendMeta = type(BaseBackend)
 
 instrument = functools.partial(_instrument, backend="intel")
+
+# Per-process memo of probed target capabilities, so repeat `XPUBackend(target)` constructions don't probe again.
+_TARGET_PROBE_CACHE: dict[tuple[bool, str, Any, Any], dict[str, bool]] = {}
+_TARGET_PROBE_CACHE_LOCK = threading.Lock()
 
 
 @dataclass
@@ -312,36 +317,51 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # AOT compilation is requested via knobs, otherwise the driver's JIT. (A per-kernel `generate_native_code`
         # option isn't known at this point.)
         native = bool(knobs.intel.gen_native_code or knobs.intel.dump_shader_info)
-        is_lts = self.is_lts(tgt_prop.get('driver_version'))
+        driver_version = tgt_prop.get('driver_version')
+        is_lts = self.is_lts(driver_version)
+        device_id = tgt_prop.get('device_id')
 
-        # These extensions are only enabled by the SPIR-V translator on non-LTS drivers, so LTS is never probed (and
-        # reports them unsupported) even if the driver or `ocloc` would accept the probe module.
-        # Each probe runs in its own subprocess (a rejected capability can crash it), so run them concurrently.
+        # These five are never probed on LTS, so there they stay off unless the target reports them, as before. All
+        # need extensions the SPIR-V translator only enables on non-LTS drivers.
         probes = {
             'has_16bit_atomics': accepts_16bit_atomics,
-            'has_sigmoid': accepts_sigmoid,
             'has_subgroup_scaled_matrix_multiply_accumulate': accepts_scaled_dpas,
             'has_subgroup_matrix_multiply_accumulate_bfloat8': accepts_bf8_dpas,
-            'has_256b_prefetch': accepts_256b_prefetch,
+            'has_f8_conversions': accepts_f8_conversions,
+            'has_f4_conversions': accepts_f4_conversions,
         }
-        with ThreadPoolExecutor(max_workers=len(probes)) as pool:
-            futures = {
-                name:
-                pool.submit(probe, native, self.device_arch, tgt_prop.get('device_id'), tgt_prop.get('driver_version'))
-                for name, probe in probes.items()
-                if name not in tgt_prop and not is_lts
-            }
+        memo_key = (native, self.device_arch, device_id, driver_version)
+        probed_values = _TARGET_PROBE_CACHE.get(memo_key, {})
+        missing = [] if is_lts else [name for name in probes if name not in tgt_prop and name not in probed_values]
+        if missing:
+
+            def probe(name):
+                try:
+                    return bool(probes[name](native, self.device_arch, device_id, driver_version))
+                except Exception as e:  # A failed probe must not break backend construction: treat as unsupported.
+                    warnings.warn(f"Probing {name} failed ({e!r}); assuming it is unsupported.")
+                    return None  # Not memoized.
+
+            if native:  # One `ocloc` process per probe, so run them concurrently.
+                with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+                    results = dict(zip(missing, pool.map(probe, missing)))
+            else:
+                try:  # Every uncached JIT probe, the option probes included, in one helper process.
+                    warm_jit_probes(device_id, driver_version, missing)
+                except Exception:
+                    pass  # Each probe below then reports its own failure.
+                results = {name: probe(name) for name in missing}
+            with _TARGET_PROBE_CACHE_LOCK:
+                entry = _TARGET_PROBE_CACHE.setdefault(memo_key, {})
+                entry.update({name: value for name, value in results.items() if value is not None})
+                probed_values = {**entry, **{name: False for name, value in results.items() if value is None}}
 
         def probed(name):
             if name in tgt_prop:
                 return tgt_prop[name]
             if is_lts:
                 return False
-            try:
-                return futures[name].result()
-            except Exception as e:  # A failed probe must not break backend construction: treat as unsupported.
-                warnings.warn(f"Probing {name} failed ({e!r}); assuming it is unsupported.")
-                return False
+            return probed_values[name]
 
         dev_prop['name'] = tgt_prop.get('name', 'xpu')
         dev_prop['device_arch'] = self.device_arch
@@ -371,13 +391,13 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             'has_subgroup_scaled_matrix_multiply_accumulate')
         dev_prop['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] = tgt_prop.get(
             'has_subgroup_scaled_matrix_multiply_accumulate_fp4', False)
-        dev_prop['has_f4_conversions'] = tgt_prop.get('has_f4_conversions', False)
-        dev_prop['has_f8_conversions'] = tgt_prop.get('has_f8_conversions', False)
-        dev_prop['has_256b_prefetch'] = probed('has_256b_prefetch')
+        dev_prop['has_f4_conversions'] = probed('has_f4_conversions')
+        dev_prop['has_f8_conversions'] = probed('has_f8_conversions')
+        dev_prop['has_256b_prefetch'] = tgt_prop.get('has_256b_prefetch', False)
         # Same Xe3P+ gate as 256B prefetch pending separate driver prop.
-        dev_prop['has_256b_load_store'] = dev_prop['has_256b_prefetch']
+        dev_prop['has_256b_load_store'] = tgt_prop.get('has_256b_prefetch', False)
         dev_prop['has_rounded_divide_sqrt'] = tgt_prop.get('has_rounded_divide_sqrt', not is_lts)
-        dev_prop['has_sigmoid'] = probed('has_sigmoid')
+        dev_prop['has_sigmoid'] = tgt_prop.get('has_sigmoid', False)
         # HW base-address alignment requirement (in bytes) for 2D block IO.
         # Defaults to 64; targets with a relaxed requirement (e.g. CRI) override
         # this so the downstream 64-byte alignment compensation is skipped.
@@ -445,10 +465,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         native = options.generate_native_code
         device_id = self.properties["device_id"]
         driver_version = self.target.arch.get("driver_version")
-        # Like the capabilities probed in `parse_target`, these extensions are only enabled by the SPIR-V translator
-        # on non-LTS drivers, so LTS is never probed.
-        options.allow_long_vector = (not options.is_lts
-                                     and accepts_long_vector(native, self.device_arch, device_id, driver_version))
+        options.allow_long_vector = accepts_long_vector(native, self.device_arch, device_id, driver_version)
+        # `accepts_maximum_registers` returns True for LTS (but should return False)
         options.allow_maximum_registers = (not options.is_lts and accepts_maximum_registers(
             native, self.device_arch, device_id, driver_version))
         options.allow_subgroup_bitcast_shuffle = (not options.is_lts and accepts_subgroup_bitcast_shuffle(
