@@ -3,10 +3,11 @@
 //   distribute iff sum(accumulator bytes of the loop's dots) / num-warps
 //                  > grf_bytes_per_thread(grf-mode)
 //
-// where grf_bytes_per_thread is 4096 for "128", 8192 for "256", 16384 for
-// "512" and 8192 for "default"/"auto". Each RUN line below pins one property
-// of that formula; every function in this file is above the budget for the
-// DIST runs and at-or-below it for the NODIST runs.
+// where grf_bytes_per_thread is 32 bytes per GRF: grf-mode GRFs for an integer
+// grf-mode; for "default"/"auto", max-grf-mode GRFs, or 128 above 32 warps.
+// Each RUN line below pins one property of that formula; every function in
+// this file is above the budget for the DIST runs and at-or-below it for the
+// NODIST runs.
 
 // COM: Above the budget: distribute.
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=4 grf-mode=256" | FileCheck %s --check-prefixes=CHECK,DIST
@@ -18,14 +19,20 @@
 // COM: really is the register file size and not a constant.
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=16 grf-mode=128" | FileCheck %s --check-prefixes=CHECK,DIST
 
+// COM: An integer grf-mode is that many GRFs: 160 GRF is 5120 bytes.
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=16 grf-mode=160" | FileCheck %s --check-prefixes=CHECK,DIST
+
 // COM: Same pair one budget up: 256 GRF rejects nothing here, 512 GRF does.
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=8 grf-mode=256" | FileCheck %s --check-prefixes=CHECK,DIST
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=8 grf-mode=512" | FileCheck %s --check-prefixes=CHECK,NODIST
 
-// COM: "default" and "auto" use the 256-GRF budget: a spilling 128-GRF kernel
-// COM: is rebuilt at 256 GRF by the driver, so that is the effective budget.
+// COM: "default" and "auto" use the max-grf-mode budget, 256 GRF unless set: a
+// COM: spilling 128-GRF kernel is rebuilt at max-grf-mode by the driver.
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=16 grf-mode=default" | FileCheck %s --check-prefixes=CHECK,NODIST
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=16 grf-mode=auto" | FileCheck %s --check-prefixes=CHECK,NODIST
+
+// COM: Unset, max-grf-mode is 256: default flips at 8 warps like grf-mode=256.
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute="use-cost-model=true num-warps=8 grf-mode=default" | FileCheck %s --check-prefixes=CHECK,DIST
 
 // COM: Without the cost model every legal loop is distributed, whatever the
 // COM: model would have said -- including with no options at all, which is how
@@ -34,8 +41,8 @@
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-loop-distribute | FileCheck %s --check-prefixes=CHECK,DIST
 
 // COM: Note that none of the modules below carry a "ttg.num-warps" attribute:
-// COM: the pass runs before the module is annotated, so num-warps and grf-mode
-// COM: can only come from the pass options.
+// COM: the pass runs before the module is annotated, so num-warps, grf-mode
+// COM: and max-grf-mode can only come from the pass options.
 
 // COM: Two 128x128xf32 accumulators: 2 * 128 * 128 * 4 = 131072 bytes, i.e.
 // COM: 32768 bytes/thread at 4 warps, 16384 at 8 and 8192 at 16.

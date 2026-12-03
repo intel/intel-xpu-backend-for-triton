@@ -436,7 +436,8 @@ def _run_dual_dot_ptr_kernel(device, block, **options):
     [
         # Two BLOCK_M x BLOCK_N f32 accumulators, so the fused loop holds
         # 2 * block * block * 4 / num_warps bytes per thread; the budget is
-        # 4096 bytes for grf_mode='128' and 8192 for '256' and 'default'.
+        # 4096 bytes for grf_mode='128' and 8192 for '256', and for 'default'
+        # where max_grf_mode is '256', as on B580.
         (128, 4, 'default', 2),  # 32768 > 8192: distribute
         (128, 16, 'default', 1),  # 8192, not greater: leave fused
         (64, 4, 'default', 1),  # 8192, not greater: leave fused

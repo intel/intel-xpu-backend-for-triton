@@ -772,9 +772,9 @@ def TritonIntelGPULoopDistribute
     The threshold is the register-file size rather than a fitted constant:
     measurements on BMG show the spill onset moving by exactly 2x when the
     GRF budget doubles. `threads_per_warp` cancels out of the comparison, so
-    the model needs only the dots' result types, `num-warps` and `grf-mode`
-    -- no liveness analysis, and nothing that is unavailable this early in
-    the pipeline.
+    the model needs only the dots' result types, `num-warps`, `grf-mode` and
+    `max-grf-mode` -- no liveness analysis, and nothing that is unavailable
+    this early in the pipeline.
 
     The model is deliberately *one-sided*: it only rejects loops whose
     accumulators already fit. It does not reject loops that exceed the
@@ -814,7 +814,11 @@ def TritonIntelGPULoopDistribute
     Option<"numWarps", "num-warps", "unsigned", /*default*/"4",
            "Number of warps the kernel is compiled for (cost model input)">,
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
-           "GRF mode: default, 128, 256, or auto (cost model input)">,
+           "GRF mode: default, auto, or a GRF count (128, 160, 192, 256, 512) "
+           "(cost model input)">,
+    Option<"maxGRFMode", "max-grf-mode", "std::string", /*default*/"\"256\"",
+           "Largest GRF count default and auto can escalate to (cost model "
+           "input)">,
   ];
 }
 

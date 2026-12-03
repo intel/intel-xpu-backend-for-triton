@@ -3,7 +3,6 @@
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Debug.h"
 
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
@@ -25,31 +24,21 @@ STATISTIC(NumLoopsDistributed, "Number of loops distributed");
 
 namespace {
 
-/// Return the GRF budget in bytes per hardware thread for \p grfMode.
-///
-/// Explicit sizes ("128", "256", "512") map to the exact per-thread budget.
-/// For "default" and "auto" the JIT picks the size, and a 128-GRF kernel that
-/// spills at all is automatically rebuilt with 256 GRF (`MAX_REG_SPILL` is 0 in
-/// `third_party/intel/backend/compiler.py`, `max_reg_spill` is 0 in
-/// `third_party/intel/backend/driver.c`), so the effective budget of an
-/// unpinned kernel that survives compilation is the 256-GRF one. Assuming the
-/// larger budget there is also the conservative direction for this pass: it
-/// makes distribution fire less often, and distributing a loop whose
-/// accumulators already fit is a net loss.
-///
-/// Note: `HoistLayoutConversions.cpp` has a same-named helper that defaults to
-/// the *smaller* budget instead, because for that pass a smaller budget is the
-/// conservative choice (it hoists less). The two are intentionally separate.
-///
-/// \param grfMode  The GRF mode string ("default", "128", "256", "512", or
-///                 "auto").
-/// \return         The GRF budget in bytes per hardware thread.
-unsigned getGRFBytesPerThread(StringRef grfMode) {
-  return llvm::StringSwitch<unsigned>(grfMode)
-      .Case("128", 4096)
-      .Case("256", 8192)
-      .Case("512", 16384)
-      .Default(8192);
+/// Return the GRF budget in bytes per hardware thread, at 32 bytes per GRF.
+/// \p grfMode is a GRF count, or "default"/"auto", which can escalate to
+/// \p maxGRFMode but stay at 128 GRFs above 32 warps, since a larger mode
+/// cannot launch them.
+unsigned getGRFBytesPerThread(StringRef grfMode, StringRef maxGRFMode,
+                              unsigned numWarps) {
+  constexpr unsigned BytesPerGRF = 32;
+  unsigned entries = 0;
+  if (!grfMode.getAsInteger(10, entries))
+    return entries * BytesPerGRF;
+  if (numWarps > 32)
+    return 128 * BytesPerGRF;
+  if (!maxGRFMode.getAsInteger(10, entries))
+    return entries * BytesPerGRF;
+  return 256 * BytesPerGRF;
 }
 
 /// Returns true if distributing a loop containing \p dots is expected to pay
@@ -561,7 +550,7 @@ public:
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
-    unsigned grfBudget = getGRFBytesPerThread(grfMode);
+    unsigned grfBudget = getGRFBytesPerThread(grfMode, maxGRFMode, numWarps);
 
     // Collect loops first to avoid modifying while walking. Post-order
     // (the default, made explicit here) visits inner loops before outer
