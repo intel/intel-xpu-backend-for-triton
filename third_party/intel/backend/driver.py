@@ -21,6 +21,7 @@ from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
 from triton.backends.driver import expand_signature, get_kernel_argument_layout, wrap_handle_tensordesc_impl
+from . import native
 
 # A hard-coded cache version that can be updated when we know that the cached file is invalid and
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
@@ -98,6 +99,8 @@ def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
         return include_dir, []
 
     dpclang = shutil.which(knobs.intel.sycl_compiler if knobs.intel.sycl_compiler else "dpclang++")
+    if dpclang is None:
+        return include_dir, []
     cmd = [dpclang, "-E", "-dM", "-"]
 
     major = None
@@ -318,7 +321,7 @@ class SpirvUtils:
         try:
             return self.shared_library.load_binary(args)
         except Exception as e:
-            from triton.backends.intel.errors import IntelGPUError
+            from .errors import IntelGPUError
             from triton.runtime.errors import OutOfResources
             if isinstance(e, OutOfResources):
                 raise
@@ -340,7 +343,7 @@ class SpirvUtils:
     #
     # The type is not the only thing here that outlives an unload, so do not "fix" this by
     # moving `PyKernelArgType` into Python and restoring the unload: `load_binary` returns
-    # capsules whose destructors (`freeKernel`, `freeKernelBundle`) and whose name strings
+    # a module capsule whose destructor (`freeModule`) and whose name string
     # live in this module, and every `XPULauncher` holds callables from it. Unloading is safe
     # only once nothing reachable from Python can reference this module's code or storage.
     #
@@ -364,9 +367,14 @@ class ExtensionUtils:
         self.shared_library.check_extension.argtypes = (ctypes.c_int, ctypes.c_char_p)
         self.shared_library.get_device_id.restype = ctypes.py_object
         self.shared_library.get_device_id.argtypes = (ctypes.c_int, )
+        self.shared_library.get_max_clock_frequency.restype = ctypes.py_object
+        self.shared_library.get_max_clock_frequency.argtypes = (ctypes.c_int, )
 
     def check_extension(self, device_id: int, extension: bytes) -> bool:
         return self.shared_library.check_extension(device_id, extension)
+
+    def get_max_clock_frequency(self, device_id: int) -> int | None:
+        return self.shared_library.get_max_clock_frequency(device_id)
 
     def get_device_id(self, device_idx: int) -> int:
         return self.shared_library.get_device_id(device_idx)
@@ -426,6 +434,50 @@ def is_lts(ver) -> bool:
     return tuple(int(x) if x is not None else 0 for x in m.groups()) < (1, 6, 35096, 9)
 
 
+def has_spirv_2d_block_io(ver: str | None) -> bool:
+    """
+    Whether the SPIR-V 2D block I/O builtins can be used with this driver (#8858).
+
+    IGC before 2.38 (compute-runtime 26.27.39122) only has a fixed table of `intel_sub_group_2d_block_*` builtins, so
+    other shapes fail to build; 2.38 added a generic resolver. `ver` is the driver version
+    (`1.<minor>.<build>[+<patch>]`) or the `ocloc` version (`26.18.38308.1`); either way the compute-runtime build
+    number is the third field. A missing or unparsable version keeps the SPIR-V default.
+    """
+    if not ver:
+        return True
+    m = _VERSION_PATTERN.match(ver)
+    if not m:
+        return True
+    return int(m.group(3)) >= 39122
+
+
+def has_bf16_fpext(ver: str | None) -> bool:
+    """
+    Whether bf16 -> f32 can be a plain `fpext` instead of the `__spirv_ConvertBF16ToFINTEL` builtin.
+
+    IGC before 2.43 drops an abs applied to such an `fpext` (`fabs`, the frem divisor, libdevice `isnan`).
+    2.43 (compute-runtime 40627) is the first build verified to get it right. `ver` is read as in
+    `has_spirv_2d_block_io`, but a missing or unparsable version keeps the builtin.
+    """
+    if not ver:
+        return False
+    m = _VERSION_PATTERN.match(ver)
+    if not m:
+        return False
+    return int(m.group(3)) >= 40627
+
+
+@lru_cache
+def get_ocloc_version() -> str | None:
+    """The version of the `ocloc` on PATH, e.g. `26.18.38308.1`, or None if it can't be determined."""
+    try:
+        proc = subprocess.run(['ocloc', '--version'], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r'\d+\.\d+\.\d+(?:\.\d+)?', proc.stdout)
+    return m.group(0) if m else None
+
+
 @lru_cache
 def get_hasher_common(eventless_submit: bool = True):
     hasher = hashlib.sha256((__CACHE_VERSION + platform_key()).encode("utf-8"))
@@ -458,7 +510,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
     if cache_path is None:
         with tempfile.TemporaryDirectory() as tmpdir:
             src_path = os.path.join(tmpdir, "main.cpp")
-            with open(src_path, "w") as f:
+            with open(src_path, "w", encoding="utf-8") as f:
                 f.write(src)
             extra_compiler_args = []
             if COMPILATION_HELPER.libsycl_dir:
@@ -507,7 +559,10 @@ PEAK_DRAM_GBPS = {
     "Intel(R) Data Center GPU Max 1550": 3276.8,
     "Intel(R) Arc(TM) B580 Graphics": 456.0,
     "Intel(R) Arc(TM) B570 Graphics": 380.0,
-    "Intel(R) Arc(TM) B560 Graphics": 456.0,
+    "Intel(R) Arc(TM) Pro B50 Graphics": 224.0,
+    "Intel(R) Arc(TM) Pro B60 Graphics": 456.0,
+    "Intel(R) Arc(TM) Pro B65 Graphics": 608.0,
+    "Intel(R) Arc(TM) Pro B70 Graphics": 608.0,
 }
 
 
@@ -526,8 +581,8 @@ class XPUUtils(object):
         dirname = os.path.dirname(os.path.realpath(__file__))
         # we save `spirv_utils` module so that the destructor is not called prematurely, which will unload the dll
         # and can cause `Fatal Python error: Segmentation fault`
-        mod = compile_module_from_src(src=Path(os.path.join(dirname, "driver.c")).read_text(), name="spirv_utils",
-                                      eventless_submit=self._use_eventless_submit())
+        mod = compile_module_from_src(src=Path(os.path.join(dirname, "driver.c")).read_text(encoding="utf-8"),
+                                      name="spirv_utils", eventless_submit=self._use_eventless_submit())
         global PyKernelArg
         global ARG_CONSTEXPR
         global ARG_KERNEL
@@ -540,7 +595,8 @@ class XPUUtils(object):
         # ARG_KERNEL = mod.ARG_KERNEL
         # ARG_TUPLE = mod.ARG_TUPLE
         self.load_binary = mod.load_binary
-        self.get_device_properties = mod.get_device_properties
+        self._device_properties = mod.get_device_properties
+        self._dram = {}
         self.device_count = mod.init_devices(self.get_sycl_queue())
         self.wait_on_sycl_queue = mod.wait_on_sycl_queue
         self.get_last_selected_build_flags = mod.get_last_selected_build_flags
@@ -571,6 +627,17 @@ class XPUUtils(object):
     def get_bandwidth(self, device):
         import torch
         return PEAK_DRAM_GBPS.get(torch.xpu.get_device_name(device))
+
+    def get_device_properties(self, device):
+        # Core's `triton.testing.get_dram_gbps` computes mem_clock_rate * mem_bus_width * 2 / 1e6 / 8, while Level Zero
+        # reports the memory data rate as the clock (0 if the driver doesn't know it) and NEO the address width as the
+        # bus width. For the devices `get_bandwidth` knows, report values that give its bandwidth through that formula.
+        props = self._device_properties(device)
+        if device not in self._dram:
+            gbps, clock = self.get_bandwidth(device), props["mem_clock_rate"] or 1_000_000
+            self._dram[device] = {"mem_clock_rate": clock, "mem_bus_width": round(gbps * 4e6 / clock)} if gbps else {}
+        props.update(self._dram[device])
+        return props
 
 
 # ------------------------
@@ -713,6 +780,7 @@ class XPULauncher(object):
         self.global_scratch_align = metadata.global_scratch_align
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
+        self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
 
     def _resolve_dump_dir(self, cache_dir):
         dump_dir_root = knobs.intel.dump_kernel_args_dir
@@ -762,27 +830,33 @@ class XPULauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
-        active_driver = triton.runtime.driver.active
+        global_scratch = None
+        profile_scratch = None
+        # Most kernels need no scratch memory; skip the allocator setup on the launch hot path for them.
+        if self.needs_scratch:
+            active_driver = triton.runtime.driver.active
 
-        def allocate_scratch(size, align, allocator):
-            if size > 0:
-                grid_size = gridX * gridY * gridZ
-                alloc_fn = allocator.get()
-                return alloc_fn(grid_size * size, align, stream)
-            return None
+            def allocate_scratch(size, align, allocator):
+                if size > 0:
+                    grid_size = gridX * gridY * gridZ
+                    alloc_fn = allocator.get()
+                    return alloc_fn(grid_size * size, align, stream)
+                return None
 
-        def allocate_default_profile_scratch(size, align):
-            if size > 0:
-                grid_size = gridX * gridY * gridZ
-                return active_driver.allocate_default_profile_scratch(grid_size * size, align, stream)
-            return None
+            def allocate_default_profile_scratch(size, align):
+                if size > 0:
+                    grid_size = gridX * gridY * gridZ
+                    return active_driver.allocate_default_profile_scratch(grid_size * size, align, stream)
+                return None
 
-        global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align, _allocation._allocator)
-        if _allocation.has_profile_allocator():
-            profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
-                                               _allocation._profile_allocator)
-        else:
-            profile_scratch = allocate_default_profile_scratch(self.profile_scratch_size, self.profile_scratch_align)
+            global_scratch = allocate_scratch(self.global_scratch_size, self.global_scratch_align,
+                                              _allocation._allocator)
+            if _allocation.has_profile_allocator():
+                profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
+                                                   _allocation._profile_allocator)
+            else:
+                profile_scratch = allocate_default_profile_scratch(self.profile_scratch_size,
+                                                                   self.profile_scratch_align)
 
         if self.serialize_kernel_args:
             if self.print_dump_kernel_args_info:
@@ -829,25 +903,23 @@ class XPUDriver(DriverBase):
     @lru_cache
     def _construct_target(self, device):
         import torch
-        from triton.backends.intel.extension_utils import query_device_extensions
+        from .extension_utils import query_device_facts
 
-        dev_property = torch.xpu.get_device_capability(device)
+        # Copy: torch returns a shared dict, which Inductor also builds its targets from.
+        dev_property = dict(torch.xpu.get_device_capability(device))
 
         def update_device_arch(dev_property):
             if not (arch := knobs.intel.device_arch):
                 dirname = os.path.dirname(os.path.realpath(__file__))
-                parser = compile_module_from_src(src=Path(os.path.join(dirname, "arch_parser.c")).read_text(),
-                                                 name="arch_utils")
+                parser = compile_module_from_src(
+                    src=Path(os.path.join(dirname, "arch_parser.c")).read_text(encoding="utf-8"), name="arch_utils")
                 arch = parser.parse_device_arch(dev_property["architecture"])
             dev_property["arch"] = arch
 
-        # All GPUs with the same device_id have the same extensions, so we just
-        # need to query any GPU device
-        device_id = dev_property.get("device_id")
-        extensions = query_device_extensions(device_id)
-        dev_property.update(extensions)
+        # The same query as `XPUBackend.parse_target` runs for targets built elsewhere (Inductor, AOT), so both
+        # get the same facts; queried keys win over torch's.
+        dev_property.update(query_device_facts(dev_property.get("device_id")))
         dev_property["__intel_already_queried_extensions__"] = True
-        dev_property["core_clock_rate"] = self.utils.get_device_properties(device).get("sm_clock_rate", 0)
         update_device_arch(dev_property)
 
         return GPUTarget("xpu", dev_property, warp_size=32)
@@ -857,10 +929,25 @@ class XPUDriver(DriverBase):
         return self._construct_target(device)
 
     def build_proton_help_lib(self):
-        from triton.backends.intel.driver import compile_module_from_src
-
         dirname = os.path.dirname(os.path.realpath(__file__))
-        return compile_module_from_src(src=Path(dirname).joinpath("proton_utils.cpp").read_text(), name="proton_utils")
+        return compile_module_from_src(src=Path(dirname).joinpath("proton_utils.cpp").read_text(encoding="utf-8"),
+                                       name="proton_utils")
+
+    def prepare_proton_session(self):
+        """What the XPU profiler needs from Python when a session starts: the SYCL queue and the path of its helper
+        library. proton/profile.py passes them to libproton.start() in tree, and the out-of-tree library
+        (third_party/proton/.../XpuptiRegistration.cpp) asks for them when it creates the profiler. If
+        TRITON_XPUPTI_LIB_PATH isn't set, it also points it at the intel-pti package.
+        Out of tree it runs under Proton's session lock, so it must not call Proton, and a start can hang while another
+        thread is in a Proton scope or op. Fixing that needs Proton to call registered factories outside the lock."""
+        try:
+            for f in importlib.metadata.files("intel-pti") or ():
+                if "libpti_view.so" in f.name:
+                    os.environ.setdefault("TRITON_XPUPTI_LIB_PATH", str(Path(f.locate()).parent.resolve()))
+                    break
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        return self.utils.get_sycl_queue(), str(self.build_proton_help_lib())
 
     def get_active_torch_device(self):
         import torch
@@ -884,6 +971,8 @@ class XPUDriver(DriverBase):
 
     @staticmethod
     def is_active():
+        if native.error:  # the backend's C++ module could not be loaded (native.py)
+            return False
         try:
             import torch
             return torch.xpu.is_available()

@@ -134,7 +134,7 @@ tt.func @hoist_above_fptofp(%arg0: tensor<1024xf8E4M3FNUZ, #layout0>) -> tensor<
 // CHECK: tt.fp_to_fp %[[CVT]]
 // CHECK-NOT: ttg.convert_layout
 // CHECK: tt.return
-  %0 = tt.fp_to_fp %arg0, rounding = rtne : tensor<1024xf8E4M3FNUZ, #layout0> -> tensor<1024xf32, #layout0>
+  %0 = tt.fp_to_fp %arg0 : tensor<1024xf8E4M3FNUZ, #layout0> -> tensor<1024xf32, #layout0>
   %1 = ttg.convert_layout %0 : tensor<1024xf32, #layout0> -> tensor<1024xf32, #layout1>
   tt.return %1 : tensor<1024xf32, #layout1>
 }
@@ -2035,6 +2035,9 @@ tt.func @warp_specialize_backward_negative(%arg0: tensor<1024xi32, #blocked>) ->
   default {
     %1 = arith.addi %arg0, %arg0 : tensor<1024xi32, #blocked>
     ttg.warp_yield %1 : tensor<1024xi32, #blocked>
+  }
+  partition0() num_warps(4) {
+    ttg.warp_return
   } : () -> tensor<1024xi32, #blocked>
   %2 = ttg.convert_layout %0 : tensor<1024xi32, #blocked> -> tensor<1024xi32, #blocked1>
   tt.return %2 : tensor<1024xi32, #blocked1>

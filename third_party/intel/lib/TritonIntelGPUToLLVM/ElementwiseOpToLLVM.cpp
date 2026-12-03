@@ -3,6 +3,7 @@
 #include "Utils/LLVMIntr.h"
 #include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/MLIRContext.h"
 #include "third_party/intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "third_party/intel/include/Dialect/TritonIntelGPU/IR/Utils.h"
@@ -11,7 +12,9 @@
 #include "triton/Conversion/TritonGPUToLLVM/ElementwiseOpToLLVMBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
+#include "llvm/Support/FormatVariadic.h"
 #include <cmath>
+#include <numeric>
 
 using mlir::triton::gpu::ElementwiseOpConversionBase;
 using mlir::triton::gpu::MultipleOperandsRange;
@@ -454,6 +457,20 @@ Fp16_to_Fp8E4M3B15(Location loc, ConversionPatternRewriter &rewriter,
           b.extract_element(i8_ty, b1, b.i32_val(3))};
 }
 
+/// True if the fp8 -> fp16 upcast of \p op must keep its rebias multiply apart
+/// from the multiplies that use its result. Under TRITON_INTEL_FAST_MATH=1
+/// every floating-point instruction gets `fast`, and the multiply by 256.0
+/// would then be reassociated with a multiply of the converted value:
+/// `x.to(f16) * s` becomes `x * (256 * s)` (the NaN compare and select are
+/// dropped under `nnan`), and `256 * s` overflows fp16 for s >= 256, turning
+/// every result, zeros included, into inf or NaN. Which upcasts need it is
+/// decided before the conversion, by tritonintelgpu-mark-fast-math-reassoc-
+/// barriers: those whose result reaches anything other than a DPAS dot.
+static bool needsFastMathReassocBarrier(Operation *op) {
+  return op->hasAttr(triton::gpu::intel::TritonIntelGPUDialect::
+                         getFastMathReassocBarrierAttrName());
+}
+
 /* ----- FP8E4M3 ------ */
 // Note: when handled by software, this format
 // has more than a single NaN values.
@@ -505,16 +522,52 @@ Fp16_to_Fp8E4M3B15(Location loc, ConversionPatternRewriter &rewriter,
 // Not used on LTS drivers, where the previous float sequence triggered an IGC
 // compile-time blowup; see Fp8E4M3Nv_to_Fp16Int below and the dispatch in
 // getConverter().
+
+// A copy of the bits of `v` (an integer) that neither LLVM nor IGC can look
+// through: an inline-asm mov. A floating-point value passed through it cannot
+// be reassociated with the operations on either side, whatever is known about
+// it (see needsFastMathReassocBarrier); an integer operation that leaves the
+// value unchanged would be folded away when LLVM can prove that it does.
+//
+// FIXME: a workaround for the reassociation of the fp16 rebias multiply under
+// fast math, which IGC does from the flags of the outer multiply alone (so
+// clearing the flags of the rebias multiply is not enough), and for the lack
+// of an arithmetic fence in IGC (it rejects SPV_EXT_arithmetic_fence and
+// SPV_INTEL_arithmetic_fence). Drop it, and the mark-fast-math-reassoc-barriers
+// pass, once fast math no longer allows this reassociation or an arithmetic
+// fence is available.
+static Value opaqueCopy(Location loc, ConversionPatternRewriter &rewriter,
+                        Value v) {
+  auto mod =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  unsigned simd = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
+  std::string asmText =
+      llvm::formatv("mov (M1, {0}) $0(0,0)<1> $1(0,0)<1;1,0>", simd).str();
+  MLIRContext *ctx = rewriter.getContext();
+  return LLVM::InlineAsmOp::create(
+             rewriter, loc, v.getType(), ValueRange{v}, asmText, "=rw,rw",
+             /*has_side_effects=*/false, /*is_align_stack=*/false,
+             LLVM::TailCallKind::None, /*convergent=*/false,
+             LLVM::AsmDialectAttr::get(ctx, LLVM::AsmDialect::AD_ATT),
+             ArrayAttr::get(ctx, {}))
+      .getRes();
+}
+
+// With `reassocBarrier` (see needsFastMathReassocBarrier), the product goes
+// through opaqueCopy before the reserved bytes are turned into NaN.
 static Value rebiasFp8E4M3ToFp16(Location loc,
                                  ConversionPatternRewriter &rewriter,
-                                 Value aligned) {
+                                 Value aligned, bool reassocBarrier) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value h = b.fmul(b.bitcast(aligned, f16_ty), b.f16_val(256.0f));
+  if (reassocBarrier)
+    h = b.bitcast(opaqueCopy(loc, rewriter, b.bitcast(h, i16_ty)), f16_ty);
   Value mag = LLVM::FAbsOp::create(rewriter, loc, f16_ty, h);
   Value isReserved = b.fcmp_ogt(mag, b.f16_val(448.0f));
   return b.select(isReserved, b.bitcast(b.i16_val(0x7E00), f16_ty), h);
 }
 
+template <bool ReassocBarrier>
 static SmallVector<Value> Fp8E4M3Nv_to_Fp16(Location loc,
                                             ConversionPatternRewriter &rewriter,
                                             const SmallVector<Value> &v) {
@@ -523,13 +576,15 @@ static SmallVector<Value> Fp8E4M3Nv_to_Fp16(Location loc,
   for (Value fp8 : v) {
     Value shifted = b.shl(i16_ty, b.sext(i16_ty, fp8), b.i16_val(7));
     ret.push_back(rebiasFp8E4M3ToFp16(
-        loc, rewriter, b.and_(i16_ty, shifted, b.i16_val(0xBFFF))));
+        loc, rewriter, b.and_(i16_ty, shifted, b.i16_val(0xBFFF)),
+        ReassocBarrier));
   }
   return ret;
 }
 
 // Fp8E4M3Nv_to_Fp16 in pairs, for dot operands with K < 64: the packing costs
 // movs, but it keeps register pressure down.
+template <bool ReassocBarrier>
 static SmallVector<Value>
 Fp8E4M3Nv_to_Fp16Pairs(Location loc, ConversionPatternRewriter &rewriter,
                        const SmallVector<Value> &v) {
@@ -589,6 +644,9 @@ Fp8E4M3Nv_to_Fp16Pairs(Location loc, ConversionPatternRewriter &rewriter,
                        splatI16(0x4000));
   aligned = b.or_(i16x2VecTy, aligned, carry);
   Value h = b.fmul(b.bitcast(aligned, fp16x2VecTy), splatF16(256.0f));
+  // See needsFastMathReassocBarrier and opaqueCopy.
+  if constexpr (ReassocBarrier)
+    h = b.bitcast(opaqueCopy(loc, rewriter, b.bitcast(h, i32_ty)), fp16x2VecTy);
 
   return {b.extract_element(f16_ty, h, b.i32_val(0)),
           b.extract_element(f16_ty, h, b.i32_val(1))};
@@ -600,11 +658,12 @@ Fp8E4M3Nv_to_Fp16Pairs(Location loc, ConversionPatternRewriter &rewriter,
 // in from it.
 static Value Fp8E4M3Nv_to_Fp16FromHighByte(Location loc,
                                            ConversionPatternRewriter &rewriter,
-                                           Value lane) {
+                                           Value lane, bool reassocBarrier) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value shifted = b.ashr(i16_ty, lane, b.i16_val(1));
   return rebiasFp8E4M3ToFp16(loc, rewriter,
-                             b.and_(i16_ty, shifted, b.i16_val(0xBF80)));
+                             b.and_(i16_ty, shifted, b.i16_val(0xBF80)),
+                             reassocBarrier);
 }
 
 // Fp8E4M3 -> Fp16 (packed), integer domain. Used only on LTS drivers.
@@ -641,6 +700,10 @@ static Value Fp8E4M3Nv_to_Fp16FromHighByte(Location loc,
 // sign, matching the AMD and NVIDIA software converters. This differs from
 // Fp8E4M3Nv_to_Fp16, which yields 0x7E00 for both -- both are NaN, and the
 // payload is unspecified.
+// With `ReassocBarrier` (see needsFastMathReassocBarrier), the product goes
+// through opaqueCopy: the integer operations after it can be folded away when
+// LLVM can prove that the input has no sign and is never a reserved byte.
+template <bool ReassocBarrier>
 static SmallVector<Value>
 Fp8E4M3Nv_to_Fp16Int(Location loc, ConversionPatternRewriter &rewriter,
                      const SmallVector<Value> &v) {
@@ -675,6 +738,9 @@ Fp8E4M3Nv_to_Fp16Int(Location loc, ConversionPatternRewriter &rewriter,
   mul256 = b.insert_element(fp16x2VecTy, mul256, c256, b.i32_val(0));
   mul256 = b.insert_element(fp16x2VecTy, mul256, c256, b.i32_val(1));
   Value hOut = b.fmul(hIn, mul256);
+  if constexpr (ReassocBarrier)
+    hOut = b.bitcast(opaqueCopy(loc, rewriter, b.bitcast(hOut, i32_ty)),
+                     fp16x2VecTy);
 
   // OR the sign bits back in (i32 positions 15 and 31, which is exactly
   // where the fp16 sign bits go).
@@ -1226,6 +1292,8 @@ constexpr const auto SUPPORT_F8_CONV =
     triton::gpu::intel::TritonIntelGPUDialect::getSupportF8ConversionAttrName;
 constexpr const auto SUPPORT_BF16_ARITH = triton::gpu::intel::
     TritonIntelGPUDialect::getSupportBFloat16ArithmeticAttrName;
+constexpr const auto SUPPORT_BF16_CONV = triton::gpu::intel::
+    TritonIntelGPUDialect::getSupportBFloat16ConversionAttrName;
 constexpr const auto IS_LTS =
     triton::gpu::intel::TritonIntelGPUDialect::getIsLTSAttrName;
 constexpr const char BUILTIN_HFTOHF8[] =
@@ -1236,10 +1304,8 @@ constexpr const char BUILTIN_BFTOHF8[] =
     "__builtin_spirv_ClampConvertBF16ToE4M3INTEL";
 constexpr const char BUILTIN_BFTOBF8[] =
     "__builtin_spirv_ClampConvertBF16ToE5M2INTEL";
-constexpr const char BUILTIN_HF8TOHF[] =
-    "__builtin_spirv_ConvertE4M3ToFP16INTEL";
-constexpr const char BUILTIN_BF8TOHF[] =
-    "__builtin_spirv_ConvertE5M2ToFP16INTEL";
+constexpr const char BUILTIN_HF8TOHF[] = "__builtin_spirv_ConvertE4M3ToFP16EXT";
+constexpr const char BUILTIN_BF8TOHF[] = "__builtin_spirv_ConvertE5M2ToFP16EXT";
 
 // Call the builtin function BaseName. If the
 // input size > 1, pack the values in vectors of size pow 2 <= MaxVecSize.
@@ -1379,6 +1445,28 @@ static bool isDotBInEveryWarp(Operation *op) {
   return warps.back() == 1 && warps[warps.size() - 2] > 1;
 }
 
+// Converts the next 8 f32 elements to bf16 (RTNE) with one vector
+// __spirv_ConvertFToBF16INTEL call; IGC keeps scalar calls scalar, which
+// raises register pressure (#8594). Returns {} when not applicable.
+SmallVector<Value> convertFp32ToBf16x8(Operation *op, Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       MultipleOperandsRange operands) {
+  constexpr unsigned width = 8;
+  if (operands.size() < width || !HasAttr<SUPPORT_BF16_CONV>(op))
+    return {};
+  TritonLLVMIRRewriter b(loc, rewriter);
+  Value vec = b.undef(vec_ty(f32_ty, width));
+  for (unsigned i = 0; i < width; ++i)
+    vec = b.insert_element(vec, operands[i][0], b.i32_val(i));
+  Value cvt = intel::convertWithFunctionCall(
+      b, vec, "__spirv_ConvertFToBF16INTEL", f32_ty, i16_ty);
+  SmallVector<Value> results;
+  for (unsigned i = 0; i < width; ++i)
+    results.push_back(
+        b.bitcast(b.extract_element(i16_ty, cvt, b.i32_val(i)), bf16_ty));
+  return results;
+}
+
 // Attempts to use vectorized conversions via inline PTX when possible.
 struct FpToFpOpConversion
     : public ElementwiseOpConversionBase<FpToFpOp, FpToFpOpConversion> {
@@ -1408,8 +1496,8 @@ struct FpToFpOpConversion
         arith::getLLVMDefaultFPExceptionBehavior(*ctx));
   }
 
-  Converter &getConverter(Operation *op, Type srcTy, Type dstTy,
-                          std::optional<RoundingMode> roundingMode) const {
+  static Converter &getConverter(Operation *op, Type srcTy, Type dstTy,
+                                 std::optional<RoundingMode> roundingMode) {
     auto F8E4M3B15TyID = TypeID::get<Float8E4M3FNUZType>();
     auto F8E4M3TyID = TypeID::get<Float8E4M3FNType>();
     auto F8E5M2TyID = TypeID::get<Float8E5M2Type>();
@@ -1461,7 +1549,7 @@ struct FpToFpOpConversion
             {{F8E4M3TyID, F16TyID, undefRounding},
              {HasAttr<SUPPORT_F8_CONV>,
               {BuiltinConvert<BUILTIN_HF8TOHF, Float16Type>, 1, 16},
-              {Fp8E4M3Nv_to_Fp16, 2}}},
+              {Fp8E4M3Nv_to_Fp16<false>, 2}}},
             {{F8E5M2TyID, F16TyID, undefRounding},
              {HasAttr<SUPPORT_F8_CONV>,
               {BuiltinConvert<BUILTIN_BF8TOHF, Float16Type>, 1, 16},
@@ -1552,13 +1640,20 @@ struct FpToFpOpConversion
     // driver pin is bumped.
     if (srcTy.getTypeID() == F8E4M3TyID && dstTy.getTypeID() == F16TyID &&
         !HasAttr<SUPPORT_F8_CONV>(op)) {
+      bool barrier = needsFastMathReassocBarrier(op);
       if (HasAttr<IS_LTS>(op)) {
-        static Converter c{Fp8E4M3Nv_to_Fp16Int, 2};
-        return c;
+        static Converter c{Fp8E4M3Nv_to_Fp16Int<false>, 2};
+        static Converter cBarrier{Fp8E4M3Nv_to_Fp16Int<true>, 2};
+        return barrier ? cBarrier : c;
       }
       if (int64_t k = getDotOperandK(op);
           (k && k < 64) || isDotBInEveryWarp(op)) {
-        static Converter c{Fp8E4M3Nv_to_Fp16Pairs, 2};
+        static Converter c{Fp8E4M3Nv_to_Fp16Pairs<false>, 2};
+        static Converter cBarrier{Fp8E4M3Nv_to_Fp16Pairs<true>, 2};
+        return barrier ? cBarrier : c;
+      }
+      if (barrier) {
+        static Converter c{Fp8E4M3Nv_to_Fp16<true>, 2};
         return c;
       }
     }
@@ -1609,9 +1704,30 @@ struct FpToFpOpConversion
       return outVals;
     }
 
+    // Every bf16 value is exact in f32, so truncating through f32 rounds once.
+    if (srcElementType.isF64() && dstElementType.isBF16() &&
+        roundingMode == RoundingMode::RTZ) {
+      MLIRContext *ctx = rewriter.getContext();
+      SmallVector<Value> outVals;
+      for (Value v : operands[0]) {
+        Value f32 = LLVM::ConstrainedFPTruncIntr::create(
+            rewriter, loc, f32_ty, v,
+            LLVM::RoundingModeAttr::get(ctx, LLVM::RoundingMode::TowardZero),
+            arith::getLLVMDefaultFPExceptionBehavior(*ctx));
+        outVals.push_back(
+            intel::convertFp32ToBf16(loc, rewriter, f32, RoundingMode::RTZ));
+      }
+      return outVals;
+    }
+
     if (srcElementType.isF32() && dstElementType.isBF16()) {
       assert(roundingMode.has_value() &&
              "rounding mode must be specified for fp32->bf16 conversion");
+      if (roundingMode.value() == RoundingMode::RTNE)
+        if (SmallVector<Value> vals =
+                convertFp32ToBf16x8(op, loc, rewriter, operands);
+            !vals.empty())
+          return vals;
       SmallVector<Value> outVals;
       for (Value v : operands[0]) {
         outVals.push_back(
@@ -1701,6 +1817,30 @@ getBytesOfI32Vectors(Value src) {
   return bytes;
 }
 
+// A dot operand that the DPAS lowering converts itself, one DPAS operand at a
+// time (see isDPASOperandConvertedByDot). Converting it here as well would put
+// the whole conversion ahead of the dot, where CSE then keeps it. The op is
+// replaced by a cast of its fp8 source (see createLazyFp8Operand), which the
+// DPAS lowering reads and erases: if the dot lowering ever used the cast as a
+// converted value instead, the leftover cast would fail the conversion rather
+// than feed undef to DPAS.
+struct FpToFpOpConvertedByDotConversion
+    : public ConvertOpToLLVMPattern<FpToFpOp> {
+  using ConvertOpToLLVMPattern<FpToFpOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(FpToFpOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!intel::isDPASOperandConvertedByDot(op))
+      return failure();
+    rewriter.replaceOp(op, intel::createLazyFp8Operand(
+                               rewriter, op.getLoc(),
+                               getTypeConverter()->convertType(op.getType()),
+                               adaptor.getSrc()));
+    return success();
+  }
+};
+
 // fp8e4m3 -> fp16 of bytes that come packed in dwords, as 32-bit 2D block loads
 // return them. The block load lowering unpacks them with a bitcast that IGC
 // turns into a mov per byte; this reads each byte from its dword instead, as
@@ -1711,34 +1851,91 @@ struct FpToFpOpFromDwordsConversion : public ConvertOpToLLVMPattern<FpToFpOp> {
   LogicalResult
   matchAndRewrite(FpToFpOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (!isa<Float8E4M3FNType>(getElementTypeOrSelf(op.getSrc().getType())) ||
-        !getElementTypeOrSelf(op.getType()).isF16() ||
-        HasAttr<SUPPORT_F8_CONV>(op) || HasAttr<IS_LTS>(op) ||
-        isDotBInEveryWarp(op))
+    std::optional<intel::Fp8ToFp16Lowering> lowering =
+        intel::Fp8ToFp16Lowering::get(op, adaptor.getSrc(), rewriter);
+    if (!lowering || !lowering->readsDwords())
       return failure();
-    std::optional<SmallVector<std::pair<Value, int64_t>>> bytes =
-        getBytesOfI32Vectors(adaptor.getSrc());
-    if (!bytes)
-      return failure();
+    SmallVector<unsigned> indices(lowering->size());
+    std::iota(indices.begin(), indices.end(), 0);
+    rewriter.replaceOp(
+        op, packUniqueTensorElements(op.getLoc(), getTypeConverter(),
+                                     lowering->convert(indices, rewriter),
+                                     rewriter, op.getType()));
+    return success();
+  }
+};
 
-    Location loc = op.getLoc();
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
-    SmallVector<Value> results;
-    for (auto [vec, idx] : *bytes) {
+} // namespace
+
+namespace mlir::triton::intel {
+
+std::optional<Fp8ToFp16Lowering>
+Fp8ToFp16Lowering::get(FpToFpOp op, Value llSrc,
+                       ConversionPatternRewriter &rewriter) {
+  Type srcTy = getElementTypeOrSelf(op.getSrc().getType());
+  if (!isa<Float8E4M3FNType, Float8E5M2Type>(srcTy) ||
+      !getElementTypeOrSelf(op.getType()).isF16() || op.getRounding())
+    return std::nullopt;
+  Fp8ToFp16Lowering lowering;
+  lowering.op = op;
+  // The choice of FpToFpOpFromDwordsConversion, which has the higher benefit.
+  if (isa<Float8E4M3FNType>(srcTy) && !HasAttr<SUPPORT_F8_CONV>(op) &&
+      !HasAttr<IS_LTS>(op) && !isDotBInEveryWarp(op))
+    if (std::optional<SmallVector<std::pair<Value, int64_t>>> bytes =
+            getBytesOfI32Vectors(llSrc))
+      lowering.bytes = std::move(*bytes);
+  if (lowering.bytes.empty())
+    lowering.elems = unpackLLElements(op.getLoc(), llSrc, rewriter);
+  return lowering;
+}
+
+SmallVector<Value>
+Fp8ToFp16Lowering::convert(ArrayRef<unsigned> indices,
+                           ConversionPatternRewriter &rewriter) const {
+  FpToFpOp op = this->op; // Its accessors are not const.
+  Location loc = op.getLoc();
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  SmallVector<Value> results;
+  if (readsDwords()) {
+    // Each byte is read from its dword as the high byte of a 16-bit window.
+    bool barrier = needsFastMathReassocBarrier(op);
+    for (unsigned i : indices) {
+      auto [vec, idx] = bytes[i];
       Value dword = b.extract_element(i32_ty, vec, b.i32_val(idx / 4));
       if (idx % 4 >= 2)
         dword = b.lshr(i32_ty, dword, b.i32_val(16));
       Value window = b.trunc(i16_ty, dword);
       if (idx % 2 == 0)
         window = b.shl(i16_ty, window, b.i16_val(8));
-      results.push_back(Fp8E4M3Nv_to_Fp16FromHighByte(loc, rewriter, window));
+      results.push_back(
+          Fp8E4M3Nv_to_Fp16FromHighByte(loc, rewriter, window, barrier));
     }
-    rewriter.replaceOp(op, packUniqueTensorElements(loc, getTypeConverter(),
-                                                    results, rewriter,
-                                                    op.getType()));
-    return success();
+    return results;
   }
-};
+
+  // The choice of FpToFpOpConversion, in the same groups of elements when
+  // `indices` is a run of consecutive elements aligned to the group size.
+  Converter &converter = FpToFpOpConversion::getConverter(
+      op.getOperation(), getElementTypeOrSelf(op.getSrc().getType()), f16_ty,
+      op.getRounding());
+  for (size_t i = 0; i < indices.size();) {
+    size_t numConsume = std::min(converter.maxElements, indices.size() - i);
+    size_t numProduce = std::max(converter.minElements, numConsume);
+    SmallVector<Value> in;
+    for (size_t j = 0; j < numConsume; ++j)
+      in.push_back(elems[indices[i + j]]);
+    in.resize(numProduce, b.undef(i8_ty));
+    SmallVector<Value> out = converter.func(loc, rewriter, in);
+    out.resize(numConsume);
+    results.append(out.begin(), out.end());
+    i += numConsume;
+  }
+  return results;
+}
+
+} // namespace mlir::triton::intel
+
+namespace {
 
 template <typename SourceOp, typename DestOp>
 struct ElementwiseOpConversion
@@ -1918,6 +2115,11 @@ struct TruncFOpConversion
       auto inElemTy = getElementType(op.getIn());
       assert((inElemTy.isF32() || inElemTy.isF64()) &&
              "unsupported conversion");
+      if (inElemTy.isF32())
+        if (SmallVector<Value> vals =
+                convertFp32ToBf16x8(op, loc, rewriter, operands);
+            !vals.empty())
+          return vals;
       Value in = operands[0][0];
       if (inElemTy.isF64())
         in = convertToFp32RoundToOdd(loc, rewriter, in);
@@ -2048,7 +2250,13 @@ struct AbsFOpConversion
   }
 };
 
-// FIXME: Remove this IGC W/A (#8626).
+// Without native bf16 arithmetic (LTS drivers), a bf16 `math.fma` is computed
+// in f32 and rounded back once. `arith-emulate-unsupported-floats` only widens
+// arith ops, so it never reaches `math.fma`. This is exact for the
+// `fma(s, 0, s)` that DecomposeScaledBlocked emits to turn an infinite scale
+// into NaN, since the result is `s` or NaN, but a general bf16 fma is not
+// correctly rounded this way: the f32 add rounds once and the bf16 conversion
+// rounds again.
 struct FmaOpConversion
     : ElementwiseOpConversionBase<math::FmaOp, FmaOpConversion> {
   using Base = ElementwiseOpConversionBase<math::FmaOp, FmaOpConversion>;
@@ -2060,12 +2268,18 @@ struct FmaOpConversion
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
     Value a = operands[0][0], b = operands[0][1], c = operands[0][2];
-    if (!elemTy.isF32())
-      return {LLVM::FMAOp::create(rewriter, loc, elemTy, a, b, c)};
-    auto fmf = LLVM::FastmathFlagsAttr::get(rewriter.getContext(),
-                                            LLVM::FastmathFlags::contract);
-    Value mul = LLVM::FMulOp::create(rewriter, loc, elemTy, a, b, fmf);
-    return {LLVM::FAddOp::create(rewriter, loc, elemTy, mul, c, fmf)};
+    bool widenBf16 = elemTy.isBF16() && !mlir::LLVM::intel::hasModuleAttr(
+                                            op, SUPPORT_BF16_ARITH());
+    if (widenBf16) {
+      a = intel::convertBf16ToFp32(loc, rewriter, a);
+      b = intel::convertBf16ToFp32(loc, rewriter, b);
+      c = intel::convertBf16ToFp32(loc, rewriter, c);
+      elemTy = f32_ty;
+    }
+    Value res = LLVM::FMAOp::create(rewriter, loc, elemTy, a, b, c);
+    if (widenBf16)
+      res = intel::convertFp32ToBf16(loc, rewriter, res, RoundingMode::RTNE);
+    return {res};
   }
 };
 
@@ -2398,6 +2612,8 @@ void populateElementwiseOpToLLVMPatterns(
   patterns.add<FpToFpOpConversion>(typeConverter, axisInfoAnalysis, benefit);
   patterns.add<FpToFpOpFromDwordsConversion>(typeConverter,
                                              benefit.getBenefit() + 1);
+  patterns.add<FpToFpOpConvertedByDotConversion>(typeConverter,
+                                                 benefit.getBenefit() + 2);
 
   // ExpOpConversionApprox will try using ex2.approx if the input type is
   // FP32. For other input types, ExpOpConversionApprox will return failure and

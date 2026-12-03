@@ -24,6 +24,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
@@ -120,6 +121,30 @@ void eraseUnusedOps(SetVector<Operation *> &opsToDelete) {
       op->erase();
 }
 
+// Erase the trivially dead ops in `funcOp`. Ops with regions are kept, so no
+// queued op can be erased along with its parent.
+static void eraseTriviallyDeadOps(tt::FuncOp funcOp) {
+  auto isDead = [](Operation *op) {
+    return op->getNumRegions() == 0 && isOpTriviallyDead(op);
+  };
+  SetVector<Operation *> worklist;
+  funcOp.walk([&](Operation *op) {
+    if (isDead(op))
+      worklist.insert(op);
+  });
+  while (!worklist.empty()) {
+    Operation *op = worklist.pop_back_val();
+    SmallVector<Operation *> producers;
+    for (Value operand : op->getOperands())
+      if (Operation *defOp = operand.getDefiningOp())
+        producers.push_back(defOp);
+    op->erase();
+    for (Operation *defOp : producers)
+      if (isDead(defOp))
+        worklist.insert(defOp);
+  }
+}
+
 // Return the distinct DPAS result encodings of the tt.dot ops in `funcOp`, in
 // walk order.
 static SmallVector<ttgi::DpasEncodingAttr>
@@ -197,6 +222,7 @@ public:
   void rewriteAssertOp(tt::AssertOp assertOp);
   bool rewriteStoreOp(tt::StoreOp storeOp);
   bool rewriteDescriptorStoreOp(tt::DescriptorStoreOp storeOp);
+  bool rewriteDescriptorScatterOp(ttgi::DescriptorScatterOp scatterOp);
   Attribute getEncodingBeforeRewrite(Value value) const;
   void setEncodingInPlace(Value value, Attribute encoding);
   void rewriteGenericOpInPlace(Operation *op, Attribute encoding);
@@ -240,19 +266,30 @@ public:
   void hoistConvertOnTopOfExtOrBroadcast(ttg::ConvertLayoutOp convertOp);
   bool hoistConvertIntoConditionals();
   void hoistConvertIntoConditionals(ttg::ConvertLayoutOp convertOp);
-  void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
-                    ttg::ConvertLayoutOp convertOp, IRMapping &mapping);
-  void rewriteSlice(SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
-                    ttg::ConvertLayoutOp convertOp);
-  LogicalResult
-  getConvertBackwardSlice(OpOperand &root, Attribute rootEncoding,
-                          SetVector<Value> &slice,
-                          DenseMap<Value, Attribute> &layout,
-                          std::function<bool(Operation *)> stopPropagation);
+  void foldDotOperandConvertsIntoLoads();
+  void rewriteSlice(
+      SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+      const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
+      ttg::ConvertLayoutOp convertOp, IRMapping &mapping);
+  void rewriteSlice(
+      SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+      const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
+      ttg::ConvertLayoutOp convertOp);
+  // Any value that has an existing rematerialization for all of its uses will
+  // have that rematerialization inserted in `existingRemats`, and will not
+  // have its operands traversed for inclusion in `slice`.
+  // A use it does not dominate records a null entry, which later accepts
+  // do not overwrite, so one such use disables reuse in either visit order.
+  LogicalResult getConvertBackwardSlice(
+      OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
+      DenseMap<Value, Attribute> &layout,
+      DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
+      std::function<bool(Operation *)> stopPropagation);
 
   LogicalResult getRematerializableSlice(
       OpOperand &root, Attribute rootEncoding, SetVector<Value> &sliceArg,
       DenseMap<Value, Attribute> &layoutArg,
+      DenseMap<std::pair<Value, Attribute>, Value> &existingRematsArg,
       std::function<bool(Operation *)> stopPropagation = nullptr);
 
 private:
@@ -352,8 +389,8 @@ void LayoutRematerialization::cleanup() { eraseUnusedOps(opToDelete); }
 // Return true if the op is an op with a layout we don't want to change. We will
 // propagate the layout starting from anchor ops.
 bool isLayoutAnchor(Operation *op) {
-  if (isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp, tt::DescriptorStoreOp>(
-          op))
+  if (isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp, tt::DescriptorStoreOp,
+          tt::DescriptorGatherOp, ttgi::DescriptorGatherOp>(op))
     return ttgi::isExpensiveLoadOrStore(op);
   // TODO: we should estimate the cost of the not propagating layout for
   // AtomicCAS for further performance consideration.
@@ -779,6 +816,10 @@ void LayoutPropagation::rewriteRegion(Region &region) {
           if (rewriteDescriptorStoreOp(descStoreOp))
             continue;
         }
+        if (auto scatterOp = dyn_cast<ttgi::DescriptorScatterOp>(&op)) {
+          if (rewriteDescriptorScatterOp(scatterOp))
+            continue;
+        }
         // If we don't need to rewrite the op we still need to remap the
         // operands.
         for (OpOperand &operand : op.getOpOperands()) {
@@ -1034,6 +1075,38 @@ bool LayoutPropagation::rewriteDescriptorStoreOp(
   return true;
 }
 
+// The scatter takes the analysis encoding only if that layout admits sub-group
+// block writes; otherwise the caller converts both operands back.
+bool LayoutPropagation::rewriteDescriptorScatterOp(
+    ttgi::DescriptorScatterOp scatterOp) {
+  Value src = scatterOp.getSrc();
+  auto it = layouts.find(src);
+  if (it == layouts.end())
+    return false;
+
+  LayoutInfo &info = it->second;
+  assert(info.encodings.size() == 1 &&
+         "we should have resolved to a single encoding");
+  Attribute targetEncoding = info.encodings[0];
+  // Nothing to sink; this also keeps encoding-less sources (null anchors) away
+  // from the helper.
+  if (getEncodingBeforeRewrite(src) == targetEncoding)
+    return false;
+  RankedTensorType newSrcType =
+      scatterOp.getSrc().getType().cloneWithEncoding(targetEncoding);
+  if (!ttgi::getScatterBlockWriteRuns(newSrcType))
+    return false;
+
+  scatterOp.getSrcMutable().assign(getValueAs(src, targetEncoding));
+
+  Value x = scatterOp.getXOffsets();
+  OpBuilder builder(scatterOp);
+  scatterOp.getXOffsetsMutable().assign(ttgi::buildConvertedXOffsets(
+      builder, scatterOp.getLoc(), getValueAs(x, getEncodingBeforeRewrite(x)),
+      newSrcType));
+  return true;
+}
+
 void LayoutPropagation::rewriteOp(Operation *op) {
   if (auto forOp = dyn_cast<scf::ForOp>(op))
     rewriteForOp(forOp);
@@ -1060,8 +1133,8 @@ void LayoutPropagation::rewriteOp(Operation *op) {
 bool canBeRemat(Operation *op) {
   if (hasEffect<MemoryEffects::Write>(op))
     return false;
-  if (isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp, tt::DescriptorStoreOp>(
-          op))
+  if (isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp, tt::DescriptorStoreOp,
+          tt::DescriptorGatherOp, ttgi::DescriptorGatherOp>(op))
     return !ttgi::isExpensiveLoadOrStore(op);
   if (isa<tt::AtomicRMWOp, tt::AtomicCASOp, tt::DotOp>(op))
     return false;
@@ -1085,11 +1158,21 @@ static bool isUnconstrainedShapeOp(Operation *op) {
   return isa<tt::ExpandDimsOp, tt::TransOp, tt::BroadcastOp>(op);
 }
 
+// Returns true if \p v is the x offsets of the descriptor gather \p op, which
+// takes them in the dim-1 slice of its result as expand_dims takes its source.
+static bool isGatherXOffsets(Operation *op, Value v) {
+  if (auto gather = dyn_cast<tt::DescriptorGatherOp>(op))
+    return gather.getXOffsets() == v;
+  if (auto gather = dyn_cast<ttgi::DescriptorGatherOp>(op))
+    return gather.getXOffsets() == v;
+  return false;
+}
+
 // Return true if the op is an expensive load that is a candidate for
 // rematerialization in the specific safe pattern below. The load has exactly
 // one use (a ttg::ConvertLayoutOp), and that convert feeds a linear
 // single-use chain of unconstrained shape ops (see isUnconstrainedShapeOp)
-// before reaching the real compute consumer. Example:
+// before reaching the real compute consumer, or a gather's x offsets. Example:
 //
 //   %0 = tt.descriptor_load %desc[%c0] : ... -> tensor<1024xf16, #src>
 //   %1 = ttg.convert_layout %0 : tensor<1024xf16, #src>
@@ -1107,8 +1190,9 @@ bool isExpensiveLoadRematCandidate(Operation *op) {
   if (hasEffect<MemoryEffects::Write>(op))
     return false;
 
-  // 1. Must be a Load or DescriptorLoad
-  if (!isa<tt::LoadOp, tt::DescriptorLoadOp>(op))
+  // 1. Must be a Load, DescriptorLoad or DescriptorGather
+  if (!isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp,
+           ttgi::DescriptorGatherOp>(op))
     return false;
 
   // 2. Must be expensive (only expensive loads need the bypass; cheap loads
@@ -1130,6 +1214,9 @@ bool isExpensiveLoadRematCandidate(Operation *op) {
   //    shape ops (see isUnconstrainedShapeOp), not a real-layout consumer such
   //    as a dot or store. A fork in the chain would duplicate the load; reject.
   Value current = user->getResult(0);
+  if (current.hasOneUse() &&
+      isGatherXOffsets(*current.getUsers().begin(), current))
+    return true;
   if (!current.hasOneUse() ||
       !isUnconstrainedShapeOp(*current.getUsers().begin()))
     return false;
@@ -1228,10 +1315,10 @@ void LayoutRematerialization::updateRematMapping(
   }
 }
 
-void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
-                                           DenseMap<Value, Attribute> &layout,
-                                           ttg::ConvertLayoutOp convertOp,
-                                           IRMapping &mapping) {
+void LayoutRematerialization::rewriteSlice(
+    SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+    const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
+    ttg::ConvertLayoutOp convertOp, IRMapping &mapping) {
   bool enableForLoopSupport = mlir::triton::tools::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
@@ -1247,8 +1334,10 @@ void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
   for (Value v : slice) {
     auto layoutIt = layout.find(v);
     assert(layoutIt != layout.end());
-    // If we already have a remat value for this value, use it.
-    if (Value remat = getRematValue(v, layoutIt->second)) {
+    // If we found a valid rematerialization for this value while constructing
+    // the slice, use that.
+    if (Value remat = existingRemats.lookup({v, layoutIt->second})) {
+      assert(getRematValue(v, layoutIt->second) == remat && "remat mismatch");
       mapping.map(v, remat);
       valuesWithExistingRemat.insert(v);
       continue;
@@ -1445,11 +1534,12 @@ void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
     opToDelete.insert(op);
 }
 
-void LayoutRematerialization::rewriteSlice(SetVector<Value> &slice,
-                                           DenseMap<Value, Attribute> &layout,
-                                           ttg::ConvertLayoutOp convertOp) {
+void LayoutRematerialization::rewriteSlice(
+    SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
+    const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
+    ttg::ConvertLayoutOp convertOp) {
   IRMapping mapping;
-  rewriteSlice(slice, layout, convertOp, mapping);
+  rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
 }
 
 void LayoutRematerialization::setEncoding(DenseMap<Value, Attribute> &values,
@@ -1669,10 +1759,9 @@ void LayoutRematerialization::forwardPropagateRemat(
 LogicalResult LayoutRematerialization::getConvertBackwardSlice(
     OpOperand &root, Attribute rootEncoding, SetVector<Value> &slice,
     DenseMap<Value, Attribute> &layout,
+    DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
     std::function<bool(Operation *)> stopPropagation) {
-  // Allow re-using existing conversions for a value. Check dominance of any
-  // reusable materializations against the root value. This is sufficient
-  // because the conversions are processed in post-order.
+  // Allow re-using existing conversions for a value if it dominates the use.
   auto getExistingConversion = [&](OpOperand &value, Attribute encoding) {
     Value remat = getRematValue(value.get(), encoding);
     if (!remat)
@@ -1681,6 +1770,7 @@ LogicalResult LayoutRematerialization::getConvertBackwardSlice(
     // dominates the current use of value.
     Operation *user = value.getOwner();
     if (domInfo.properlyDominates(remat, user)) {
+      existingRemats.try_emplace({value.get(), encoding}, remat);
       return remat;
     }
     // FIXME: If the current user is a conversion, then we know it will become
@@ -1694,6 +1784,10 @@ LogicalResult LayoutRematerialization::getConvertBackwardSlice(
     //   }
     //   return remat;
     // }
+
+    // There is an existing rematerialization, but it doesn't dominate all the
+    // uses we care about, so ensure it isn't used.
+    existingRemats[{value.get(), encoding}] = Value();
     return Value();
   };
 
@@ -1704,13 +1798,16 @@ LogicalResult LayoutRematerialization::getConvertBackwardSlice(
 LogicalResult LayoutRematerialization::getRematerializableSlice(
     OpOperand &root, Attribute rootEncoding, SetVector<Value> &sliceArg,
     DenseMap<Value, Attribute> &layoutArg,
+    DenseMap<std::pair<Value, Attribute>, Value> &existingRematsArg,
     std::function<bool(Operation *)> stopPropagation) {
   // Operate on copies of the input, we do not want to modify them unless we
   // have succeeded.
   SetVector<Value> slice = sliceArg;
   DenseMap<Value, Attribute> layout = layoutArg;
-  LogicalResult result = getConvertBackwardSlice(root, rootEncoding, slice,
-                                                 layout, stopPropagation);
+  DenseMap<std::pair<Value, Attribute>, Value> existingRemats =
+      existingRematsArg;
+  LogicalResult result = getConvertBackwardSlice(
+      root, rootEncoding, slice, layout, existingRemats, stopPropagation);
   if (result.failed() || slice.empty())
     return failure();
 
@@ -1766,6 +1863,7 @@ LogicalResult LayoutRematerialization::getRematerializableSlice(
 
   sliceArg = std::move(slice);
   layoutArg = std::move(layout);
+  existingRematsArg = std::move(existingRemats);
   return success();
 }
 
@@ -1851,8 +1949,8 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
   if (auto tensorTy = dyn_cast<RankedTensorType>(result.getType())) {
     elementCount = tensorTy.getNumElements();
     auto elemType = tensorTy.getElementType();
-    if (elemType.isIntOrFloat()) {
-      dtypeBitWidth = elemType.getIntOrFloatBitWidth();
+    if (!isa<tt::PointerType>(elemType)) {
+      dtypeBitWidth = getIntOrFloatOrPtrBitWidth(elemType);
     }
   }
   if (elementCount < minElementCount) {
@@ -1975,8 +2073,10 @@ static unsigned getCostFactor(Value result, Attribute rematEncoding) {
 }
 
 /// Determine whether rematerializing \p slice into the encodings in \p layout
-/// is beneficial given that it will eliminate \p convertOp and require creating
-/// new convert ops with cost \p newCvtCost.
+/// is beneficial given that it will eliminate \p convertOp. \p newCvtCost is
+/// the cost the caller adds on top of what is priced here: the new convert ops
+/// it creates, and any other work the relabeled slice does that this function
+/// does not see (it prices a load only when the load is duplicated).
 static bool isRematBeneficial(
     ttg::ConvertLayoutOp convertOp, const SetVector<Value> &slice,
     const DenseMap<Value, Attribute> &layout, int64_t newCvtCost,
@@ -2021,8 +2121,8 @@ static bool isRematBeneficial(
     if (!isOpUsedOutsideSlice)
       continue;
 
-    if (isa<tt::LoadOp, tt::DescriptorLoadOp>(op) ||
-        isa<ttg::LocalLoadOp>(op)) {
+    if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp,
+            ttgi::DescriptorGatherOp, ttg::LocalLoadOp>(op)) {
       for (Value result : op->getResults())
         rematerialisationCost += 8 * getByteCount(result);
     } else if (isa<tt::ReduceOp>(op)) {
@@ -2144,8 +2244,10 @@ void LayoutRematerialization::backwardRematerialization(
   // rematerialized.
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
+  DenseMap<std::pair<Value, Attribute>, Value> existingRemats;
   LogicalResult result = getRematerializableSlice(
-      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout);
+      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
+      existingRemats);
   if (result.failed()) {
     LDBG("  getRematerializableSlice failed");
     if (succeeded(rematerializeUpToAnchors(convertOp)))
@@ -2176,7 +2278,7 @@ void LayoutRematerialization::backwardRematerialization(
   auto nonSliceOnlyValues = getNonSliceOnlyValues(slice, convertOp);
 
   // 4. Rewrite the slice.
-  rewriteSlice(slice, layout, convertOp);
+  rewriteSlice(slice, layout, existingRemats, convertOp);
 
   // Build forward propagation candidates using pre-rewrite analysis.
   DenseMap<Value, Attribute> forwardPropagateCandidates;
@@ -2242,9 +2344,32 @@ void LayoutRematerialization::backwardRematerialization(
   forwardPropagateRemat(forwardPropagateCandidates);
 }
 
+/// Whether \p convertOp produces a scale operand of a tt.dot_scaled and
+/// nothing else. Such a convert targets the linear layout the block scaled DPAS
+/// takes its scales in, which no other op can consume in place of it.
+static bool feedsDotScaledScale(ttg::ConvertLayoutOp convertOp) {
+  Value result = convertOp.getResult();
+  if (!result.hasOneUse() ||
+      !isa<ttg::LinearEncodingAttr>(convertOp.getType().getEncoding()))
+    return false;
+  auto dotScaled = dyn_cast<tt::DotScaledOp>(*result.getUsers().begin());
+  return dotScaled &&
+         (dotScaled.getAScale() == result || dotScaled.getBScale() == result);
+}
+
 // When the backward slice of a convert in a loop to an MMA-derived layout is
 // blocked by anchors, relabel single-use rank-1 loads into that layout and
 // convert the other anchors defined outside the loop once.
+//
+// The scale operands of a tt.dot_scaled are handled the same way (#8931). Left
+// alone, their convert goes from a blocked layout to a layout that replicates
+// the scales across lanes and warps, which is a round trip through SLM between
+// two work-group barriers in every iteration. When the convert's source is a
+// load whose only use is the convert, that load is relabeled into the scale
+// layout, wherever it is. When the source is computed from other values, the
+// rules above apply to them: a load before the loop is converted once there.
+// Every load relabeled for a scale, directly or through shape ops, is charged
+// for the reads that the replication of the scale layout adds.
 LogicalResult LayoutRematerialization::rematerializeUpToAnchors(
     ttg::ConvertLayoutOp convertOp) {
   auto loop = convertOp->getParentOfType<scf::ForOp>();
@@ -2254,8 +2379,14 @@ LogicalResult LayoutRematerialization::rematerializeUpToAnchors(
   Attribute parentEnc = targetEnc;
   if (auto sliceEnc = dyn_cast<ttg::SliceEncodingAttr>(targetEnc))
     parentEnc = sliceEnc.getParent();
-  if (!isa<ttg::MmaEncodingTrait>(parentEnc))
+  bool isScale = feedsDotScaledScale(convertOp);
+  if (!isa<ttg::MmaEncodingTrait>(parentEnc) && !isScale)
     return failure();
+  // The load a scale convert takes its source from directly, if any.
+  Operation *scaleLoad = nullptr;
+  if (Operation *def = convertOp.getSrc().getDefiningOp();
+      isScale && isa_and_nonnull<tt::LoadOp, tt::DescriptorLoadOp>(def))
+    scaleLoad = def;
 
   auto isRelabeledLoad = [&](Operation *op) {
     if (!isa<tt::LoadOp, tt::DescriptorLoadOp>(op) ||
@@ -2263,8 +2394,13 @@ LogicalResult LayoutRematerialization::rematerializeUpToAnchors(
         !ttgi::isExpensiveLoadOrStore(op))
       return false;
     Value result = op->getResult(0);
+    if (!result.hasOneUse())
+      return false;
+    // The scale load's single use is the convert itself.
+    if (op == scaleLoad)
+      return true;
     auto type = dyn_cast<RankedTensorType>(result.getType());
-    return type && type.getRank() == 1 && result.hasOneUse() &&
+    return type && type.getRank() == 1 &&
            isUnconstrainedShapeOp(*result.getUsers().begin());
   };
   auto isLoopInvariantAnchor = [&](Operation *op) {
@@ -2274,8 +2410,10 @@ LogicalResult LayoutRematerialization::rematerializeUpToAnchors(
 
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
+  DenseMap<std::pair<Value, Attribute>, Value> existingRemats;
   if (failed(getConvertBackwardSlice(convertOp.getSrcMutable(), targetEnc,
-                                     slice, layout, isLoopInvariantAnchor)))
+                                     slice, layout, existingRemats,
+                                     isLoopInvariantAnchor)))
     return failure();
 
   SmallVector<Value> anchors;
@@ -2323,9 +2461,27 @@ LogicalResult LayoutRematerialization::rematerializeUpToAnchors(
   int64_t anchorCvtCost = 0;
   for (Value anchor : anchors)
     anchorCvtCost += getConvertCost(anchor, layout[anchor], convertCostCache);
+  // isRematBeneficial prices a load only when it is duplicated. The scale
+  // layout replicates the tensor, so a load relabeled into it, or into a
+  // layout inferred from it through shape ops, reads each element once per
+  // replica: charge every relabeled load for the reads this adds. Each
+  // replicated element is a per-lane gather, so it is priced at 32 bits at
+  // least, as the convert it replaces is.
+  int64_t scaleLoadCost = 0;
+  if (isScale) {
+    for (Value v : slice) {
+      Operation *op = v.getDefiningOp();
+      if (!op || !isRelabeledLoad(op))
+        continue;
+      scaleLoadCost += 8 *
+                       getByteCount(v, /*minElementCount=*/0,
+                                    /*minBitWidth=*/32) *
+                       (getCostFactor(v, layout.lookup(v)) - 1);
+    }
+  }
   if (anchorCvtCost >
           getConvertCost(convertOp.getSrc(), targetEnc, convertCostCache) ||
-      !isRematBeneficial(convertOp, slice, layout, /*newCvtCost=*/0,
+      !isRematBeneficial(convertOp, slice, layout, scaleLoadCost,
                          convertCostCache))
     return failure();
 
@@ -2338,7 +2494,7 @@ LogicalResult LayoutRematerialization::rematerializeUpToAnchors(
     mapping.map(anchor, ttg::ConvertLayoutOp::create(
                             builder, convertOp.getLoc(), newType, anchor));
   }
-  rewriteSlice(slice, layout, convertOp, mapping);
+  rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
   return success();
 }
 
@@ -2421,9 +2577,11 @@ void LayoutRematerialization::hoistConvertDotOperand(
 
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
+  DenseMap<std::pair<Value, Attribute>, Value> existingRemats;
   // Set-up the conversion "cache"
   LogicalResult result = getConvertBackwardSlice(
-      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout, stop);
+      convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
+      existingRemats, stop);
   if (result.failed())
     return;
 
@@ -2436,17 +2594,19 @@ void LayoutRematerialization::hoistConvertDotOperand(
   // sub-group-transpose-through-SLM fallback and disabling block I/O on the
   // load. See issue #6737.
   Type elemType = targetType.getElementType();
-  if (elemType.isIntOrFloat()) {
-    unsigned targetBitwidth = elemType.getIntOrFloatBitWidth();
+  if (!isa<tt::PointerType>(elemType)) {
+    unsigned targetBitwidth = getIntOrFloatOrPtrBitWidth(elemType);
     for (Value v : slice) {
       Operation *def = v.getDefiningOp();
       if (!def || !isa<tt::LoadOp, tt::DescriptorLoadOp>(def))
         continue;
       auto loadTy = cast<RankedTensorType>(v.getType());
-      if (loadTy.getElementType().getIntOrFloatBitWidth() != targetBitwidth) {
+      unsigned loadBitwidth =
+          getIntOrFloatOrPtrBitWidth(loadTy.getElementType());
+      if (loadBitwidth != targetBitwidth) {
         LDBG("  Leaf load element bitwidth ("
-             << loadTy.getElementType().getIntOrFloatBitWidth()
-             << ") differs from convert target bitwidth (" << targetBitwidth
+             << loadBitwidth << ") differs from convert target bitwidth ("
+             << targetBitwidth
              << "); skipping hoist to avoid degrading dot-operand encoding");
         return;
       }
@@ -2499,7 +2659,26 @@ void LayoutRematerialization::hoistConvertDotOperand(
       DBGS() << "    " << v << '\n';
   });
 
-  rewriteSlice(innerSlice, layout, convertOp, mapping);
+  rewriteSlice(innerSlice, layout, existingRemats, convertOp, mapping);
+}
+
+// Retry backward rematerialization on dot operand converts of single-use loads,
+// such as those hoistConvertDotOperand leaves when an anchor blocked the slice.
+void LayoutRematerialization::foldDotOperandConvertsIntoLoads() {
+  SmallVector<ttg::ConvertLayoutOp> convertOps;
+  funcOp.walk([&](ttg::ConvertLayoutOp convertOp) {
+    Value src = convertOp.getSrc();
+    Operation *defOp = src.getDefiningOp();
+    if (isa<ttg::DotOperandEncodingAttr>(convertOp.getType().getEncoding()) &&
+        isa_and_nonnull<tt::LoadOp, tt::DescriptorLoadOp>(defOp) &&
+        src.hasOneUse())
+      convertOps.push_back(convertOp);
+  });
+  for (ttg::ConvertLayoutOp convertOp : convertOps) {
+    backwardRematerialization(convertOp);
+    if (opToDelete.contains(convertOp))
+      LDBG("folded dot operand convert into load " << convertOp.getSrc());
+  }
 }
 
 // For convert left we try to hoist them above type extension to reduce the cost
@@ -2530,9 +2709,10 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
   // 1. Take a backward slice of all the tensor dependencies.
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
+  DenseMap<std::pair<Value, Attribute>, Value> existingRemats;
   LogicalResult result = getRematerializableSlice(
       convertOp.getSrcMutable(), targetType.getEncoding(), slice, layout,
-      isExtOrBroadcastOp);
+      existingRemats, isExtOrBroadcastOp);
   if (result.failed())
     return;
 
@@ -2551,7 +2731,7 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
       // If we can rematerialize the rest of the ext slice we can ignore this
       // ext as it won't need a convert.
       if (succeeded(getRematerializableSlice(op->getOpOperand(0), srcEncoding,
-                                             slice, layout)))
+                                             slice, layout, existingRemats)))
         continue;
       extOrBroadcastOps.emplace_back(op, srcEncoding);
       newCvtCost +=
@@ -2590,7 +2770,7 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
     slice.remove(op->getResult(0));
   }
   // 3. Rewrite the slice.
-  rewriteSlice(slice, layout, convertOp, mapping);
+  rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
 }
 
 void LayoutRematerialization::hoistConvertIntoConditionals(
@@ -2599,10 +2779,11 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   // stopping at conditionals. This subslice is used to initialize the analysis.
   SetVector<Value> slice;
   DenseMap<Value, Attribute> layout;
+  DenseMap<std::pair<Value, Attribute>, Value> existingRemats;
   auto isIfOp = [](Operation *op) { return isa<scf::IfOp>(op); };
   if (failed(getRematerializableSlice(convertOp.getSrcMutable(),
                                       convertOp.getType().getEncoding(), slice,
-                                      layout, isIfOp)))
+                                      layout, existingRemats, isIfOp)))
     return;
 
   // These are the conditional edges above which conversions should be hoisted.
@@ -2636,17 +2817,19 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
 
     auto newSlice = slice;
     auto newLayout = layout;
+    auto newExistingRemats = existingRemats;
 
     LogicalResult thenResult = getRematerializableSlice(
-        thenRes, rootLayout, newSlice, newLayout, isIfOp);
+        thenRes, rootLayout, newSlice, newLayout, newExistingRemats, isIfOp);
     LogicalResult elseResult = getRematerializableSlice(
-        elseRes, rootLayout, newSlice, newLayout, isIfOp);
+        elseRes, rootLayout, newSlice, newLayout, newExistingRemats, isIfOp);
 
     // If propagation across both edges of this conditional succeeded, then we
     // don't need to hoist across it. Merge into the current slice.
     if (succeeded(thenResult) && succeeded(elseResult)) {
       slice = std::move(newSlice);
       layout = std::move(newLayout);
+      existingRemats = std::move(newExistingRemats);
       continue;
     }
 
@@ -2667,6 +2850,7 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
 
     slice = std::move(newSlice);
     layout = std::move(newLayout);
+    existingRemats = std::move(newExistingRemats);
     // The layout conversion can be rematerialized along one edge but not the
     // other. We can hoist the conversion into the other branch. Push this
     // into the subslice list for analysis.
@@ -2727,7 +2911,7 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     return;
   }
 
-  rewriteSlice(slice, layout, convertOp, mapping);
+  rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
 }
 
 bool backwardRematerialization(
@@ -2759,6 +2943,14 @@ void hoistConvert(
     {
       LayoutRematerialization layoutRemat(funcOp, convertCostCache);
       layoutRemat.hoistConvertDotOperand();
+      layoutRemat.cleanup();
+    }
+    // The hoists leave the original producers dead but alive; erase them so a
+    // load whose convert was hoisted has a single use.
+    eraseTriviallyDeadOps(funcOp);
+    {
+      LayoutRematerialization layoutRemat(funcOp, convertCostCache);
+      layoutRemat.foldDotOperandConvertsIntoLoads();
       layoutRemat.cleanup();
     }
   });

@@ -48,7 +48,6 @@ TEST:
     --vllm-lora
     --vllm-batch-invariant
     --vllm-model-ops
-    --vllm-v1-runner
     --install-vllm
     --sglang
     --sglang-attention
@@ -58,6 +57,8 @@ TEST:
     --sglang-gdn
     --sglang-kda
     --sglang-spec
+    --sglang-memory
+    --sglang-diffusion
     --sglang-e2e
     --install-sglang
     --install-sgl-kernel-xpu
@@ -123,6 +124,8 @@ TEST_SGLANG_MAMBA=false
 TEST_SGLANG_GDN=false
 TEST_SGLANG_KDA=false
 TEST_SGLANG_SPEC=false
+TEST_SGLANG_MEMORY=false
+TEST_SGLANG_DIFFUSION=false
 TEST_SGLANG_E2E=false
 INSTALL_SGLANG=false
 INSTALL_SGL_KERNEL_XPU=false
@@ -144,7 +147,6 @@ TEST_VLLM_TDESC=false
 TEST_VLLM_LORA=false
 TEST_VLLM_BATCH_INVARIANT=false
 TEST_VLLM_MODEL_OPS=false
-TEST_VLLM_V1_RUNNER=false
 INSTALL_VLLM=false
 TEST_TRITON_KERNELS=false
 VENV=false
@@ -336,6 +338,16 @@ while (( $# != 0 )); do
       TEST_DEFAULT=false
       shift
       ;;
+    --sglang-memory)
+      TEST_SGLANG_MEMORY=true
+      TEST_DEFAULT=false
+      shift
+      ;;
+    --sglang-diffusion)
+      TEST_SGLANG_DIFFUSION=true
+      TEST_DEFAULT=false
+      shift
+      ;;
     --sglang-e2e)
       TEST_SGLANG_E2E=true
       TEST_DEFAULT=false
@@ -443,11 +455,6 @@ while (( $# != 0 )); do
       ;;
     --vllm-model-ops)
       TEST_VLLM_MODEL_OPS=true
-      TEST_DEFAULT=false
-      shift
-      ;;
-    --vllm-v1-runner)
-      TEST_VLLM_V1_RUNNER=true
       TEST_DEFAULT=false
       shift
       ;;
@@ -1017,6 +1024,8 @@ run_sglang_tests() {
   run_sglang_gdn_tests
   run_sglang_kda_tests
   run_sglang_spec_tests
+  run_sglang_memory_tests
+  run_sglang_diffusion_tests
   run_sglang_e2e_tests
 }
 
@@ -1067,7 +1076,7 @@ run_sglang_moe_tests() {
   TRITON_TEST_SUITE=sglang_moe \
     run_pytest_command -vvv \
       test/registered/moe/test_fused_moe.py \
-      test/registered/lora/test_fused_moe_lora_kernel.py
+      test/registered/kernels/ops/lora/test_fused_moe_lora_kernel.py
 }
 
 run_sglang_mamba_tests() {
@@ -1090,10 +1099,18 @@ run_sglang_gdn_tests() {
   echo "********************************************************"
 
   enter_sglang_test_env
-  # Gated delta rule (fla kernels, with XPU overrides upstream).
+  # Gated delta rule (fla kernels, with XPU overrides upstream), plus the other
+  # Triton kernels of the Qwen3.5 hybrid layers: the GDN projection splits and
+  # gated RMSNorm, and the QK norm and sigmoid output gate of the attention
+  # layers. sglang-test-fix.patch makes them device-agnostic.
   TRITON_TEST_SUITE=sglang_gdn \
     run_pytest_command -vvv \
-      test/registered/attention/test_chunk_gated_delta_rule.py
+      test/registered/attention/test_chunk_gated_delta_rule.py \
+      test/registered/attention/test_gdn_fused_split_head_ratios.py \
+      test/registered/attention/test_gdn_prefill_layout.py \
+      test/registered/kernels/ops/attention/test_gdn_mis_output.py \
+      test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py \
+      test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
 }
 
 run_sglang_kda_tests() {
@@ -1118,6 +1135,33 @@ run_sglang_spec_tests() {
   TRITON_TEST_SUITE=sglang_spec \
     run_pytest_command -vvv \
       test/registered/spec/dspark/test_dspark_kernel_parity.py
+}
+
+run_sglang_memory_tests() {
+  echo "********************************************************"
+  echo "******  Running SGLang memory tests              *******"
+  echo "********************************************************"
+
+  enter_sglang_test_env
+  # Paged KV allocator kernels (alloc_extend_kernel, alloc_decode_kernel) against
+  # a scalar oracle. sglang-test-fix.patch makes the test device-agnostic.
+  TRITON_TEST_SUITE=sglang_memory \
+    run_pytest_command -vvv \
+      test/registered/kernels/ops/memory/test_paged_allocator.py
+}
+
+run_sglang_diffusion_tests() {
+  echo "********************************************************"
+  echo "******  Running SGLang diffusion tests           *******"
+  echo "********************************************************"
+
+  enter_sglang_test_env
+  # Wan causal-VAE cache kernels (Wan2.2 VAE encode/decode).
+  # Only these tests of test_layout.py: the rest of the file covers CUDA-only kernels.
+  TRITON_TEST_SUITE=sglang_diffusion \
+    run_pytest_command -vvv \
+      test/registered/kernels/ops/diffusion/test_layout.py::test_cat_pad_channels_last_3d_bitwise \
+      test/registered/kernels/ops/diffusion/test_layout.py::test_dup_up3d_add_bitwise
 }
 
 run_sglang_e2e_tests() {
@@ -1145,6 +1189,7 @@ run_liger_install() {
     cd Liger-Kernel
     git checkout "$(<../benchmarks/third_party/liger/liger-pin.txt)"
     echo "Liger-Kernels commit: '$(git rev-parse HEAD)'"
+    # liger-fix.patch is anchored to the commit in liger-pin.txt; regenerate it when the pin changes
     git apply ../benchmarks/third_party/liger/liger-fix.patch --allow-empty
     cd ..
   fi
@@ -1152,7 +1197,8 @@ run_liger_install() {
   if ! pip list | grep "liger_kernel" ; then
     # Liger requires transformers<5.0
     # https://github.com/linkedin/Liger-Kernel/issues/978
-    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets -e Liger-Kernel
+    # pillow: without it the multimodal tests (llava, mllama, paligemma, gemma3) fail or are skipped
+    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets pillow -e Liger-Kernel
   fi
 }
 
@@ -1164,6 +1210,8 @@ run_liger_tests() {
 
   run_liger_install
   run_test_deps_install
+  # Needed for --skip-from-file with scripts/skiplist/*/liger.txt
+  pip install 'pytest-skip>=0.3.0'
   TRITON_TEST_SUITE=liger \
     run_pytest_command -vvv Liger-Kernel/test/
 }
@@ -1203,7 +1251,6 @@ run_vllm_tests() {
   run_vllm_lora_tests
   run_vllm_batch_invariant_tests
   run_vllm_model_ops_tests
-  run_vllm_v1_runner_tests
 }
 
 
@@ -1215,9 +1262,8 @@ run_vllm_spec_decode_tests() {
   enter_vllm_test_env
   # Include test_max_len.py fully (small file, extra tests won't hurt) to keep
   # everything in a single pytest command and avoid overwriting the junit report.
-  VLLM_USE_V2_MODEL_RUNNER=1 TRITON_TEST_SUITE=vllm_spec_decode \
+  TRITON_TEST_SUITE=vllm_spec_decode \
     run_pytest_command -vvv \
-      tests/v1/spec_decode/test_eagle.py \
       tests/v1/spec_decode/test_mtp.py \
       tests/v1/spec_decode/test_max_len.py \
       tests/v1/spec_decode/test_speculators_eagle3.py \
@@ -1226,8 +1272,7 @@ run_vllm_spec_decode_tests() {
       tests/v1/worker/test_gpu_rejection_sampler_i64.py \
       tests/v1/worker/test_gpu_rejection_sampler_chunking.py \
       tests/v1/spec_decode/test_acceptance_estimator.py \
-      tests/v1/spec_decode/test_dflash_prepare_inputs.py \
-      tests/v1/sample/test_rejection_sampler.py
+      tests/v1/spec_decode/test_dflash_prepare_inputs.py
 }
 
 
@@ -1240,13 +1285,11 @@ run_vllm_mrv2_tests() {
   # test_hybrid_chunked_prefill.py is end-to-end (loads a model) and is the only
   # test reaching the MRv2 rope/mrope position and spec-decode bookkeeping kernels.
   # It runs its engine in-process and leaves device memory allocated, so keep it last.
-  VLLM_USE_V2_MODEL_RUNNER=1 TRITON_TEST_SUITE=vllm_mrv2 \
+  TRITON_TEST_SUITE=vllm_mrv2 \
     run_pytest_command -vvv \
       tests/v1/worker/test_gpu_model_runner.py \
-      tests/v1/worker/test_gpu_input_batch.py \
       tests/v1/worker/test_gpu_input_batch_v2.py \
       tests/v1/worker/test_gpu_model_runner_v2_eplb.py \
-      tests/v1/sample/test_sampler.py \
       tests/v1/sample/test_logprobs.py \
       tests/v1/worker/test_gpu_gumbel_sample.py \
       tests/v1/worker/test_gpu_logits_processors.py \
@@ -1305,7 +1348,7 @@ run_vllm_triton_attn_tests() {
   # _fwd_grouped_kernel_stage1, _fwd_kernel_stage2, kernel_unified_attention_2d,
   # kernel_unified_attention_3d, reduce_segments, reshape_and_cache_kernel_flash,
   # plus the DeepSeek-V4 sparse MLA / compressor / KV cache, DCP and DiffKV kernels.
-  VLLM_USE_V2_MODEL_RUNNER=1 TRITON_TEST_SUITE=vllm_triton_attn \
+  TRITON_TEST_SUITE=vllm_triton_attn \
     run_pytest_command -vvv \
       tests/v1/attention/test_mla_backends.py \
       tests/v1/attention/test_attention_backends.py \
@@ -1565,24 +1608,6 @@ run_vllm_model_ops_tests() {
 }
 
 
-run_vllm_v1_runner_tests() {
-  echo "********************************************************"
-  echo "******  Running vLLM V1 model runner tests       *******"
-  echo "********************************************************"
-
-  enter_vllm_test_env
-  # Kernels only reached on the V1 model runner: ComputeSlotMappingKernel (V1 block
-  # table), and copy_and_expand_eagle_inputs_kernel from speculative methods Model
-  # Runner V2 rejects (draft_model, parallel drafting)
-  VLLM_USE_V2_MODEL_RUNNER=0 TRITON_TEST_SUITE=vllm_v1_runner \
-    run_pytest_command -vvv \
-      "tests/v1/e2e/test_hybrid_chunked_prefill.py::test_mtp_speculative_mixed_batch_short_prefill[False-qwen]" \
-      tests/v1/spec_decode/test_eagle.py::test_set_inputs_first_pass_draft_model \
-      tests/v1/spec_decode/test_eagle.py::test_set_inputs_first_pass_parallel_drafting \
-      tests/v1/spec_decode/test_eagle.py::test_propose_stores_probabilistic_draft_probs
-}
-
-
 run_triton_kernels_tests() {
   echo "***************************************************"
   echo "******    Running Triton Kernels tests      *******"
@@ -1709,6 +1734,12 @@ test_triton() {
   if [ "$TEST_SGLANG_SPEC" == true ]; then
     run_sglang_spec_tests
   fi
+  if [ "$TEST_SGLANG_MEMORY" == true ]; then
+    run_sglang_memory_tests
+  fi
+  if [ "$TEST_SGLANG_DIFFUSION" == true ]; then
+    run_sglang_diffusion_tests
+  fi
   if [ "$TEST_SGLANG_E2E" == true ]; then
     run_sglang_e2e_tests
   fi
@@ -1768,9 +1799,6 @@ test_triton() {
   fi
   if [ "$TEST_VLLM_MODEL_OPS" == true ]; then
     run_vllm_model_ops_tests
-  fi
-  if [ "$TEST_VLLM_V1_RUNNER" == true ]; then
-    run_vllm_v1_runner_tests
   fi
   if [ "$TEST_TRITON_KERNELS" == true ]; then
     run_triton_kernels_tests

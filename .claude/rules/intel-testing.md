@@ -144,6 +144,8 @@ build/.../bin/triton-opt test/TritonIntelGPU/loop-pipeline.mlir -tritonintelgpu-
 
 **Do not guess** architecture detection function names (`is_xpu_*()`) or device capability checks — read them from `.claude/reference/passes-and-testing-reference.md`.
 
+Key XPU test paths on what the compiler decides: `xpu_properties()` (the backend's properties) or the compiled kernel (`kernel.metadata`, TTGIR module attributes), not on `is_xpu_<arch>()`. The `no-xpu-arch-name-checks` pre-commit hook enforces this; a line that must check the name says why with `# arch-name-ok: <reason>`.
+
 ### Pytest Markers and Decorators
 
 **Parameterization:**
@@ -159,9 +161,7 @@ def test_binary_op(dtype_x, dtype_y, op, num_ctas, device):
 **Conditional skip/xfail:**
 ```python
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
-@pytest.mark.xfail(
-    not triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io'],
-    reason="Block loads not supported", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported", run=False)
 def test_block_io(device):
     ...
 ```

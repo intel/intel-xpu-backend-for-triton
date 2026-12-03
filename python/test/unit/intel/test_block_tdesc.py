@@ -1,4 +1,5 @@
 import functools
+import os
 import re
 import pytest
 import torch
@@ -6,13 +7,14 @@ import pathlib
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu, is_xpu_cri
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 
 @pytest.mark.parametrize("M, N",
                          [[256, 64], [256, 32], [128, 32], [128, 16], [64, 64], [64, 32], [32, 32], [16, 64], [16, 16]])
 @pytest.mark.parametrize("dtype_str", ["float32", "float16", "int8"])
 @pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor tests are specific to the XPU backend")
+@pytest.mark.enable_warmup
 def test_tdesc_load_store(M, N, dtype_str, device, tmp_path: pathlib.Path):
     num_warps = 4
     threads_per_warp = 32
@@ -67,6 +69,7 @@ def test_tdesc_load_store(M, N, dtype_str, device, tmp_path: pathlib.Path):
                          [[256, 64], [256, 32], [128, 32], [128, 16], [64, 64], [64, 32], [32, 32], [16, 64], [16, 16]])
 @pytest.mark.parametrize("dtype_str", ["float32", "float16", "int8"])
 @pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor tests are specific to the XPU backend")
+@pytest.mark.enable_warmup
 def test_tdesc_load_zero_padding(M, N, dtype_str, device, tmp_path: pathlib.Path):
     """Load a MxN block through a descriptor whose shape is (M-1)x(N-1).
 
@@ -198,7 +201,7 @@ def _has_2d_block_io():
     """Check if current device supports 2D block I/O."""
     if not is_xpu():
         return False
-    return triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False)
+    return xpu_properties()['has_2d_block_io']
 
 
 def _count_2d_block_loads(llir):
@@ -364,9 +367,12 @@ def _run_neg_col(dtype_str, which, trans, mis, col, device, pad="zero", rw=64, c
                                                      ("int8", 0, 0), ("int8", 1, 1)])
 @pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
 @pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+@pytest.mark.enable_warmup
 def test_tdesc_negative_col_packed_aligned_base(dtype_str, which, trans, device, with_allocator):
     # -4 is legal for every dtype here (int8 needs a multiple of 4 elements).
     out, expected, kernel = _run_neg_col(dtype_str, which, trans, mis=0, col=-4, device=device)
+    if is_compile_warmup():
+        return
     assert _count_2d_calls(kernel.asm["llir"], "Load") > 0, "the load must stay on 2D block I/O"
     torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
 
@@ -396,6 +402,8 @@ def test_tdesc_nan_padding_transposed_non_square(which, r0, device, with_allocat
 def _unaffected_load_calls(dtype_str, which, trans, rw, cl, device):
     """2D load calls of the same kernel at column 0, where no negative-column handling is needed."""
     kernel = _run_neg_col(dtype_str, which, trans, mis=0, col=0, device=device, rw=rw, cl=cl)[2]
+    if is_compile_warmup():
+        return 0  # only the compilation matters; a warmup launch returns no kernel
     calls = _count_2d_calls(kernel.asm["llir"], "Load")
     assert calls > 0, "the reference kernel must use 2D block loads"
     return calls
@@ -414,10 +422,14 @@ def _unaffected_load_calls(dtype_str, which, trans, rw, cl, device):
 ])
 @pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
 @pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+@pytest.mark.enable_warmup
 def test_tdesc_negative_col_misaligned_base(dtype_str, which, trans, col, runtime, mis, device, with_allocator):
     out, expected, kernel = _run_neg_col(dtype_str, which, trans, mis, col, device, runtime_col=runtime)
-    assert _count_2d_calls(kernel.asm["llir"], "Load") == _unaffected_load_calls(dtype_str, which, trans, 64, 64,
-                                                                                 device)
+    # Also compiles the reference kernel, which the real run needs.
+    unaffected = _unaffected_load_calls(dtype_str, which, trans, 64, 64, device)
+    if is_compile_warmup():
+        return
+    assert _count_2d_calls(kernel.asm["llir"], "Load") == unaffected
     torch.testing.assert_close(out, expected, rtol=0, atol=0, equal_nan=True)
 
 
@@ -451,6 +463,7 @@ def _neg_col_store_kernel(x_ptr, LD, OFF, OFFC: tl.constexpr, RW: tl.constexpr, 
 ])
 @pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
 @pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+@pytest.mark.enable_warmup
 def test_tdesc_store_negative_col_misaligned_base(dtype_str, col, runtime, stays_2d, mis, device, with_allocator):
     dtype = getattr(torch, dtype_str)
     eb = torch.empty(0, dtype=dtype).element_size()
@@ -470,7 +483,63 @@ def test_tdesc_store_negative_col_misaligned_base(dtype_str, col, runtime, stays
         if 0 <= col + j < cl:
             tensor[:, col + j] = v[:, j]
     assert torch.equal(buf.cpu(), expected)
+    if is_compile_warmup():
+        return
     if dtype_str == "float16":  # int8 tiles are wider, so whether they straddle is not asserted
-        if is_xpu_cri():
-            pytest.xfail("`stays_2d` assumes a 64-byte message (span 32 for float16); CRI's span differs")
+        alignment = re.search(r"ttig\.2d_block_io_base_alignment = (\d+)", kernel.asm["ttgir"])
+        if alignment and int(alignment.group(1)) <= 4:
+            pytest.xfail("`stays_2d` models the 64-byte base-alignment compensation, which the kernel's "
+                         "base alignment (<= 4) skips")
         assert (_count_2d_calls(kernel.asm["llir"], "Store") > 0) == stays_2d
+
+
+@triton.jit
+def _wide_row_store_kernel(c_ptr, a_ptr, b_ptr, M, N, LDC: tl.constexpr, K: tl.constexpr, BM: tl.constexpr,
+                           BN: tl.constexpr, DESC: tl.constexpr):
+    rm = tl.program_id(0) * BM + tl.arange(0, BM)
+    rn = tl.program_id(1) * BN + tl.arange(0, BN)
+    rk = tl.arange(0, K)
+    a = tl.load(a_ptr + rm[:, None] * K + rk[None, :])
+    b = tl.load(b_ptr + rk[:, None] * (2 * BN) + rn[None, :])
+    c = tl.dot(a, b).to(c_ptr.dtype.element_ty)
+    if DESC:
+        desc = tl.make_tensor_descriptor(c_ptr, shape=(M, N), strides=(LDC, 1), block_shape=(BM, BN))
+        desc.store([tl.program_id(0) * BM, tl.program_id(1) * BN], c)
+    else:
+        tl.store(c_ptr + rm[:, None] * LDC + rn[None, :], c, mask=rm[:, None] < M)
+
+
+# 16-bit DPAS results are stored as 32-wide (64 B) rows through GenISA, with the register image as-is (issue #8723).
+# The descriptor ends 16 columns into a widened row; the pointer store masks rows only. Everything outside the result
+# must stay unchanged.
+@pytest.mark.parametrize("dtype_str", ["bfloat16", "float16"])
+@pytest.mark.parametrize("desc", [True, False])
+@pytest.mark.parametrize("BM, BN, num_warps", [(256, 64, 8), (64, 32, 4)])
+@pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+@pytest.mark.enable_warmup
+def test_tdesc_wide_row_store(dtype_str, desc, BM, BN, num_warps, device, with_allocator):
+    dtype = getattr(torch, dtype_str)
+    K, M, LDC = 32, 2 * BM - 16, 2 * BN + 32
+    N = BN + 16 if desc else 2 * BN
+    a = torch.randint(-2, 3, (2 * BM, K), dtype=torch.int8).to(dtype).to(device)
+    b = torch.randint(-2, 3, (K, 2 * BN), dtype=torch.int8).to(dtype).to(device)
+    c = torch.full((2 * BM, LDC), -7, dtype=dtype, device=device)
+    kernel = _wide_row_store_kernel[(2, 2)](c, a, b, M, N, LDC, K, BM, BN, desc, num_warps=num_warps)
+
+    expected = torch.full_like(c, -7)
+    expected[:M, :N] = (a.float() @ b.float())[:M, :N].to(dtype)
+    assert torch.equal(c, expected)
+    if is_compile_warmup():
+        return
+    llir = kernel.asm["llir"]
+    assert kernel.metadata.threads_per_warp == 16
+    assert _count_2d_calls(llir, "Store") > 0, "the store must stay on 2D block I/O"
+    if kernel.metadata.is_lts:
+        assert "SubgroupBitcastShuffle" not in llir
+        return
+    assert "SubgroupBitcastShuffle" not in llir
+    if os.environ.get("TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE", "").lower() in ("1", "true", "on"):
+        return  # the kill switch keeps 16-wide rows
+    shapes = re.findall(r"GenISA\.LSC2DBlockWrite\.\w+\((?:[^,]+, ){6}i32 (\d+), i32 (\d+), i32 (\d+),", llir)
+    assert set(shapes) == {("16", "32", "8")} and len(shapes) == _count_2d_calls(llir, "Store")

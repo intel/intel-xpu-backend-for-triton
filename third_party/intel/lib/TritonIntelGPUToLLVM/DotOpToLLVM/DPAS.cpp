@@ -5,9 +5,14 @@
 #include "intel/include/Analysis/DPAS.h"
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "triton/Conversion/MLIRTypes.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
+#include <limits>
+#include <numeric>
 #include <optional>
 
 using namespace mlir;
@@ -64,6 +69,15 @@ public:
                 llvm::is_one_of<DPASEngineType, ttgi::DPASEngineTypeXe2,
                                 ttgi::DPASEngineTypeXe3P>::value>>
   LogicalResult convertDot(OpTy op, typename OpTy::Adaptor adaptor) const {
+    // Without block-scaled DPAS, a tt.dot_scaled with a DPAS layout is an
+    // mxfp4 dot that is emulated with bf16 DPAS (see isEmulatedFp4ScaledDot in
+    // AccelerateMatmul).
+    if constexpr (std::is_same_v<OpTy, DotScaledOp> &&
+                  std::is_same_v<DPASEngineType, ttgi::DPASEngineTypeXe2>)
+      if (!op->template getParentOfType<ModuleOp>()->hasAttr(
+              ttgi::TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName()))
+        return convertEmulatedFp4ScaledDot(op, adaptor);
+
     Value A = op.getA(), B = op.getB(), C = op.getC(), D = op.getResult();
     Value loadedA = adaptor.getA(), loadedB = adaptor.getB(),
           loadedC = adaptor.getC();
@@ -95,14 +109,34 @@ public:
     Type aTy, bTy, cTy, dTy;
     std::tie(dTy, cTy, aTy, bTy) = getDPASOperandsType<DPASEngineType>(
         dpasType, op.getContext(), dpasEncoding);
-    ValueTable ha = getValuesFromDotOperandLayoutStruct(
-        loadedA, ATensorTy, repBatch, repM, repK,
-        typeConverter->convertType(ATensorTy.getElementType()),
-        DpasEncodingAttr::OpIdx::OperandA);
-    ValueTable hb = getValuesFromDotOperandLayoutStruct(
-        loadedB, BTensorTy, repBatch, repN, repK,
-        typeConverter->convertType(BTensorTy.getElementType()),
-        DpasEncodingAttr::OpIdx::OperandB);
+    // An fp8 operand that is extended to fp16 for DPAS (see
+    // decomposeMixedModeDotOp) is converted here, one DPAS operand at a time,
+    // instead of in full by the `tt.fp_to_fp` lowering ahead of the dot.
+    std::optional<LazyFp8Operand> lazyA, lazyB;
+    if constexpr (std::is_same<OpTy, DotOp>::value) {
+      lazyA = getLazyFp8Operand(A, loadedA, repBatch, repM, repK,
+                                DpasEncodingAttr::OpIdx::OperandA);
+      lazyB = getLazyFp8Operand(B, loadedB, repBatch, repN, repK,
+                                DpasEncodingAttr::OpIdx::OperandB);
+    }
+    ValueTable ha =
+        lazyA ? ValueTable()
+              : getValuesFromDotOperandLayoutStruct(
+                    loadedA, ATensorTy, repBatch, repM, repK,
+                    typeConverter->convertType(ATensorTy.getElementType()),
+                    DpasEncodingAttr::OpIdx::OperandA);
+    ValueTable hb =
+        lazyB ? ValueTable()
+              : getValuesFromDotOperandLayoutStruct(
+                    loadedB, BTensorTy, repBatch, repN, repK,
+                    typeConverter->convertType(BTensorTy.getElementType()),
+                    DpasEncodingAttr::OpIdx::OperandB);
+    auto getA = [&](unsigned b, unsigned m, unsigned k) {
+      return lazyA ? lazyA->get({b, m, k}, rewriter, loc) : ha.at({b, m, k});
+    };
+    auto getB = [&](unsigned b, unsigned n, unsigned k) {
+      return lazyB ? lazyB->get({b, n, k}, rewriter, loc) : hb.at({b, n, k});
+    };
     ValueTable fc = getValuesFromDotOperandLayoutStruct(
         loadedC, CTensorTy, repBatch, repM, repN,
         typeConverter->convertType(CTensorTy.getElementType()),
@@ -114,14 +148,14 @@ public:
       if (scaleAVal) {
         scaleA = getScaleValuesFromDotOperandLayoutStruct(
             scaleAVal, repBatch, repM, repK, 3 /*opIdx*/,
-            ATensorTy.getElementType().getIntOrFloatBitWidth() == 16);
+            getIntOrFloatOrPtrBitWidth(ATensorTy.getElementType()) == 16);
       }
 
       auto scaleBVal = adaptor.getBScale();
       if (scaleBVal) {
         scaleB = getScaleValuesFromDotOperandLayoutStruct(
             scaleBVal, repBatch, repN, repK, 4 /*opIdx*/,
-            BTensorTy.getElementType().getIntOrFloatBitWidth() == 16);
+            getIntOrFloatOrPtrBitWidth(BTensorTy.getElementType()) == 16);
       }
     }
 
@@ -131,10 +165,16 @@ public:
     TritonGEN::PrecisionType BPrecision;
 
     if constexpr (std::is_same<OpTy, DotOp>::value) {
+      [[maybe_unused]] auto isFP8 = [](TritonGEN::PrecisionType precision) {
+        return precision == TritonGEN::PrecisionType::F8E5M2 ||
+               precision == TritonGEN::PrecisionType::F8E4M3FN;
+      };
       APrecision = getElementPrecision(ATensorTy, resElemTy),
       BPrecision = getElementPrecision(BTensorTy, resElemTy);
 
-      assert(APrecision == BPrecision &&
+      // fp8 DPAS accepts different fp8 formats for A and B.
+      assert((APrecision == BPrecision ||
+              (isFP8(APrecision) && isFP8(BPrecision))) &&
              "A and B precision enumerators do not match");
     } else if constexpr (std::is_same<OpTy, DotScaledOp>::value) {
       auto aElemType = adaptor.getAElemType();
@@ -160,8 +200,8 @@ public:
 
     auto generateDPASOp = [&](unsigned b, unsigned m, unsigned n, unsigned k) {
       auto tb = TritonLLVMOpBuilder(loc, rewriter);
-      Value valA = ha.at({b, m, k});
-      Value valB = hb.at({b, n, k});
+      Value valA = getA(b, m, k);
+      Value valB = getB(b, n, k);
       Value valc = fc.at({b, m, n});
 
       TritonGEN::PrecisionTypeAttr pA =
@@ -191,14 +231,18 @@ public:
     ArrayRef<unsigned> repCluster = dpasEncoding.getRepCluster();
     unsigned rank = repCluster.size();
 
+    // The DPAS calls in order, as (b, m, n, k).
+    SmallVector<std::array<unsigned, 4>> dpasOrder;
     auto innerLoop = [&](int b, int k, int outer, unsigned repNumM,
                          unsigned repNumN, unsigned repInner,
                          bool reverseLoop = false) {
       auto body = [&](int b, int k, int outer, int inner) {
         if (repNumM > repNumN)
-          generateDPASOp(b, inner, outer, k);
+          dpasOrder.push_back(
+              {unsigned(b), unsigned(inner), unsigned(outer), unsigned(k)});
         else
-          generateDPASOp(b, outer, inner, k);
+          dpasOrder.push_back(
+              {unsigned(b), unsigned(outer), unsigned(inner), unsigned(k)});
       };
 
       if (reverseLoop) {
@@ -228,15 +272,432 @@ public:
           innerLoop(b, k, outer, repNumM, repNumN, repInner, reverseLoop);
         }
 
+    // A converted operand is created one DPAS call ahead of its first use, so
+    // that its conversion overlaps with that call. Right before its own call,
+    // each call waits for its conversion; further ahead, the converted
+    // operands of more calls are live at once, and the GEMMs closest to the
+    // register limit spill again.
+    for (size_t i = 0; i < dpasOrder.size(); ++i) {
+      for (size_t j = i; j < std::min(i + 2, dpasOrder.size()); ++j) {
+        auto [b, m, n, k] = dpasOrder[j];
+        getA(b, m, k);
+        getB(b, n, k);
+      }
+      auto [b, m, n, k] = dpasOrder[i];
+      generateDPASOp(b, m, n, k);
+    }
+
     Value res = composeValuesToDotOperandLayoutStruct(fc, DTensorTy, repBatch,
                                                       repM, repN, resElemTy);
 
     rewriter.replaceOp(op, res);
+    for (std::optional<LazyFp8Operand> *lazy : {&lazyA, &lazyB})
+      if (*lazy && (*lazy)->cast->use_empty())
+        rewriter.eraseOp((*lazy)->cast);
 
     return success();
   }
 
+  /// Lowers an mxfp4 x mxfp4 tt.dot_scaled on a target without block-scaled
+  /// DPAS (see isEmulatedFp4ScaledDot in AccelerateMatmul) to bf16 DPAS.
+  ///
+  /// The packed operands have the int8 DPAS operand layouts, so one int8 DPAS
+  /// tile, M=8 x N=16 x K=32 bytes, holds K=64 fp4 values and takes 4 bf16 DPAS
+  /// (K=16 each). In a tile, lane l holds bytes 2l and 2l+1 of each row of A,
+  /// i.e. fp4 values 4l..4l+3, and lane n holds the 32 bytes of column n of B
+  /// as 8 dwords of 4 bytes, i.e. dword c holds fp4 values 8c..8c+7. bf16 DPAS
+  /// j (0..3) takes K index 4i+j of the tile as its K index i, the same for A
+  /// and B, so no value moves between lanes:
+  ///   - A: lane l holds K index l of each row: fp4 value 4l+j, nibble j%2 of
+  ///     byte 2l+j/2;
+  ///   - B: dword c holds K indices 2c and 2c+1: fp4 values 8c+j and 8c+4+j,
+  ///     nibble j%2 of bytes 4c+j/2 and 4c+2+j/2.
+  /// Each value is decoded as in the tt.fp4_to_fp lowering, multiplied by its
+  /// scale in f32 and truncated to bf16, which is exact: an e2m1 value times a
+  /// power of two has at most 2 significant bits. A scale of byte 255 is NaN
+  /// unless the op's `fastMath` is set (as in DecomposeScaledBlocked); byte 0
+  /// is 2^-127.
+  /// The scales have the layout of their operand with K divided by the 16
+  /// bytes of a scale block (getEmulatedFp4ScaleLayout), so every thread holds
+  /// the scales of its bytes.
+  ///
+  /// Each bf16 DPAS operand is decoded one DPAS call ahead of its first use, as
+  /// for lazy fp8 operands, so that only a few decoded operands are live.
+  LogicalResult
+  convertEmulatedFp4ScaledDot(DotScaledOp op,
+                              DotScaledOp::Adaptor adaptor) const {
+    auto tb = TritonLLVMOpBuilder(loc, rewriter);
+    auto ATensorTy = cast<RankedTensorType>(op.getA().getType()),
+         BTensorTy = cast<RankedTensorType>(op.getB().getType()),
+         CTensorTy = cast<RankedTensorType>(op.getC().getType()),
+         DTensorTy = cast<RankedTensorType>(op.getResult().getType());
+    auto dpasEncoding = cast<DpasEncodingAttr>(DTensorTy.getEncoding());
+    if (DTensorTy.getRank() != 2 || dpasEncoding.getRepeatCount() != 8 ||
+        dpasEncoding.getSystolicDepth() != 8 ||
+        dpasEncoding.getExecutionSize() != 16 ||
+        dpasEncoding.getOpsPerChannel() != 4 ||
+        dpasEncoding.getThreadsPerWarp() != 16 ||
+        op.getAElemType() != triton::ScaleDotElemType::E2M1 ||
+        op.getBElemType() != triton::ScaleDotElemType::E2M1)
+      llvm::report_fatal_error("unexpected tt.dot_scaled without block-scaled "
+                               "DPAS: expected an emulated mxfp4 dot");
+
+    SmallVector<int64_t> repA = dpasEncoding.getDPASRepetitions(
+        ATensorTy.getShape(), DpasEncodingAttr::OpIdx::OperandA);
+    SmallVector<int64_t> repB = dpasEncoding.getDPASRepetitions(
+        BTensorTy.getShape(), DpasEncodingAttr::OpIdx::OperandB);
+    ArrayRef<unsigned> repCluster = dpasEncoding.getRepCluster();
+    ArrayRef<unsigned> warpsPerCTA = dpasEncoding.getWarpsPerCTA();
+    unsigned repM = repA[1], repN = repB[2], repK = repA[2];
+    unsigned repNumM = repM * repCluster[0], repNumN = repN * repCluster[1];
+
+    SmallVector<Value> aVals =
+        unpackTensorElements(loc, adaptor.getA(), rewriter, ATensorTy);
+    SmallVector<Value> bVals =
+        unpackTensorElements(loc, adaptor.getB(), rewriter, BTensorTy);
+    // The scale register of each operand register: the scales have the
+    // operand layout with K divided by the 16 bytes of a scale block and the
+    // registers that only move within a block dropped (see
+    // getEmulatedFp4ScaleLayout in AccelerateMatmul).
+    auto getScales = [&](Value scale, RankedTensorType operandTy, bool isA,
+                         size_t numOperandRegs) {
+      SmallVector<Value> scales;
+      if (!scale)
+        return scales;
+      SmallVector<Value> vals = unpackLLElements(loc, scale, rewriter);
+      LinearLayout layout = triton::gpu::toLinearLayout(operandTy);
+      unsigned kDim = isA ? 1 : 0;
+      SmallVector<unsigned> keptBits;
+      for (auto [bit, basis] :
+           llvm::enumerate(layout.getBases().lookup(str_attr("register"))))
+        if (basis[1 - kDim] != 0 || (basis[kDim] >> 4) != 0)
+          keptBits.push_back(bit);
+      if (vals.size() != (size_t(1) << keptBits.size()))
+        llvm::report_fatal_error(
+            "emulated mxfp4 dot: the scale layout does not match the "
+            "operand layout (" +
+            Twine(vals.size()) + " scales for " + Twine(numOperandRegs) +
+            " operand bytes)");
+      for (size_t reg = 0; reg < numOperandRegs; ++reg) {
+        size_t scaleReg = 0;
+        for (auto [i, bit] : llvm::enumerate(keptBits))
+          scaleReg |= ((reg >> bit) & 1) << i;
+        scales.push_back(vals[scaleReg]);
+      }
+      return scales;
+    };
+    SmallVector<Value> aScales =
+        getScales(adaptor.getAScale(), ATensorTy, /*isA=*/true, aVals.size());
+    SmallVector<Value> bScales =
+        getScales(adaptor.getBScale(), BTensorTy, /*isA=*/false, bVals.size());
+
+    // The registers of each tile: A by (m, k) tile, row * 2 + byte; B by
+    // (n, k) tile, byte. Found from the operand layouts at lane 0 of warp 0,
+    // where a tile starts at a multiple of the tile shape.
+    using TileRegs = std::map<std::pair<unsigned, unsigned>, SmallVector<int>>;
+    auto getTileRegs = [&](RankedTensorType tensorTy, bool isA,
+                           size_t numRegs) {
+      LinearLayout layout = triton::gpu::toLinearLayout(tensorTy);
+      StringAttr kReg = str_attr("register"), kLane = str_attr("lane"),
+                 kWarp = str_attr("warp"), kBlock = str_attr("block");
+      unsigned tileOuter = isA ? 8 : 16;
+      unsigned cluster = isA ? repCluster[0] : repCluster[1];
+      unsigned outerPerRep = tileOuter * cluster * warpsPerCTA[isA ? 0 : 1];
+      unsigned regsPerTile = isA ? 16 : 32;
+      TileRegs tiles;
+      for (unsigned reg = 0; reg < numRegs; ++reg) {
+        auto coords =
+            layout.apply({{kReg, reg}, {kLane, 0}, {kWarp, 0}, {kBlock, 0}});
+        unsigned outer = coords[isA ? 0 : 1].second;
+        unsigned kBytes = coords[isA ? 1 : 0].second;
+        unsigned inTile = outer % outerPerRep;
+        unsigned outerTile = outer / outerPerRep * cluster + inTile / tileOuter;
+        unsigned row = inTile % tileOuter;
+        unsigned byte = kBytes % 32;
+        if ((isA && byte >= 2) || (!isA && row != 0))
+          llvm::report_fatal_error(
+              "emulated mxfp4 dot: unexpected operand layout");
+        SmallVector<int> &regs = tiles[{outerTile, kBytes / 32}];
+        regs.resize(regsPerTile, -1);
+        int &slot = regs[isA ? row * 2 + byte : byte];
+        if (slot != -1)
+          llvm::report_fatal_error(
+              "emulated mxfp4 dot: unexpected operand layout");
+        slot = reg;
+      }
+      for (auto &[key, regs] : tiles)
+        if (llvm::is_contained(regs, -1))
+          llvm::report_fatal_error(
+              "emulated mxfp4 dot: unexpected operand layout");
+      return tiles;
+    };
+    TileRegs aTiles = getTileRegs(ATensorTy, /*isA=*/true, aVals.size());
+    TileRegs bTiles = getTileRegs(BTensorTy, /*isA=*/false, bVals.size());
+
+    // The f32 factor of each scale, computed once per scale value.
+    Value two126 = tb.f32_val(0x1p126f);
+    DenseMap<Value, Value> scaleFactors;
+    auto getScaleFactor = [&](Value scale) -> Value {
+      auto [it, inserted] = scaleFactors.try_emplace(scale);
+      if (!inserted)
+        return it->second;
+      Value s = tb.zext(i32_ty, tb.bitcast(scale, i8_ty));
+      Value bits = tb.shl(s, tb.i32_val(23));
+      // Byte 0 is 2^-127, a denormal.
+      bits = tb.umax(bits, tb.i32_val(0x00400000));
+      Value factor = tb.bitcast(bits, f32_ty);
+      // One op per statement, so that the order of the ops does not depend on
+      // the order in which C++ evaluates arguments.
+      if (!op.getFastMath()) {
+        Value is255 = tb.icmp_eq(s, tb.i32_val(255));
+        Value nan = tb.f32_val(std::numeric_limits<float>::quiet_NaN());
+        factor = tb.select(is255, nan, factor);
+      }
+      return it->second = factor;
+    };
+    // The loaded word that holds `byte` and the bit offset of the byte in it:
+    // the 2D block loads of the operands give vectors of i16 or i32 that are
+    // bitcast to i8 elements, and taking the nibbles from the words directly
+    // saves extracting and extending every byte.
+    DenseMap<Value, std::pair<Value, unsigned>> wordOfByte;
+    // The value inserted at each field of the struct an operand was packed
+    // into, found by one walk of its insertvalue chain.
+    DenseMap<Value, DenseMap<int64_t, Value>> structFields;
+    auto getWord = [&](Value byte) -> std::pair<Value, unsigned> {
+      auto [it, inserted] = wordOfByte.try_emplace(byte);
+      if (!inserted)
+        return it->second;
+      Value v = byte;
+      // Look through the struct the operand was packed into.
+      if (auto extract = v.getDefiningOp<LLVM::ExtractValueOp>()) {
+        Value container = extract.getContainer();
+        auto [fieldsIt, newStruct] = structFields.try_emplace(container);
+        if (newStruct)
+          for (auto insert = container.getDefiningOp<LLVM::InsertValueOp>();
+               insert;
+               insert =
+                   insert.getContainer().getDefiningOp<LLVM::InsertValueOp>())
+            // The last insert of a field wins: keep the first one found.
+            fieldsIt->second.try_emplace(insert.getPosition()[0],
+                                         insert.getValue());
+        if (Value field = fieldsIt->second.lookup(extract.getPosition()[0]))
+          v = field;
+      }
+      if (auto extract = v.getDefiningOp<LLVM::ExtractElementOp>()) {
+        auto bitcast = extract.getVector().getDefiningOp<LLVM::BitcastOp>();
+        auto idx = extract.getPosition().getDefiningOp<LLVM::ConstantOp>();
+        VectorType srcTy =
+            bitcast ? dyn_cast<VectorType>(bitcast.getArg().getType())
+                    : nullptr;
+        if (srcTy && idx && srcTy.getElementType().isInteger() &&
+            (srcTy.getElementTypeBitWidth() == 16 ||
+             srcTy.getElementTypeBitWidth() == 32)) {
+          int64_t index = cast<IntegerAttr>(idx.getValue()).getInt();
+          unsigned bytesPerWord = srcTy.getElementTypeBitWidth() / 8;
+          Value word = tb.extract_element(bitcast.getArg(),
+                                          tb.i32_val(index / bytesPerWord));
+          if (bytesPerWord == 2)
+            word = tb.zext(i32_ty, word);
+          return it->second = {word, unsigned(index % bytesPerWord) * 8};
+        }
+      }
+      return it->second = {tb.zext(i32_ty, tb.bitcast(byte, i8_ty)), 0u};
+    };
+    // The f32 bits of the scaled value of nibble `nibble` of `byte`.
+    auto decode = [&](Value byte, unsigned nibble, Value scale) -> Value {
+      auto [word, offset] = getWord(byte);
+      // Move the nibble to bits [31:28]: the sign to bit 31.
+      unsigned shift = 28 - offset - 4 * nibble;
+      Value top = shift ? tb.shl(word, tb.i32_val(shift)) : word;
+      Value mask = tb.i32_val(0x81C00000);
+      Value shifted = tb.ashr(top, tb.i32_val(6));
+      Value bits = tb.and_(shifted, mask);
+      // Both multiplies are kept out of fast math (TRITON_INTEL_FAST_MATH):
+      // with `fast` they would be reassociated into one multiply by 2^126
+      // times the scale, which overflows to infinity for scales above 2^1 and
+      // turns a zero into NaN.
+      Value val = mlir::LLVM::intel::keepFPMath(
+          tb.fmul(tb.bitcast(bits, f32_ty), two126));
+      if (scale)
+        val =
+            mlir::LLVM::intel::keepFPMath(tb.fmul(val, getScaleFactor(scale)));
+      return tb.bitcast(val, i32_ty);
+    };
+
+    // The bf16 DPAS operand j of the A tile (m, k): row r is the upper half
+    // of the f32 value of its nibble.
+    std::map<std::array<unsigned, 3>, Value> aDecoded, bDecoded;
+    VectorType aTy = vec_ty(i16_ty, 8), bTy = vec_ty(i32_ty, 8);
+    VectorType halvesTy = vec_ty(i16_ty, 2);
+    auto getA = [&](unsigned m, unsigned k, unsigned j) -> Value {
+      auto [it, inserted] = aDecoded.try_emplace({m, k, j});
+      if (!inserted)
+        return it->second;
+      const SmallVector<int> &regs = aTiles.at({m, k});
+      Value vec = LLVM::UndefOp::create(rewriter, loc, aTy);
+      for (unsigned row = 0; row < 8; ++row) {
+        int reg = regs[row * 2 + j / 2];
+        Value bits =
+            decode(aVals[reg], j % 2, aScales.empty() ? Value() : aScales[reg]);
+        // One op per statement, so that the order of the ops does not depend
+        // on the order in which C++ evaluates arguments.
+        Value halves = tb.bitcast(bits, halvesTy);
+        Value upper = tb.extract_element(i16_ty, halves, tb.i32_val(1));
+        vec = tb.insert_element(aTy, vec, upper, tb.i32_val(row));
+      }
+      return it->second = vec;
+    };
+    // The bf16 DPAS operand j of the B tile (n, k): dword c packs the upper
+    // halves of the f32 values of its two nibbles.
+    auto getB = [&](unsigned n, unsigned k, unsigned j) -> Value {
+      auto [it, inserted] = bDecoded.try_emplace({n, k, j});
+      if (!inserted)
+        return it->second;
+      const SmallVector<int> &regs = bTiles.at({n, k});
+      auto decodeAt = [&](unsigned byte) {
+        int reg = regs[byte];
+        return decode(bVals[reg], j % 2,
+                      bScales.empty() ? Value() : bScales[reg]);
+      };
+      Value vec = LLVM::UndefOp::create(rewriter, loc, bTy);
+      for (unsigned c = 0; c < 8; ++c) {
+        Value lo = decodeAt(4 * c + j / 2);
+        Value hi = decodeAt(4 * c + 2 + j / 2);
+        // One op per statement, as above.
+        Value loHalf = tb.lshr(lo, tb.i32_val(16));
+        Value hiHalf = tb.and_(hi, tb.i32_val(0xFFFF0000));
+        Value dword = tb.or_(hiHalf, loHalf);
+        vec = tb.insert_element(bTy, vec, dword, tb.i32_val(c));
+      }
+      return it->second = vec;
+    };
+
+    ValueTable fc = getValuesFromDotOperandLayoutStruct(
+        adaptor.getC(), CTensorTy, /*batch=*/1, repM, repN,
+        typeConverter->convertType(CTensorTy.getElementType()),
+        DpasEncodingAttr::OpIdx::OperandC);
+
+    // As in convertDot, K is outermost, then the smaller of M and N; each of
+    // the 4 bf16 DPAS of a tile is a K slice of its own, so that only the
+    // decoded operands of one slice are live at once.
+    SmallVector<std::array<unsigned, 4>> dpasOrder;
+    unsigned repOuter = std::min(repNumM, repNumN);
+    unsigned repInner = std::max(repNumM, repNumN);
+    for (unsigned k = 0; k < repK; ++k)
+      for (unsigned j = 0; j < 4; ++j)
+        for (unsigned outer = 0; outer < repOuter; ++outer)
+          for (unsigned inner = 0; inner < repInner; ++inner)
+            dpasOrder.push_back(
+                repNumM > repNumN
+                    ? std::array<unsigned, 4>{inner, outer, k, j}
+                    : std::array<unsigned, 4>{outer, inner, k, j});
+
+    Type dTy = vec_ty(f32_ty, 8);
+    auto bf16 =
+        TritonGEN::PrecisionTypeAttr::get(ctx, TritonGEN::PrecisionType::BF16);
+    auto rc = IntegerAttr::get(rewriter.getIntegerType(32), 8);
+    // As for lazy fp8 operands, an operand is decoded one DPAS call ahead of
+    // its first use.
+    for (size_t i = 0; i < dpasOrder.size(); ++i) {
+      for (size_t next = i; next < std::min(i + 2, dpasOrder.size()); ++next) {
+        auto [m, n, k, j] = dpasOrder[next];
+        getA(m, k, j);
+        getB(n, k, j);
+      }
+      auto [m, n, k, j] = dpasOrder[i];
+      // Both operands were decoded above; one per statement all the same.
+      Value aOperand = getA(m, k, j);
+      Value bOperand = getB(n, k, j);
+      Value &acc = fc.at({0, m, n});
+      acc = TritonGEN::MatrixDPASOp::create(rewriter, loc, dTy, acc, aOperand,
+                                            bOperand, bf16, bf16, rc);
+    }
+
+    rewriter.replaceOp(op, composeValuesToDotOperandLayoutStruct(
+                               fc, DTensorTy, /*dimBatch=*/1, repM, repN,
+                               DTensorTy.getElementType()));
+    return success();
+  }
+
 private:
+  /// An fp8 DPAS operand whose fp8 -> fp16 conversion is created on demand,
+  /// one DPAS operand (a run of consecutive elements) at a time.
+  struct LazyFp8Operand {
+    triton::intel::Fp8ToFp16Lowering lowering;
+    // The cast that stands for the conversion; erased once the dot is lowered.
+    Operation *cast;
+    // Range [first, first + count) of the elements of each DPAS operand.
+    std::map<std::array<unsigned, 3>, std::pair<unsigned, unsigned>> ranges;
+    ValueTable converted;
+
+    Value get(std::array<unsigned, 3> key, ConversionPatternRewriter &rewriter,
+              Location loc) {
+      if (auto it = converted.find(key); it != converted.end())
+        return it->second;
+      auto [first, count] = ranges.at(key);
+      SmallVector<unsigned> indices(count);
+      std::iota(indices.begin(), indices.end(), first);
+      SmallVector<Value> elems = lowering.convert(indices, rewriter);
+      Value val = elems[0];
+      if (count != 1) {
+        auto tb = TritonLLVMOpBuilder(loc, rewriter);
+        VectorType vecTy = vec_ty(f16_ty, count);
+        val = LLVM::UndefOp::create(rewriter, loc, vecTy);
+        for (unsigned i = 0; i < count; ++i)
+          val = tb.insert_element(vecTy, val, elems[i], tb.i32_val(i));
+      }
+      return converted[key] = val;
+    }
+  };
+
+  /// Returns the fp8 source of `operand` if the dot converts it itself, i.e. if
+  /// `lowered`, the operand's lowered value, is the tagged cast that the
+  /// `tt.fp_to_fp` lowering left in place of the conversion (see
+  /// getLazyFp8Cast).
+  std::optional<LazyFp8Operand>
+  getLazyFp8Operand(Value operand, Value lowered, int64_t batch, int64_t outer,
+                    int64_t inner, DpasEncodingAttr::OpIdx opIdx) const {
+    // Follow the `tt.fp_to_fp` lowering, which left a tagged cast if the dot
+    // converts the operand, rather than calling isDPASOperandConvertedByDot
+    // again: lowering the ops in between can split their block (e.g. the
+    // predicated stores of a `ttg.local_alloc`), and it requires one block.
+    auto cvt = operand.getDefiningOp<FpToFpOp>();
+    UnrealizedConversionCastOp cast = triton::intel::getLazyFp8Cast(lowered);
+    if (!cvt || !cast)
+      return std::nullopt;
+    // The `tt.fp_to_fp` lowering emitted no conversion for `cvt`, so this must
+    // not fail from here on.
+    std::optional<triton::intel::Fp8ToFp16Lowering> lowering;
+    if (cast->getNumOperands() == 1 &&
+        isa<LLVM::LLVMStructType>(cast->getOperand(0).getType()))
+      lowering = triton::intel::Fp8ToFp16Lowering::get(cvt, cast->getOperand(0),
+                                                       rewriter);
+    if (!lowering)
+      llvm::report_fatal_error(
+          "lazy fp8 DPAS operand: expected the fp8 -> fp16 conversion of a "
+          "lowered fp8 tensor");
+
+    // The element order of getValuesFromDotOperandLayoutStruct.
+    ArrayRef<unsigned> repCluster = dpasLayout.getRepCluster();
+    size_t rank = repCluster.size();
+    unsigned repClusterOuter = opIdx == DpasEncodingAttr::OpIdx::OperandA
+                                   ? repCluster[rank - 2]
+                                   : repCluster[rank - 1];
+    size_t numElemsPerOperand =
+        lowering->size() / ((batch * outer * inner) * repClusterOuter);
+    LazyFp8Operand lazy{std::move(*lowering), cast, {}, {}};
+    unsigned offset = 0;
+    for (unsigned b = 0; b < batch; ++b)
+      for (int i = 0; i < outer; ++i)
+        for (int j = 0; j < inner; ++j)
+          for (unsigned repOuter = 0; repOuter < repClusterOuter; ++repOuter) {
+            lazy.ranges[{b, unsigned(i * repClusterOuter + repOuter),
+                         unsigned(j)}] = {offset, numElemsPerOperand};
+            offset += numElemsPerOperand;
+          }
+    return lazy;
+  }
+
   std::tuple<Type, Type, Type, Type> static getDPASOperandsType(
       ttgi::DPASEngineTypeXe2 dpasType, MLIRContext *ctx,
       DpasEncodingAttr layout) {
@@ -636,6 +1097,94 @@ private:
 };
 
 } // namespace
+
+namespace mlir::triton::intel {
+
+bool isDPASOperandConvertedByDot(FpToFpOp op) {
+  if (tools::getBoolEnv("TRITON_INTEL_DISABLE_LAZY_FP8_DPAS_OPERANDS"))
+    return false;
+  // A scalar conversion (e.g. of a loaded scalar) is never a dot operand.
+  auto srcTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
+  auto dstTy = dyn_cast<RankedTensorType>(op.getType());
+  if (!srcTy || !dstTy ||
+      !isa<Float8E4M3FNType, Float8E5M2Type>(srcTy.getElementType()) ||
+      !dstTy.getElementType().isF16() || op.getRounding() || !op->hasOneUse())
+    return false;
+  // A single use as A or B of a dot lowered to DPAS (see DotOpToLLVM.cpp), in
+  // the same block: a conversion hoisted out of a loop (e.g. of the Q operand
+  // of attention) must stay there, not be redone in every iteration.
+  OpOperand &use = *op->use_begin();
+  auto dot = dyn_cast<DotOp>(use.getOwner());
+  if (!dot || dot->getBlock() != op->getBlock() || use.getOperandNumber() > 1 ||
+      !isa<DpasEncodingAttr>(dot.getType().getEncoding()) ||
+      gpu::getShapePerCTA(dot.getA().getType())[1] == 1)
+    return false;
+  auto enc = dyn_cast<DotOperandEncodingAttr>(dstTy.getEncoding());
+  auto dpas = enc ? dyn_cast<DpasEncodingAttr>(enc.getParent()) : nullptr;
+  if (!dpas || dpas != dot.getType().getEncoding() || dstTy.getRank() != 2)
+    return false;
+  // The lowered operand must hold every element once (no register broadcast),
+  // and each DPAS operand must be a multiple of 4 elements, so that the
+  // converter's groups of elements start where they do when the whole operand
+  // is converted.
+  if (gpu::getUniqueElemsPerThread(srcTy) != gpu::getTotalElemsPerThread(srcTy))
+    return false;
+  auto opIdx = DpasEncodingAttr::OpIdx(enc.getOpIdx());
+  SmallVector<int64_t> reps = dpas.getDPASRepetitions(dstTy.getShape(), opIdx);
+  ArrayRef<unsigned> repCluster = dpas.getRepCluster();
+  int64_t repClusterOuter = opIdx == DpasEncodingAttr::OpIdx::OperandA
+                                ? repCluster[0]
+                                : repCluster[1];
+  int64_t numOperands = reps[0] * reps[1] * reps[2] * repClusterOuter;
+  int64_t totalElems = gpu::getTotalElemsPerThread(srcTy);
+  if (numOperands <= 0 || totalElems % numOperands != 0 ||
+      (totalElems / numOperands) % 4 != 0)
+    return false;
+  // Only for a dot with at least 4 DPAS calls per K slice: with fewer, there
+  // is too little DPAS work to overlap a conversion with, and each call waits
+  // for the conversion of its operands.
+  auto aTy = cast<RankedTensorType>(dot.getA().getType());
+  auto bTy = cast<RankedTensorType>(dot.getB().getType());
+  int64_t dpasPerKSlice =
+      dpas.getDPASRepetitions(aTy.getShape(),
+                              DpasEncodingAttr::OpIdx::OperandA)[1] *
+      repCluster[0] *
+      dpas.getDPASRepetitions(bTy.getShape(),
+                              DpasEncodingAttr::OpIdx::OperandB)[2] *
+      repCluster[1];
+  if (dpasPerKSlice < 4)
+    return false;
+  // Only for a dot whose operands and accumulator take at least half of the
+  // registers of a lane in 256-GRF mode: there, converting all of an operand up
+  // front spills, while a dot well within the registers runs faster with the
+  // conversion up front. With 4 DPAS calls per K slice and an fp32
+  // accumulator, this only rejects dots with K < 64, such as the P * V dot of
+  // decode attention (BLOCK_M = 16, BLOCK_N = 32).
+  constexpr int64_t minBytesPerLane = 512;
+  auto bytesPerLane = [](Value v) {
+    auto ty = cast<RankedTensorType>(v.getType());
+    return int64_t(gpu::getTotalElemsPerThread(ty)) *
+           ty.getElementTypeBitWidth() / 8;
+  };
+  return bytesPerLane(dot.getA()) + bytesPerLane(dot.getB()) +
+             bytesPerLane(dot.getC()) >=
+         minBytesPerLane;
+}
+
+static constexpr StringLiteral kLazyFp8Attr = "ttig.lazy_fp8_dpas_operand";
+
+Value createLazyFp8Operand(OpBuilder &b, Location loc, Type type, Value llSrc) {
+  auto cast = UnrealizedConversionCastOp::create(b, loc, type, llSrc);
+  cast->setAttr(kLazyFp8Attr, b.getUnitAttr());
+  return cast.getResult(0);
+}
+
+UnrealizedConversionCastOp getLazyFp8Cast(Value lowered) {
+  auto cast = lowered.getDefiningOp<UnrealizedConversionCastOp>();
+  return cast && cast->hasAttr(kLazyFp8Attr) ? cast : nullptr;
+}
+
+} // namespace mlir::triton::intel
 
 namespace fma_details {
 template <typename OpTy>

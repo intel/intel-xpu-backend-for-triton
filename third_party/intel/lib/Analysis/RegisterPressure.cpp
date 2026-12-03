@@ -4,7 +4,10 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -21,12 +24,13 @@ unsigned RegisterPressureAnalysis::getPerThreadSizeInBytes(Type type) {
   // Handle RankedTensorType with distributed encoding
   if (auto tensorType = dyn_cast<RankedTensorType>(type)) {
     Type elType = tensorType.getElementType();
-    if (!elType.isIntOrFloat())
+    // Packed fp4 (two e2m1 per byte) counts like the i8 it is stored as.
+    if (!elType.isIntOrFloat() && !isa<triton::PackedFloat4E2M1Type>(elType))
       return 0;
     unsigned elemsPerThread = gpu::getTotalElemsPerThread(tensorType);
     // Round up to whole bytes so sub-byte types (fp8/fp4/i1) are not counted
     // as zero pressure, which would systematically under-count FP8 kernels.
-    unsigned bytesPerElem = (elType.getIntOrFloatBitWidth() + 7) / 8;
+    unsigned bytesPerElem = (getIntOrFloatOrPtrBitWidth(elType) + 7) / 8;
     return elemsPerThread * bytesPerElem;
   }
 
@@ -38,76 +42,60 @@ unsigned RegisterPressureAnalysis::getPerThreadSizeInBytes(Type type) {
   return 0;
 }
 
-/// Per-hardware-thread GRF register width in bytes (256 bits); see
-/// hardware-reference.md's GRF Register Specifications.
-static constexpr unsigned GRFRegisterSizeBytes = 32;
+/// GRF register width in bytes assumed when the module carries no valid
+/// `ttig.grf_register_size` attribute (e.g. a hand-written test module that
+/// never went through TritonAnnotateModule). 32 B preserves the behaviour from
+/// before the attribute existed; every compile through the Python pipeline
+/// stamps the target's real size (the Intel backend's
+/// `properties['grf_register_size']`).
+static constexpr unsigned DefaultGRFRegisterSizeBytes = 32;
 
-/// Per-hardware-thread budget of the smallest ("128") and largest ("512")
-/// explicit GRF modes, in bytes. Named so the `Smallest`/`Largest`
-/// fallbacks below express themselves in the same unit as
-/// `explicitGRFModeToBytes` rather than repeating the arithmetic as bare
-/// literals.
-static constexpr unsigned SmallestGRFModeBytes = 128 * GRFRegisterSizeBytes;
-static constexpr unsigned LargestGRFModeBytes = 512 * GRFRegisterSizeBytes;
+static unsigned getGRFRegisterSizeBytes(ModuleOp mod) {
+  if (auto sizeAttr = mod->getAttrOfType<IntegerAttr>(
+          TritonIntelGPUDialect::getGRFRegisterSizeAttrName())) {
+    uint64_t size = sizeAttr.getValue().getLimitedValue();
+    if (size == 32 || size == 64)
+      return size;
+  }
+  return DefaultGRFRegisterSizeBytes;
+}
+
+static constexpr unsigned SmallestGRFModeRegisters = 128;
 
 /// Maps an explicit GRF mode string ("128"/"160"/"192"/"256"/"512") to its
 /// exact per-hardware-thread budget in bytes (one hardware thread executes a
-/// whole subgroup/warp of lanes sharing one register file). Returns 0 for
-/// anything else ("default", "auto", empty, or an unrecognized value): 0 bytes
-/// is never a valid budget, so it is an unambiguous "not an explicit mode"
-/// signal callers can test directly, without needing std::optional.
-static unsigned explicitGRFModeToBytes(StringRef grfMode) {
+/// whole subgroup/warp of lanes sharing one register file), for registers of
+/// `registerSizeBytes` each. Returns 0 for anything else ("default", "auto",
+/// empty, or an unrecognized value): 0 bytes is never a valid budget, so it
+/// is an unambiguous "not an explicit mode" signal callers can test
+/// directly, without needing std::optional.
+static unsigned explicitGRFModeToBytes(StringRef grfMode,
+                                       unsigned registerSizeBytes) {
   unsigned mode = 0;
   if (grfMode.getAsInteger(10, mode) ||
       (mode != 128 && mode != 160 && mode != 192 && mode != 256 && mode != 512))
     return 0;
-  return mode * GRFRegisterSizeBytes;
+  return mode * registerSizeBytes;
 }
 
-unsigned RegisterPressureAnalysis::getGRFBytesPerHardwareThread(
-    StringRef grfMode, ModuleOp mod,
-    UnknownGRFSizeAssumption unknownAssumption) {
-  if (unsigned explicitBytes = explicitGRFModeToBytes(grfMode))
+unsigned
+RegisterPressureAnalysis::getGRFBytesPerHardwareThread(StringRef grfMode,
+                                                       ModuleOp mod) {
+  unsigned registerSizeBytes = getGRFRegisterSizeBytes(mod);
+  if (unsigned explicitBytes =
+          explicitGRFModeToBytes(grfMode, registerSizeBytes))
     return explicitBytes;
   assert((grfMode == "default" || grfMode == "auto") &&
          "grfMode must be an explicit mode (\"128\"/\"256\"/\"512\"), "
          "\"default\", or \"auto\"");
-  // "default" and "auto": the compiler chooses the GRF size at JIT time, so
-  // the true value isn't known here. Which bound is safe depends on the
-  // caller; see UnknownGRFSizeAssumption's documentation.
-  if (unknownAssumption == UnknownGRFSizeAssumption::Smallest)
-    return SmallestGRFModeBytes;
-  // A larger GRF mode reduces the maximum launchable work-group size, so a
-  // num_warps > 32 kernel can never actually run at a larger mode, no matter
-  // which mechanism would have picked it: the cap applies to both
-  // `'default'` and `'auto'`.
-  if (lookupNumWarps(mod) > 32)
-    return SmallestGRFModeBytes;
-  // Largest: the true ceiling is per-target, mirrored onto the module via the
-  // ttig.max_grf_mode attribute (see UnknownGRFSizeAssumption::Largest's
-  // documentation), and applies to both `'default'` and `'auto'`. Reuse the
-  // same explicit-mode table above so a value other than exactly
-  // "256"/"512"/"128" (a typo, a future mode, or the attribute being absent)
-  // cannot silently resolve to the wrong budget: it falls through to the
-  // behaviour-preserving 512-register-mode default below.
-  if (auto maxGRFMode = mod->getAttrOfType<StringAttr>(
-          TritonIntelGPUDialect::getMaxGRFModeAttrName()))
-    if (unsigned explicitBytes = explicitGRFModeToBytes(maxGRFMode.getValue()))
-      return explicitBytes;
-  // Absence resolves to 512-register mode here, not `driver.c`'s "256" for a
-  // missing `load_binary` argument: each side preserves its own pre-existing
-  // behaviour on absence (this one hardcoded 16384 before `ttig.max_grf_mode`
-  // existed; `driver.c` already resolved a missing arg to "unknown", which
-  // already selected 256). Not a bug, but if either fallback's rationale
-  // ever changes, check whether the other one still makes sense.
-  return LargestGRFModeBytes;
+  // On BMG, PVC and DG2 "default" starts at the smallest mode and moves up
+  // only if that build spills; "auto" uses the same budget.
+  return SmallestGRFModeRegisters * registerSizeBytes;
 }
 
-unsigned RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes(
-    StringRef grfMode, ModuleOp mod,
-    UnknownGRFSizeAssumption unknownAssumption) {
-  unsigned grfBudget =
-      getGRFBytesPerHardwareThread(grfMode, mod, unknownAssumption);
+unsigned RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes(StringRef grfMode,
+                                                              ModuleOp mod) {
+  unsigned grfBudget = getGRFBytesPerHardwareThread(grfMode, mod);
   int threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
   return grfBudget / static_cast<unsigned>(threadsPerWarp);
 }
@@ -139,6 +127,26 @@ bool RegisterPressureAnalysis::isRematerializable(Value value) const {
   return false;
 }
 
+/// Returns \p perLaneBytes, divided by the lane count (rounded up) when every
+/// lane of a warp holds the same elements of \p type, i.e. every "lane" basis
+/// of its linear layout is zero. IGC holds such a value once per warp and
+/// reads it with a scalar region (`r53.9<0;1,0>`), e.g. a row vector sliced
+/// from a DPAS result, so charging each lane the full copy overcounts.
+static unsigned shareAcrossUniformLanes(Type type, unsigned perLaneBytes) {
+  auto tensorType = dyn_cast<RankedTensorType>(type);
+  if (!tensorType || perLaneBytes == 0 ||
+      !isa_and_nonnull<gpu::DistributedEncodingTrait>(tensorType.getEncoding()))
+    return perLaneBytes;
+  LinearLayout layout = gpu::toLinearLayout(tensorType);
+  StringAttr kLane = StringAttr::get(type.getContext(), "lane");
+  if (!layout.hasInDim(kLane) ||
+      !layout.sublayoutIsZero({kLane},
+                              llvm::to_vector(layout.getOutDimNames())))
+    return perLaneBytes;
+  return llvm::divideCeil(perLaneBytes,
+                          static_cast<unsigned>(layout.getInDimSize(kLane)));
+}
+
 unsigned RegisterPressureAnalysis::pressureContribution(Value value) const {
   // A value nothing reads never needs to occupy a register. This also keeps the
   // reported figures independent of which operation happens to come first in a
@@ -154,9 +162,77 @@ unsigned RegisterPressureAnalysis::pressureContribution(Value value) const {
   if (options.excludeRematerializable && isRematerializable(value))
     return 0;
   auto [it, inserted] = typeSizeCache.try_emplace(value.getType(), 0);
-  if (inserted)
+  if (inserted) {
     it->second = getPerThreadSizeInBytes(value.getType());
+    if (options.modelAllocation)
+      it->second = shareAcrossUniformLanes(value.getType(), it->second);
+  }
   return it->second;
+}
+
+bool RegisterPressureAnalysis::isRegisterView(Operation *op) {
+  return isa<triton::SplatOp, triton::BroadcastOp, triton::ExpandDimsOp>(op);
+}
+
+/// The value whose registers \p value occupies: up its chain of views and of
+/// `sameRegisters` entries to the first value that is neither.
+static Value getRegisterRoot(Value value,
+                             const DenseMap<Value, Value> &sameRegisters) {
+  while (true) {
+    if (Value shared = sameRegisters.lookup(value)) {
+      value = shared;
+      continue;
+    }
+    Operation *defOp = value.getDefiningOp();
+    if (!defOp || !RegisterPressureAnalysis::isRegisterView(defOp))
+      return value;
+    value = defOp->getOperand(0);
+  }
+}
+
+bool RegisterPressureAnalysis::isChargedInFull(
+    Value value, const RegisterPressureOptions &opts) {
+  if (!opts.modelAllocation)
+    return true;
+  if (getRegisterRoot(value, opts.sameRegisters) != value)
+    return false;
+  unsigned bytes = getPerThreadSizeInBytes(value.getType());
+  return shareAcrossUniformLanes(value.getType(), bytes) == bytes;
+}
+
+/// True if \p value is a load `sunkLoads` maps to a use \p point runs before:
+/// once sunk, the load is not issued yet there.
+static bool isSunkPast(Value value, Operation *point,
+                       const DenseMap<Value, Operation *> &sunkLoads) {
+  Operation *target = sunkLoads.lookup(value);
+  if (!target)
+    return false;
+  Operation *ancestor = target->getBlock()->findAncestorOpInBlock(*point);
+  return ancestor && ancestor->isBeforeInBlock(target);
+}
+
+unsigned
+RegisterPressureAnalysis::chargeValues(const Liveness::ValueSetT &values,
+                                       Operation *point) const {
+  unsigned pressure = 0;
+  if (!options.modelAllocation) {
+    for (Value value : values)
+      pressure += pressureContribution(value);
+    return pressure;
+  }
+  // A root is charged even where it is itself dead: its view still reads it.
+  DenseSet<Value> chargedRoots;
+  for (Value value : values) {
+    if (value.use_empty() ||
+        (options.excludeRematerializable && isRematerializable(value)))
+      continue;
+    if (isSunkPast(value, point, options.sunkLoads))
+      continue;
+    Value root = getRegisterRoot(value, options.sameRegisters);
+    if (chargedRoots.insert(root).second)
+      pressure += pressureContribution(root);
+  }
+  return pressure;
 }
 
 void RegisterPressureAnalysis::claimCache(QueryCache &cache) const {
@@ -278,6 +354,42 @@ Liveness::ValueSetT RegisterPressureAnalysis::computeLiveValues(
   return liveValues;
 }
 
+unsigned RegisterPressureAnalysis::chargeAt(Operation *op,
+                                            const Liveness::ValueSetT &live,
+                                            QueryCache &cache) const {
+  if (!options.modelAllocation)
+    return chargeValues(live, op);
+
+  // Live just below `op`: at the next operation, or for the last one of a
+  // block, through its parent (empty at the root's top level).
+  Liveness::ValueSetT liveBelow;
+  if (Operation *next = op->getNextNode()) {
+    liveBelow = computeLiveValues(next, cache.liveCache, cache.ancestorCache);
+  } else {
+    Operation *rootOp = liveness.getOperation();
+    if (Operation *parent = op->getParentOp();
+        parent && parent != rootOp && parent->getBlock()) {
+      const Liveness::ValueSetT &liveThrough = getLiveThroughAncestorSet(
+          parent, cache.liveCache, cache.ancestorCache, rootOp);
+      liveBelow.insert(liveThrough.begin(), liveThrough.end());
+    }
+  }
+
+  // The values an operation reads and those it writes are never all held at
+  // once: a result can take the registers of an operand dying there. So `op`
+  // costs the larger of the set it reads from and the set it leaves.
+  Liveness::ValueSetT liveInto, liveOutOf;
+  for (Value liveVal : live) {
+    if (liveVal.getDefiningOp() != op)
+      liveInto.insert(liveVal);
+    bool diesHere = llvm::is_contained(op->getOperands(), liveVal) &&
+                    !liveBelow.contains(liveVal);
+    if (!diesHere)
+      liveOutOf.insert(liveVal);
+  }
+  return std::max(chargeValues(liveInto, op), chargeValues(liveOutOf, op));
+}
+
 unsigned RegisterPressureAnalysis::pressureAt(Operation *op) const {
   QueryCache cache;
   return pressureAt(op, cache);
@@ -286,32 +398,9 @@ unsigned RegisterPressureAnalysis::pressureAt(Operation *op) const {
 unsigned RegisterPressureAnalysis::pressureAt(Operation *op,
                                               QueryCache &cache) const {
   claimCache(cache);
-  // Sum over a set: a value live at several nesting levels counts once.
-  unsigned pressure = 0;
-  for (Value liveVal :
-       computeLiveValues(op, cache.liveCache, cache.ancestorCache))
-    pressure += pressureContribution(liveVal);
-  return pressure;
-}
-
-RegisterPressureAnalysis::PressureAtPoint
-RegisterPressureAnalysis::pressureAt(Operation *op, Value value) const {
-  QueryCache cache;
-  return pressureAt(op, value, cache);
-}
-
-RegisterPressureAnalysis::PressureAtPoint
-RegisterPressureAnalysis::pressureAt(Operation *op, Value value,
-                                     QueryCache &cache) const {
-  claimCache(cache);
-  PressureAtPoint result;
-  for (Value liveVal :
-       computeLiveValues(op, cache.liveCache, cache.ancestorCache)) {
-    result.pressure += pressureContribution(liveVal);
-    if (liveVal == value)
-      result.valueLive = true;
-  }
-  return result;
+  // Charged over a set: a value live at several nesting levels counts once.
+  return chargeAt(
+      op, computeLiveValues(op, cache.liveCache, cache.ancestorCache), cache);
 }
 
 bool RegisterPressureAnalysis::isLiveAt(Operation *op, Value value,
@@ -329,19 +418,49 @@ bool RegisterPressureAnalysis::isLiveAt(Operation *op, Value value,
 }
 
 unsigned RegisterPressureAnalysis::pressureBefore(Operation *op) const {
+  return pressureBeforeWith(op, Value());
+}
+
+unsigned RegisterPressureAnalysis::pressureBeforeWith(Operation *op,
+                                                      Value added) const {
   QueryCache cache;
 
-  unsigned pressure = 0;
+  Liveness::ValueSetT liveAbove;
   for (Value liveVal :
        computeLiveValues(op, cache.liveCache, cache.ancestorCache)) {
     // `pressureAt` counts a value at its defining op, which above `op` has not
     // run yet. Everything else live at `op` is also live immediately above it.
     if (liveVal.getDefiningOp() == op)
       continue;
-    pressure += pressureContribution(liveVal);
+    liveAbove.insert(liveVal);
   }
+  if (added)
+    liveAbove.insert(added);
 
-  return pressure;
+  return chargeValues(liveAbove, op);
+}
+
+unsigned RegisterPressureAnalysis::pressureAtWith(Operation *op, Value added,
+                                                  Value removed,
+                                                  QueryCache &cache) const {
+  claimCache(cache);
+  Liveness::ValueSetT liveValues =
+      computeLiveValues(op, cache.liveCache, cache.ancestorCache);
+  if (removed)
+    liveValues.erase(removed);
+  if (added)
+    liveValues.insert(added);
+  return chargeAt(op, liveValues, cache);
+}
+
+unsigned RegisterPressureAnalysis::peakPressureWith(Block *block, Value added,
+                                                    Value removed,
+                                                    QueryCache &cache) const {
+  unsigned peak = 0;
+  block->walk([&](Operation *op) {
+    peak = std::max(peak, pressureAtWith(op, added, removed, cache));
+  });
+  return peak;
 }
 
 unsigned RegisterPressureAnalysis::peakPressure(Block *block) const {
@@ -411,17 +530,6 @@ unsigned RegisterPressureAnalysis::liveInPressure(Block *block) const {
 bool RegisterPressureAnalysis::isLiveIn(Block *block, Value value) const {
   const LivenessBlockInfo *blockInfo = liveness.getLiveness(block);
   return blockInfo && blockInfo->isLiveIn(value);
-}
-
-unsigned RegisterPressureAnalysis::liveInContribution(Block *block,
-                                                      Value value) const {
-  // Mirror liveInPressure's per-value accounting exactly, so that subtracting
-  // this result from liveInPressure(block) yields the pressure the block would
-  // report if `value` stopped being live-in.
-  const LivenessBlockInfo *blockInfo = liveness.getLiveness(block);
-  if (!blockInfo || !blockInfo->isLiveIn(value))
-    return 0;
-  return pressureContribution(value);
 }
 
 void RegisterPressureAnalysis::print(raw_ostream &os) const {
