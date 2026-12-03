@@ -32,7 +32,8 @@ Each hardware thread has a private register file. **Do not guess** GRF register 
    `spillMemSize` (JIT) — both are **bytes per hardware thread**
 3. If the spill reaches **1024 B per hardware thread** → recompile with the
    largest GRF mode this target auto-escalates to (256-GRF on every non-`cri`
-   target; 512-GRF on `cri` — see `get_max_grf_mode()` in `compiler.py`)
+   target; 512-GRF on `cri`; see the `GRF_MODES` table in `compiler.py`,
+   exposed as `properties['max_grf_mode']`)
 4. Normalize to **dword-equivalents per lane** (`bytes / (4 × sub-group size)`) for
    *reporting* `n_spills`, the unit CUDA/HIP use and external consumers threshold on
 
@@ -63,7 +64,7 @@ symmetric there.
 
 ### Constraints
 - **256-GRF and 512-GRF require `num_warps ≤ 32`** (256-GRF halves, and 512-GRF quarters, the hardware threads available per subslice — see the occupancy column in `.claude/reference/hardware-reference.md`'s GRF mode table — capping the launchable work-group size below what `num_warps > 32` needs)
-- `grf_mode` options: `'default'`, `'128'`, `'256'`, `'512'`, `'auto'`
+- `grf_mode` options: `'default'`, `'auto'`, `'128'`, `'256'`; CRI also accepts `'160'`, `'192'` and `'512'` (`GRF_MODES` in `compiler.py`, exposed as `properties['grf_modes']`)
 
 ## Subgroups and SIMD Execution
 
@@ -102,30 +103,26 @@ When `is_lts=true`, certain lowering paths use GenISA intrinsics instead of SPIR
 
 ### ReduceVariableLiveness Pass
 Activated when `opt.reduce_variable_liveness = true`. Takes a `grf-mode` option
-(`'default'`, `'auto'`, `'128'`, `'256'`, `'512'`) that must match the `grf_mode`
+(`'default'`, `'auto'`, `'128'`, `'160'`, `'192'`, `'256'`, `'512'`) that must match the `grf_mode`
 the kernel is compiled with.
 
 Gate: a 2D operand load that is live-in to a loop is sunk into it (leaving a
 prefetch behind) when the loop body's **peak** register pressure, from
 `RegisterPressureAnalysis::peakPressure(loop)`, is at or above the **per-lane**
-GRF budget, `getPerLaneGRFBudgetInBytes(grfMode, mod, UnknownGRFSizeAssumption::Largest)`.
-At `threads-per-warp = 16` that is 256 B/lane for `'128'`, 512 for `'256'`, and
-1024 for `'512'`. The true GRF size for `'default'`/`'auto'` isn't known at
-this point in the pipeline, and this gate treats the budget as a threshold to
-sink rather than a ceiling, so the safe assumption under uncertainty is the
-*largest* mode reachable, per `RegisterPressureAnalysis`'s
-`UnknownGRFSizeAssumption` (see why `HoistLayoutConversions` correctly
-assumes the opposite, `Smallest`, for the same unknown modes).
-
-Both `'default'` and `'auto'` get a target-specific ceiling here: the
-`ttig.max_grf_mode` module attribute (512 B/lane on every non-`cri` target,
-1024 B/lane on `cri`, or 1024 B/lane if the attribute is absent, e.g.
-hand-written TTGIR that never went through `TritonAnnotateModule`).
-Both additionally cap at `Smallest` once `num_warps > 32`: a larger GRF mode
-is unlaunchable there regardless of which mechanism would have picked it (see
-the `num_warps ≤ 32` constraint above), so `ttig.max_grf_mode` never actually
-takes effect either way. There is no fixed tensor-size floor; sizes only
-matter through their contribution to the measured pressure.
+GRF budget, `getPerLaneGRFBudgetInBytes(grfMode, mod)`.
+The budget is the mode's register count times the target's register width
+(`ttig.grf_register_size`, stamped from `properties['grf_register_size']`:
+4 B times the smallest sub-group size, 64 B on
+PVC/BMG/LNL/PTL/NVL/CRI, 32 B on DG2/MTL/ARL, 32 B if the attribute is absent or
+not 32/64). At `threads-per-warp = 16` with 64 B registers that is 512 B/lane
+for `'128'`, 1024 for `'256'`, and 2048 for `'512'` (half that with 32 B
+registers). `'default'` and `'auto'` get the `'128'` budget: on BMG, PVC and
+DG2 a `'default'` compile starts at 128 registers and is rebuilt larger only if
+that build spills, so sinking against a larger budget would leave the pressure
+that pushes it there; `'auto'` uses the same budget. `HoistLayoutConversions`
+takes a hoist that raises a point only if the points it newly spans fit this
+budget. There is no fixed tensor-size floor; sizes only matter through their
+contribution to the measured pressure.
 
 Peak, not live-in, pressure is the gate: `liveInPressure` derives from
 `LivenessBlockInfo::in()`, which excludes block arguments and so never counts the
@@ -185,7 +182,7 @@ optimize_module(O3) → post_process_llir
 ```
 
 ### Stage 4: SPIR-V
-LLVM IR → SPIR-V translation via `translate_to_spirv()`. An explicit `grf_mode` (`'128'`/`'256'`/`'512'`/`'auto'`) is carried by the kernel's `SPV_INTEL_maximum_registers` execution mode (`!MaximumRegisters` metadata set in `make_llir`); only LTS still adds the `-cl-intel-*-GRF-*` build flags. The default-mode large-GRF retry still uses build flags.
+LLVM IR → SPIR-V translation via `translate_to_spirv()`. An explicit `grf_mode` (`'128'`/`'160'`/`'192'`/`'256'`/`'512'`/`'auto'`) is carried by the kernel's `SPV_INTEL_maximum_registers` execution mode (`!MaximumRegisters` metadata set in `make_llir`); only LTS still adds the `-cl-intel-*-GRF-*` build flags (and rejects `'160'` and `'192'`, which have none). The default-mode large-GRF retry still uses build flags.
 
 ### Stage 5: ZEBIN
 SPIR-V → native binary via `ocloc compile`. Auto-GRF spill detection may trigger recompilation.

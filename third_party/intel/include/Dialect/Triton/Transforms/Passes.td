@@ -14,10 +14,20 @@ include "mlir/Pass/PassBase.td"
 def TritonRewriteTensorDescriptorToPointer : Pass</*cli-arg*/"triton-intel-rewrite-tensor-descriptor-to-pointer", /*Op*/"mlir::ModuleOp"> {
   let summary = "Rewrite load/stores of tensor descriptors into pointer load/stores";
   let description = [{
-    This pass rewrites all load/store semantics initiated by a `tt.make_tensor_descriptor` into pointer semantics. After
-    this pass, `tt.make_tensor_descriptor`  will disappear, and it generates logics to compute the pointer/mask/other
-    for each load/store.
+    This pass rewrites tensor descriptor accesses into pointer semantics, generating the pointer/mask/other for each
+    rewritten load/store. Accesses the backend lowers directly from the descriptor can stay native instead, with their
+    `tt.make_tensor_descriptor`: loads and stores on a descriptor the pass can trace to its definition, and gathers
+    admitted by the native-gather rules, which later become `ttig.descriptor_gather`. With
+    TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1 the pass rewrites every gather. Scatters admitted by the
+    native-scatter rules stay native too and later become `ttig.descriptor_scatter`; with
+    TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_SCATTER=1 the pass rewrites every scatter.
   }];
+  let options = [
+    Option<"numWarps", "num-warps", "int32_t", /*default*/"4",
+           "number of warps, which sizes a native descriptor gather's per-warp tile">,
+    Option<"nativeGatherClasses", "native-gather-classes", "bool", /*default*/"true",
+           "keep native descriptor gathers only in the measured tile classes">,
+  ];
 
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
@@ -46,7 +56,7 @@ def TritonIntelRemoveMasks
 
 def TritonIntelFuseReshape
     : Pass<"triton-intel-fuse-reshape", "mlir::ModuleOp"> {
-  let summary = "Fuse a tt.reshape operation with a tt.load operation (tensor descriptors only)";
+  let summary = "Fuse tt.reshape operations into tensor-descriptor loads and stores";
 
   let description = [{
     This pass attempts to fuse a tt.reshape operation with a tt.descriptor_load operation.
@@ -65,6 +75,22 @@ def TritonIntelFuseReshape
         %A = tt.descriptor_load %desc[%x * %div + %y, %z]
                                 : !tt.tensordesc<512x64xf16> -> tensor<512x64xf16>
         dot %A, ... : tensor<512x64xf16> x tensor<64x32xf16> -> tensor<512x32xf16>
+
+    Before fusing, a reshape that drops the leading unit dimension of a 3-dim tensor is moved
+    up until it uses the tt.descriptor_load result directly, even without a dot user, in which
+    case Combine rank-reduces the load instead. It crosses single-use elementwise operations,
+    retyped in place, whose other tensor operands must be constants or splats, and tt.trans
+    operations that keep dimension 0 in place; those operands and the tt.trans operations are
+    rebuilt at rank 2. Inline asm, multi-result operations, and any operation or load carrying
+    tt.contiguity, tt.divisibility or tt.constancy block the move.
+
+    It also folds a tt.reshape that only prepends unit dimensions to a value of rank 2 or more
+    into the tt.descriptor_store of its result, which then stores the value directly (a
+    rank-reduced store):
+        %r = tt.reshape %x : tensor<128x64xf16> -> tensor<1x128x64xf16>
+        tt.descriptor_store %desc[%b, %y, %z], %r : !tt.tensordesc<1x128x64xf16>, tensor<1x128x64xf16>
+    becomes:
+        tt.descriptor_store %desc[%b, %y, %z], %x : !tt.tensordesc<1x128x64xf16>, tensor<128x64xf16>
   }];
 
   let dependentDialects = [
@@ -171,32 +197,15 @@ def TritonIntelSimplifySignedArithmetic
   ];
 }
 
-def TritonIntelSpeculateSignedDivRem
-    : Pass<"triton-intel-speculate-signed-div-rem", "mlir::ModuleOp"> {
-  let summary = "Convert signed div/rem to unsigned under a runtime assertion";
-
+def TritonIntelLoopInvariantCodeMotion
+    : Pass<"triton-intel-licm", "mlir::ModuleOp"> {
+  let summary = "Core's triton-licm, leaving ops marked tt.no_licm in their loop";
   let description = [{
-    Converts arith.divsi/arith.remsi to arith.divui/arith.remui under a
-    tt.assert that the dividend is non-negative. This recovers the AxisInfo
-    constancy and contiguity deductions, which are disabled for the signed
-    operations because their floor-division argument only holds for a
-    non-negative dividend. A negative dividend then aborts with a diagnostic
-    instead of silently producing a wrong answer.
-
-    An operation is converted only when the deduction would have fired on it and
-    the check it needs is worth its cost; anything else is left signed, keeping
-    the sound but weaker lattice. SpeculateSignedDivRem.cpp documents each of
-    those conditions at the site that applies it.
-
-    Runs after TritonIntelSimplifySignedArithmetic, whose simpler prover has
-    already converted the operations that need no runtime check to be sound.
+    A copy of core's triton-licm (lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp) that does not move
+    an op carrying the `tt.no_licm` attribute out of its loop. TritonIntelGPUHoistLayoutConversions stamps that
+    attribute on the layout conversions it decides to leave in place.
   }];
-
-  let dependentDialects = [
-    "mlir::arith::ArithDialect",
-    "mlir::scf::SCFDialect",
-    "mlir::triton::TritonDialect"
-  ];
+  let dependentDialects = ["mlir::triton::TritonDialect"];
 }
 
 def TritonIntelGPUFoldTrueCmpI
@@ -240,7 +249,7 @@ def TritonIntelReassociateDotScale
     invariant code motion opportunity: the dot must be inside a loop, the dot
     itself loop-variant, the scalar and the chosen operand loop-invariant, and
     the other operand loop-variant. After the rewrite the scaled operand is
-    hoisted out of the loop by `triton-licm`.
+    hoisted out of the loop by `triton-intel-licm`.
 
     The transformation requires a zero accumulator: the algebra
     `c * (a @ b) = (c * a) @ b` only holds when the dot accumulator is zero.

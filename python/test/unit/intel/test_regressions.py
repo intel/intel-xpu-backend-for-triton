@@ -1,4 +1,5 @@
 import pathlib
+import re
 
 import pytest
 import torch
@@ -46,6 +47,7 @@ def test_regression_7875(device, tmp_path: pathlib.Path):
         triton.compile(str(temp_file))
 
 
+@pytest.mark.enable_warmup
 def test_regression_7925(device):
     from torch._inductor.runtime import triton_helpers
 
@@ -2176,3 +2178,85 @@ def test_regression_8430_fp_predicates_half_precision(device, fn, dtype):
     kernel[(1, )](x, out, fn=fn, BLOCK=x.numel())
 
     assert torch.equal(out.cpu(), ref.cpu())
+
+
+@pytest.mark.parametrize("cache_modifier", ["", ".ca", ".cs"])
+@pytest.mark.parametrize("BLOCK, MASKED", [(1, False), (128, False), (1, True)])
+def test_volatile_load_sees_store_from_other_program(cache_modifier, BLOCK, MASKED, device):
+    """A volatile load must not hit a stale L1 line: L1 is not coherent across
+    Xe-cores. Program 0 sets a flag with an atomic once every other program
+    has read it once; the others poll it with a volatile load. With the load
+    L1 cached, the pollers keep reading the stale 0. Both waits are bounded,
+    so a failure shows as unset entries instead of a hang; the poll bound is
+    much larger than program 0's, so a late flag does not fail the test.
+    Volatile wins over a cache modifier that asks for L1 caching. BLOCK > 1
+    polls a tensor of flags (vector loads). MASKED uses a mask that is true
+    but not known at compile time (the branch-guarded load). The LLIR check
+    makes the codegen part independent of whether the race shows here.
+    """
+
+    @triton.jit
+    def kernel(flag_ptr, ready_ptr, seen_ptr, iters_ptr, n, CACHE: tl.constexpr, BLOCK: tl.constexpr,
+               MASKED: tl.constexpr, WAIT_ITERS: tl.constexpr, POLL_ITERS: tl.constexpr):
+        pid = tl.program_id(0)
+        if BLOCK == 1:
+            flags = flag_ptr
+        else:
+            flags = flag_ptr + tl.arange(0, BLOCK)
+        if MASKED:
+            m = n > 0
+        else:
+            m = None
+        if pid == 0:
+            ready = tl.atomic_add(ready_ptr, 0, sem="relaxed")
+            i = 0
+            while (ready < tl.num_programs(0) - 1) & (i < WAIT_ITERS):
+                ready = tl.atomic_add(ready_ptr, 0, sem="relaxed")
+                i += 1
+            tl.atomic_xchg(flags, 1, sem="relaxed")
+            tl.store(seen_ptr, ready)
+            tl.store(iters_ptr, i)
+        else:
+            if BLOCK == 1:
+                seen = tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE)
+            else:
+                seen = tl.min(tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE), axis=0)
+            tl.atomic_add(ready_ptr, 1, sem="relaxed")
+            i = 0
+            while (seen == 0) & (i < POLL_ITERS):
+                if BLOCK == 1:
+                    seen = tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE)
+                else:
+                    seen = tl.min(tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE), axis=0)
+                i += 1
+            tl.store(seen_ptr + pid, seen)
+            tl.store(iters_ptr + pid, i)
+
+    num_programs = 32
+    flag = torch.zeros(BLOCK, dtype=torch.int32, device=device)
+    ready = torch.zeros(1, dtype=torch.int32, device=device)
+    # Entry 0: how many pollers program 0 saw check in, and its wait tries; entry pid: the poller's result and tries.
+    seen = torch.zeros(num_programs, dtype=torch.int32, device=device)
+    iters = torch.zeros(num_programs, dtype=torch.int32, device=device)
+    # n = 2: the mask is true, and n is not 1 (which would be specialized to a constant).
+    h = kernel[(num_programs, )](flag, ready, seen, iters, 2, CACHE=cache_modifier, BLOCK=BLOCK, MASKED=MASKED,
+                                 WAIT_ITERS=1 << 20, POLL_ITERS=1 << 23, num_warps=1)
+    seen, iters = seen.cpu(), iters.cpu()
+    missed = seen[1:] == 0
+    assert not missed.any(), (f"pollers that never saw the flag: {missed.sum().item()}; program 0 saw "
+                              f"{seen[0].item()} of {num_programs - 1} check in after {iters[0].item()} tries; "
+                              f"their poll tries: {iters[1:][missed].tolist()}")
+
+    # Every volatile load in the final LLIR carries L1UC_L3C: CacheControlLoadINTEL (6442)
+    # for level 0 (L1) Uncached (0) and level 1 (L3) Cached (1).
+    llir = h.asm["llir"]
+    loads = re.findall(r"= load volatile [^\n]*", llir)
+    assert loads, "no volatile load in the LLIR"
+    l1uc = set(re.findall(r"^(!\d+) = !\{i32 6442, i32 0, i32 0, i32 0\}$", llir, re.M))
+    l3c = set(re.findall(r"^(!\d+) = !\{i32 6442, i32 1, i32 1, i32 0\}$", llir, re.M))
+    for load in loads:
+        md = re.search(r"!spirv\.DecorationCacheControlINTEL (!\d+)", load)
+        assert md, f"volatile load without cache control: {load}"
+        node = re.search(rf"^{md.group(1)} = !\{{(.*)\}}$", llir, re.M)
+        ops = set(re.findall(r"!\d+", node.group(1))) if node else set()
+        assert ops & l1uc and ops & l3c, f"volatile load not L1UC_L3C: {load}"

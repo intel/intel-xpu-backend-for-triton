@@ -1,7 +1,5 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Iterators.h"
-#include "mlir/IR/SymbolTable.h"
-#include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -68,14 +66,12 @@ bool isMovableArithmetic(Operation *op) {
 struct RegionEffects {
   bool hasMemory = false; // contains loads/stores/atomics
   bool hasAtomic = false; // contains an atomic
-  bool hasSCF = false;    // contains ifs/loops
   bool needsBarrierBefore = false;
   bool needsBarrierAfter = false;
 
   void merge(const RegionEffects &other) {
     hasMemory |= other.hasMemory;
     hasAtomic |= other.hasAtomic;
-    hasSCF |= other.hasSCF;
     needsBarrierBefore |= other.needsBarrierBefore;
     needsBarrierAfter |= other.needsBarrierAfter;
   }
@@ -103,7 +99,6 @@ std::optional<RegionEffects> getScalarRegionEffects(Operation *root) {
       return WalkResult::interrupt();
 
     effects.hasMemory |= memory;
-    effects.hasSCF |= controlFlow;
     // Other threads must observe completion even if no value leaves a loop.
     effects.needsBarrierAfter |= loop || barrier;
     effects.needsBarrierBefore |= barrier;
@@ -395,14 +390,7 @@ void sinkRegionInputs(ModuleOp mod) {
 }
 
 bool canIntroduceClusterBarrier(Operation *op) {
-  auto func = op->getParentOfType<FuncOp>();
-  if (isKernel(func))
-    return true;
-  // A device function has no cluster barrier for its caller's partition.
-  // Synchronizing here requires every warp in the CTA to participate.
-  auto mod = func->getParentOfType<ModuleOp>();
-  auto totalWarps = mod->getAttrOfType<IntegerAttr>("ttg.total-num-warps");
-  return totalWarps && totalWarps.getInt() == lookupNumWarps(func);
+  return isKernel(op->getParentOfType<FuncOp>());
 }
 
 void optimizeBlock(Block *block) {
@@ -438,12 +426,11 @@ void optimizeBlock(Block *block) {
     // Keep regions with memory accesses or atomic-dependent work.
     if (!effects.hasMemory && !atomicDependent)
       continue;
-    // Heuristic: atomic/barrier sequences and executing control flow on fewer
-    // threads may avoid intermediate broadcasts and justify a full-domain
-    // handoff.
-    bool allowFullDomainHandoff = atomicDependent || effects.hasSCF ||
-                                  effects.hasAtomic ||
-                                  effects.needsBarrierBefore;
+    // Only atomic/barrier sequences can eliminate existing synchronization
+    // to offset a full-domain handoff. Ordinary loads already have full copies,
+    // including inside loops and conditionals.
+    bool allowFullDomainHandoff =
+        atomicDependent || effects.hasAtomic || effects.needsBarrierBefore;
     if (atomicDependent && !canIntroduceClusterBarrier(ops.front())) {
       if (effects.needsBarrierBefore || effects.needsBarrierAfter)
         continue;
@@ -473,28 +460,6 @@ void optimizeBlock(Block *block) {
     next = resume;
     wrapScalarRegion(ops, effects, tail, *outputs, owner);
   }
-}
-
-// Return tensor callback ops and their transitive noinline callees.
-// Map bodies and reduce/scan combiners have per-element scalar values.
-llvm::SetVector<Operation *> getTensorCallbackOps(ModuleOp mod) {
-  llvm::SetVector<Operation *> roots;
-  mod.walk<WalkOrder::PreOrder>([&](Operation *op) {
-    if (!isa<MapElementwiseOp, ReduceOp, ScanOp>(op))
-      return WalkResult::advance();
-    roots.insert(op);
-    return WalkResult::skip();
-  });
-  SymbolTableCollection symbolTable;
-  for (unsigned i = 0; i < roots.size(); ++i) {
-    Operation *root = roots[i];
-    root->walk([&](CallOpInterface call) {
-      Operation *callee = call.resolveCallableInTable(&symbolTable);
-      assert(callee && "verified Gluon calls must resolve to a function");
-      roots.insert(callee);
-    });
-  }
-  return roots;
 }
 
 class OptimizeThreadRegions

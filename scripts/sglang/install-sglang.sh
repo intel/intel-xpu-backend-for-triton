@@ -97,8 +97,8 @@ patch_sglang() {
   # Remove all torch libraries from requirements to avoid reinstalling triton & torch.
   # Remove sgl-kernel due to a bug in the current environment (newer torch); we don't use it here.
   # Remove timm because it depends on torchvision, which depends on a pinned torch.
-  sed -i -e '/^requires = /s/ *"torch[^"]*",\?//' \
-    -e '/pytorch\|torch\|sgl-kernel\|sglang-kernel\|timm/d' "$SGLANG_DIR/python/pyproject.toml"
+  sed -i -e '/^requires = /s/ *"\(torch\|triton\)[^"]*",\?//g' \
+    -e '/^ *"\?\(torch\|triton\|sgl-kernel\|sglang-kernel\|timm\)/d' "$SGLANG_DIR/python/pyproject.toml"
   cat "$SGLANG_DIR/python/pyproject.toml"
 }
 
@@ -187,6 +187,9 @@ install_runtime_dependencies() {
   # it pulls in CUDA torch. Install without deps so our XPU torch and triton survive.
   # Versions match sglang's own pyproject.toml, so an upstream release cannot break us.
   pip install --no-deps xgrammar==0.2.7 apache-tvm-ffi==0.1.11
+  # The diffusion kernel tests import sglang.multimodal_gen, which needs these two from
+  # the diffusion extra; the rest of that extra is not needed for the kernel tests.
+  pip install --no-deps imageio==2.36.0 diffusers==0.38.0
 }
 
 # As in scripts/vllm/install-vllm.sh, --force-reinstall only drops the installed

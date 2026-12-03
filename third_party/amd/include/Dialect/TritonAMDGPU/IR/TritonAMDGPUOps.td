@@ -312,6 +312,7 @@ def MakeBufferDescOp : TT_AMDGPU_Op<"make_buffer_desc", [
 //===----------------------------------------------------------------------===//
 
 def BufferLoadOp : TT_AMDGPU_Op<"buffer_load", [
+  FoldTruePredicate,
   SameLoadStoreOperandsAndResultEncoding,
   AttrSizedOperandSegments,
   BufferOpInterface,
@@ -371,6 +372,7 @@ def BufferLoadOp : TT_AMDGPU_Op<"buffer_load", [
 //===----------------------------------------------------------------------===//
 
 def BufferLoadToLocalOp : TT_AMDGPU_Op<"buffer_load_to_local", [
+  FoldTruePredicate,
   GlobalToLocalCopyTrait,
   AttrSizedOperandSegments,
   BufferOpInterface,
@@ -423,16 +425,18 @@ def BufferLoadToLocalOp : TT_AMDGPU_Op<"buffer_load_to_local", [
 //===----------------------------------------------------------------------===//
 
 def BufferAtomicRMWOp : TT_AMDGPU_Op<"buffer_atomic_rmw", [
+  AtomicOpInterface,
+  FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsAndResultEncoding,
   BufferOpInterface,
   DeclareOpInterfaceMethods<PredicatedOpInterface>,
   TypesMatchWith<"result element type matches the value type", "result", "value", "$_self">,
-  TypesMatchWith<"result element type matches the pointed type of ptr", "result", "ptr", "$_self", "::mlir::triton::elementTypeMatchesPointee">,
+  TypesMatchWith<"result element type matches the element type of buffer base", "result", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
   TypesMatchWith<"result and offsets have the same shape", "result", "offsets", "getI32SameShape($_self)">,
   TypesMatchWith<"result and mask have the same shape", "result", "mask", "getI1SameShape($_self)",
                  "(cast<BufferAtomicRMWOp>($_op).getMask() == nullptr) || std::equal_to<>()">,
-  TypesMatchWith<"value element type matches the pointed type of ptr", "value", "ptr", "$_self", "::mlir::triton::elementTypeMatchesPointee">,
+  TypesMatchWith<"value element type matches the element type of buffer base", "value", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
   TypesMatchWith<"value and offsets have the same shape", "value", "offsets", "getI32SameShape($_self)">,
   TypesMatchWith<"value and mask have the same shape", "value", "mask", "getI1SameShape($_self)",
                  "(cast<BufferAtomicRMWOp>($_op).getMask() == nullptr) || std::equal_to<>()">,
@@ -440,7 +444,8 @@ def BufferAtomicRMWOp : TT_AMDGPU_Op<"buffer_atomic_rmw", [
     let summary = "Atomic RMW op which reads, modifies, and writes to a scalar base pointer and a tensor offset";
     let description = [{
         AMD Buffer atomic RMW operation. Buffer atomics are similar to normal atomics, but access global memory via a
-        scalar base pointer and a tensor of offsets instead of a tensor of pointers.
+        scalar base pointer or buffer descriptor and a tensor of offsets instead of a tensor of pointers.
+        Addressing and descriptor bounds follow BufferOpInterface; soffset counts elements.
         Similar to other buffer ops, the `mask` is a boolean vector that determines if a given element should be processed with
         the atomic RMW op. Elements with `mask[i] == 0` are dropped (i.e., the atomic is not executed).
         Similar to TT_AtomicRMWOp: Buffer atomic RMW ops load data at $ptr, do $rmw_op with $val, and store result to $ptr with
@@ -451,13 +456,14 @@ def BufferAtomicRMWOp : TT_AMDGPU_Op<"buffer_atomic_rmw", [
     }];
     let arguments = (ins
       TT_AtomicRMWAttr:$atomic_rmw_op,
-      Arg<TT_Ptr, "Global memory pointer", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$ptr,
+      Arg<TTAMDG_BufferBase, "Global memory pointer or buffer descriptor", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$ptr,
       I32Tensor:$offsets,
       TT_Tensor:$value,
       Optional<I32>:$stride,
       TT_MemSemanticAttr:$sem,
       TT_MemSyncScopeAttr:$scope,
-      Optional<TT_BoolTensor>:$mask
+      Optional<TT_BoolTensor>:$mask,
+      Optional<TTAMDG_ScalarOffset>:$soffset
     );
     let results = (outs TT_Tensor:$result);
 
@@ -465,7 +471,7 @@ def BufferAtomicRMWOp : TT_AMDGPU_Op<"buffer_atomic_rmw", [
 
     let assemblyFormat = [{
         $atomic_rmw_op `,` $sem `,` $scope `,` $value `,` $ptr `[` $offsets `]` (`,` $mask^)?
-        (`stride` `=` $stride^)?
+        (`stride` `=` $stride^)? (`soffset` `=` $soffset^ `:` type($soffset))?
         attr-dict `:` qualified(type($ptr)) `->` type($result)
     }];
 }
@@ -474,11 +480,13 @@ def BufferAtomicRMWOp : TT_AMDGPU_Op<"buffer_atomic_rmw", [
 // BufferAtomicCASOp
 //===----------------------------------------------------------------------===//
 def BufferAtomicCASOp : TT_AMDGPU_Op<"buffer_atomic_cas", [
+  AtomicOpInterface,
+  AttrSizedOperandSegments,
   SameLoadStoreOperandsAndResultEncoding,
   BufferOpInterface,
   TypesMatchWith<"result element type matches the val type", "result", "val", "$_self">,
   TypesMatchWith<"result element type matches the cmp type", "result", "cmp", "$_self">,
-  TypesMatchWith<"result element type matches the pointed type of ptr", "result", "ptr", "$_self", "::mlir::triton::elementTypeMatchesPointee">,
+  TypesMatchWith<"result element type matches the element type of buffer base", "result", "ptr", "$_self", "::mlir::triton::amdgpu::elementTypeMatchesBufferBase">,
   TypesMatchWith<"result and offsets have the same shape", "result", "offsets", "getI32SameShape($_self)">,
   TypesMatchWith<"val and offsets have the same shape", "val", "offsets", "getI32SameShape($_self)">,
   TypesMatchWith<"val and cmp have the same shape", "val", "cmp", "$_self">,
@@ -486,7 +494,8 @@ def BufferAtomicCASOp : TT_AMDGPU_Op<"buffer_atomic_cas", [
     let summary = "Atomic CAS op which does compare-exchange to a scalar base pointer and a tensor offset";
     let description = [{
         AMD Buffer Atomic CAS operation. Buffer atomics are similar to normal atomics, but access global memory via a
-        scalar base pointer and a tensor of offsets instead of a tensor of pointers.
+        scalar base pointer or buffer descriptor and a tensor of offsets instead of a tensor of pointers.
+        Addressing and descriptor bounds follow BufferOpInterface; soffset counts elements.
         Similar to TT_AtomicCASOp: Buffer atomic CAS op loads data at $ptr, and stores $val to $ptr atomically if value at $ptr equals $cmp, with
         the specified memory semantics and scope. Atomic CAS ops return the pre-op value if used, otherwise the value is implicitly dropped.
         Stride is the distance between the beginning of contiguous memory chunks. When performing a CAS, the `stride` is
@@ -494,13 +503,14 @@ def BufferAtomicCASOp : TT_AMDGPU_Op<"buffer_atomic_cas", [
         when it converts to the buffer ops because it is important for optimizing the cache memory access.
     }];
     let arguments = (ins
-      Arg<TT_Ptr, "Global memory pointer", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$ptr,
+      Arg<TTAMDG_BufferBase, "Global memory pointer or buffer descriptor", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$ptr,
       I32Tensor:$offsets,
       TT_Tensor:$cmp,
       TT_Tensor:$val,
       Optional<I32>:$stride,
       TT_MemSemanticAttr:$sem,
-      TT_MemSyncScopeAttr:$scope
+      TT_MemSyncScopeAttr:$scope,
+      Optional<TTAMDG_ScalarOffset>:$soffset
     );
     let results = (outs TT_Tensor:$result);
 
@@ -508,7 +518,7 @@ def BufferAtomicCASOp : TT_AMDGPU_Op<"buffer_atomic_cas", [
 
     let assemblyFormat = [{
         $sem `,` $scope `,` $cmp `,` $val `,` $ptr `[` $offsets `]`
-        (`stride` `=` $stride^)?
+        (`stride` `=` $stride^)? (`soffset` `=` $soffset^ `:` type($soffset))?
         attr-dict `:` qualified(type($ptr)) `->` type($result)
     }];
 }
@@ -518,6 +528,7 @@ def BufferAtomicCASOp : TT_AMDGPU_Op<"buffer_atomic_cas", [
 //===----------------------------------------------------------------------===//
 
 def BufferStoreOp : TT_AMDGPU_Op<"buffer_store", [
+  FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsEncoding,
   BufferOpInterface,
@@ -574,6 +585,7 @@ def BufferStoreOp : TT_AMDGPU_Op<"buffer_store", [
 //===----------------------------------------------------------------------===//
 
 def BufferAtomicLoadOp : TT_AMDGPU_Op<"buffer_atomic_load", [
+  FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsAndResultEncoding,
   AtomicOpInterface,
@@ -617,6 +629,7 @@ def BufferAtomicLoadOp : TT_AMDGPU_Op<"buffer_atomic_load", [
 //===----------------------------------------------------------------------===//
 
 def BufferAtomicStoreOp : TT_AMDGPU_Op<"buffer_atomic_store", [
+  FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsEncoding,
   AtomicOpInterface,
@@ -817,11 +830,11 @@ def ScaledDowncastFp4Op : TT_AMDGPU_Op<"scaled_downcast_fp4", [
     half the input extent (the inverse of `scaled_upcast_fp4`).
 
     The `axis` attribute identifies the dimension along which the fp4 elements
-    are packed and along which scales are shared. The scale must be compact
-    along `axis`: one raw E8M0 i8 payload covers multiple consecutive packed
-    bytes along that axis (unlike :func:`scaled_upcast_fp4`, expanded scales
-    with one scale per output element are not supported). Each scale block along
-    `axis` must cover a multiple of 8 fp4 values.
+    are packed and along which scales are shared. Each raw E8M0 i8 scale covers
+    a block of consecutive fp4 values along `axis`, so both values of a packed
+    byte always share one scale (unlike :func:`scaled_upcast_fp4`, which also
+    accepts one scale per fp4 value). Each block must cover a multiple of 8 fp4
+    values (4 packed bytes) on CDNA5, or 2 fp4 values (1 packed byte) on CDNA4.
 
     This will be hardware accelerated on architectures supporting
     `v_cvt_scalef32_pk_*` instructions (e.g. CDNA4 and CDNA5).
@@ -877,7 +890,7 @@ def ScaledDowncastFp8Op : TT_AMDGPU_Op<"scaled_downcast_fp8", [
     covers multiple consecutive output elements along that axis (unlike
     :func:`scaled_upcast_fp8`, expanded scales with one scale per output element
     are not supported). Each scale block along `axis` must cover a multiple of 8
-    output elements.
+    output elements on CDNA5, or 2 on CDNA4.
 
     This will be hardware accelerated on architectures supporting
     `v_cvt_scalef32_pk_{fp8,bf8}_*` instructions (e.g. CDNA4 and CDNA5).
@@ -982,6 +995,7 @@ def LocalLoadPackedTransposedOp : TT_AMDGPU_Op<"local_load_packed_transposed", [
 //===----------------------------------------------------------------------===//
 
 def AsyncCopyLocalToGlobalOp : TT_AMDGPU_Op<"async_copy_local_to_global", [
+  FoldTruePredicate,
   DeclareOpInterfaceMethods<PredicatedOpInterface>,
   OptionalTypesMatchWith<"infer mask type from dst type",
                  "dst", "mask", "getI1SameShape($_self)">,
@@ -996,6 +1010,8 @@ def AsyncCopyLocalToGlobalOp : TT_AMDGPU_Op<"async_copy_local_to_global", [
     Contiguity is the maximum number of elements that can be stored in a single vector with
     the given layout and mask.
     This allows op to use async_copy_local_to_global even if the alignment cannot be proven based on IR.
+    `scope` makes the stored data available at that scope (it is not atomic and
+    orders nothing).
   }];
 
   let arguments = (ins
@@ -1003,7 +1019,8 @@ def AsyncCopyLocalToGlobalOp : TT_AMDGPU_Op<"async_copy_local_to_global", [
     Arg<TT_PtrTensor, "", [MemWrite<GlobalMemory>]>:$dst,
     Optional<I1Tensor>:$mask,
     OptionalAttr<AnyAttr>:$cachePolicy,
-    DefaultValuedAttr<I32Attr, "1">:$contiguity
+    DefaultValuedAttr<I32Attr, "1">:$contiguity,
+    OptionalAttr<TT_MemSyncScopeAttr>:$scope
   );
 
   let results = (outs TTG_AsyncToken:$token);
@@ -1042,8 +1059,11 @@ def AsyncTDMCopyGlobalToLocalOp : TT_AMDGPU_Op<"async_tdm_copy_global_to_local",
     partial TDM copy: bit `n` (LSB = warp 0) means warp `n` carries a
     real descriptor; bits above `num_warps - 1` must be zero. Same data
     lands in shared memory either way: `K = popcount(hint)` active warps
-    cover the block, while inactive warps still issue the TDM instruction
-    with a null descriptor.
+    cover the block, while inactive warps still issue the TDM instruction.
+    Without a barrier, inactive warps use a null descriptor (`pred = 0`).
+    With a barrier, they retain the descriptor's predicate and use a NOP
+    descriptor (`tile_dim0 = 0`, workgroup mask cleared), so they copy no
+    data but still arrive at the barrier when the predicate is enabled.
 
     For "all warps participate", omit the attribute (preferred) or pass
     a full bitmask `K = num_warps`; an explicit `warp_used_hint = 0` is
@@ -1065,6 +1085,9 @@ def AsyncTDMCopyGlobalToLocalOp : TT_AMDGPU_Op<"async_tdm_copy_global_to_local",
     PartitionedSharedEncoding additionally requires `K = popcount(hint)`
     to be a multiple of `numLogicalPieces` (the hinted path doesn't
     support multi-instruction slicing).
+    `cachePolicy` and `scope` set the cache hints and coherence scope of the
+    access like they do for buffer ops; they can't be combined with a
+    non-default `cache` modifier, which implies its own scope.
   }];
 
   let arguments = (ins
@@ -1072,7 +1095,9 @@ def AsyncTDMCopyGlobalToLocalOp : TT_AMDGPU_Op<"async_tdm_copy_global_to_local",
     Arg<TTG_MemDescType, "", GenericSharedWrite>:$result,
     Arg<Optional<TTG_MemDescType>, "", BarrierSharedWrite>:$barrier,
     DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache,
-    OptionalAttr<I32Attr>:$warp_used_hint
+    OptionalAttr<I32Attr>:$warp_used_hint,
+    OptionalAttr<TritonAMDGPU_CachePolicyGfx12Attr>:$cachePolicy,
+    OptionalAttr<TT_MemSyncScopeAttr>:$scope
   );
 
   let results = (outs TTG_AsyncToken:$token);
@@ -1082,12 +1107,16 @@ def AsyncTDMCopyGlobalToLocalOp : TT_AMDGPU_Op<"async_tdm_copy_global_to_local",
       return build($_builder, $_state, desc, result,
                    /*barrier=*/static_cast<mlir::Value>(nullptr),
                    /*cache=*/triton::CacheModifier::NONE,
-                   /*warp_used_hint=*/IntegerAttr());
+                   /*warp_used_hint=*/IntegerAttr(),
+                   /*cachePolicy=*/CachePolicyGfx12Attr(),
+                   /*scope=*/triton::MemSyncScopeAttr());
     }]>,
     OpBuilder<(ins "Value":$desc, "Value":$result, "Value":$barrier), [{
       return build($_builder, $_state, desc, result, barrier,
                    /*cache=*/triton::CacheModifier::NONE,
-                   /*warp_used_hint=*/IntegerAttr());
+                   /*warp_used_hint=*/IntegerAttr(),
+                   /*cachePolicy=*/CachePolicyGfx12Attr(),
+                   /*scope=*/triton::MemSyncScopeAttr());
     }]>
   ];
 
@@ -1110,13 +1139,18 @@ def AsyncTDMFusedCopyGlobalToLocalOp : TT_AMDGPU_Op<"async_tdm_fused_copy_global
     and `warp_used_hint`.  Member hints must be legal and pairwise disjoint.
     Descriptors carry tile position and predicate state; destinations remain
     op-level operands.
+    `cachePolicy` and `scope` set the cache hints and coherence scope of the
+    access like they do for buffer ops; they can't be combined with a
+    non-default `cache` modifier, which implies its own scope.
   }];
 
   let arguments = (ins
     Arg<Variadic<TT_TensorDescType>, "", [MemRead<GlobalMemory>]>:$descs,
     Arg<Variadic<TTG_MemDescType>, "", GenericSharedWrite>:$dests,
     DenseI32ArrayAttr:$warp_used_hints,
-    DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache
+    DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache,
+    OptionalAttr<TritonAMDGPU_CachePolicyGfx12Attr>:$cachePolicy,
+    OptionalAttr<TT_MemSyncScopeAttr>:$scope
   );
 
   let results = (outs TTG_AsyncToken:$token);
@@ -1148,16 +1182,30 @@ def AsyncTDMCopyLocalToGlobalOp : TT_AMDGPU_Op<"async_tdm_copy_local_to_global",
     amdg.update_tensor_descriptor; this op applies only the per-warp distribution.
     The operation can also take an optional 64bit LDS barrier address, in which case
     it sends an "LDS atomic arrive" to signal its completion.
+    `cachePolicy` and `scope` set the cache hints and coherence scope of the
+    access like they do for buffer ops; they can't be combined with a
+    non-default `cache` modifier, which implies its own scope.
   }];
 
   let arguments = (ins
     Arg<TT_TensorDescType, "", [MemWrite<GlobalMemory>]>:$desc,
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
     Arg<Optional<TTG_MemDescType>, "", BarrierSharedWrite>:$barrier,
-    DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache
+    DefaultValuedAttr<TT_CacheModifierAttr, "triton::CacheModifier::NONE">:$cache,
+    OptionalAttr<TritonAMDGPU_CachePolicyGfx12Attr>:$cachePolicy,
+    OptionalAttr<TT_MemSyncScopeAttr>:$scope
   );
 
   let results = (outs TTG_AsyncToken:$token);
+
+  let builders = [
+    OpBuilder<(ins "Value":$desc, "Value":$src, "Value":$barrier), [{
+      return build($_builder, $_state, desc, src, barrier,
+                   /*cache=*/triton::CacheModifier::NONE,
+                   /*cachePolicy=*/CachePolicyGfx12Attr(),
+                   /*scope=*/triton::MemSyncScopeAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     $desc `from` $src (`,` `barrier` `=` $barrier^)?
@@ -1199,15 +1247,28 @@ def AsyncTDMScatterOp : TT_AMDGPU_Op<"async_tdm_scatter", [
     the source rows (the block bases of both layouts must have the same dim0 components).
     If the source is split across CTAs along columns, those CTAs write to the same rows
     and must hold the same indices.
+    `cachePolicy` and `scope` set the cache hints and coherence scope of the
+    access like they do for buffer ops.
   }];
 
   let arguments = (ins
     Arg<TT_TensorDescType, "", [MemWrite<GlobalMemory>]>:$desc,
     TensorOf<[I16, I32]>:$dst_row_indices,
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
-    Arg<Optional<TTG_MemDescType>, "", BarrierSharedWrite>:$barrier
+    Arg<Optional<TTG_MemDescType>, "", BarrierSharedWrite>:$barrier,
+    OptionalAttr<TritonAMDGPU_CachePolicyGfx12Attr>:$cachePolicy,
+    OptionalAttr<TT_MemSyncScopeAttr>:$scope
   );
   let results = (outs TTG_AsyncToken:$retToken);
+
+  let builders = [
+    OpBuilder<(ins "Value":$desc, "Value":$dst_row_indices, "Value":$src,
+                   "Value":$barrier), [{
+      return build($_builder, $_state, desc, dst_row_indices, src, barrier,
+                   /*cachePolicy=*/CachePolicyGfx12Attr(),
+                   /*scope=*/triton::MemSyncScopeAttr());
+    }]>
+  ];
 
   let assemblyFormat = [{
     $desc `[` $dst_row_indices `]` `from` $src (`,` `barrier` `=` $barrier^)?
@@ -1243,19 +1304,25 @@ def AsyncTDMGatherOp : TT_AMDGPU_Op<"async_tdm_gather", [
     (global offset / column via add_offsets, bounds, pred); this op only supplies the
     per-instruction row slices (src_row_indices) and the LDS destination, and inherits
     `pred` from the descriptor.
+    `cachePolicy` and `scope` set the cache hints and coherence scope of the
+    access like they do for buffer ops.
   }];
 
   let arguments = (ins
     Arg<TT_TensorDescType, "", [MemRead<GlobalMemory>]>:$desc,
     TensorOf<[I16, I32]>:$src_row_indices,
     Arg<TTG_MemDescType, "", GenericSharedWrite>:$dst,
-    Arg<Optional<TTG_MemDescType>, "", BarrierSharedWrite>:$barrier
+    Arg<Optional<TTG_MemDescType>, "", BarrierSharedWrite>:$barrier,
+    OptionalAttr<TritonAMDGPU_CachePolicyGfx12Attr>:$cachePolicy,
+    OptionalAttr<TT_MemSyncScopeAttr>:$scope
   );
   let results = (outs TTG_AsyncToken:$token);
 
   let builders = [
     OpBuilder<(ins "Value":$desc, "Value":$src_row_indices, "Value":$dst), [{
-      return build($_builder, $_state, desc, src_row_indices, dst, /*barrier=*/static_cast<mlir::Value>(nullptr));
+      return build($_builder, $_state, desc, src_row_indices, dst, /*barrier=*/static_cast<mlir::Value>(nullptr),
+                   /*cachePolicy=*/CachePolicyGfx12Attr(),
+                   /*scope=*/triton::MemSyncScopeAttr());
     }]>
   ];
 
@@ -1271,9 +1338,11 @@ def AsyncTDMGatherOp : TT_AMDGPU_Op<"async_tdm_gather", [
 // AsyncTDMWait
 //===----------------------------------------------------------------------===//
 
-def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpTrait]> {
+def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpInterface]> {
   let summary = "Wait until there are less than or equal to the given number of outstanding TDM operations";
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken,
+                       ConfinedAttr<I32Attr, [IntNonNegative]>:$num,
+                       DefaultValuedAttr<BoolAttr, "true">:$may_complete_global_writes);
   let description = [{
     This operation waits until there are less than or equal to the given number
     of outstanding async TDM operations.
@@ -1288,9 +1357,11 @@ def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpTrait]> {
   let assemblyFormat = "$asyncToken attr-dict";
 }
 
-def AsyncTDMIntrinsicWait : TT_AMDGPU_Op<"async_tdm_intrinsic_wait", [MemWaitOpTrait]> {
+def AsyncTDMIntrinsicWait : TT_AMDGPU_Op<"async_tdm_intrinsic_wait", [MemWaitOpInterface]> {
   let summary = "Wait until there are less than or equal to the given number of outstanding TDM intrinsics";
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$count);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken,
+                       ConfinedAttr<I32Attr, [IntNonNegative]>:$count,
+                       DefaultValuedAttr<BoolAttr, "true">:$may_complete_global_writes);
   let description = [{
     This operation waits until there are less than or equal to the given number
     of outstanding TDM intrinsics (assembly instructions). This is necessary to
@@ -1315,6 +1386,8 @@ def TDMPrefetchOp : TT_AMDGPU_Op<"tdm_prefetch", [
     DeclareOpInterfaceMethods<InferTypeOpInterface>,
     DeclareOpInterfaceMethods<PredicatedOpInterface>
   ]> {
+  let hasVerifier = 1;
+
   let summary = "Prefetch data based on a TDM descriptor from global memory to L2.";
 
   let description = [{
@@ -1427,7 +1500,7 @@ def UpdateTensorDescriptorOp : TT_AMDGPU_Op<"update_tensor_descriptor", [Pure,
 // AsyncWait
 //===----------------------------------------------------------------------===//
 
-def AsyncWaitOp : TT_AMDGPU_Op<"async_wait", [MemWaitOpTrait]> {
+def AsyncWaitOp : TT_AMDGPU_Op<"async_wait", [MemWaitOpInterface]> {
   let summary = "Wait until there are less than or equal to the given number of outstanding async intrinsics";
   let description = [{
     Similar to ttg.async_wait but instead of waiting on outstanding
@@ -1436,7 +1509,8 @@ def AsyncWaitOp : TT_AMDGPU_Op<"async_wait", [MemWaitOpTrait]> {
     backend.
   }];
 
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num_inst);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num_inst,
+                       DefaultValuedAttr<BoolAttr, "true">:$may_complete_global_writes);
   let results = (outs TTG_AsyncToken:$retToken);
   let assemblyFormat = "($asyncToken^)? attr-dict";
 }
