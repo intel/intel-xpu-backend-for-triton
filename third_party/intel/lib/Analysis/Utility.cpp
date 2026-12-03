@@ -1,6 +1,9 @@
 #include "intel/include/Analysis/Utility.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
+#include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 namespace mlir::triton::gpu::intel {
@@ -147,26 +150,6 @@ buildSubGroupTransposeLaneBases(int32_t laneSize) {
 
 } // namespace
 
-bool isDpasToDotShortcut(RankedTensorType dpasTy, RankedTensorType dotTy) {
-  auto dpasLayout = dyn_cast<DpasEncodingAttr>(dpasTy.getEncoding());
-  auto dotOperandLayout = dyn_cast<DotOperandEncodingAttr>(dotTy.getEncoding());
-  // dpas -> dot_operand conversion when:
-  if (dpasLayout && dotOperandLayout &&
-      dotOperandLayout.getParent() == dpasLayout) {
-    SmallVector<unsigned> shapeC = dpasLayout.getDPASInstShapeC();
-    SmallVector<unsigned> shapeA = dpasLayout.getDPASInstShapeA();
-    if (dotOperandLayout.getOpIdx() == 0 && /* A operands. */
-        dpasLayout.getWarpsPerCTA().back() ==
-            1 && /* The warpsPerCTA is [..., 1]. */
-        shapeA[0] == shapeC[0] &&
-        shapeA[1] == shapeC[1] /* C shape is equal to A shape */
-    )
-      return true;
-  }
-
-  return false;
-}
-
 bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy) {
   MLIRContext *ctx = srcTy.getContext();
   StringAttr kRegister = str_attr("register");
@@ -250,6 +233,21 @@ bool isValidElementTypeForSubGroupTranspose(Type type) {
       .Default(false);
 }
 
+unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
+                                       unsigned bytesPerElement) {
+  // One extra element keeps the lanes of a sub-group, which read a column of
+  // the matrix (addresses `rowLength` elements apart), on distinct banks.
+  // Elements narrower than a dword pad up to a whole dword instead: each lane
+  // loads its row as one vector, and the LLVM load carries the row's alignment,
+  // so rows must stay dword-aligned (issue #8749: with a 17-byte pitch the i8
+  // vectors came back shifted by `address % 4`). The pitch in dwords stays odd
+  // for 1-, 2- and 4-byte elements (5, 9 and 17), so columns still spread over
+  // banks; 8-byte elements are unchanged (136 bytes).
+  constexpr unsigned dwordBytes = 4;
+  unsigned padding = std::max(1u, dwordBytes / bytesPerElement);
+  return threadsPerWarp + padding;
+}
+
 bool cvtIsSubGroupTranspose(RankedTensorType srcTy, RankedTensorType dstTy) {
   if (!canTypeBeConvertedForSubGroupTranspose(srcTy.getElementType()))
     return false;
@@ -330,6 +328,272 @@ bool cvtIsSubGroupTranspose(RankedTensorType srcTy, RankedTensorType dstTy) {
           conversion->getBases().lookup(kLane) ==
               buildContiguousSubGroupTransposeLaneBases(registerInDimSize,
                                                         laneInDimSize));
+}
+
+std::optional<LinearLayout>
+getReinterpretCastMapping(MLIRContext *ctx, const LinearLayout &srcLayout,
+                          const LinearLayout &dstLayout) {
+  StringAttr kWarp = str_attr("warp");
+  StringAttr kBlock = str_attr("block");
+  // The reinterpret layout casting need to get the map layout from:
+  // dst = DtoSMap.compose(src)
+  // StoDMap = (dst.invertAndCompose(src)).invert() = src.invertAndCompose(dst)
+  auto comp = srcLayout.invertAndCompose(dstLayout).quotient({kWarp, kBlock});
+  // Base on the reinterpret cast semantic, the mapping has to be invertible.
+  if (comp && !comp->isInvertible())
+    return std::nullopt;
+  return comp;
+}
+
+std::optional<SubGroupReinterpretPackInfo>
+getSubGroupReinterpretPackInfo(MLIRContext *ctx,
+                               const LinearLayout &conversion) {
+  StringAttr kLane = str_attr("lane");
+
+  if (!conversion.hasInDim(kLane) || !conversion.hasOutDim(kLane))
+    return std::nullopt;
+
+  auto laneBases = conversion.getBases().lookup(kLane);
+  for (size_t i = 0; i < conversion.getInDimSizeLog2(kLane); ++i) {
+    unsigned lane2Lane = laneBases[i][conversion.getOutDimIndex(kLane)];
+    if (!lane2Lane)
+      continue;
+
+    bool isPack = i != 0;
+    unsigned curLaneBase = 1 << i;
+    unsigned packedRegisterSize = isPack ? curLaneBase : lane2Lane;
+    // Reinterpret cast only support shuffle value contiguously.
+    unsigned expectedLane = isPack ? curLaneBase / packedRegisterSize
+                                   : curLaneBase * packedRegisterSize;
+    if (lane2Lane != expectedLane) {
+      break;
+    }
+    return SubGroupReinterpretPackInfo{isPack, packedRegisterSize};
+  }
+
+  return std::nullopt;
+}
+
+bool cvtIsSubGroupReinterpret(ConvertLayoutOp op) {
+  // The sub-group bitcast shuffle operation is lowered to a GenISA intrinsic
+  // not implemented by the LTS driver.
+  auto mod = op->getParentOfType<ModuleOp>();
+  if (mod && mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName()))
+    return false;
+
+  RankedTensorType srcTy = op.getSrc().getType();
+  RankedTensorType dstTy = op.getType();
+  MLIRContext *ctx = srcTy.getContext();
+  StringAttr kRegister = str_attr("register");
+  StringAttr kLane = str_attr("lane");
+
+  std::optional<LinearLayout> srcLayout = toLinearLayout(srcTy);
+  if (!srcLayout)
+    return false;
+
+  std::optional<LinearLayout> dstLayout = toLinearLayout(dstTy);
+  if (!dstLayout)
+    return false;
+
+  std::optional<LinearLayout> conversion =
+      getReinterpretCastMapping(ctx, *srcLayout, *dstLayout);
+  if (!conversion)
+    return false;
+
+  // The conversion which can be used for reinterpret cast has to be a mapping
+  // from lanes to registers/lanes, i.e.,:
+  // For 2xi16 -> i32, the conversion is:
+  // - register=1 -> (0, 16)
+  // - lane=1 -> (1, 0)
+  //   lane=2 -> (0, 1)
+  //   lane=4 -> (0, 2)
+  //   lane=8 -> (0, 4)
+  //   lane=16 -> (0, 8)
+  // where out dims are: [register (size 2), lane (size 32)]
+  //
+  // The reverse convert for i32 -> 2xi16, the conversion is:
+  // - register=1 -> (0, 1)
+  // - lane=1 -> (0, 2)
+  //   lane=2 -> (0, 4)
+  //   lane=4 -> (0, 8)
+  //   lane=8 -> (0, 16)
+  //   lane=16 -> (1, 0)
+  // where out dims are: [register (size 2), lane (size 32)]
+  auto laneBases = conversion->getBases().lookup(kLane);
+
+  // Check whether the mapping is valid for reinterpret cast.
+  for (size_t i = 0; i < conversion->getInDimSizeLog2(kLane); i++) {
+    auto lane2Reg = laneBases[i][conversion->getOutDimIndex(kRegister)];
+    auto lane2Lane = laneBases[i][conversion->getOutDimIndex(kLane)];
+    if (lane2Reg && lane2Lane) // invalid.
+      return false;
+    if (!lane2Reg && !lane2Lane) // invalid.
+      return false;
+  }
+
+  std::optional<SubGroupReinterpretPackInfo> packInfo =
+      getSubGroupReinterpretPackInfo(ctx, *conversion);
+  if (!packInfo)
+    return false;
+
+  bool packOrUnpack = packInfo->isPack;
+  unsigned packedRegisterSize = packInfo->packedRegisterSize;
+  if (packedRegisterSize == 1)
+    return false;
+
+  // Reinterpret-cast lane mapping can be viewed as follows.
+  // Pack case: lane base is shifted right by log2(packedElems) (example: 1).
+  //   lane  1 >> 1 = 0  (lanes 0 and 1 are combined; map to a register base)
+  //         2 >> 1 = 1
+  //         4 >> 1 = 2
+  //         8 >> 1 = 4
+  //        16 >> 1 = 8
+  // register=1 = 16     shuffle the register value to the lane 16.
+  // Unpack case: lane base is shifted left by log2(packedElems) (example: 1).
+  //   lane  1 << 1 = 2
+  //         2 << 1 = 4
+  //         4 << 1 = 8
+  //         8 << 1 = 16
+  //        16 << 1 = 0 (32 % 32 - exceeds lane-base range; map to a register
+  //        base)
+  //  register=1 = 1     shuffle the register value to the lane 1.
+  unsigned shiftedOutLaneNum = llvm::Log2_32(packedRegisterSize);
+  unsigned threadsPerWarp = conversion->getInDimSize(kLane);
+  for (size_t i = 0; i < conversion->getInDimSizeLog2(kLane); i++) {
+    int lane2Lane = laneBases[i][conversion->getOutDimIndex(kLane)];
+    int curLaneBase = 1 << i;
+    unsigned expectedMappedLane =
+        (packOrUnpack ? curLaneBase >> shiftedOutLaneNum
+                      : curLaneBase << shiftedOutLaneNum) %
+        threadsPerWarp;
+    if (lane2Lane != expectedMappedLane)
+      return false;
+  }
+
+  // IGC doesn't support bitcast >= i128. Fallback to shared memory in this
+  // case.
+  Type elemType = srcTy.getElementType();
+  unsigned bitsPerElement =
+      std::max<int>(8, getIntOrFloatOrPtrBitWidth(elemType));
+  if (packedRegisterSize * bitsPerElement >= 128)
+    return false;
+
+  // Check the register base mapped to the lane base to complement the shuffled
+  // elements out from lane base.
+  unsigned reg2LaneBitMap = 0;
+  for (size_t i = 0; i < conversion->getInDimSizeLog2(kRegister); ++i) {
+    auto reg2Lane = conversion->getBases().lookup(
+        kRegister)[i][conversion->getOutDimIndex(kLane)];
+    if (reg2Lane) {
+      reg2LaneBitMap |= reg2Lane;
+    }
+  }
+  unsigned expectedComlementLaneBitMap = (1 << shiftedOutLaneNum) - 1;
+  unsigned remainedLaneNum = threadsPerWarp / packedRegisterSize;
+  expectedComlementLaneBitMap = packOrUnpack
+                                    ? expectedComlementLaneBitMap
+                                          << llvm::Log2_32(remainedLaneNum)
+                                    : expectedComlementLaneBitMap;
+  return reg2LaneBitMap == expectedComlementLaneBitMap;
+}
+
+bool isWarpSynchronous(ReduceOpHelper &helper, triton::ReduceOp op) {
+  RankedTensorType srcTy = helper.getSrcTy();
+  return getWarpsPerCTA(srcTy.getEncoding(), srcTy.getShape())[op.getAxis()] ==
+         1;
+}
+
+SmallVector<unsigned> getScratchRepShape(ReduceOpHelper &helper,
+                                         triton::ReduceOp op) {
+  SmallVector<unsigned> smemShape;
+  // This case doesn't need inter-warp communication
+  if (isWarpSynchronous(helper, op))
+    return {0, 0};
+
+  smemShape = convertType<unsigned>(helper.getSrcTy().getShape());
+  smemShape[op.getAxis()] = helper.getInterWarpSizeWithUniqueData();
+
+  return smemShape;
+}
+
+SmallVector<unsigned> getOrderWithAxisAtBeginning(ReduceOpHelper &helper,
+                                                  triton::ReduceOp op) {
+  unsigned axis = op.getAxis();
+  auto order = toLinearEncoding(helper.getSrcTy()).getOrder();
+  auto it = std::find(order.begin(), order.end(), axis);
+  // delete the axis from order
+  order.erase(it);
+  // insert axis at the beginning of order
+  order.insert(order.begin(), axis);
+  return order;
+}
+
+unsigned getScratchSizeInBytesOld(ReduceOpHelper &helper, triton::ReduceOp op) {
+  auto smemShape = getScratchRepShape(helper, op);
+  auto elems = product<unsigned>(smemShape);
+
+  unsigned bytesPerElem = 0;
+  for (const auto &ty : op.getElementTypes()) {
+    bytesPerElem += ceil<unsigned>(getIntOrFloatOrPtrBitWidth(ty), 8);
+  }
+  return bytesPerElem * elems;
+}
+
+std::optional<BlockedScanLayout> BlockedScanLayout::get(triton::ScanOp op) {
+  // All operands share their shape and encoding (SameOperandsAndResult*).
+  auto srcTy = cast<RankedTensorType>(op.getOperands()[0].getType());
+  auto blocked = dyn_cast_or_null<BlockedEncodingAttr>(srcTy.getEncoding());
+  if (!blocked)
+    return std::nullopt;
+  LinearLayout layout = toLinearLayout(srcTy);
+  layout = actionRemoveBroadcastedRegs(layout).apply(layout);
+  BlockedScanLayout s;
+  s.encoding = LinearEncodingAttr::get(op.getContext(), layout);
+  s.order = llvm::to_vector(blocked.getOrder());
+  s.shape = llvm::to_vector(srcTy.getShape());
+  s.axis = op.getAxis();
+  if (getCTASplitNum(s.encoding, s.shape)[s.axis] != 1)
+    return std::nullopt;
+
+  SmallVector<unsigned> contig = s.encoding.getContigPerThread();
+  SmallVector<unsigned> lanes = s.encoding.getThreadsPerWarp();
+  SmallVector<unsigned> warps = s.encoding.getWarpsPerCTA();
+  SmallVector<int64_t> shapePerCTA = getShapePerCTA(s.encoding, s.shape);
+  SmallVector<unsigned> reps;
+  for (auto [dim, size] : llvm::enumerate(shapePerCTA))
+    reps.push_back(ceil<unsigned>(size, contig[dim] * lanes[dim] * warps[dim]));
+  // The product of `values` over the dimensions ahead of the axis in `order`.
+  auto strideOf = [&](ArrayRef<unsigned> order, ArrayRef<unsigned> values) {
+    unsigned stride = 1;
+    for (unsigned dim : order) {
+      if (dim == s.axis)
+        break;
+      stride *= values[dim];
+    }
+    return stride;
+  };
+  s.elemsPerThread = contig[s.axis];
+  s.lanes = lanes[s.axis];
+  s.warps = warps[s.axis];
+  s.blocks = reps[s.axis];
+  s.parallelElemsPerThread = product(contig) / s.elemsPerThread;
+  s.parallelLanesPerWarp = product(lanes) / s.lanes;
+  s.parallelThreads = product(warps) / s.warps * s.parallelLanesPerWarp;
+  s.parallelBlocks = product(reps) / s.blocks;
+  s.elemStride = strideOf(s.encoding.getOrder(), contig);
+  s.blockStride = strideOf(s.order, reps);
+  uint64_t laneBases =
+      getInputBasisMask(layout, StringAttr::get(op.getContext(), "lane"),
+                        {*std::next(layout.getOutDimNames().begin(), s.axis)});
+  s.laneStride = laneBases ? 1u << llvm::countr_zero(laneBases) : 1;
+  s.scratchElems = product(warps) * s.parallelLanesPerWarp *
+                   s.parallelElemsPerThread * s.blocks * s.parallelBlocks;
+  s.scratchBytes = 0;
+  if (s.warps > 1)
+    for (Type ty : op.getElementTypes())
+      s.scratchBytes +=
+          ceil<unsigned>(getIntOrFloatOrPtrBitWidth(ty), 8) * s.scratchElems;
+  return s;
 }
 
 } // namespace mlir::triton::gpu::intel

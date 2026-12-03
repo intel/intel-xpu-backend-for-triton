@@ -222,6 +222,10 @@ public:
                                              strideAnalysis, benefit);
     intel::populateReduceOpToLLVMPatterns(typeConverter, patterns, targetInfo,
                                           benefit);
+    // The Intel scan lowering handles the layouts it supports; core's handles
+    // the rest.
+    intel::populateScanOpToLLVMPatterns(typeConverter, patterns, targetInfo,
+                                        benefit + 1);
     mlir::triton::populateScanOpToLLVMPatterns(typeConverter, patterns,
                                                targetInfo, benefit);
     mlir::triton::populateGatherOpToLLVMPatterns(typeConverter, patterns,
@@ -239,8 +243,8 @@ public:
     populateAssertOpToLLVMPattern(typeConverter, patterns, targetInfo, benefit);
     intel::populateMemoryOpToLLVMPattern(typeConverter, targetInfo, patterns,
                                          benefit);
-    mlir::triton::populateMemoryOpToLLVMPatterns(typeConverter, targetInfo,
-                                                 patterns, benefit);
+    mlir::triton::populateMemoryOpToLLVMPatterns(
+        typeConverter, targetInfo, patterns, axisInfoAnalysis, benefit);
     intel::populateControlFlowOpToLLVMPattern(typeConverter, patterns,
                                               targetInfo, benefit);
     mlir::triton::populateMakeRangeOpToLLVMPattern(typeConverter, targetInfo,

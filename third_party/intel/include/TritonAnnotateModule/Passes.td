@@ -35,6 +35,8 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "whether DPAS instruction with BF8 support is available">,
     Option<"supportBlockScaleDPAS", "support-block-scale-dpas", "bool", /*default*/"false",
            "whether Block Scale DPAS instruction is available">,
+    Option<"supportBlockScaleDPASWithFP4", "support-block-scale-dpas-fp4", "bool", /*default*/"false",
+           "whether Block Scale DPAS instruction with FP4 (E2M1) support is available">,
     Option<"supportBF16Conversion", "support-bf16-conversion", "bool", /*default*/"false",
            "whether BF16 conversion instruction is available">,
     Option<"supportF4Conversion", "support-f4-conversion", "bool", /*default*/"false",
@@ -49,6 +51,8 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "whether bfloat16 arithmetic is supported">,
     Option<"supportPredicatedIO", "support-predicated-io", "bool", /*default*/"false",
            "whether predicated io is supported">,
+    Option<"supportSubgroupBitcastShuffle", "support-subgroup-bitcast-shuffle", "bool", /*default*/"false",
+           "whether SPV_INTEL_subgroup_bitcast_shuffle is supported">,
     Option<"threadsPerWarp", "threads-per-warp",
            "unsigned", /*default*/"32",
            "number of threads per warp (aka subgroup size)">,
@@ -56,6 +60,8 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "target architecture name">,
     Option<"isLTS", "is-lts", "bool", /*default*/"false",
            "whether driver is LTS">,
+    Option<"storeL1WriteBack", "store-l1-write-back", "bool", /*default*/"false",
+           "write narrow 2D block-store rows back through L1">,
     Option<"supportPrefetch256Bytes", "support-prefetch-256b", "bool", /*default*/"false",
            "whether prefetch 256 bytes is supported">,
     Option<"support256bLoadStore", "support-256b-load-store", "bool", /*default*/"false",
@@ -69,7 +75,11 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
     Option<"sub32DPAS", "sub-32-dpas", "bool", /*default*/"false",
            "whether to enable DPAS for 32 subgroup size kernels">,
     Option<"blockIOBaseAlignment", "2d-block-io-base-alignment", "unsigned", /*default*/"64",
-           "HW base-address alignment requirement (in bytes) for 2D block IO">
+           "HW base-address alignment requirement (in bytes) for 2D block IO">,
+    Option<"maxGRFMode", "max-grf-mode", "std::string", /*default*/"\"\"",
+           "largest GRF mode (\"128\", \"256\" or \"512\") the backend's automatic escalation "
+           "paths target for the device; empty (the default) means unknown, so the module "
+           "attribute is left unstamped and RegisterPressureAnalysis's own fallback applies">
   ];
 }
 

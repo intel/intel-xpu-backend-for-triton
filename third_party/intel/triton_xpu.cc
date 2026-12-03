@@ -2,6 +2,7 @@
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Support/Timing.h"
 #include "passes.h"
 
 #include "llvm/IR/InstIterator.h"
@@ -23,11 +24,14 @@
 #include "intel/include/TritonGENToLLVM/Passes.h"
 #include "intel/include/TritonIntelGPUToLLVM/Passes.h"
 #include "intel/lib/Target/LLVMIR/LLVMPasses.h"
+#include "intel/lib/TritonIntelGPUTransforms/Pipeliner/PrefetchCostModel.h"
 
 #include "intel/include/Target/SPIRV/SPIRVTranslation.h"
+#include "triton/Tools/LLVMOptions.h"
 #include "triton/Tools/Sys/GetEnv.h"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -38,7 +42,8 @@
 namespace py = nanobind;
 
 namespace llvm {
-struct BreakStructPhiNodesPass : PassInfoMixin<BreakStructPhiNodesPass> {
+struct BreakStructPhiNodesPass
+    : OptionalPassInfoMixin<BreakStructPhiNodesPass> {
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
   static StringRef name() { return "BreakStructPhiNodesPass"; }
 };
@@ -60,20 +65,23 @@ static uint32_t findKernels(llvm::Module &M,
 }
 
 void init_triton_intel_passes_ttir(py::module_ &&m) {
-  ADD_PASS_WRAPPER_0("add_rewrite_tensor_descriptor_to_pointer",
-                     intel::createTritonRewriteTensorDescriptorToPointer);
+  ADD_PASS_OPTION_WRAPPER_1("add_rewrite_tensor_descriptor_to_pointer",
+                            intel::createTritonRewriteTensorDescriptorToPointer,
+                            int32_t);
   ADD_PASS_WRAPPER_0("add_remove_masks", intel::createTritonIntelRemoveMasks);
   ADD_PASS_WRAPPER_0("add_stride_versioning",
                      intel::createTritonIntelStrideVersioning);
   ADD_PASS_WRAPPER_0("add_descriptor_versioning",
                      intel::createTritonIntelDescriptorVersioning);
   ADD_PASS_WRAPPER_0("add_fuse_reshape", intel::createTritonIntelFuseReshape);
+  ADD_PASS_WRAPPER_0("add_optimize_load_masks",
+                     intel::createTritonIntelOptimizeLoadMasks);
   ADD_PASS_WRAPPER_0("add_simplify_signed_arithmetic",
                      intel::createTritonIntelSimplifySignedArithmetic);
-  ADD_PASS_WRAPPER_0("add_speculate_signed_div_rem",
-                     intel::createTritonIntelSpeculateSignedDivRem);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi",
                      intel::createTritonIntelGPUFoldTrueCmpI);
+  ADD_PASS_WRAPPER_0("add_triton_licm",
+                     intel::createTritonIntelLoopInvariantCodeMotion);
   ADD_FUNC_PASS_WRAPPER_0("add_prepare_if_combining",
                           intel::createTritonIntelGPUPrepareIfCombining);
   ADD_PASS_OPTION_WRAPPER_1("add_reassociate_dot_scale",
@@ -84,16 +92,27 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
   ADD_PASS_OPTION_WRAPPER_1(
       "add_to_llvmir", gpu::intel::createConvertTritonIntelGPUToLLVM, bool);
   ADD_PASS_WRAPPER_0("add_gen_to_llvm", createConvertTritonGENToLLVM);
-  ADD_PASS_WRAPPER_0("add_accelerate_matmul",
-                     gpu::intel::createTritonIntelGPUAccelerateMatmul);
+  ADD_PASS_OPTION_WRAPPER_2("add_accelerate_matmul",
+                            gpu::intel::createTritonIntelGPUAccelerateMatmul,
+                            std::string, bool);
   ADD_PASS_WRAPPER_0("add_fold_fp_to_fp",
                      gpu::intel::createTritonIntelGPUFoldFpToFp);
-  ADD_PASS_WRAPPER_0("add_stage_large_fma_dots_via_slm",
-                     gpu::intel::createTritonIntelGPUStageLargeFMADotsViaSLM);
+  ADD_PASS_WRAPPER_0(
+      "add_mark_fast_math_reassoc_barriers",
+      gpu::intel::createTritonIntelGPUMarkFastMathReassocBarriers);
+  ADD_PASS_OPTION_WRAPPER_2(
+      "add_stage_large_fma_dots_via_slm",
+      gpu::intel::createTritonIntelGPUStageLargeFMADotsViaSLM, unsigned, bool);
   ADD_PASS_WRAPPER_0("add_rewrite_stack_ptr",
                      gpu::intel::createTritonIntelGPURewriteStackPtr);
-  ADD_PASS_OPTION_WRAPPER_2(
-      "add_pipeline", gpu::intel::createTritonIntelGPUPipeline, int, bool);
+  m.def("add_pipeline",
+        [](mlir::PassManager &pm, int numStages, bool useBarrier,
+           bool tileBarrier, std::string deviceArch, unsigned coreClockKhz,
+           unsigned memClockMhz) {
+          pm.addPass(gpu::intel::createTritonIntelGPUPipeline(
+              {numStages, useBarrier, tileBarrier, deviceArch, coreClockKhz,
+               memClockMhz}));
+        });
   ADD_PASS_WRAPPER_0("add_allocate_shared_memory",
                      gpu::intel::createIntelAllocateSharedMemory);
   ADD_PASS_WRAPPER_0("add_remove_layout_conversions",
@@ -124,10 +143,16 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
               &gpu::intel::TritonAnnotateModuleOptions::supportBF16Conversion)
       .def_rw("support_predicated_io",
               &gpu::intel::TritonAnnotateModuleOptions::supportPredicatedIO)
+      .def_rw("support_subgroup_bitcast_shuffle",
+              &gpu::intel::TritonAnnotateModuleOptions::
+                  supportSubgroupBitcastShuffle)
       .def_rw("support_subgroup_matrix_multiply_accumulate",
               &gpu::intel::TritonAnnotateModuleOptions::supportDPAS)
       .def_rw("support_subgroup_scaled_matrix_multiply_accumulate",
               &gpu::intel::TritonAnnotateModuleOptions::supportBlockScaleDPAS)
+      .def_rw("support_subgroup_scaled_matrix_multiply_accumulate_fp4",
+              &gpu::intel::TritonAnnotateModuleOptions::
+                  supportBlockScaleDPASWithFP4)
       .def_rw("support_f4_conversion",
               &gpu::intel::TritonAnnotateModuleOptions::supportF4Conversion)
       .def_rw("support_f8_conversion",
@@ -146,12 +171,16 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
       .def_rw("target_arch",
               &gpu::intel::TritonAnnotateModuleOptions::targetArch)
       .def_rw("is_lts", &gpu::intel::TritonAnnotateModuleOptions::isLTS)
+      .def_rw("store_l1_write_back",
+              &gpu::intel::TritonAnnotateModuleOptions::storeL1WriteBack)
       .def_rw("is_fast_math",
               &gpu::intel::TritonAnnotateModuleOptions::isFastMath)
       .def_rw("sub_32_dpas",
               &gpu::intel::TritonAnnotateModuleOptions::sub32DPAS)
       .def_rw("block_io_base_alignment",
-              &gpu::intel::TritonAnnotateModuleOptions::blockIOBaseAlignment);
+              &gpu::intel::TritonAnnotateModuleOptions::blockIOBaseAlignment)
+      .def_rw("max_grf_mode",
+              &gpu::intel::TritonAnnotateModuleOptions::maxGRFMode);
   ADD_PASS_OPTION_WRAPPER_1("add_triton_annotate_module",
                             gpu::intel::createTritonAnnotateModule,
                             gpu::intel::TritonAnnotateModuleOptions);
@@ -161,14 +190,17 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
   ADD_PASS_OPTION_WRAPPER_1(
       "add_canonicalize_pointers",
       gpu::intel::createTritonIntelGPUCanonicalizePointers, bool);
-  ADD_PASS_WRAPPER_0("add_materialize_block_pointer",
-                     gpu::intel::createTritonIntelGPUMaterializeBlockPointer);
+  ADD_PASS_OPTION_WRAPPER_1(
+      "add_materialize_block_pointer",
+      gpu::intel::createTritonIntelGPUMaterializeBlockPointer, bool);
   ADD_PASS_WRAPPER_0("add_optimize_reduction_locality",
                      gpu::intel::createTritonIntelGPUOptimizeReductionLocality);
   ADD_PASS_WRAPPER_0("add_lower_to_2d_block_load",
                      gpu::intel::createTritonIntelGPULowerTo2DBlockLoad);
-  ADD_PASS_WRAPPER_0("add_reduce_variable_liveness",
-                     gpu::intel::createTritonIntelGPUReduceVariableLiveness);
+  ADD_PASS_OPTION_WRAPPER_2(
+      "add_reduce_variable_liveness",
+      gpu::intel::createTritonIntelGPUReduceVariableLiveness, std::string,
+      bool);
   ADD_PASS_OPTION_WRAPPER_3("add_loop_distribute",
                             gpu::intel::createTritonIntelGPULoopDistribute,
                             bool, unsigned, std::string);
@@ -178,6 +210,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                      gpu::intel::createTritonIntelGPUAnnotateCacheControl);
   ADD_PASS_WRAPPER_0("add_widen_load_store_encoding",
                      gpu::intel::createTritonIntelGPUWidenLoadStoreEncoding);
+  ADD_PASS_WRAPPER_0(
+      "add_rewrite_tensor_descriptor_gather_scatter",
+      gpu::intel::createTritonIntelGPURewriteDescriptorGatherScatter);
 }
 
 void init_triton_intel_passes_arith(py::module_ &&m) {
@@ -198,6 +233,43 @@ void init_triton_intel(py::module_ &m) {
   init_triton_intel_passes_ttgpuir(passes.def_submodule("ttgpuir"));
   init_triton_intel_passes_arith(passes.def_submodule("arith"));
 
+  m.def("enable_pm_timing", [](mlir::PassManager &pm, py::callable cb) {
+    struct CallBackStrategy : mlir::OutputStrategy {
+      py::callable cb;
+
+      CallBackStrategy(py::callable cb)
+          : OutputStrategy(llvm::errs()), cb(cb) {}
+
+      void printHeader(const mlir::TimeRecord &total) override {}
+
+      void printFooter() override {}
+
+      void printTime(const mlir::TimeRecord &time,
+                     const mlir::TimeRecord &total) override {}
+
+      void printListEntry(llvm::StringRef name, const mlir::TimeRecord &time,
+                          const mlir::TimeRecord &total,
+                          bool lastEntry = false) override {
+        cb(std::string(name), time.wall, 0);
+      }
+
+      void printTreeEntry(unsigned indent, llvm::StringRef name,
+                          const mlir::TimeRecord &time,
+                          const mlir::TimeRecord &total) override {
+        cb(std::string(name), time.wall, 1);
+      }
+
+      void printTreeEntryEnd(unsigned indent, bool lastEntry = false) override {
+        cb(std::string(""), 0., 2);
+      }
+    };
+
+    auto tm = std::make_unique<mlir::DefaultTimingManager>();
+    tm->setOutput(std::make_unique<CallBackStrategy>(cb));
+    tm->setEnabled(true);
+    pm.enableTiming(std::move(tm));
+  });
+
   m.def(
       "optimize_module",
       [](llvm::Module *mod, const llvm::OptimizationLevel &opt,
@@ -207,22 +279,26 @@ void init_triton_intel(py::module_ &m) {
 
         py::gil_scoped_release gil_release;
 
-        // Check to see if we are passing a list of flags to disable
-        // optimizations.
-        auto flagList = mlir::triton::tools::getStrEnv("DISABLE_LLVM_OPT");
         using namespace llvm;
-        if (!flagList.empty()) {
-          auto options = llvm::cl::getRegisteredOptions();
-          llvm::SmallVector<StringRef, 3> split;
-          StringRef(flagList.c_str()).split(split, ',');
-          for (auto flag : split) {
-            auto optIt = options.find(flag);
-            if (optIt != options.end()) {
-              auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-              *optPtr = true;
-            }
-          }
-        }
+
+        // LLVM command line options are process-wide globals that codegen
+        // reads as it goes, so they may only be overridden through the
+        // registry lock (see triton/Tools/LLVMOptions.h). The scope must
+        // outlive the pipeline run below.
+        std::vector<mlir::triton::tools::ScopedLLVMOptions::Setting> settings;
+
+        // DISABLE_LLVM_OPT may hold a list of flags to disable individual
+        // optimizations instead of a boolean.
+        auto flagList = mlir::triton::tools::getStrEnv("DISABLE_LLVM_OPT");
+        SmallVector<StringRef> flags;
+        StringRef(flagList).split(flags, ',', /*MaxSplit=*/-1,
+                                  /*KeepEmpty=*/false);
+        for (StringRef flag : flags)
+          settings.emplace_back(flag.str(), "true");
+        if (mlir::triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP"))
+          settings.emplace_back("print-after-all", "true");
+        mlir::triton::tools::ScopedLLVMOptions optionScope(settings);
+
         LoopAnalysisManager lam;
         FunctionAnalysisManager fam;
         CGSCCAnalysisManager cgam;
@@ -237,12 +313,6 @@ void init_triton_intel(py::module_ &m) {
             passStartTimes;
 
         if (mlir::triton::tools::getBoolEnv("LLVM_IR_ENABLE_DUMP")) {
-          auto optMap = llvm::cl::getRegisteredOptions();
-          auto optIt = optMap.find("print-after-all");
-          if (optIt != optMap.end()) {
-            auto optPtr = static_cast<llvm::cl::opt<bool> *>(optIt->second);
-            *optPtr = true;
-          }
           standardInstr.registerCallbacks(passInstrCb, &mam);
           instrCbPtr = &passInstrCb;
         } else if (pyCb) {
@@ -287,7 +357,7 @@ void init_triton_intel(py::module_ &m) {
         if (!pluginFile.empty()) {
           // TODO: Add some logging here that we inserted a pass into the LLVM
           // pass pipeline
-          auto passPlugin = llvm::PassPlugin::Load(pluginFile);
+          auto passPlugin = llvm::PassPlugin::load(pluginFile);
           if (!passPlugin) {
             llvm::Error Err = passPlugin.takeError();
             std::string ErrMsg =
@@ -321,14 +391,15 @@ void init_triton_intel(py::module_ &m) {
         // paths with undefined behavior as dead. This can result in
         // removal of the mask path and incorrect results from legal
         // Triton kernels due to masked elements being used in
-        // computation. Run a pass to guard masked-load phi nodes used
-        // as divisors with select(divisor == 0, 1, divisor) to prevent
-        // LLVM from exploiting the division-by-zero UB.
+        // computation. Run a pass that guards every integer div/rem
+        // whose divisor is not provably non-zero with
+        // select(freeze(divisor) == 0, 1, freeze(divisor)), whatever
+        // produced the divisor (a masked-load phi, a vector lane of one,
+        // a predicated load), so LLVM cannot exploit the division-by-zero
+        // UB here or in IGC's pipeline later.
         //
         // This must run before any optimization pass (especially
-        // SimplifyCFG) which can fold conditional blocks that share the
-        // same branch condition, eliminating the phi nodes this pass
-        // needs to match.
+        // SimplifyCFG), which exploits the UB before a guard exists.
         {
           llvm::FunctionPassManager fpm;
           fpm.addPass(GuardMaskedDivRemPass());
@@ -366,6 +437,40 @@ void init_triton_intel(py::module_ &m) {
     return result.wasInterrupted();
   });
 
+  // Also clears the attribute, so a stale one is never kept.
+  m.def("set_use_genisa_2d_block_io", [](mlir::ModuleOp &mod, bool useGenISA) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getUseGenISA2DBlockIOAttrName();
+    if (!useGenISA)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
+  // Mirrors TRITON_INTEL_FAST_MATH, which set_fast_math applies to every
+  // input, on the module: Gluon and `.ttgir` inputs bypass annotate_module.
+  m.def("set_fast_math_attr", [](mlir::ModuleOp &mod, bool fastMath) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getFastMathAttrName();
+    if (!fastMath)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
+  // Also clears the attribute, so a stale one is never kept.
+  m.def("set_use_bf16_fpext", [](mlir::ModuleOp &mod, bool useFPExt) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getUseBF16FPExtAttrName();
+    if (!useFPExt)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
   m.def("set_is_lts", [](mlir::ModuleOp &mod) {
     using namespace mlir::triton::gpu::intel;
     if (!mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName())) {
@@ -385,18 +490,39 @@ void init_triton_intel(py::module_ &m) {
     }
   });
 
+  // Whether the pipeliner's prefetch cost model has constants for this device
+  // and these facts, i.e. whether `prefetch_cost_model=True` can drop a
+  // prefetch. Same arguments and units as `add_pipeline`.
+  m.def("prefetch_cost_model_calibrated",
+        [](const std::string &deviceArch, unsigned coreClockKhz,
+           unsigned memClockMhz) {
+          namespace pc = mlir::triton::gpu::intel::prefetchcost;
+          return pc::getDevice(deviceArch, {.coreClockHz = coreClockKhz * 1e3,
+                                            .memClockHz = memClockMhz * 1e6})
+              .has_value();
+        });
+
   // Set fast-math flags on floating-point instructions.
   // The fastMath parameter is resolved by the Python layer from
   // TRITON_INTEL_FAST_MATH and TORCHINDUCTOR_USE_FAST_MATH env vars.
   // https://github.com/intel/intel-xpu-backend-for-triton/issues/3862
+  // Instructions with triton_gen.keep_fp_math metadata get the flags of the
+  // default math even under fast math: their results rely on them not being
+  // reassociated with the instructions around them.
+  static constexpr llvm::StringRef keepFPMathName =
+      mlir::triton::TritonGEN::TritonGENDialect::getKeepFPMathAttrName();
   m.def("set_fast_math",
         [](llvm::Module *mod, bool enableFpFusion, bool fastMath) {
           using namespace llvm;
+          unsigned keepFPMath = mod->getContext().getMDKindID(keepFPMathName);
           for (Function &func : *mod) {
             for (Instruction &inst : instructions(func)) {
+              bool keep = inst.getMetadata(keepFPMath);
+              if (keep)
+                inst.setMetadata(keepFPMath, nullptr);
               if (auto *op = dyn_cast<FPMathOperator>(&inst)) {
                 FastMathFlags FMF;
-                if (fastMath) {
+                if (fastMath && !keep) {
                   FMF.setFast(true);
                 } else if (enableFpFusion) {
                   if (op->getOpcode() == Instruction::FAdd ||
@@ -420,9 +546,35 @@ void init_triton_intel(py::module_ &m) {
   m.def("post_process_llir",
         [](llvm::Module *mod) { intel::postProcessLLVMIR(*mod); });
 
+  // Requests the GRF mode through SPV_INTEL_maximum_registers: the SPIR-V
+  // translator turns `!MaximumRegisters` kernel metadata into a
+  // MaximumRegistersINTEL (register count) or NamedMaximumRegistersINTEL
+  // (`AutoINTEL`) execution mode.
+  m.def("set_maximum_registers", [](llvm::Module *mod,
+                                    const std::string &grfMode) {
+    using namespace llvm;
+    LLVMContext &ctx = mod->getContext();
+    Metadata *maxRegisters;
+    unsigned numRegisters;
+    if (grfMode == "auto")
+      maxRegisters = MDString::get(ctx, "AutoINTEL");
+    else if (!StringRef(grfMode).getAsInteger(10, numRegisters))
+      maxRegisters = ConstantAsMetadata::get(
+          ConstantInt::get(Type::getInt32Ty(ctx), numRegisters));
+    else
+      throw std::invalid_argument("Unknown grf_mode: " + grfMode);
+
+    std::set<Function *> kernels;
+    findKernels(*mod, kernels);
+    for (Function *kernel : kernels)
+      kernel->setMetadata("MaximumRegisters", MDNode::get(ctx, maxRegisters));
+  });
+
   m.def(
       "translate_to_spirv",
-      [](const std::string &llvmIR) -> std::tuple<py::object, std::string> {
+      [](const std::string &llvmIR, bool isLTS,
+         const std::map<std::string, bool> &probedExtensions)
+          -> std::tuple<py::object, std::string> {
         std::string name;
         std::string spirvBitcode;
         {
@@ -444,11 +596,13 @@ void init_triton_intel(py::module_ &m) {
           const uint32_t numKernels = findKernels(*module, kernels);
           assert(numKernels == 1 && "Expecting a single SPIR kernel");
           name = (*kernels.begin())->getName().str();
-          spirvBitcode = triton::translateLLVMIRToSPIRV(*module);
+          spirvBitcode =
+              triton::translateLLVMIRToSPIRV(*module, isLTS, probedExtensions);
         }
         return std::make_tuple(
             py::bytes(spirvBitcode.data(), spirvBitcode.size()), name);
       },
+      py::arg("llvmIR"), py::arg("isLTS"), py::arg("probedExtensions"),
       ret::take_ownership);
 
   m.def(

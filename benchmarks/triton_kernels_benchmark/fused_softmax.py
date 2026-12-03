@@ -15,28 +15,9 @@ import triton.language as tl
 from triton.runtime import driver
 
 import triton_kernels_benchmark as benchmark_suite
-from triton_kernels_benchmark import onednn_kernel
+from triton_kernels_benchmark.benchmark_testing import DEVICE, DEVICE_MODULE, get_xpu_extension
 
-
-@torch.jit.script
-def naive_softmax(x):
-    """Compute row-wise softmax of X using native pytorch
-
-    We subtract the maximum element in order to avoid overflows. Softmax is invariant to
-    this shift.
-    """
-    # read  MN elements ; write M  elements
-    x_max = x.max(dim=1)[0]
-    # read MN + M elements ; write MN elements
-    z = x - x_max[:, None]
-    # read  MN elements ; write MN elements
-    numerator = torch.exp(z)
-    # read  MN elements ; write M  elements
-    denominator = numerator.sum(dim=1)
-    # read MN + M elements ; write MN elements
-    ret = numerator / denominator[:, None]
-    # in total: read 5MN + 2M elements ; wrote 3MN + 2M elements
-    return ret
+onednn_kernel = get_xpu_extension("onednn_kernel")
 
 
 @triton.autotune(
@@ -82,9 +63,10 @@ def softmax_kernel(output_ptr, input_ptr, input_row_stride, output_row_stride, n
     tl.store(output_ptrs, softmax_output, mask=mask)
 
 
-device = torch.xpu.current_device()
+device = DEVICE_MODULE.current_device()
 properties = driver.active.utils.get_device_properties(device)
-MAX_WORK_GROUP_SIZE = properties["max_work_group_size"]
+# The CUDA driver does not report `max_work_group_size`; 1024 is the maximum block size on all supported archs.
+MAX_WORK_GROUP_SIZE = 1024 if DEVICE == "cuda" else properties["max_work_group_size"]
 
 
 def softmax(x, y):
@@ -110,9 +92,9 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
     supported_providers = {
         "triton": "Triton",
         # "torch-native": "Torch (native)",
-        # "torch-jit": # "Torch (jit)",
-        "onednn": "oneDNN",
     }
+    if onednn_kernel is not None:
+        supported_providers["onednn"] = "oneDNN"
     providers = benchmark_suite.filter_providers(supported_providers, providers_filter)
 
     @benchmark_suite.perf_report(
@@ -128,26 +110,23 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
             args={"M": 4096},  # values for function arguments not in `x_names` and `y_name`
         ))
     def benchmark(M, N, provider):
-        # Maximum across torch-native=10, triton=800, torch-jit=10, onednn=800
+        # Maximum across torch-native=10, triton=800, onednn=800
         # For onednn more warmup very slowly makes performance worse
         do_bench = benchmark_suite.get_do_bench(n_warmup=800, n_repeat=10, quantiles=[0.5, 0.0, 1.0])
-        x = torch.randn(M, N, device="xpu", dtype=torch.bfloat16)
+        x = torch.randn(M, N, device=DEVICE, dtype=torch.bfloat16)
         if provider == "torch-native":
             _, min_ms, max_ms, mean, cv = do_bench(lambda: torch.softmax(x, axis=-1))
         if provider == "triton":
-            out = torch.empty_like(x, device="xpu")
+            out = torch.empty_like(x, device=DEVICE)
             triton_fn = lambda: softmax(x, out)
             torch_fn = lambda: torch.softmax(x, axis=-1)
             benchmark_suite.assert_close(triton_fn, torch_fn, err_msg="triton to torch")
             _, min_ms, max_ms, mean, cv = do_bench(triton_fn)
 
-        elif provider == "torch-jit":
-            _, min_ms, max_ms, mean, cv = do_bench(lambda: naive_softmax(x))
-
         elif provider == "onednn":
             name = "onednn_softmax"
             func = getattr(onednn_kernel, name)
-            out = torch.empty_like(x, device="xpu")
+            out = torch.empty_like(x, device=DEVICE)
             onednn_fn = lambda: func(M, N, x, out, 1)
             torch_fn = lambda: torch.softmax(x, axis=-1)
             benchmark_suite.assert_close(onednn_fn, torch_fn, err_msg="onednn to torch")

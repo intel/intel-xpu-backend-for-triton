@@ -1,5 +1,6 @@
 #include "intel/include/Analysis/Membar.h"
 #include "intel/include/Analysis/Utility.h"
+#include "triton/Analysis/Membar/SmemModel.h"
 
 namespace mlir::intel {
 namespace {
@@ -48,11 +49,12 @@ bool areSafeToOverlapSubGroupTransposeOps(Operation *lhsOp, Operation *rhsOp) {
          rhsTranspose->getAttr("allocation.offset");
 }
 } // namespace
-bool membarFilter(Operation *lhsOp, Operation *rhsOp, bool /*lhsOpIsRead*/,
-                  bool /*rhsOpIsRead*/, Allocation *allocation) {
+bool membarFilter(const triton::membar::SMemAccess &source,
+                  const triton::membar::SMemAccess &sink,
+                  Allocation & /*allocation*/) {
   // For now, we only check these aren't layout conversions implemented as the
   // same sub-group transposition.
-  assert(lhsOp && rhsOp && "Expecting valid operations");
-  return areSafeToOverlapSubGroupTransposeOps(lhsOp, rhsOp);
+  assert(source.issuer && sink.issuer && "Expecting valid operations");
+  return areSafeToOverlapSubGroupTransposeOps(source.issuer, sink.issuer);
 }
 } // namespace mlir::intel

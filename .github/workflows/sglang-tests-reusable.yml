@@ -18,7 +18,7 @@ on:
       python_version:
         description: Python version
         type: string
-        default: "3.12"
+        default: "3.11"
       ignore_errors:
         description: Ignore test errors
         type: boolean
@@ -26,7 +26,11 @@ on:
       use_pyenv_python:
         description: Use Python built with pyenv
         type: boolean
-        default: true
+        default: false
+      install_sgl_kernel_xpu:
+        description: Build and install sgl-kernel-xpu (BMG/Xe2 only, no PVC target)
+        type: boolean
+        default: false
 
 permissions: read-all
 
@@ -40,8 +44,8 @@ env:
 jobs:
   setup:
     name: Setup
-    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "{0}"]', inputs.runner_label)) }}
-    timeout-minutes: 180
+    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "gpu", "{0}"]', inputs.runner_label)) }}
+    timeout-minutes: 480
     defaults:
       run:
         shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
@@ -81,7 +85,12 @@ jobs:
           pip install -r python/requirements.txt
 
       - name: Setup PyTorch
+        id: setup-pytorch
         uses: ./.github/actions/setup-pytorch
+        with:
+          lts: ${{ inputs.runner_label == 'lts' }}
+          upload_artifact: pytorch-sglang-${{ inputs.python_version }}-${{ inputs.runner_label || 'default' }}
+          upload_retention_days: 10
 
       - name: Build Triton wheel
         run: |
@@ -112,6 +121,44 @@ jobs:
         run: |
           pip install -r scripts/requirements-test.txt
 
+      - name: Identify sgl-kernel-xpu cache key
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        run: |
+          SGL_KERNEL_XPU_KEY=$(echo "$(<scripts/sglang/sgl-kernel-xpu-pin.txt)" "${DPCPP_SYCL_TARGET:-bmg}" \
+            "${{ steps.setup-pytorch.outputs.pytorch_cache_key }}" "$(icpx --version | sed -n 1p)" | sha256sum - | cut -d\  -f1)
+          echo "SGL_KERNEL_XPU_KEY=sgl-kernel-xpu-$SGL_KERNEL_XPU_KEY" | tee -a "$GITHUB_ENV"
+
+      - name: Load sgl-kernel-xpu wheel cache
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        id: sgl-kernel-xpu-cache
+        uses: ./.github/actions/load
+        with:
+          path: sgl-kernel-xpu-wheel
+          key: ${{ env.SGL_KERNEL_XPU_KEY }}
+          symlink: "false"
+
+      - name: Build sgl-kernel-xpu wheel
+        if: ${{ inputs.install_sgl_kernel_xpu && steps.sgl-kernel-xpu-cache.outputs.status == 'miss' }}
+        run: |
+          scripts/sglang/install-sgl-kernel-xpu.sh --force-reinstall --skip-install
+          mkdir -p sgl-kernel-xpu-wheel
+          cp sgl-kernel-xpu/dist/*.whl sgl-kernel-xpu-wheel/
+
+      - name: Save sgl-kernel-xpu wheel cache
+        if: ${{ inputs.install_sgl_kernel_xpu && steps.sgl-kernel-xpu-cache.outputs.status == 'miss' }}
+        uses: ./.github/actions/save
+        with:
+          path: ${{ steps.sgl-kernel-xpu-cache.outputs.path }}
+          dest: ${{ steps.sgl-kernel-xpu-cache.outputs.dest }}
+
+      - name: Upload sgl-kernel-xpu wheel
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: sgl-kernel-xpu-wheel
+          path: sgl-kernel-xpu-wheel/*.whl
+          if-no-files-found: error
+
       - name: Save pip cache
         if: ${{ steps.pip-cache.outputs.status == 'miss' }}
         uses: ./.github/actions/save
@@ -131,8 +178,15 @@ jobs:
           - sglang-moe
           - sglang-mamba
           - sglang-rest
-    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "{0}"]', inputs.runner_label)) }}
-    timeout-minutes: 180
+          - sglang-e2e
+        # sglang-e2e starts a real server, so it needs a usable model registry.
+        # Without sgl-kernel-xpu SGLang drops most model modules, including the one
+        # the test needs, so run it only where install_sgl_kernel_xpu built the
+        # kernels. See scripts/sglang/README.md.
+        exclude:
+          - suite: ${{ !inputs.install_sgl_kernel_xpu && 'sglang-e2e' || '' }}
+    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "gpu", "{0}"]', inputs.runner_label)) }}
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
@@ -177,6 +231,9 @@ jobs:
       - name: Setup PyTorch
         id: setup-pytorch
         uses: ./.github/actions/setup-pytorch
+        with:
+          lts: ${{ inputs.runner_label == 'lts' }}
+          download_artifact: pytorch-sglang-${{ inputs.python_version }}-${{ inputs.runner_label || 'default' }}
 
       # sglang imports torchvision.io at module level and install-sglang.sh strips
       # torch* from its pyproject, so it has to be installed here, from the PyTorch pin.
@@ -201,6 +258,19 @@ jobs:
       - name: Install test dependencies
         run: |
           pip install -r scripts/requirements-test.txt
+
+      - name: Download sgl-kernel-xpu wheel
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        uses: actions/download-artifact@v8
+        with:
+          name: sgl-kernel-xpu-wheel
+          path: sgl-kernel-xpu-wheel/
+
+      - name: Install sgl-kernel-xpu
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        run: |
+          pip install --no-deps sgl-kernel-xpu-wheel/*.whl
+          python -c 'import sgl_kernel; print(sgl_kernel.__file__)'
 
       - name: Set test-triton command line
         run: |
@@ -230,7 +300,7 @@ jobs:
         run: |
           ${{ env.TRITON_TEST_CMD }} --sglang-mamba
 
-      # sglang-rest groups short suites: gdn, kda, spec
+      # sglang-rest groups short suites: gdn, kda, spec, memory, diffusion
       - name: Run gdn tests
         if: ${{ matrix.suite == 'sglang-rest' && steps.install.outcome == 'success' && !cancelled() }}
         run: |
@@ -245,6 +315,23 @@ jobs:
         if: ${{ matrix.suite == 'sglang-rest' && steps.install.outcome == 'success' && !cancelled() }}
         run: |
           ${{ env.TRITON_TEST_CMD }} --sglang-spec
+
+      - name: Run memory tests
+        if: ${{ matrix.suite == 'sglang-rest' && steps.install.outcome == 'success' && !cancelled() }}
+        run: |
+          ${{ env.TRITON_TEST_CMD }} --sglang-memory
+
+      - name: Run diffusion tests
+        if: ${{ matrix.suite == 'sglang-rest' && steps.install.outcome == 'success' && !cancelled() }}
+        run: |
+          ${{ env.TRITON_TEST_CMD }} --sglang-diffusion
+
+      # sglang-e2e launches a server and downloads model weights, so it gets its
+      # own entry rather than joining the short-suite group.
+      - name: Run e2e tests
+        if: ${{ matrix.suite == 'sglang-e2e' && steps.install.outcome == 'success' && !cancelled() }}
+        run: |
+          ${{ env.TRITON_TEST_CMD }} --sglang-e2e
 
       - name: Save pip cache
         if: ${{ steps.pip-cache.outputs.status == 'miss' }}

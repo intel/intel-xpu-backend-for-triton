@@ -129,96 +129,6 @@ loadCacheControlToCacheControls(Builder &builder,
   return builder.getAttr<TritonGEN::DecorationCacheControlAttr>(decorations);
 }
 
-static bool isSPVBuiltinAvailableImpl(TritonGEN::Matrix2DBlockLoadOp op) {
-  // FIXME: The following signatures are not valid in SPV interface.
-
-  // intel_sub_group_2d_block_read_64b_2r8x1c
-  if (op.getElemSizeInBits() == 64 && op.getTileHeight() == 2 &&
-      op.getTileWidth() == 8 && op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_read_64b_4r4x1c
-  if (op.getElemSizeInBits() == 64 && op.getTileHeight() == 4 &&
-      op.getTileWidth() == 4 && op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_read_32b_4r4x1c
-  if (op.getElemSizeInBits() == 32 && op.getTileHeight() == 4 &&
-      op.getTileWidth() == 4 && op.getVBlocks() == 1)
-    return false;
-
-  // FIXME: The SPV block load only support subgroup size 16.
-  int subGroupSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(
-      op->getParentOfType<mlir::ModuleOp>());
-  if (subGroupSize != 16)
-    return false;
-
-  return true;
-}
-
-static bool isSPVBuiltinAvailableImpl(TritonGEN::Matrix2DBlockStoreOp op) {
-  // FIXME: The following signatures are not valid in SPV interface.
-
-  // intel_sub_group_2d_block_write_16b_2r8x1c
-  if (op.getElemSizeInBits() == 16 && op.getTileHeight() == 2 &&
-      op.getTileWidth() == 8 && op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_write_32b_2r8x1c
-  if (op.getElemSizeInBits() == 32 && op.getTileHeight() == 2 &&
-      op.getTileWidth() == 8 && op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_write_64b_2r8x1c
-  if (op.getElemSizeInBits() == 64 && op.getTileHeight() == 2 &&
-      op.getTileWidth() == 8 && op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_write_16b_4r4x1c
-  if (op.getElemSizeInBits() == 16 && op.getTileHeight() == 4 &&
-      op.getTileWidth() == 4 && op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_write_32b_4r4x1c
-  if (op.getElemSizeInBits() == 32 && op.getTileHeight() == 4 &&
-      op.getTileWidth() == 4 && op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_write_64b_4r4x1c
-  if (op.getElemSizeInBits() == 64 && op.getTileHeight() == 4 &&
-      op.getTileWidth() == 4 && op.getVBlocks() == 1)
-    return false;
-
-  // FIXME: The SPV block store only support subgroup size 16.
-  int subGroupSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(
-      op->getParentOfType<mlir::ModuleOp>());
-  if (subGroupSize != 16)
-    return false;
-
-  return true;
-}
-
-static bool isSPVBuiltinAvailableImpl(TritonGEN::Matrix2DBlockPrefetchOp op) {
-  // The SPV runtime library only has builtins for d16 with tile_width=16
-  // (i.e. 16b_?r16x2c). The 16b_?r32x1c configuration is not available,
-  // so fall back to GenISA which supports any hardware-valid configuration.
-  if (op.getElemSizeInBits() == 16 && op.getTileWidth() == 32 &&
-      op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_prefetch_8b_?r16x1c
-  if (op.getElemSizeInBits() == 8 && op.getTileWidth() == 16 &&
-      op.getVBlocks() == 1)
-    return false;
-
-  // intel_sub_group_2d_block_prefetch_64b_{1,2,4}r8x1c
-  if (op.getElemSizeInBits() == 64 && op.getTileWidth() == 8 &&
-      op.getVBlocks() == 1 && op.getTileHeight() < 8)
-    return false;
-
-  return true;
-}
-
 template <
     typename OpTy,
     typename = std::enable_if<llvm::is_one_of<
@@ -230,11 +140,27 @@ static bool isSPVBuiltinAvailable(OpTy op) {
   if (m->hasAttr(intel::TritonIntelGPUDialect::getIsLTSAttrName()))
     return false;
 
-  return isSPVBuiltinAvailableImpl(op);
+  // IGC < 2.38 cannot build every SPIR-V 2D block shape (issue #8858).
+  if (m->hasAttr(intel::TritonIntelGPUDialect::getUseGenISA2DBlockIOAttrName()))
+    return false;
+
+  return true;
 }
 
 // HW requires base address to be 64-byte aligned. Compensate the non-64-byte
 // alignment base address by adjusting the base width and x-coordinate offset.
+/// The <2 x i32> byte coordinate (x, y) of a 2D block load, store or prefetch.
+/// No call takes more than one argument that creates an op, so that the order
+/// of the ops does not depend on the order in which C++ evaluates arguments.
+static Value createByteCoord(TritonLLVMOpBuilder &b, VectorType vecType,
+                             Value x, Value y) {
+  Value one = b.i32_val(1);
+  Value zero = b.i32_val(0);
+  Value undef = b.undef(vecType);
+  Value withX = b.insert_element(vecType, undef, x, zero);
+  return b.insert_element(vecType, withX, y, one);
+}
+
 template <
     typename OpTy,
     std::enable_if_t<llvm::is_one_of<OpTy, TritonGEN::Matrix2DBlockLoadOp,
@@ -740,6 +666,73 @@ struct TritonSplitBarrierWaitLowering
 // Matrix operations
 //===----------------------------------------------------------------------===//
 
+static unsigned getNumOperandsPerDword(TritonGEN::PrecisionType pTy) {
+  switch (pTy) {
+  case TritonGEN::PrecisionType::TF32:
+    return 1;
+  case TritonGEN::PrecisionType::BF16:
+  case TritonGEN::PrecisionType::FP16:
+    return 2;
+  case TritonGEN::PrecisionType::U8:
+  case TritonGEN::PrecisionType::S8:
+  case TritonGEN::PrecisionType::F8E5M2:
+  case TritonGEN::PrecisionType::F8E4M3FN:
+    return 4;
+  case TritonGEN::PrecisionType::F4E2M1:
+    return 8;
+  default:
+    llvm_unreachable("unsupported TritonGEN::PrecisionType");
+  }
+}
+
+// Values are defined in
+// https://github.khronos.org/SPIRV-Registry/extensions/INTEL/SPV_INTEL_subgroup_matrix_multiply_accumulate.html.
+// Only the matrix A bits are listed, the bit for matrix B is always the
+// corresponding matrix A bit shifted left by one.
+static unsigned getMatrixAOperandsVal(TritonGEN::PrecisionType pTy) {
+  switch (pTy) {
+  case TritonGEN::PrecisionType::TF32:
+    return 0x100;
+  case TritonGEN::PrecisionType::BF16:
+    return 0x1000;
+  case TritonGEN::PrecisionType::FP16:
+    return 0x400;
+  case TritonGEN::PrecisionType::U8:
+    return 0x10;
+  case TritonGEN::PrecisionType::S8:
+    return 0x1 | 0x10;
+  case TritonGEN::PrecisionType::F8E5M2:
+    return 0x10000;
+  case TritonGEN::PrecisionType::F8E4M3FN:
+    return 0x4000;
+  case TritonGEN::PrecisionType::F4E2M1:
+    return 0x40000;
+  default:
+    llvm_unreachable("unsupported TritonGEN::PrecisionType");
+  }
+}
+
+static unsigned
+getMatrixMultiplyAccumulateOperandsVal(Type cTy, TritonGEN::PrecisionType pA,
+                                       TritonGEN::PrecisionType pB) {
+  unsigned res = 0;
+  if (cTy.isBF16())
+    res |= 0x4 | 0x8;
+  return res | getMatrixAOperandsVal(pA) | (getMatrixAOperandsVal(pB) << 1);
+}
+
+// Values are defined in
+// https://github.khronos.org/SPIRV-Registry/extensions/INTEL/SPV_INTEL_subgroup_scaled_matrix_multiply_accumulate.html.
+// The scale factors are always in the E8M0 format and both of them must be
+// described, even when the corresponding scale operand is defaulted.
+static unsigned getScaledMatrixMultiplyAccumulateOperandsVal(
+    Type cTy, TritonGEN::PrecisionType pA, TritonGEN::PrecisionType pB) {
+  constexpr unsigned ScaleAFloat8E8M0 = 0x100000;
+  constexpr unsigned ScaleBFloat8E8M0 = 0x200000;
+  return getMatrixMultiplyAccumulateOperandsVal(cTy, pA, pB) |
+         ScaleAFloat8E8M0 | ScaleBFloat8E8M0;
+}
+
 struct TritonMatrixDPASLowering
     : public ConvertOpToLLVMPattern<TritonGEN::MatrixDPASOp> {
   using ConvertOpToLLVMPattern<TritonGEN::MatrixDPASOp>::ConvertOpToLLVMPattern;
@@ -807,7 +800,7 @@ struct TritonMatrixDPASLowering
     SmallVector<Value> args{
         kDim, a, b, c,
         builder.i32_val(getMatrixMultiplyAccumulateOperandsVal(
-            cOrigTy.getElementType(), precisionA))};
+            cOrigTy.getElementType(), precisionA, op.getPb()))};
     auto memAttr = rewriter.getAttr<LLVM::MemoryEffectsAttr>(
         /*other=*/LLVM::ModRefInfo::NoModRef,
         /*argMem=*/LLVM::ModRefInfo::NoModRef,
@@ -826,52 +819,6 @@ struct TritonMatrixDPASLowering
 
     rewriter.replaceOp(op, result);
     return success();
-  }
-
-private:
-  static unsigned getNumOperandsPerDword(TritonGEN::PrecisionType pTy) {
-    switch (pTy) {
-    case TritonGEN::PrecisionType::TF32:
-      return 1;
-    case TritonGEN::PrecisionType::BF16:
-    case TritonGEN::PrecisionType::FP16:
-      return 2;
-    case TritonGEN::PrecisionType::U8:
-    case TritonGEN::PrecisionType::S8:
-    case TritonGEN::PrecisionType::F8E5M2:
-    case TritonGEN::PrecisionType::F8E4M3FN:
-      return 4;
-    default:
-      llvm_unreachable("unsupported TritonGEN::PrecisionType");
-    }
-  }
-
-  // Values are defined in
-  // https://github.khronos.org/SPIRV-Registry/extensions/INTEL/SPV_INTEL_subgroup_matrix_multiply_accumulate.html.
-  static unsigned
-  getMatrixMultiplyAccumulateOperandsVal(Type cTy,
-                                         TritonGEN::PrecisionType pTy) {
-    unsigned res = 0;
-    if (cTy.isBF16())
-      res |= 0x4 | 0x8;
-    switch (pTy) {
-    case TritonGEN::PrecisionType::TF32:
-      return res | 0x100 | 0x200;
-    case TritonGEN::PrecisionType::BF16:
-      return res | 0x1000 | 0x2000;
-    case TritonGEN::PrecisionType::FP16:
-      return res | 0x400 | 0x800;
-    case TritonGEN::PrecisionType::U8:
-      return res | 0x10 | 0x20;
-    case TritonGEN::PrecisionType::S8:
-      return res | 0x1 | 0x2 | 0x10 | 0x20;
-    case TritonGEN::PrecisionType::F8E5M2:
-      return res | 0x10000 | 0x20000;
-    case TritonGEN::PrecisionType::F8E4M3FN:
-      return res | 0x4000 | 0x8000;
-    default:
-      llvm_unreachable("unsupported TritonGEN::PrecisionType");
-    }
   }
 };
 
@@ -915,23 +862,12 @@ struct TritonMatrixBlockScaleDPASLowering
            "Accumulator and result type mismatch");
     VectorType cTy = cOrigTy;
 
-    TritonGEN::PrecisionType precision = op.getPa();
-    Type scaleTy = getScaleType(rewriter, precision);
+    TritonGEN::PrecisionType precisionA = op.getPa();
+    TritonGEN::PrecisionType precisionB = op.getPb();
+    Type scaleTy = getScaleType(rewriter, precisionA);
 
     Value scaleA = op.getScaleA();
     Value scaleB = op.getScaleB();
-
-    SmallVector<Type> funcTypes{cTy, cTy, aTy, bTy, scaleTy, scaleTy};
-    std::string funcName =
-        "llvm.genx.GenISA.sub.group.bdpas." + getGenISATypeMangling(funcTypes);
-
-    SmallVector<Type> argTypes{cTy,     aTy,     bTy,    scaleTy,
-                               scaleTy, int32Ty, int32Ty};
-
-    auto precA = LLVM::ConstantOp::create(rewriter, loc, int32Ty,
-                                          static_cast<int>(op.getPa()));
-    auto precB = LLVM::ConstantOp::create(rewriter, loc, int32Ty,
-                                          static_cast<int>(op.getPb()));
 
     // When either scale operand is missing, set it to the value 1.0 in E8M0
     // format (encoded as 0x7f).
@@ -940,12 +876,38 @@ struct TritonMatrixBlockScaleDPASLowering
     if (!scaleB)
       scaleB = defineScale(rewriter, loc, 0x7f, scaleTy);
 
-    SmallVector<Value> args{c, a, b, scaleA, scaleB, precA, precB};
+    std::string fnName = "__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL";
+    SmallVector<Type> argTypes{int32Ty, aTy,     bTy,    cTy,
+                               scaleTy, scaleTy, int32Ty};
+    fnName = intel::mangle(fnName, argTypes);
 
-    LLVM::CallOp call = intel::createDeviceFunctionCall(
-        rewriter, funcName, cTy, argTypes, args, {},
-        intel::convergentNoUnwindWillReturnAttrs);
-    rewriter.replaceOp(op, call);
+    TritonLLVMOpBuilder builder(loc, rewriter);
+    Value kDim = builder.i32_val(8 /*systolic depth*/ *
+                                 getNumOperandsPerDword(precisionA));
+    SmallVector<Value> args{
+        kDim,
+        a,
+        b,
+        c,
+        scaleA,
+        scaleB,
+        builder.i32_val(getScaledMatrixMultiplyAccumulateOperandsVal(
+            cOrigTy.getElementType(), precisionA, precisionB))};
+    auto memAttr = rewriter.getAttr<LLVM::MemoryEffectsAttr>(
+        /*other=*/LLVM::ModRefInfo::NoModRef,
+        /*argMem=*/LLVM::ModRefInfo::NoModRef,
+        /*inaccessibleMem=*/LLVM::ModRefInfo::NoModRef,
+        /*errnoMem=*/LLVM::ModRefInfo::NoModRef,
+        /*targetMem0=*/LLVM::ModRefInfo::NoModRef,
+        /*targetMem1=*/LLVM::ModRefInfo::NoModRef);
+    auto funcAttrs = intel::convergentNoUnwindWillReturnAttrs;
+    funcAttrs.memEffectsAttr = memAttr;
+
+    Value result = intel::createDeviceFunctionCall(
+                       rewriter, fnName, cTy, argTypes, args, {}, funcAttrs)
+                       ->getResult(0);
+
+    rewriter.replaceOp(op, result);
     return success();
   }
 
@@ -1031,10 +993,7 @@ struct TritonMatrix2DBlockLoadLowering
     auto [ptr, baseWidth, offsetX] =
         computeAlignedBasePtrWidthAndOffset(op, rewriter);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    Value byteCoord = createByteCoord(b, vecType, offsetX, op.getY());
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
@@ -1089,8 +1048,9 @@ struct TritonMatrix2DBlockStoreLowering
                   ConversionPatternRewriter &rewriter) const override {
     create2DBlockAsserts(op, rewriter, emitter);
 
-    if (!isSPVBuiltinAvailable(op)) {
-      // Fallback to GenISA interface.
+    if (op->hasAttr("triton_gen.genisa_row_layout") ||
+        !isSPVBuiltinAvailable(op)) {
+      // Row-oriented payloads and LTS use the GenISA interface.
       rewriter.replaceOp(op, createGenISA2DBlockWrite(op, rewriter));
       return success();
     }
@@ -1116,10 +1076,7 @@ struct TritonMatrix2DBlockStoreLowering
                                i32_ty,      vecType};
     fnName = intel::mangle(fnName, argTypes);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    Value byteCoord = createByteCoord(b, vecType, offsetX, op.getY());
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
@@ -1192,10 +1149,7 @@ struct TritonMatrix2DBlockPrefetchLowering
                                i32_ty, i32_ty, i32_ty, vecType};
     fnName = intel::mangle(fnName, argTypes);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    Value byteCoord = createByteCoord(b, vecType, offsetX, op.getY());
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
@@ -1291,10 +1245,17 @@ struct TritonSubGroupBlockReadLowering
         /*errnoMem=*/LLVM::ModRefInfo::NoModRef,
         /*targetMem0=*/LLVM::ModRefInfo::NoModRef,
         /*targetMem1=*/LLVM::ModRefInfo::NoModRef);
-    auto funcAttrs = intel::noUnwindWillReturnAttrs;
+    // A sub-group collective: LLVM must not move it into divergent code.
+    auto funcAttrs = intel::convergentNoUnwindWillReturnAttrs;
     funcAttrs.memEffectsAttr = memAttr;
     LLVM::CallOp call = intel::createDeviceFunctionCall(
         rewriter, funcName, type, {ptrTy}, {op.getPtr()}, {}, funcAttrs, {});
+    if (std::optional<TritonGEN::DecorationCacheControlAttr> optCacheControls =
+            loadCacheControlToCacheControls(rewriter, op.getCacheControl(),
+                                            /*ptrOperandIndex=*/0)) {
+      call->setAttr(TritonGEN::TritonGENDialect::getCacheControlsAttrName(),
+                    *optCacheControls);
+    }
 
     rewriter.replaceOp(op, call.getResult());
     return success();
@@ -1322,7 +1283,8 @@ struct TritonSubGroupBlockWriteLowering
         /*errnoMem=*/LLVM::ModRefInfo::NoModRef,
         /*targetMem0=*/LLVM::ModRefInfo::NoModRef,
         /*targetMem1=*/LLVM::ModRefInfo::NoModRef);
-    auto funcAttrs = intel::noUnwindWillReturnAttrs;
+    // A sub-group collective: LLVM must not move it into divergent code.
+    auto funcAttrs = intel::convergentNoUnwindWillReturnAttrs;
     funcAttrs.memEffectsAttr = memAttr;
     LLVM::CallOp call = intel::createDeviceFunctionCall(
         rewriter, funcName, void_ty(ctx), {ptrTy, type},
@@ -1407,12 +1369,17 @@ struct TritonSubGroupGatherLoadLowering
     if (!typeSyntax)
       llvm_unreachable("Unsupported scalar type");
 
+    // Predicated-off channels are zeroed after the load: `RET` has no
+    // early-clobber, so it must not be written before the inputs are read.
     constexpr StringLiteral asmFormat = R"({
   .decl RET v_type=G type={0} num_elts=32 align=wordx32 alias=<$0, 0>
   .decl ADDR v_type=G type=uq num_elts=32 align=wordx32 alias=<$1, 0>
   .decl PRED v_type=P num_elts=32
+  .decl NPRED v_type=P num_elts=32
   cmp.eq (M1_NM, 32) PRED 0x1:b $2(0, 0)<1;1,0>
+  cmp.ne (M1_NM, 32) NPRED 0x1:b $2(0, 0)<1;1,0>
   (PRED) lsc_load.ugm (M1_NM, 32)  RET:d{1}  flat[ADDR]:a64
+  (NPRED) mov (M1_NM, 32) RET(0, 0)<1> 0x0:{0}
 })";
     std::string asmText =
         llvm::formatv(asmFormat.data(), *typeSyntax, loadBits).str();
@@ -1423,6 +1390,7 @@ struct TritonSubGroupGatherLoadLowering
         "=rw,rw.u,rw.u",
         /*has_side_effects=*/false,
         /*is_align_stack=*/false, LLVM::TailCallKind::None,
+        /*convergent=*/false,
         LLVM::AsmDialectAttr::get(ctx, LLVM::AsmDialect::AD_ATT),
         ArrayAttr::get(ctx, {}));
 
@@ -1501,6 +1469,16 @@ struct TritonSubGroupBitcastShuffleLowering
   LogicalResult
   matchAndRewrite(TritonGEN::SubGroupBitcastShuffleOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    auto mod = op->getParentOfType<mlir::ModuleOp>();
+    if (mod->hasAttr(intel::TritonIntelGPUDialect::
+                         getSupportSubgroupBitcastShuffleAttrName())) {
+      if (unsigned numChunks = getNumSPIRVChunks(op.getValue().getType(),
+                                                 op.getResult().getType())) {
+        rewriter.replaceOp(op, createSPIRVBuiltin(op, numChunks, rewriter));
+        return success();
+      }
+    }
+
     Type inputType = op.getValue().getType();
     Type resultType = op.getResult().getType();
 
@@ -1513,6 +1491,91 @@ struct TritonSubGroupBitcastShuffleLowering
         intel::convergentNoUnwindWillReturnAttrs);
     rewriter.replaceOp(op, call.getResult());
     return success();
+  }
+
+private:
+  // The extension takes integer scalars or vectors of 2, 4, 8 or 16 elements,
+  // so a single-element vector is passed as a scalar.
+  static Type getSPIRVType(VectorType type) {
+    return type.getNumElements() == 1 ? type.getElementType() : Type(type);
+  }
+
+  static constexpr unsigned maxSPIRVVectorSize = 16;
+
+  // The op concatenates component k of every lane before component k + 1, so
+  // the n-th input chunk holds exactly the bits of the n-th result chunk when
+  // the chunks have the same number of bits. Both vectors can therefore be
+  // split into equal consecutive chunks. Returns the number of chunks that fit
+  // the builtin (a power of two, as packLLVector requires), or
+  // 0 if there is none.
+  static unsigned getNumSPIRVChunks(VectorType inputType,
+                                    VectorType resultType) {
+    auto hasSupportedWidth = [](VectorType type) {
+      return llvm::is_contained({8u, 16u, 32u, 64u},
+                                type.getElementTypeBitWidth());
+    };
+    if (!hasSupportedWidth(inputType) || !hasSupportedWidth(resultType))
+      return 0;
+    int64_t numIn = inputType.getNumElements();
+    int64_t numRes = resultType.getNumElements();
+    int64_t numChunks =
+        llvm::divideCeil(std::max(numIn, numRes), maxSPIRVVectorSize);
+    if (!llvm::isPowerOf2_64(numChunks) || numIn % numChunks ||
+        numRes % numChunks || !llvm::isPowerOf2_64(numIn / numChunks) ||
+        !llvm::isPowerOf2_64(numRes / numChunks))
+      return 0;
+    return numChunks;
+  }
+
+  static Value createSPIRVBuiltin(TritonGEN::SubGroupBitcastShuffleOp op,
+                                  unsigned numChunks,
+                                  ConversionPatternRewriter &rewriter) {
+    Location loc = op.getLoc();
+    Value input = op.getValue();
+    VectorType resultType = op.getResult().getType();
+    if (numChunks == 1)
+      return createSPIRVCall(loc, input, resultType, rewriter);
+
+    int32_t inChunkSize = op.getValue().getType().getNumElements() / numChunks;
+    auto resChunkType = VectorType::get(resultType.getNumElements() / numChunks,
+                                        resultType.getElementType());
+    SmallVector<Value> resultElems;
+    for (unsigned i = 0; i < numChunks; ++i) {
+      auto mask = llvm::to_vector(
+          llvm::seq<int32_t>(i * inChunkSize, (i + 1) * inChunkSize));
+      Value chunk =
+          LLVM::ShuffleVectorOp::create(rewriter, loc, input, input, mask);
+      llvm::append_range(
+          resultElems,
+          unpackLLVector(loc,
+                         createSPIRVCall(loc, chunk, resChunkType, rewriter),
+                         rewriter));
+    }
+    return packLLVector(loc, resultElems, rewriter);
+  }
+
+  static Value createSPIRVCall(Location loc, Value input, VectorType resultType,
+                               ConversionPatternRewriter &rewriter) {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Type spvInputType = getSPIRVType(cast<VectorType>(input.getType()));
+    Type spvResultType = getSPIRVType(resultType);
+
+    if (spvInputType != input.getType())
+      input = b.bitcast(input, spvInputType);
+
+    // The mangled name only encodes the input type, so the result type postfix
+    // keeps shuffles with the same input type and different result types apart.
+    std::string fnName =
+        intel::mangle("__spirv_SubgroupBitcastShuffleINTEL" +
+                          intel::getResultTypePostfix(spvResultType),
+                      {spvInputType});
+    Value result = intel::createDeviceFunctionCall(
+                       rewriter, fnName, spvResultType, {spvInputType}, {input},
+                       {}, intel::convergentNoUnwindWillReturnAttrs)
+                       .getResult();
+    if (spvResultType != resultType)
+      result = b.bitcast(result, resultType);
+    return result;
   }
 };
 

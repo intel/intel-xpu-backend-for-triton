@@ -123,7 +123,7 @@ using DPASEngineTypeVariant =
 // Factory class used to create a concrete DPAS analysis.
 class DPASAnalysisFactory {
 public:
-  static DPASAnalysisVariant createDPASAnalysis(ModuleOp &mod) {
+  static DPASAnalysisVariant createDPASAnalysis(ModuleOp mod) {
     bool supportDPASWithBF8 =
         mod->hasAttr(TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
     if (!supportDPASWithBF8)
@@ -167,6 +167,27 @@ public:
           }
 
           if constexpr (std::is_same_v<OpTy, DotScaledOp>) {
+            ScaleDotElemType aElemType = op.getAElemType();
+            ScaleDotElemType bElemType = op.getBElemType();
+            // FP4 operands need their own feature of the block scaled DPAS;
+            // the scaled and BF8 features do not cover them. Without the block
+            // scaled DPAS, an mxfp4 x mxfp4 dot is emulated with plain DPAS
+            // instead, on targets without BF8 DPAS (see isEmulatedFp4ScaledDot
+            // in AccelerateMatmul).
+            auto mod = op->template getParentOfType<ModuleOp>();
+            bool blockScaled = mod->hasAttr(
+                TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName());
+            bool fp4 = blockScaled
+                           ? mod->hasAttr(
+                                 TritonIntelGPUDialect::
+                                     getSupportBlockScaleDPASWithFP4AttrName())
+                           : !mod->hasAttr(TritonIntelGPUDialect::
+                                               getSupportDPASWithBF8AttrName());
+            if ((aElemType == ScaleDotElemType::E2M1 ||
+                 bElemType == ScaleDotElemType::E2M1) &&
+                !fp4)
+              return DPASAnalysisResult::False;
+
             if constexpr (std::is_same_v<DPASEngineType, DPASEngineTypeXe3P>) {
               DPASEngineType dpasType = analysis.getDPASType(op);
 
@@ -188,8 +209,6 @@ public:
               }
             }
 
-            ScaleDotElemType aElemType = op.getAElemType();
-            ScaleDotElemType bElemType = op.getBElemType();
             bool isBothFP8 = (aElemType == ScaleDotElemType::E4M3 ||
                               aElemType == ScaleDotElemType::E5M2) &&
                              (bElemType == ScaleDotElemType::E4M3 ||

@@ -12,6 +12,8 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/MathExtras.h"
 
 namespace ttg = mlir::triton::gpu;
@@ -99,12 +101,19 @@ triton::AddressSet &getAddressesForCTA(MemDescFootprint &footprint,
   return it->second;
 }
 
+struct IssuerAccess {
+  const triton::LinearLayout &conversion;
+  unsigned issuer;
+  bool includeCTAReplicas;
+};
+
 MemDescFootprint getMemDescAddresses(
     uint32_t storageBase, uint32_t affineOffset, ttg::MemDescType ty,
     llvm::DenseMap<std::pair<Type, uint32_t>, MemDescFootprint> *cache =
         nullptr,
     ArrayRef<uint32_t> partitionBases = {}, uint32_t affinePartitionOffset = 0,
-    uint32_t affineCTAOffset = 0) {
+    uint32_t affineCTAOffset = 0,
+    std::optional<IssuerAccess> access = std::nullopt) {
   bool isTmem = isa<ttng::TensorMemorySpaceAttr>(ty.getMemorySpace());
   if (cast<ttg::LayoutEncodingTrait>(ty.getEncoding()).getRank() !=
       ty.getRank()) {
@@ -133,12 +142,12 @@ MemDescFootprint getMemDescAddresses(
           addresses.translated(storageBase);
     return footprint;
   }
-  triton::LinearLayout layout = ttg::toLinearLayoutIgnoringPadding(ty);
-  triton::LinearLayout inverse = layout.pseudoinvert();
+  triton::LinearLayout layout = ttg::toLinearLayoutIgnoringPadding(
+      ttg::dropPipeliningDim(ty.getAllocShape(), ty.getEncoding()),
+      ty.getEncoding());
+  auto inverse = access ? access->conversion : layout.pseudoinvert();
   MLIRContext *ctx = ty.getContext();
   SmallVector<StringAttr> dims = triton::standardOutDimNames(ctx, ty.getRank());
-  ArrayRef<int64_t> shape = ty.getShape();
-  uint64_t numPoints = product(shape);
   uint32_t bitWidth = getIntOrFloatOrPtrBitWidth(ty.getElementType());
 
   StringAttr offsetName = StringAttr::get(ctx, "offset");
@@ -178,9 +187,20 @@ MemDescFootprint getMemDescAddresses(
     uint32_t col = 0;
     uint32_t partition = 0;
     uint32_t block = 0;
+
+    void operator^=(const PhysicalBasis &rhs) {
+      offset ^= rhs.offset;
+      row ^= rhs.row;
+      col ^= rhs.col;
+      partition ^= rhs.partition;
+      block ^= rhs.block;
+    }
   };
+  PhysicalBasis physical;
   SmallVector<PhysicalBasis> bases;
-  for (auto [dim, dimSize] : llvm::zip_equal(dims, shape)) {
+  auto inputs = access ? inverse.getInDims()
+                       : triton::standardOutDimPairs(ctx, ty.getShape());
+  for (auto [dim, dimSize] : inputs) {
     unsigned numBits = llvm::Log2_64(dimSize);
     for (unsigned bit = 0; bit < numBits; ++bit) {
       auto basis = [&, dim = dim](StringAttr name) {
@@ -188,48 +208,39 @@ MemDescFootprint getMemDescAddresses(
                    ? static_cast<uint32_t>(inverse.getBasis(dim, bit, name))
                    : 0;
       };
-      uint32_t block = basis(blockName);
-      bases.push_back({basis(offsetName), basis(rowName), basis(colName),
-                       basis(partitionName), block});
-    }
-  }
-  // The pseudoinverse selects one representative of replicated storage. Zero
-  // block bases in the allocation layout denote a local copy in every replica
-  // CTA. A nonzero block basis excluded by a subview is not a replica.
-  uint32_t broadcastBits = layout.getFreeVariableMasks().lookup(blockName);
-  for (unsigned bit = 0; bit < layout.getInDimSizeLog2(blockName); ++bit) {
-    if (!(broadcastBits & (uint32_t{1} << bit)))
-      continue;
-    PhysicalBasis replica;
-    replica.block = uint32_t{1} << bit;
-    bases.push_back(replica);
-    numPoints *= 2;
-  }
-  if (isTmem) {
-    // Zero row bases at 32 and 64 broadcast across warp-addressable storage;
-    // loads/stores still access every replica. The pseudoinverse chooses only
-    // one. Other zero row/column bases denote undefined storage, not replicas.
-    uint64_t rowBasisMask = triton::getInputBasisMask(layout, rowName, dims);
-    for (unsigned bit : {5, 6}) {
-      if (!(rowBasisMask & (uint64_t{1} << bit))) {
-        PhysicalBasis replica;
-        replica.row = uint32_t{1} << bit;
-        bases.push_back(replica);
-        numPoints *= 2;
+      PhysicalBasis p{basis(offsetName), basis(rowName), basis(colName),
+                      basis(partitionName), basis(blockName)};
+      if (access && dim == blockName) {
+        if (access->issuer & (1u << bit))
+          physical ^= p;
+      } else if (p.offset || p.row || p.col || p.partition || p.block) {
+        bases.push_back(p);
       }
     }
   }
-
-  PhysicalBasis physical;
-  for (uint64_t index = 0; index < numPoints; ++index) {
-    if (index != 0) {
-      const PhysicalBasis &basis = bases[llvm::countr_zero(index)];
-      physical.offset ^= basis.offset;
-      physical.row ^= basis.row;
-      physical.col ^= basis.col;
-      physical.partition ^= basis.partition;
-      physical.block ^= basis.block;
+  // Include storage reserved by zero allocation bases, but not bases excluded
+  // by the subview. The pseudoinverse above selects only one representative.
+  for (StringAttr dim : layout.getInDimNames()) {
+    // The conversion already selects each physical CTA replica.
+    if (access && dim == blockName && !access->includeCTAReplicas)
+      continue;
+    uint32_t zeroBits = (layout.getInDimSize(dim) - 1) &
+                        ~triton::getInputBasisMask(layout, dim, dims);
+    // A zero row-16 basis leaves half of each warp's rows unallocated.
+    if (dim == rowName)
+      zeroBits &= ~uint32_t{16};
+    for (; zeroBits; zeroBits &= zeroBits - 1) {
+      uint32_t bit = uint32_t{1} << llvm::countr_zero(zeroBits);
+      bases.push_back({dim == offsetName ? bit : 0, dim == rowName ? bit : 0,
+                       dim == colName ? bit : 0, 0,
+                       dim == blockName ? bit : 0});
     }
+  }
+
+  uint64_t numPoints = uint64_t{1} << bases.size();
+  for (uint64_t index = 0; index < numPoints; ++index) {
+    if (index != 0)
+      physical ^= bases[llvm::countr_zero(index)];
     addPhysicalAddress(physical.offset, physical.row, physical.col,
                        physical.partition, physical.block);
   }
@@ -248,17 +259,22 @@ uint32_t getMemDescStorageOffset(ttg::MemDescType ty, unsigned index) {
   return applySharedPadding(index * elems * elementSize, ty);
 }
 
-struct MemDescSubsliceOffsets {
-  uint32_t storageOffset = 0;
-  uint32_t byteOffset = 0;
-  uint32_t partitionOffset = 0;
-  uint32_t ctaOffset = 0;
-};
+} // namespace
+
+namespace mlir::triton {
+
+MemDescFootprint BufferRegionView::getAccessAddresses(
+    gpu::MemDescType type, const LinearLayout &conversion, unsigned issuer,
+    bool includeCTAReplicas) const {
+  return getMemDescAddresses(
+      storageBase, affineOffset, type, nullptr, partitionBases,
+      affinePartitionOffset, affineCTAOffset,
+      IssuerAccess{conversion, issuer, includeCTAReplicas});
+}
 
 MemDescSubsliceOffsets
-getMemDescSubsliceUnpaddedOffsets(ttg::MemDescSubsliceOp op) {
-  auto srcTy = op.getSrc().getType();
-  auto offsets = op.getOffsets();
+getMemDescSubsliceUnpaddedOffsets(ttg::MemDescType srcTy,
+                                  ArrayRef<int64_t> offsets) {
   if (offsets.empty())
     return MemDescSubsliceOffsets{};
 
@@ -267,7 +283,7 @@ getMemDescSubsliceUnpaddedOffsets(ttg::MemDescSubsliceOp op) {
   auto layoutRank = layoutOffsets.size();
   mlir::triton::LinearLayout layout = ttg::toLinearLayoutIgnoringPadding(srcTy);
 
-  MLIRContext *ctx = op->getContext();
+  MLIRContext *ctx = srcTy.getContext();
   SmallVector<StringAttr> dimNames =
       mlir::triton::standardOutDimNames(ctx, layoutRank);
   SmallVector<std::pair<StringAttr, int32_t>> logicalOffsets;
@@ -312,10 +328,6 @@ getMemDescSubsliceUnpaddedOffsets(ttg::MemDescSubsliceOp op) {
                                 partitionOffset, blockOffset};
 }
 
-} // namespace
-
-namespace mlir::triton {
-
 AddressSet AddressSet::fromRange(uint32_t begin, uint32_t length) {
   AddressSet result;
   for (uint32_t offset = 0; offset < length; ++offset)
@@ -340,6 +352,12 @@ void AddressSet::subtract(const AddressSet &other) {
 }
 
 bool AddressSet::intersects(const AddressSet &other) const {
+  // SparseBitVector scans from the first block. Reject disjoint ranges
+  // using its two endpoints before walking a potentially large tile.
+  if (uint32_t(addresses.find_last()) <
+          uint32_t(other.addresses.find_first()) ||
+      uint32_t(other.addresses.find_last()) < uint32_t(addresses.find_first()))
+    return false;
   return addresses.intersects(other.addresses);
 }
 
@@ -354,18 +372,40 @@ AddressSet AddressSet::translated(uint32_t delta) const {
   return result;
 }
 
+// Hash every equality field, including the exact address sets.
+size_t BufferRegionView::hash() const {
+  if (cachedHash)
+    return *cachedHash;
+  auto hash = llvm::hash_combine(
+      allocationFrame, region.baseOffset, region.length, storageBase,
+      affineOffset, affinePartitionOffset, affineCTAOffset, allocation,
+      llvm::hash_combine_range(partitionBases.begin(), partitionBases.end()));
+  for (const auto &[cta, addresses] : region.ctaAddresses)
+    hash = llvm::hash_combine(
+        hash, cta,
+        llvm::hash_combine_range(addresses.begin(), addresses.end()));
+  cachedHash = hash;
+  return *cachedHash;
+}
+
 BufferRegionView
 BufferRegionView::translated(uint32_t offset,
                              uint32_t newAllocationFrame) const {
-  BufferRegionView result = *this;
-  result.region.baseOffset += offset;
-  for (auto &[cta, addresses] : result.region.ctaAddresses)
+  BufferRegion translatedRegion = region;
+  translatedRegion.baseOffset += offset;
+  for (auto &[cta, addresses] : translatedRegion.ctaAddresses)
     addresses = addresses.translated(offset);
-  result.storageBase += offset;
-  for (uint32_t &base : result.partitionBases)
+  auto translatedBases = partitionBases;
+  for (uint32_t &base : translatedBases)
     base += offset;
-  result.allocationFrame = newAllocationFrame;
-  return result;
+  return {std::move(translatedRegion),
+          storageBase + offset,
+          affineOffset,
+          std::move(translatedBases),
+          affinePartitionOffset,
+          affineCTAOffset,
+          newAllocationFrame,
+          allocation};
 }
 
 BufferStatePlan createBufferStatePlan(ArrayRef<BufferRegion> regions,
@@ -442,8 +482,10 @@ BufferStatePlan createBufferStatePlan(ArrayRef<BufferRegion> regions,
 
     SmallVector<llvm::SmallBitVector> atomMemberships;
     atomMemberships.reserve(atoms.size());
-    for (Atom &atom : atoms)
+    for (Atom &atom : atoms) {
+      plan.laneAddresses.push_back(std::move(atom.first));
       atomMemberships.push_back(std::move(atom.second));
+    }
 
     plan.numLanes += atomMemberships.size();
     componentPlans.push_back({component, std::move(atomMemberships)});
@@ -477,19 +519,22 @@ BufferStatePlan createBufferStatePlan(ArrayRef<BufferRegion> regions,
 BufferRegionView
 BufferRegionAnalysis::getAllocView(Value allocation, uint32_t storageBase,
                                    ArrayRef<uint32_t> partitionBases) {
-  BufferRegionView view;
-  view.storageBase = storageBase;
-  view.partitionBases = llvm::to_vector<2>(partitionBases);
   Operation *op = allocation.getDefiningOp();
-  view.allocation = op;
   // TMEM allocation assigns module-wide addresses; only shared allocations
   // need a per-function frame and translation by a call's shared-memory offset.
   auto memory = cast<ttg::MemDescType>(allocation.getType());
-  view.allocationFrame =
+  uint32_t allocationFrame =
       isa<ttng::TensorMemorySpaceAttr>(memory.getMemorySpace())
           ? getOperationId(op->getParentOfType<ModuleOp>())
           : getOperationId(op->getParentOfType<FunctionOpInterface>());
-  return getSubView(allocation.getType(), view);
+  return getSubView(allocation.getType(), {{},
+                                           storageBase,
+                                           0,
+                                           llvm::to_vector<2>(partitionBases),
+                                           0,
+                                           0,
+                                           allocationFrame,
+                                           op});
 }
 
 BufferRegionView
@@ -515,14 +560,14 @@ BufferRegionAnalysis::getSubView(Type type, const BufferRegionView &view,
                         (isa<ttng::TensorMemorySpaceAttr>(ty.getMemorySpace())
                              ? affineOffset
                              : applySharedPadding(affineOffset, ty));
-  BufferRegionView result = view;
-  result.region = {baseOffset, getMemDescSize(ty), std::move(footprint)};
-  result.storageBase = storageBase;
-  result.affineOffset = affineOffset;
-  result.partitionBases = std::move(partitionBases);
-  result.affinePartitionOffset = affinePartitionOffset;
-  result.affineCTAOffset = affineCTAOffset;
-  return result;
+  return {{baseOffset, getMemDescSize(ty), std::move(footprint)},
+          storageBase,
+          affineOffset,
+          std::move(partitionBases),
+          affinePartitionOffset,
+          affineCTAOffset,
+          view.allocationFrame,
+          view.allocation};
 }
 
 LogicalResult BufferRegionAnalysis::initialize(Operation *top) {
@@ -549,7 +594,8 @@ LogicalResult BufferRegionAnalysis::initialize(Operation *top) {
 }
 
 bool mayOverlap(const BufferRegionFootprint *lhs,
-                const BufferRegionFootprint *rhs) {
+                const BufferRegionFootprint *rhs, AllocationOrigin origin,
+                Operation *lhsAllocation) {
   if (!lhs || !rhs || !lhs->memorySpace || !rhs->memorySpace)
     return true;
   if (lhs->memorySpace != rhs->memorySpace)
@@ -560,17 +606,22 @@ bool mayOverlap(const BufferRegionFootprint *lhs,
       right.kind != RegionInfo::Kind::Exact || right.views.empty())
     return true;
   return llvm::any_of(left.views, [&](const BufferRegionView &a) {
+    if (lhsAllocation && a.allocation != lhsAllocation)
+      return false;
     return llvm::any_of(right.views, [&](const BufferRegionView &b) {
       bool sameFrame =
           a.allocationFrame && a.allocationFrame == b.allocationFrame;
-      return !sameFrame || a.region.intersects(b.region);
+      if (!sameFrame)
+        return true;
+      bool same = a.allocation && a.allocation == b.allocation;
+      return (origin == AllocationOrigin::Any ||
+              same == (origin == AllocationOrigin::Same)) &&
+             a.region.intersects(b.region);
     });
   });
 }
 
-const BufferRegionFootprint *
-BufferRegionAnalysis::getFootprint(Value value,
-                                   FunctionOpInterface allocationFrame) {
+const BufferRegionFootprint *BufferRegionAnalysis::getFootprint(Value value) {
   auto memory = dyn_cast<ttg::MemDescType>(value.getType());
   if (!memory)
     return nullptr;
@@ -581,13 +632,7 @@ BufferRegionAnalysis::getFootprint(Value value,
       it->second = std::make_unique<BufferRegionFootprint>(
           BufferRegionFootprint{memory.getMemorySpace(), info});
   }
-  const auto *footprint = it->second.get();
-  if (footprint && allocationFrame &&
-      llvm::any_of(footprint->regionInfo.views, [&](const auto &view) {
-        return view.allocationFrame != getOperationId(allocationFrame);
-      }))
-    return nullptr;
-  return footprint;
+  return it->second.get();
 }
 
 const BufferRegionFootprint *
@@ -611,18 +656,18 @@ BufferRegionAnalysis::getScratchFootprint(Operation *op) {
     base = offset.getInt();
     length = size.getInt();
   }
-  BufferRegionView view{{base, length}, /*storageBase=*/base};
-  view.allocationFrame =
+  BufferRegion region{base, length};
+  uint32_t allocationFrame =
       getOperationId(op->getParentOfType<FunctionOpInterface>());
   AddressSet addresses = AddressSet::fromRange(base, length);
   unsigned numCTAs = ttg::lookupNumCTAs(op);
-  uint32_t broadcastMask = getAtomicScratchBroadcastMask(op).value_or(0);
+  uint32_t broadcastMask = getResultScratchBroadcastMask(op).value_or(0);
   for (unsigned cta = 0; cta < numCTAs; ++cta)
     if (!(cta & broadcastMask))
-      view.region.ctaAddresses.emplace_back(cta, addresses);
-  it->second = std::make_unique<BufferRegionFootprint>(
-      BufferRegionFootprint{ttg::SharedMemorySpaceAttr::get(op->getContext()),
-                            RegionInfo({std::move(view)})});
+      region.ctaAddresses.emplace_back(cta, addresses);
+  it->second = std::make_unique<BufferRegionFootprint>(BufferRegionFootprint{
+      ttg::SharedMemorySpaceAttr::get(op->getContext()),
+      RegionInfo({{std::move(region), base, 0, {}, 0, 0, allocationFrame}})});
   return it->second.get();
 }
 
@@ -662,6 +707,46 @@ Allocation *BufferRegionAnalysis::getAllocation(Operation *op) const {
   return allocation;
 }
 
+const BufferRegionFootprint *BufferRegionAnalysis::getKernelFootprint(
+    const BufferRegionFootprint *footprint) {
+  // Most accesses already use kernel coordinates. Reuse their sparse
+  // address sets instead of copying them into the translation cache.
+  if (!footprint ||
+      llvm::all_of(footprint->regionInfo.views, [&](const auto &view) {
+        return isKernel(
+            cast<FunctionOpInterface>(operationInterner[view.allocationFrame]));
+      }))
+    return footprint;
+  auto [it, inserted] = kernelFootprints.try_emplace(footprint);
+  if (inserted) {
+    RegionInfo::ViewList views;
+    for (const auto &view : footprint->regionInfo.views) {
+      // Distinct call paths can place the same view at the same frame offset.
+      llvm::SmallSetVector<std::pair<uint32_t, uint32_t>, 4> placements;
+      placements.insert({view.allocationFrame, 0});
+      for (unsigned i = 0; i < placements.size(); ++i) {
+        auto [frame, offset] = placements[i];
+        auto fn = cast<FunctionOpInterface>(operationInterner[frame]);
+        if (isKernel(fn)) {
+          views.insert(frame == view.allocationFrame
+                           ? view
+                           : view.translated(offset, frame));
+          continue;
+        }
+        auto *calls =
+            getOrCreate<dataflow::PredecessorState>(getProgramPointAfter(fn));
+        for (Operation *call : calls->getKnownPredecessors())
+          placements.insert(
+              {getOperationId(call->getParentOfType<FunctionOpInterface>()),
+               offset + getCallOffset(cast<CallOpInterface>(call))});
+      }
+    }
+    it->second = std::make_unique<BufferRegionFootprint>(BufferRegionFootprint{
+        footprint->memorySpace, RegionInfo(std::move(views))});
+  }
+  return it->second.get();
+}
+
 uint32_t BufferRegionAnalysis::getCallOffset(CallOpInterface call) const {
   if (auto *allocation = getAllocation(call)) {
     auto id = allocation->getBufferId(call);
@@ -681,18 +766,6 @@ LogicalResult BufferRegionAnalysis::visitOperation(
       propagateIfChanged(result, result->join(info));
     return success();
   };
-  if (auto wsOp = dyn_cast<ttg::WarpSpecializeOp>(op)) {
-    for (Region *region : wsOp.getPartitionRegions()) {
-      if (region->empty())
-        continue;
-
-      Block &entry = region->front();
-      auto *exec =
-          getOrCreate<dataflow::Executable>(getProgramPointBefore(&entry));
-      propagateIfChanged(exec, exec->setToLive());
-    }
-    return success();
-  }
   if (auto localAllocOp = dyn_cast<ttg::LocalAllocOp>(op)) {
     // Descriptor views preserve memory space, so shared origins cannot
     // contribute to a tensor-memory footprint.
@@ -744,8 +817,9 @@ LogicalResult BufferRegionAnalysis::visitOperation(
     const RegionInfo &in = operands[0]->getValue();
     if (in.isUnknown())
       return propagateRegions(in);
-    MemDescSubsliceOffsets relativeOffset =
-        getMemDescSubsliceUnpaddedOffsets(memdescSubsliceOp);
+    MemDescSubsliceOffsets relativeOffset = getMemDescSubsliceUnpaddedOffsets(
+        memdescSubsliceOp.getSrc().getType(),
+        llvm::to_vector_of<int64_t>(memdescSubsliceOp.getOffsets()));
     for (const BufferRegionView &view : in.views)
       regionInfo.views.insert(
           getSubView(memdescSubsliceOp.getType(), view,

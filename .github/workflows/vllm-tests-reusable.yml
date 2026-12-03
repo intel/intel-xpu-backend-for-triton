@@ -11,8 +11,8 @@ on:
         description: vLLM pin (commit hash), keep empty for default
         type: string
         default: ""
-      vllm_xpu_kernels_pin:
-        description: vLLM XPU kernels pin (commit hash), keep empty for default
+      kernels_hash:
+        description: vLLM XPU kernels commit hash to build from source, keep empty to install vLLM's pinned release
         type: string
         default: ""
       skip_list:
@@ -22,17 +22,13 @@ on:
       python_version:
         description: Python version
         type: string
-        default: "3.12"
+        default: "3.11"
       ignore_errors:
         description: Ignore test errors
         type: boolean
         default: false
       use_pyenv_python:
         description: Use Python built with pyenv
-        type: boolean
-        default: true
-      use_branch_wheel:
-        description: Use prebuilt vLLM XPU kernels wheel from the current branch (must have a successful nightly build)
         type: boolean
         default: false
 
@@ -48,8 +44,8 @@ env:
 jobs:
   setup:
     name: Setup
-    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "{0}"]', inputs.runner_label)) }}
-    timeout-minutes: 180
+    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "gpu", "{0}"]', inputs.runner_label)) }}
+    timeout-minutes: 360
     defaults:
       run:
         shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
@@ -90,6 +86,10 @@ jobs:
 
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
+        with:
+          lts: ${{ inputs.runner_label == 'lts' }}
+          upload_artifact: pytorch-vllm-${{ inputs.python_version }}-${{ inputs.runner_label || 'default' }}
+          upload_retention_days: 10
 
       - name: Build Triton wheel
         run: |
@@ -143,8 +143,10 @@ jobs:
           - vllm-kda
           - vllm-tdesc
           - vllm-rest
-    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "{0}"]', inputs.runner_label)) }}
-    timeout-minutes: 240
+          # Currently vllm-omni suite only installs the framework, no tests are running yet
+          - vllm-omni
+    runs-on: ${{ fromJSON((inputs.runner_label == '' || startsWith(inputs.runner_label, 'max')) && format('["linux", "rolling", "{0}"]', inputs.runner_label || 'max1100') || format('["linux", "gpu", "{0}"]', inputs.runner_label)) }}
+    timeout-minutes: 360
     defaults:
       run:
         shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
@@ -157,12 +159,6 @@ jobs:
         run: |
           echo "${{ inputs.vllm_pin }}" > scripts/vllm/vllm-pin.txt
           echo "Overriding vLLM pin to: ${{ inputs.vllm_pin }}"
-
-      - name: Override vLLM XPU kernels pin
-        if: ${{ inputs.vllm_xpu_kernels_pin }}
-        run: |
-          echo "${{ inputs.vllm_xpu_kernels_pin }}" > scripts/vllm/vllm-xpu-kernels-pin.txt
-          echo "Overriding vLLM XPU kernels pin to: ${{ inputs.vllm_xpu_kernels_pin }}"
 
       - name: Load pip cache
         id: pip-cache
@@ -195,19 +191,36 @@ jobs:
       - name: Setup PyTorch
         id: setup-pytorch
         uses: ./.github/actions/setup-pytorch
+        with:
+          lts: ${{ inputs.runner_label == 'lts' }}
+          download_artifact: pytorch-vllm-${{ inputs.python_version }}-${{ inputs.runner_label || 'default' }}
 
       - name: Identify torchvision pin
-        if: ${{ matrix.suite == 'vllm-mrv2' || matrix.suite == 'vllm-rest' }}
+        if: ${{ matrix.suite == 'vllm-spec-decode' || matrix.suite == 'vllm-mrv2' || matrix.suite == 'vllm-rest' || matrix.suite == 'vllm-omni' || matrix.suite == 'vllm-mamba' }}
         run: |
           echo "TORCHVISION_COMMIT_ID=$(<pytorch/.github/ci_commit_pins/vision.txt)" | tee -a "$GITHUB_ENV"
 
       - name: Install torchvision package
-        if: ${{ matrix.suite == 'vllm-mrv2' || matrix.suite == 'vllm-rest' }}
+        if: ${{ matrix.suite == 'vllm-spec-decode' || matrix.suite == 'vllm-mrv2' || matrix.suite == 'vllm-rest' || matrix.suite == 'vllm-omni' || matrix.suite == 'vllm-mamba' }}
         uses: ./.github/actions/install-dependency
         with:
           package: torchvision
           repository: pytorch/vision
           ref: ${{ env.TORCHVISION_COMMIT_ID }}
+          extra-cache-key: ${{ steps.setup-pytorch.outputs.pytorch_cache_key }}
+
+      - name: Identify torchaudio pin
+        if: ${{ matrix.suite == 'vllm-omni' }}
+        run: |
+          echo "TORCHAUDIO_COMMIT_ID=$(<pytorch/.github/ci_commit_pins/audio.txt)" | tee -a "$GITHUB_ENV"
+
+      - name: Install torchaudio package
+        if: ${{ matrix.suite == 'vllm-omni' }}
+        uses: ./.github/actions/install-dependency
+        with:
+          package: torchaudio
+          repository: pytorch/audio
+          ref: ${{ env.TORCHAUDIO_COMMIT_ID }}
           extra-cache-key: ${{ steps.setup-pytorch.outputs.pytorch_cache_key }}
 
       - name: Install Triton from wheel
@@ -230,7 +243,8 @@ jobs:
         if: ${{ steps.install.outcome == 'success' && !cancelled() }}
         uses: ./.github/actions/install-vllm
         with:
-          use-branch-wheel: ${{ inputs.use_branch_wheel }}
+          kernels-hash: ${{ inputs.kernels_hash }}
+          omni: ${{ matrix.suite == 'vllm-omni' }}
 
       - name: Create reports dir
         run: |
@@ -271,7 +285,7 @@ jobs:
         run: |
           ${{ env.TRITON_TEST_CMD }} --vllm-kda
 
-      # vllm-rest groups short suites: gdn-attn, linear-attn, deepgemm
+      # vllm-rest groups short suites: gdn-attn, linear-attn, deepgemm, inductor, lora, batch-invariant, model-ops
       - name: Run gdn-attn tests
         if: ${{ matrix.suite == 'vllm-rest' && steps.install-vllm.outcome == 'success' && !cancelled() }}
         run: |
@@ -286,6 +300,26 @@ jobs:
         if: ${{ matrix.suite == 'vllm-rest' && steps.install-vllm.outcome == 'success' && !cancelled() }}
         run: |
           ${{ env.TRITON_TEST_CMD }} --vllm-deepgemm
+
+      - name: Run inductor tests
+        if: ${{ matrix.suite == 'vllm-rest' && steps.install-vllm.outcome == 'success' && !cancelled() }}
+        run: |
+          ${{ env.TRITON_TEST_CMD }} --vllm-inductor
+
+      - name: Run lora tests
+        if: ${{ matrix.suite == 'vllm-rest' && steps.install-vllm.outcome == 'success' && !cancelled() }}
+        run: |
+          ${{ env.TRITON_TEST_CMD }} --vllm-lora
+
+      - name: Run batch-invariant tests
+        if: ${{ matrix.suite == 'vllm-rest' && steps.install-vllm.outcome == 'success' && !cancelled() }}
+        run: |
+          ${{ env.TRITON_TEST_CMD }} --vllm-batch-invariant
+
+      - name: Run model-ops tests
+        if: ${{ matrix.suite == 'vllm-rest' && steps.install-vllm.outcome == 'success' && !cancelled() }}
+        run: |
+          ${{ env.TRITON_TEST_CMD }} --vllm-model-ops
 
       - name: Run tdesc tests
         if: ${{ matrix.suite == 'vllm-tdesc' && steps.install-vllm.outcome == 'success' && !cancelled() }}

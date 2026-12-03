@@ -6,6 +6,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'release/**'
     types: [labeled]
 
 concurrency:
@@ -13,28 +14,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ---- Platform selection for benchmarks ----
-  # FIXME: Temporarily lost max1550 machines, so PVC benchmarks are disabled by default.
-  # Use 'pvc-only' label to explicitly enable them.
-
-  select-benchmark-platforms:
-    runs-on: ubuntu-latest
-    outputs:
-      run-pvc-benchmarks: ${{ steps.determine.outputs.run-pvc-benchmarks }}
-    steps:
-      - name: Determine if PVC benchmarks should run
-        id: determine
-        run: |
-          LABELS='${{ toJSON(github.event.pull_request.labels.*.name) }}'
-          PVC_ONLY=$(echo "$LABELS" | jq 'contains(["pvc-only"])')
-
-          # PVC benchmarks (max1550) only run if pvc-only label is present
-          if [ "$PVC_ONLY" = "true" ]; then
-            echo "run-pvc-benchmarks=true" >> $GITHUB_OUTPUT
-          else
-            echo "run-pvc-benchmarks=false" >> $GITHUB_OUTPUT
-          fi
-
   # ---- vLLM tests ----
 
   vllm-tests-bmg:
@@ -43,7 +22,7 @@ jobs:
       !contains(github.event.pull_request.labels.*.name, 'pvc-only')
     uses: ./.github/workflows/vllm-tests-reusable.yml
     with:
-      runner_label: b580
+      runner_label: b60
       skip_list: xe2
     secrets: inherit
 
@@ -64,8 +43,9 @@ jobs:
       !contains(github.event.pull_request.labels.*.name, 'pvc-only')
     uses: ./.github/workflows/sglang-tests-reusable.yml
     with:
-      runner_label: b580
+      runner_label: b60
       skip_list: xe2
+      install_sgl_kernel_xpu: true
     secrets: inherit
 
   sglang-tests-pvc:
@@ -80,13 +60,16 @@ jobs:
   # ---- Build wheel ----
 
   build-wheel:
+    permissions:
+      contents: read
+      id-token: write   # for Sigstore signing in the reusable wheel-build workflow
     if: >-
       contains(github.event.pull_request.labels.*.name, 'run-benchmarks') ||
       contains(github.event.pull_request.labels.*.name, 'run-vllm-benchmarks') ||
       contains(github.event.pull_request.labels.*.name, 'run-sglang-benchmarks')
     uses: ./.github/workflows/build-benchmarks-wheel.yml
     with:
-      python-version: "3.12"
+      python-version: "3.11"
 
   # ---- vLLM benchmarks ----
 
@@ -100,16 +83,6 @@ jobs:
       runner_label: b580
     secrets: inherit
 
-  vllm-benchmarks-pvc:
-    needs: [select-benchmark-platforms, build-wheel]
-    if: >-
-      contains(github.event.pull_request.labels.*.name, 'run-vllm-benchmarks') &&
-      needs.select-benchmark-platforms.outputs.run-pvc-benchmarks == 'true'
-    uses: ./.github/workflows/vllm-benchmarks.yml
-    with:
-      runner_label: max1550
-    secrets: inherit
-
   # ---- Triton benchmarks ----
 
   triton-benchmarks-bmg:
@@ -120,17 +93,6 @@ jobs:
     uses: ./.github/workflows/triton-benchmarks.yml
     with:
       runner_label: b580
-      skip_benchmarks: '["flex-attention-causal-batch16"]'
-
-  triton-benchmarks-pvc:
-    needs: [select-benchmark-platforms, build-wheel]
-    if: >-
-      contains(github.event.pull_request.labels.*.name, 'run-benchmarks') &&
-      needs.select-benchmark-platforms.outputs.run-pvc-benchmarks == 'true'
-    uses: ./.github/workflows/triton-benchmarks.yml
-    with:
-      runner_label: max1550
-      skip_benchmarks: "[]"
 
   # ---- SGLang benchmarks ----
 
@@ -142,14 +104,4 @@ jobs:
     uses: ./.github/workflows/sglang-benchmarks.yml
     with:
       runner_label: b580
-    secrets: inherit
-
-  sglang-benchmarks-pvc:
-    needs: [select-benchmark-platforms, build-wheel]
-    if: >-
-      contains(github.event.pull_request.labels.*.name, 'run-sglang-benchmarks') &&
-      needs.select-benchmark-platforms.outputs.run-pvc-benchmarks == 'true'
-    uses: ./.github/workflows/sglang-benchmarks.yml
-    with:
-      runner_label: max1550
     secrets: inherit

@@ -13,6 +13,8 @@ on:
       - scripts/sglang/**
       - benchmarks/triton_kernels_benchmark/sglang/**
       - .github/pins/pytorch.txt
+      - scripts/patch-pytorch.sh
+      - scripts/patch/**
   schedule:
     - cron: "0 11 * * *"
 
@@ -22,9 +24,12 @@ concurrency:
 
 jobs:
   build-wheel:
+    permissions:
+      contents: read
+      id-token: write   # for Sigstore signing in the reusable wheel-build workflow
     uses: ./.github/workflows/build-benchmarks-wheel.yml
     with:
-      python-version: "3.12"
+      python-version: "3.11"
 
   benchmarks:
     needs: build-wheel

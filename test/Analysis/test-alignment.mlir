@@ -1,5 +1,29 @@
 // RUN: triton-opt %s -test-print-alignment -split-input-file -verify-diagnostics=only-expected -o /dev/null
 
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @thread_handoff_alignment(%index: i32) {
+    %zero = arith.constant 0 : i32
+    %stride = arith.constant 256 : i32
+    %owner = ttg.thread_predicate <31, 3>
+    %selected = scf.if %owner -> (i32) {
+      %value = ttg.thread_scope -> (i32) {
+        %offset = arith.muli %index, %stride : i32
+        ttg.thread_yield %offset : i32
+      }
+      scf.yield %value : i32
+    } else {
+      scf.yield %zero : i32
+    }
+    // expected-remark @below {{contiguity = [1], divisibility = [256], constancy = [1]}}
+    %broadcast = ttg.thread_handoff %selected <31, 3> -> <0, 0> : i32
+    // expected-remark @below {{contiguity = [1], divisibility = [256], constancy = [128]}}
+    %values = tt.splat %broadcast : i32 -> tensor<128xi32>
+    tt.return
+  }
+}
+
+// -----
+
 tt.func @cast() {
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = 1}}
   %cst = arith.constant 1 : i32
@@ -11,6 +35,62 @@ tt.func @cast() {
   // no integer constant.
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [128], constant_value = <none>}}
   %1 = tt.bitcast %cst_tensor : tensor<128xi32> -> tensor<128xf32>
+  tt.return
+}
+
+// -----
+
+tt.func @int_to_ptr_alignment(
+    %aligned: i64 {tt.divisibility = 16 : i32}, %unknown: i64,
+    %tensor_addresses: tensor<4xi64> {tt.contiguity = 4 : i32, tt.divisibility = 16 : i32}) {
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %byte = tt.int_to_ptr %aligned : i64 -> !tt.ptr<i8>
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %word = tt.int_to_ptr %aligned : i64 -> !tt.ptr<f32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %unaligned = tt.int_to_ptr %unknown : i64 -> !tt.ptr<i8>
+  %constant_address = arith.constant 16 : i64
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %constant_ptr = tt.int_to_ptr %constant_address : i64 -> !tt.ptr<i8>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_byte_ptrs = tt.int_to_ptr %tensor_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<i8>>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_bool_ptrs = tt.int_to_ptr %tensor_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<i1>>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %tensor_word_ptrs = tt.int_to_ptr %tensor_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<f32>>
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [4], constant_value = 16}}
+  %splat_addresses = tt.splat %constant_address : i64 -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [4], constant_value = <none>}}
+  %splat_ptrs = tt.int_to_ptr %splat_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+tt.func @ptr_to_int_alignment(
+    %byte_ptr: !tt.ptr<i8> {tt.divisibility = 16 : i32},
+    %word_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %unknown: !tt.ptr<i8>,
+    %tensor_byte_ptrs: tensor<4x!tt.ptr<i8>> {tt.contiguity = 4 : i32, tt.divisibility = 16 : i32},
+    %tensor_word_ptrs: tensor<4x!tt.ptr<f32>> {tt.contiguity = 4 : i32, tt.divisibility = 16 : i32},
+    %less_aligned_ptrs: tensor<2x4x!tt.ptr<f32>> {tt.contiguity = dense<[1, 4]> : tensor<2xi32>, tt.divisibility = dense<2> : tensor<2xi32>, tt.constancy = dense<[2, 1]> : tensor<2xi32>}) {
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %byte_address = tt.ptr_to_int %byte_ptr : !tt.ptr<i8> -> i64
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %word_address = tt.ptr_to_int %word_ptr : !tt.ptr<f32> -> i64
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %unknown_address = tt.ptr_to_int %unknown : !tt.ptr<i8> -> i64
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %round_trip = tt.int_to_ptr %byte_address : i64 -> !tt.ptr<i8>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_byte_addresses = tt.ptr_to_int %tensor_byte_ptrs : tensor<4x!tt.ptr<i8>> -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_bool_ptrs = tt.bitcast %tensor_byte_ptrs : tensor<4x!tt.ptr<i8>> -> tensor<4x!tt.ptr<i1>>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_bool_addresses = tt.ptr_to_int %tensor_bool_ptrs : tensor<4x!tt.ptr<i1>> -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [1], divisibility = [4], constancy = [1], constant_value = <none>}}
+  %tensor_word_addresses = tt.ptr_to_int %tensor_word_ptrs : tensor<4x!tt.ptr<f32>> -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [1, 1], divisibility = [2, 2], constancy = [2, 1], constant_value = <none>}}
+  %less_aligned_addresses = tt.ptr_to_int %less_aligned_ptrs : tensor<2x4x!tt.ptr<f32>> -> tensor<2x4xi64>
   tt.return
 }
 
@@ -474,35 +554,51 @@ tt.func @rem() {
   %15 = arith.remsi %12, %4 : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
   %16 = arith.remsi %4, %12 : tensor<128xi32>
-  // COM: %5 is 0, 1, ..., 63, 0, 1, ..., 63, so only every 64th element is
-  // COM: divisible by 64 - which is exactly what contiguity 64 records. Feeding
-  // COM: it back into a remainder loses that contiguity, because the dividend is
-  // COM: no longer contiguous over the whole dimension, so every element becomes
-  // COM: the start of its own group and the divisibility claim would have to hold
-  // COM: for the 1 at index 1 as well. gcd(d_lhs, d_rhs) = 64 is only valid at
-  // COM: the group starts of the dividend; clamping to the result contiguity is
-  // COM: what brings it back to 1.
-  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
-  %17 = arith.remui %5, %4 : tensor<128xi32>
-  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
-  %18 = arith.remsi %5, %4 : tensor<128xi32>
-  // COM: A dividend with contiguity 1 is divisible by its divisibility in every
-  // COM: element, so no result group can start inside a dividend group and the
-  // COM: deduction needs no clamping.
-  // expected-remark @below {{contiguity = [1], divisibility = [64], constancy = [1], constant_value = <none>}}
-  %19 = arith.muli %0, %4 : tensor<128xi32>
-  // expected-remark @below {{contiguity = [1], divisibility = [64], constancy = [1], constant_value = <none>}}
-  %20 = arith.remui %19, %4 : tensor<128xi32>
-  // COM: 256, 257, ..., 383 modulo 512 is unchanged, one group of 128 starting at
-  // COM: 256. The dividend is no coarser than the result, so its group starts and
-  // COM: the result group starts coincide and gcd(d_lhs, d_rhs) = 256 needs no
-  // COM: clamping - clamping to the result contiguity would report 128.
-  // expected-remark @below {{contiguity = [128], divisibility = [256], constancy = [1], constant_value = <none>}}
-  %21 = tt.make_range {end = 384 : i32, start = 256 : i32} : tensor<128xi32>
-  // expected-remark @below {{contiguity = [1], divisibility = [512], constancy = [128], constant_value = 512}}
-  %22 = arith.constant dense<512> : tensor<128xi32>
-  // expected-remark @below {{contiguity = [128], divisibility = [256], constancy = [1], constant_value = <none>}}
-  %23 = arith.remui %21, %22 : tensor<128xi32>
+  %short_range = tt.make_range {end = 36 : i32, start = 32 : i32} : tensor<4xi32>
+  %large_divisor = arith.constant dense<64> : tensor<4xi32>
+  // Preserving the input group preserves divisibility larger than contiguity.
+  // expected-remark @below {{contiguity = [4], divisibility = [32]}}
+  %preserved_group = arith.remui %short_range, %large_divisor : tensor<4xi32>
+  tt.return
+}
+
+// -----
+
+tt.func @rem_partial_groups(%divisor: tensor<32xi32> {tt.divisibility = 2 : i32, tt.constancy = 16 : i32}) {
+  %range = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
+  // Inferred unit contiguity exposes odd elements within the input group.
+  // expected-remark @below {{contiguity = [1], divisibility = [1]}}
+  %partial_rhs_signed = arith.remsi %range, %divisor : tensor<32xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1]}}
+  %partial_rhs_unsigned = arith.remui %range, %divisor : tensor<32xi32>
+
+  %eight = arith.constant dense<8> : tensor<32xi32>
+  %two = arith.constant dense<2> : tensor<32xi32>
+  %partial_range = arith.remui %range, %eight : tensor<32xi32>
+  // The same issue occurs with a partially contiguous dividend.
+  // expected-remark @below {{contiguity = [1], divisibility = [1]}}
+  %partial_lhs_signed = arith.remsi %partial_range, %two : tensor<32xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1]}}
+  %partial_lhs_unsigned = arith.remui %partial_range, %two : tensor<32xi32>
+  tt.return
+}
+
+// -----
+
+tt.func @rem_unit_contiguity(
+    %lhs: tensor<8xi32> {tt.divisibility = 4 : i32},
+    %rhs: tensor<8xi32> {tt.divisibility = 2 : i32},
+    %scalar_lhs: i32 {tt.divisibility = 8 : i32},
+    %scalar_rhs: i32 {tt.divisibility = 4 : i32}) {
+  // Divisibility holds for every element, even when the divisor varies.
+  // expected-remark @below {{contiguity = [1], divisibility = [2]}}
+  %tensor_signed = arith.remsi %lhs, %rhs : tensor<8xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [2]}}
+  %tensor_unsigned = arith.remui %lhs, %rhs : tensor<8xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [4]}}
+  %scalar_signed = arith.remsi %scalar_lhs, %scalar_rhs : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [4]}}
+  %scalar_unsigned = arith.remui %scalar_lhs, %scalar_rhs : i32
   tt.return
 }
 
@@ -1056,7 +1152,7 @@ tt.func @permute_2d(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: i32
 
 // -----
 
-tt.func @load_constancy(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: i32 {tt.divisibility = 1 : i32}) {
+tt.func @load_constancy(%arg0: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg1: i32 {tt.divisibility = 1 : i32}) {
   // expected-remark @below {{divisibility = [16]}}
   %sixteen = arith.constant dense<16> : tensor<1024xi32>
   // expected-remark @below {{divisibility = [8]}}
@@ -1066,7 +1162,7 @@ tt.func @load_constancy(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1:
   // expected-remark @below {{constancy = [16]}}
   %2 = arith.divsi %1, %sixteen : tensor<1024xi32>
   // expected-remark @below {{constancy = [1024]}}
-  %3 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+  %3 = tt.splat %arg0 : !tt.ptr<i32> -> tensor<1024x!tt.ptr<i32>>
   // expected-remark @below {{constancy = [1024]}}
   %4 = tt.splat %arg1 : i32 -> tensor<1024xi32>
   // expected-remark @below {{constancy = [8]}}
@@ -1074,11 +1170,15 @@ tt.func @load_constancy(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1:
   // expected-remark @below {{constancy = [8]}}
   %6 = arith.cmpi slt, %5, %4 : tensor<1024xi32>
   // expected-remark @below {{constancy = [16]}}
-  %7 = tt.addptr %3, %2 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+  %7 = tt.addptr %3, %2 : tensor<1024x!tt.ptr<i32>>, tensor<1024xi32>
   // expected-remark @below {{constancy = [16]}}
-  %8 = tt.load %7 : tensor<1024x!tt.ptr<f32>>
+  %8 = tt.load %7 : tensor<1024x!tt.ptr<i32>>
   // expected-remark @below {{constancy = [8]}}
-  %9 = tt.load %7, %6 : tensor<1024x!tt.ptr<f32>>
+  %9 = tt.load %7, %6 : tensor<1024x!tt.ptr<i32>>
+  // expected-remark @below {{constancy = [1]}}
+  %10 = tt.load %7, %6, %1 : tensor<1024x!tt.ptr<i32>>
+  // expected-remark @below {{constancy = [8]}}
+  %11 = tt.load %7, %6, %5 : tensor<1024x!tt.ptr<i32>>
   tt.return
 }
 
@@ -1450,6 +1550,72 @@ tt.func @select_cond_constancy_clamps_divisibility(%arg0: tensor<8xi1>) {
   // collapse to gcd(8, 8, 1) = 1; divisibility must clamp to 1 (not gcd(8, 16) = 8).
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
   %sel = arith.select %arg0, %lhs, %rhs : tensor<8xi1>, tensor<8xi32>
+  tt.return
+}
+
+// -----
+
+// Equal pointer groups retain their alignment; splitting a group accounts for
+// the byte offset of each new group base.
+tt.func @select_pointer_groups(
+    %lhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 8 : i32, tt.divisibility = 64 : i32},
+    %rhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 8 : i32, tt.divisibility = 64 : i32},
+    %whole: tensor<8xi1> {tt.constancy = 8 : i32},
+    %half: tensor<8xi1> {tt.constancy = 4 : i32},
+    %each: tensor<8xi1>) {
+  // expected-remark @below {{contiguity = [8], divisibility = [64], constancy = [1]}}
+  %same_groups = arith.select %whole, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1]}}
+  %split_groups = arith.select %half, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+  // expected-remark @below {{contiguity = [1], divisibility = [4], constancy = [1]}}
+  %split_elements = arith.select %each, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+tt.func @select_pointer_mixed_groups(
+    %lhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 8 : i32, tt.divisibility = 64 : i32},
+    %rhs: tensor<8x!tt.ptr<f32>> {tt.contiguity = 4 : i32, tt.divisibility = 64 : i32},
+    %cond: tensor<8xi1> {tt.constancy = 8 : i32}) {
+  // The second output group starts sixteen bytes into the first lhs group.
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1]}}
+  %mixed = arith.select %cond, %lhs, %rhs : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+  %poison = ub.poison : tensor<8x!tt.ptr<f32>>
+  // An unresolved arm does not introduce a known interior group base.
+  // expected-remark @below {{contiguity = [8], divisibility = [64], constancy = [1]}}
+  %defined = arith.select %cond, %lhs, %poison : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+tt.func @select_aligned_splats(
+    %lhs: !tt.ptr<f32> {tt.divisibility = 64 : i32},
+    %rhs: !tt.ptr<f32> {tt.divisibility = 32 : i32}, %cond: tensor<8xi1>) {
+  %a = tt.splat %lhs : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+  %b = tt.splat %rhs : !tt.ptr<f32> -> tensor<8x!tt.ptr<f32>>
+  // Every element is already an aligned group base.
+  // expected-remark @below {{contiguity = [1], divisibility = [32], constancy = [1]}}
+  %pointers = arith.select %cond, %a, %b : tensor<8xi1>, tensor<8x!tt.ptr<f32>>
+  %c64 = arith.constant dense<64> : tensor<8xi32>
+  %c32 = arith.constant dense<32> : tensor<8xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [32], constancy = [1]}}
+  %integers = arith.select %cond, %c64, %c32 : tensor<8xi1>, tensor<8xi32>
+  tt.return
+}
+
+// -----
+
+tt.func @select_integer_groups(%whole: tensor<8xi1> {tt.constancy = 8 : i32},
+                               %half: tensor<8xi1> {tt.constancy = 4 : i32}) {
+  %lhs = tt.make_range {end = 72 : i32, start = 64 : i32} : tensor<8xi32>
+  %rhs = tt.make_range {end = 136 : i32, start = 128 : i32} : tensor<8xi32>
+  // expected-remark @below {{contiguity = [8], divisibility = [64], constancy = [1]}}
+  %same_groups = arith.select %whole, %lhs, %rhs : tensor<8xi1>, tensor<8xi32>
+  // Integer groups advance by one, independent of the integer bit width.
+  // expected-remark @below {{contiguity = [4], divisibility = [4], constancy = [1]}}
+  %split_groups = arith.select %half, %lhs, %rhs : tensor<8xi1>, tensor<8xi32>
   tt.return
 }
 

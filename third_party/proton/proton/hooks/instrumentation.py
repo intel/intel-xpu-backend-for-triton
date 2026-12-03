@@ -4,12 +4,13 @@ import triton
 from triton._C.libtriton import ir as triton_ir
 from triton._C.libtriton import proton as triton_proton
 from triton._C.libtriton import amd as triton_amd
+from triton._C.libtriton import intel as triton_intel
 from triton._C.libtriton import nvidia as triton_nvidia
 from triton._C.libtriton import passes as triton_passes
 from triton._C.libproton import proton as libproton
 from triton.compiler import LazyDict
+from triton._instrumentation import register_instrumentation, unregister_instrumentation
 from triton.runtime._allocation import set_profile_allocator, NullAllocator
-from triton.backends import backends
 
 from .hook import Hook
 from ..flags import flags
@@ -20,7 +21,7 @@ from .. import mode
 VERSION = 1
 
 
-class CudaAllocator:
+class DeviceAllocator:
 
     def __init__(self, instrumentation_hook):
         self.instrumentation_hook = instrumentation_hook
@@ -36,31 +37,13 @@ class CudaAllocator:
         # more efficient profiling data processing, rather than relying solely on post-processing.
         aligned_size = max(aligned_size, self.instrumentation_hook.profile_buffer_size)
 
-        # Create the buffer
+        # Create the buffer on whichever backend is currently active (cuda, hip, xpu, ...).
         import torch
+        device = triton.runtime.driver.active.get_active_torch_device()
         with metadata_state():
-            buffer = torch.zeros((aligned_size, ), dtype=torch.uint8, device="cuda")
+            buffer = torch.zeros((aligned_size, ), dtype=torch.uint8, device=device)
         self.instrumentation_hook.buffer = buffer
         return buffer
-
-
-class Instrumentation:
-
-    def __init__(self, ir_map: Dict[str, Any]):
-        self.manager = ir_map
-
-    def register(self, ir: str, func):
-        if ir in self.manager:
-            raise RuntimeError(f"IR already registered: {ir}")
-        self.manager[ir] = func
-
-    def patch(self, ir: str, pm, context):
-        self.load_dialects(context)
-        if ir in self.manager:
-            self.manager[ir](pm)
-
-    def load_dialects(self, ctx):
-        triton_proton.load_dialects(ctx)
 
 
 def _interpret_mode(mode_obj: Union[str, mode.InstrumentationMode]) -> mode.InstrumentationMode:
@@ -143,17 +126,14 @@ class InstrumentationHook(Hook):
         # Mapping of function objects to their scope ID pairs
         self.mode: mode.InstrumentationMode = _interpret_mode(mode_obj)
 
-        self.allocator = CudaAllocator(self)
+        self.allocator = DeviceAllocator(self)
         self.buffer = None
         self.metadata_path: Dict[Any, Optional[str]] = {}
+        self._instrumentation_backend: Optional[str] = None
 
     def activate(self):
         if InstrumentationHook.active_count > 0:
             raise RuntimeError("Only one instance of the instrumentation hook can be active at a time.")
-
-        InstrumentationHook.active_count += 1
-
-        flags.instrumentation_on = True
 
         device = triton.runtime.driver.active.get_current_device()
         max_shared_mem = triton.runtime.driver.active.utils.get_device_properties(device)["max_shared_mem"]
@@ -183,13 +163,16 @@ class InstrumentationHook(Hook):
             elif backend_name == "amd":
                 arch = triton.runtime.driver.active.utils.get_device_properties(device)["arch"].split(":")[0]
                 triton_proton.add_convert_proton_amd_gpu_to_llvm(pm, arch)
+            elif backend_name == "intel":
+                triton_proton.add_convert_proton_intel_gpu_to_llvm(pm)
 
-        backends[backend_name].compiler.instrumentation = Instrumentation({
-            "ttgpuir_to_llvmir":
-            lambda pm: to_llvmir_passes(pm),
-            "llvmir_to_llvm":
-            lambda pm: to_llvm_passes(pm),
-        })
+        register_instrumentation(point="load-dialects", backend=backend_name, callback=triton_proton.load_dialects)
+        register_instrumentation(point="ttgpuir-to-llvmir", backend=backend_name, callback=to_llvmir_passes)
+        register_instrumentation(point="llvmir-to-llvm", backend=backend_name, callback=to_llvm_passes)
+        self._instrumentation_backend = backend_name
+
+        InstrumentationHook.active_count += 1
+        flags.instrumentation_on = True
 
         # Set up the profiling allocator
         set_profile_allocator(self.allocator)
@@ -203,10 +186,12 @@ class InstrumentationHook(Hook):
 
         InstrumentationHook.active_count -= 1
 
-        backend_name = _get_backend_name()
-
-        # No instrumentation passes are registered anymore
-        backends[backend_name].compiler.instrumentation = {}
+        backend_name = self._instrumentation_backend
+        if backend_name is not None:
+            unregister_instrumentation(point="load-dialects", backend=backend_name)
+            unregister_instrumentation(point="ttgpuir-to-llvmir", backend=backend_name)
+            unregister_instrumentation(point="llvmir-to-llvm", backend=backend_name)
+            self._instrumentation_backend = None
 
         # No runtime instrumentation hook is active anymore
         flags.instrumentation_on = False
@@ -240,6 +225,8 @@ class InstrumentationHook(Hook):
                 triton_nvidia.load_dialects(context)
             elif backend_name == "amd":
                 triton_amd.load_dialects(context)
+            elif backend_name == "intel":
+                triton_intel.load_dialects(context)
             triton_proton.load_dialects(context)
             module = triton_ir.parse_mlir_module(ir_path, context)
             module.context = context
@@ -288,6 +275,8 @@ class InstrumentationHook(Hook):
                     return 1
                 elif target["backend"] == "hip":
                     return 2
+                elif target["backend"] == "xpu":
+                    return 3
                 return 0
 
             alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()

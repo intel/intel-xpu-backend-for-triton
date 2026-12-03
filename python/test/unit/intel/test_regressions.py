@@ -1,7 +1,11 @@
 import pathlib
+import re
 
 import pytest
+import torch
 import triton
+import triton.language as tl
+from triton.language.extra import libdevice
 from triton.runtime.errors import OutOfResources
 
 
@@ -41,6 +45,56 @@ def test_regression_7875(device, tmp_path: pathlib.Path):
 
     with pytest.raises(OutOfResources, match="shared memory"):
         triton.compile(str(temp_file))
+
+
+@pytest.mark.enable_warmup
+def test_regression_7925(device):
+    from torch._inductor.runtime import triton_helpers
+
+    @triton.jit
+    def _triton_helper_fn_add0(arg0_0, arg1_0):
+        tmp0 = arg0_0 + arg1_0
+        return tmp0
+
+    @triton.jit
+    def triton_per_fused_cumsum_le_sort_sub_0(in_ptr0, out_ptr3, out_ptr4, xnumel, r0_numel, XBLOCK: tl.constexpr):
+        xnumel = 2
+        r0_numel = 16
+        R0_BLOCK: tl.constexpr = 16
+        rnumel = r0_numel
+        xoffset = tl.program_id(0) * XBLOCK
+        xindex = xoffset + tl.arange(0, XBLOCK)[:, None]
+        xmask = xindex < xnumel
+        r0_index = tl.arange(0, R0_BLOCK)[None, :]
+        r0_mask = r0_index < r0_numel
+        r0_1 = r0_index
+        x0 = xindex
+        tmp0 = tl.load(in_ptr0 + (r0_1 + 16 * x0), r0_mask & xmask, eviction_policy='evict_first', other=0.0)
+        tmp1 = (r0_1).to(tl.int16)
+        tmp2 = (tmp1).to(tl.int16)
+        tmp3 = tl.broadcast_to(tmp0, [XBLOCK, R0_BLOCK])
+        tmp4 = tl.broadcast_to(tmp2, [XBLOCK, R0_BLOCK])
+        tmp5, tmp6, = triton_helpers.sort_with_index(tmp3, tmp4, rnumel, 1, stable=False, descending=False)
+        tmp7 = tmp5.to(tl.float32)
+        tmp8 = tl.broadcast_to(tmp7, [XBLOCK, R0_BLOCK])
+        tmp9, = tl.associative_scan((tmp8, ), 1, _triton_helper_fn_add0)
+        tmp10 = tmp9 - tmp5
+        tmp11 = tl.full([1, 1], 0.1, tl.float32)
+        tmp12 = tmp10 <= tmp11
+        tmp13 = tmp6.to(tl.int64)
+        tl.store(out_ptr3 + (r0_1 + 16 * x0), tmp12, r0_mask & xmask)
+        tl.store(out_ptr4 + (r0_1 + 16 * x0), tmp13, r0_mask & xmask)
+
+    signature = {
+        'in_ptr0': '*fp32', 'out_ptr3': '*i1', 'out_ptr4': '*i64', 'xnumel': 'i32', 'r0_numel': 'i32', 'XBLOCK':
+        'constexpr'
+    }
+    constexprs = {'XBLOCK': 1}
+    attrs = {(0, ): [['tt.divisibility', 16]], (1, ): [['tt.divisibility', 16]], (2, ): [['tt.divisibility', 16]],
+             (4, ): [['tt.divisibility', 16]]}
+    ast = triton.compiler.ASTSource(fn=triton_per_fused_cumsum_le_sort_sub_0, signature=signature,
+                                    constexprs=constexprs, attrs=attrs)
+    triton.compile(ast, options={"num_ctas": 1, "num_stages": 1, "num_warps": 2})
 
 
 def test_regression_4441(device, tmp_path: pathlib.Path):
@@ -2010,3 +2064,199 @@ module {
     temp_file = tmp_path / "test_regression_7022.ttir"
     temp_file.write_text(ir)
     triton.compile(str(temp_file))
+
+
+def test_regression_7945_annotate_cache_control_enabled_on_every_os(fresh_knobs):
+    """`TRITON_INTEL_DISABLE_ANNOTATE_CACHE_CONTROL` used to default to
+    `os.name == "nt"`, keeping the `AnnotateCacheControl` pass off on Windows
+    after the regressions reported in
+    https://github.com/intel/intel-xpu-backend-for-triton/issues/7495. The
+    harmful `cg`-to-`!nontemporal` lowering, which IGC turns into an
+    L3-bypassing LSC access, was removed in #7901, so the pass is enabled on
+    every OS again (#7945). Windows CI observes the flip here.
+    """
+    assert fresh_knobs.intel.disable_annotate_cache_control is False
+
+
+@pytest.mark.parametrize("value, expected", [("1", True), ("0", False)])
+def test_regression_7945_annotate_cache_control_env_override(fresh_knobs, monkeypatch, value, expected):
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_ANNOTATE_CACHE_CONTROL", value)
+    assert fresh_knobs.intel.disable_annotate_cache_control is expected
+
+
+def test_regression_8189_no_results(device):
+    """`x` is read only by the `while` condition, so canonicalization drops it
+    from the loop results while the do-block yield still carries it.
+    RemoveLayoutConversions used to map yield operand `i` to result `i`,
+    calling `getResult(0)` on a result-less `scf.while` (#8189).
+    """
+
+    @triton.jit
+    def kernel(ptr, out, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        x = tl.zeros([BLOCK], dtype=tl.int32)
+        while tl.min(x, axis=0) < 1:
+            x = tl.load(ptr + offs, volatile=True)
+        tl.store(out, 1)
+
+    src = torch.ones(1024, dtype=torch.int32, device=device)
+    out = torch.zeros(1, dtype=torch.int32, device=device)
+    compiled = kernel[(1, )](src, out, 1024, num_warps=4)
+    assert out.item() == 1
+    assert ": (tensor<1024xi32>) -> () {" in compiled.asm["ttir"], "no longer a result-less while"
+
+
+def test_regression_8189_shifted_results(device):
+    """Dropping `x` shifts the rank-2 `acc` to result 0, so the old mapping
+    put `x`'s rank-1 layout on it: a verifier error in any build type (#8189).
+    """
+
+    @triton.jit
+    def kernel(ptr, out, BLOCK: tl.constexpr, N: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        x = tl.zeros([BLOCK], dtype=tl.int32)
+        acc = tl.zeros([N, N], dtype=tl.int32)
+        while tl.min(x, axis=0) < 1:
+            x = tl.load(ptr + offs, volatile=True)
+            acc += 1
+        tl.store(out + tl.arange(0, N)[:, None] * N + tl.arange(0, N)[None, :], acc)
+
+    src = torch.ones(1024, dtype=torch.int32, device=device)
+    out = torch.zeros((32, 32), dtype=torch.int32, device=device)
+    compiled = kernel[(1, )](src, out, 1024, 32, num_warps=4)
+    assert torch.all(out == 1)
+    assert ": (tensor<1024xi32>, tensor<32x32xi32>) -> tensor<32x32xi32> {" in compiled.asm["ttir"], \
+        "while results no longer shifted"
+
+
+def test_issue_8374(device):
+
+    @triton.jit
+    def masked_broadcast_load(in_ptr, out_ptr, XBLOCK: tl.constexpr):
+        xindex = tl.program_id(0) * XBLOCK + tl.arange(0, XBLOCK)[:]
+        x0 = xindex % 128  # column within a 128-wide row
+        x1 = xindex // 128  # row
+        mask = x0 >= 16  # varies WITHIN a 32/64/128-lane block
+        # address depends only on the row -> uniform (broadcast) within the block
+        v = tl.load(in_ptr + (2 + 3 * x1), mask, other=0.0)
+        tl.store(out_ptr + xindex, v.to(tl.float32), None)
+
+    rows, cols = 1536, 128
+    src = torch.arange(rows * 3, dtype=torch.float32, device=device).reshape(rows, 3).to(torch.float16)
+    ref = torch.zeros(rows, cols, dtype=torch.float32)
+    ref[:, 16:] = src.float().cpu()[:, 2:3]  # every lane right of col 16 = src[row, 2]
+
+    for xblock in (32, 64, 128, 256, 512):
+        out = torch.empty(rows, cols, dtype=torch.float32, device=device)
+        grid = ((rows * cols + xblock - 1) // xblock, )
+        masked_broadcast_load[grid](src, out, XBLOCK=xblock, num_warps=4)
+        torch.xpu.synchronize()
+        got = out.cpu()
+        md = (ref - got).abs().max().item()
+        # wrong lanes contain exactly `other` (0.0)
+        zeroed = ((got == 0) & (ref != 0)).sum().item()
+        message = f"XBLOCK={xblock:4d}: maxdiff={md:8.4g}  true-lanes-returning-other={zeroed}  {'BAD' if md > 1e-3 else 'OK'}"
+        assert not md > 1e-3, message
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("fn", ["isinf", "isnan", "signbit"])
+def test_regression_8430_fp_predicates_half_precision(device, fn, dtype):
+
+    @triton.jit
+    def kernel(in_ptr, out_ptr, fn: tl.constexpr, BLOCK: tl.constexpr):
+        offsets = tl.arange(0, BLOCK)
+        x = tl.load(in_ptr + offsets)
+        tl.store(out_ptr + offsets, getattr(libdevice, fn)(x).to(tl.int1))
+
+    x = torch.tensor(
+        [1.0, -1.0, 0.0, -0.0, float("inf"), -float("inf"),
+         float("nan"), -float("nan")], device=device, dtype=dtype)
+    ref = getattr(torch, fn)(x)
+    out = torch.empty_like(x, dtype=torch.bool)
+
+    kernel[(1, )](x, out, fn=fn, BLOCK=x.numel())
+
+    assert torch.equal(out.cpu(), ref.cpu())
+
+
+@pytest.mark.parametrize("cache_modifier", ["", ".ca", ".cs"])
+@pytest.mark.parametrize("BLOCK, MASKED", [(1, False), (128, False), (1, True)])
+def test_volatile_load_sees_store_from_other_program(cache_modifier, BLOCK, MASKED, device):
+    """A volatile load must not hit a stale L1 line: L1 is not coherent across
+    Xe-cores. Program 0 sets a flag with an atomic once every other program
+    has read it once; the others poll it with a volatile load. With the load
+    L1 cached, the pollers keep reading the stale 0. Both waits are bounded,
+    so a failure shows as unset entries instead of a hang; the poll bound is
+    much larger than program 0's, so a late flag does not fail the test.
+    Volatile wins over a cache modifier that asks for L1 caching. BLOCK > 1
+    polls a tensor of flags (vector loads). MASKED uses a mask that is true
+    but not known at compile time (the branch-guarded load). The LLIR check
+    makes the codegen part independent of whether the race shows here.
+    """
+
+    @triton.jit
+    def kernel(flag_ptr, ready_ptr, seen_ptr, iters_ptr, n, CACHE: tl.constexpr, BLOCK: tl.constexpr,
+               MASKED: tl.constexpr, WAIT_ITERS: tl.constexpr, POLL_ITERS: tl.constexpr):
+        pid = tl.program_id(0)
+        if BLOCK == 1:
+            flags = flag_ptr
+        else:
+            flags = flag_ptr + tl.arange(0, BLOCK)
+        if MASKED:
+            m = n > 0
+        else:
+            m = None
+        if pid == 0:
+            ready = tl.atomic_add(ready_ptr, 0, sem="relaxed")
+            i = 0
+            while (ready < tl.num_programs(0) - 1) & (i < WAIT_ITERS):
+                ready = tl.atomic_add(ready_ptr, 0, sem="relaxed")
+                i += 1
+            tl.atomic_xchg(flags, 1, sem="relaxed")
+            tl.store(seen_ptr, ready)
+            tl.store(iters_ptr, i)
+        else:
+            if BLOCK == 1:
+                seen = tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE)
+            else:
+                seen = tl.min(tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE), axis=0)
+            tl.atomic_add(ready_ptr, 1, sem="relaxed")
+            i = 0
+            while (seen == 0) & (i < POLL_ITERS):
+                if BLOCK == 1:
+                    seen = tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE)
+                else:
+                    seen = tl.min(tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE), axis=0)
+                i += 1
+            tl.store(seen_ptr + pid, seen)
+            tl.store(iters_ptr + pid, i)
+
+    num_programs = 32
+    flag = torch.zeros(BLOCK, dtype=torch.int32, device=device)
+    ready = torch.zeros(1, dtype=torch.int32, device=device)
+    # Entry 0: how many pollers program 0 saw check in, and its wait tries; entry pid: the poller's result and tries.
+    seen = torch.zeros(num_programs, dtype=torch.int32, device=device)
+    iters = torch.zeros(num_programs, dtype=torch.int32, device=device)
+    # n = 2: the mask is true, and n is not 1 (which would be specialized to a constant).
+    h = kernel[(num_programs, )](flag, ready, seen, iters, 2, CACHE=cache_modifier, BLOCK=BLOCK, MASKED=MASKED,
+                                 WAIT_ITERS=1 << 20, POLL_ITERS=1 << 23, num_warps=1)
+    seen, iters = seen.cpu(), iters.cpu()
+    missed = seen[1:] == 0
+    assert not missed.any(), (f"pollers that never saw the flag: {missed.sum().item()}; program 0 saw "
+                              f"{seen[0].item()} of {num_programs - 1} check in after {iters[0].item()} tries; "
+                              f"their poll tries: {iters[1:][missed].tolist()}")
+
+    # Every volatile load in the final LLIR carries L1UC_L3C: CacheControlLoadINTEL (6442)
+    # for level 0 (L1) Uncached (0) and level 1 (L3) Cached (1).
+    llir = h.asm["llir"]
+    loads = re.findall(r"= load volatile [^\n]*", llir)
+    assert loads, "no volatile load in the LLIR"
+    l1uc = set(re.findall(r"^(!\d+) = !\{i32 6442, i32 0, i32 0, i32 0\}$", llir, re.M))
+    l3c = set(re.findall(r"^(!\d+) = !\{i32 6442, i32 1, i32 1, i32 0\}$", llir, re.M))
+    for load in loads:
+        md = re.search(r"!spirv\.DecorationCacheControlINTEL (!\d+)", load)
+        assert md, f"volatile load without cache control: {load}"
+        node = re.search(rf"^{md.group(1)} = !\{{(.*)\}}$", llir, re.M)
+        ops = set(re.findall(r"!\d+", node.group(1))) if node else set()
+        assert ops & l1uc and ops & l3c, f"volatile load not L1UC_L3C: {load}"

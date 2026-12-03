@@ -36,7 +36,8 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
-#include "triton/Analysis/Membar.h"
+#include "triton/Analysis/BufferIndexAnalysis.h"
+#include "triton/Analysis/Membar/SmemModel.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
@@ -53,34 +54,53 @@ namespace mlir::triton {
 
 namespace {
 
-// Construct a virtual block describing a pipeline cluster's buffer R/W set.
-// Walks recursively so that LDS effects inside nested non-loop regions
-// (scf.if / tt.reduce / tt.scan / etc.) are accounted for.  Loops (scf.for /
-// scf.while) cannot legally appear inside a cluster, so this walk never has
-// to reason about iteration-multiplied effects.
-static BlockInfo buildBlockInfoFromBlock(Block *block, Allocation *allocation) {
-  BlockInfo info;
-  block->walk([&](MemoryEffectOpInterface mei) {
-    Operation *op = mei.getOperation();
-    SmallVector<SideEffects::EffectInstance<MemoryEffects::Effect>> effs;
-    mei.getEffects(effs);
-    for (auto &eff : effs) {
-      Value v = eff.getValue();
-      if (!v)
+// Warp pipelines use allocator intervals before buffer-region analysis.
+struct StageAccess {
+  triton::membar::SMemAccess access;
+  Interval<size_t> interval;
+};
+using StageAccesses = SmallVector<StageAccess, 0>;
+
+static StageAccesses getStageAccesses(Block *block, Allocation &allocation,
+                                      BufferIndexAnalysis &indices) {
+  using triton::membar::SMemAccess;
+  StageAccesses accesses;
+  // Walk recursively to include LDS effects inside nested regions.
+  // Pipeline stages cannot contain loops, so each access belongs to the
+  // same dynamic iteration.
+  block->walk([&](Operation *op) {
+    for (const auto &effect : triton::getMemoryAccesses(op)) {
+      if (!effect.isShared())
         continue;
-      for (auto bufId : allocation->getAllBufferIdsWithAliases(v)) {
-        if (bufId == Allocation::InvalidBufferId)
-          continue;
-        auto interval = allocation->getAllocatedInterval(bufId);
-        auto slice = AllocationSlice(v, interval, bufId);
-        if (isa<MemoryEffects::Write>(eff.getEffect()))
-          info.syncWriteSlices[slice].insert(op);
-        else if (isa<MemoryEffects::Read>(eff.getEffect()))
-          info.syncReadSlices[slice].insert(op);
-      }
+      // A stage yield can forward the slot. Subslice coordinates still
+      // describe the original view.
+      auto access = SMemAccess::fromDescriptor(
+          op, effect, indices.getRelativeAddress(effect.value));
+      for (auto id : allocation.getAllBufferIdsWithAliases(effect.value))
+        if (id != Allocation::InvalidBufferId)
+          accesses.push_back({access, allocation.getAllocatedInterval(id)});
     }
   });
-  return info;
+  return accesses;
+}
+
+static bool hasConflict(ArrayRef<StageAccess> before,
+                        ArrayRef<StageAccess> after, Allocation &allocation,
+                        bool crossesBackedge = false) {
+  using triton::membar::Conflict;
+  for (const auto &a : before)
+    for (const auto &b : after) {
+      if (!a.interval.intersects(b.interval))
+        continue;
+      auto conflict =
+          a.access.conflict(b.access, triton::AMD::membarFilter, allocation);
+      // A descriptor can change between iterations. Preserve same-iteration
+      // disjointness proofs only for pairs that do not wrap around the loop.
+      if (conflict == Conflict::Always ||
+          (crossesBackedge && conflict == Conflict::AfterRebind))
+        return true;
+    }
+  return false;
 }
 
 // Pre-existing barrier/wait ops that may legally appear at cluster
@@ -129,7 +149,7 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
             "non-warp-pipeline scf.execute_region inside pipelined_for body");
       ++numClusters;
     } else if (isWarpPipelineIgnorableBarrier(&op)) {
-      if (existingBarrierMap.count(numClusters))
+      if (existingBarrierMap.contains(numClusters))
         return op.emitError("multiple pre-existing barriers between pipeline "
                             "stages; insert a dummy stage instead");
       existingBarrierMap[numClusters] = &op;
@@ -144,7 +164,8 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
   if (numClusters < 2)
     return forOp.emitError(
         "pipelined_for body must contain at least two pipeline stages");
-  if (existingBarrierMap.count(0) && existingBarrierMap.count(numClusters))
+  if (existingBarrierMap.contains(0) &&
+      existingBarrierMap.contains(numClusters))
     return forOp.emitError("pipelined_for body has both top-of-loop and "
                            "bottom-of-loop pre-existing barriers");
   return success();
@@ -204,20 +225,11 @@ static LogicalResult validatePipelinedForBody(scf::ForOp forOp) {
 //   Walking by increasing distance ensures the shorter-range LOCAL
 //   barriers we just placed are visible when checking longer-range pairs,
 //   skipping many redundant placements.
-static void analyzePipelineDependencies(ArrayRef<BlockInfo> clusterInfo,
+static void analyzePipelineDependencies(ArrayRef<StageAccesses> clusterInfo,
                                         SmallVectorImpl<bool> &bars,
                                         Allocation *allocation, bool circular) {
   const int N = clusterInfo.size();
   const int maxDist = circular ? N : N - 1;
-
-  // A descriptor can change between iterations. Preserve same-iteration
-  // disjointness proofs only for pairs that do not wrap around the loop.
-  SmallVector<BlockInfo> previousIterationInfo;
-  if (circular) {
-    previousIterationInfo.assign(clusterInfo.begin(), clusterInfo.end());
-    for (BlockInfo &info : previousIterationInfo)
-      info.invalidateIterationInfo();
-  }
 
   // Modular wrap; a no-op in linear mode where indices stay in range.
   auto wrap = [&](int i) -> int { return circular ? (i % N + N) % N : i; };
@@ -245,10 +257,8 @@ static void analyzePipelineDependencies(ArrayRef<BlockInfo> clusterInfo,
       const int barrierLoc = (dist == 1) ? dst : wrap(dst - 1);
       if (isCovered(src, barrierLoc))
         continue;
-      const BlockInfo &sourceInfo =
-          src + dist >= N ? previousIterationInfo[src] : clusterInfo[src];
-      if (!sourceInfo.isIntersected(
-              clusterInfo[dst], mlir::triton::AMD::membarFilter, allocation))
+      if (!hasConflict(clusterInfo[src], clusterInfo[dst], *allocation,
+                       /*crossesBackedge=*/src + dist >= N))
         continue;
       bars[barrierLoc] = true;
       LDBG("cluster " << src << " need fence to " << dst
@@ -277,10 +287,8 @@ static void emitClusterPriority(OpBuilder &r, Location loc,
   }
 }
 
-// Wrap a pre-existing barrier op (e.g. async_wait) with sched_barriers so the
-// backend scheduler cannot move ops across it, and emit the cluster's
-// priority just before the barrier.  Used in place of inserting a fresh
-// cluster barrier when one already exists at the cluster boundary.
+// Fence a pre-existing cluster-boundary barrier or wait and emit the cluster's
+// priority before it. Group waits also need an explicit local rendezvous.
 static void wrapExistingBarrier(OpBuilder &b, Location loc,
                                 Operation *clusterOp,
                                 Operation *existingBarrier, bool anyHasPriority,
@@ -290,6 +298,12 @@ static void wrapExistingBarrier(OpBuilder &b, Location loc,
     emitClusterPriority(b, loc, clusterOp, anyHasPriority);
   ROCDL::SchedBarrier::create(b, loc, ROCDL::SchedGroupMask::none);
   b.setInsertionPointAfter(existingBarrier);
+  // Group waits lower to per-thread completion waits. Place the rendezvous
+  // here so Membar cannot defer it into the next stage. The trailing scheduling
+  // fence also prevents ScheduleMembar from moving it to a global-load use.
+  if (isa<triton::gpu::AsyncWaitOp, triton::amdgpu::AsyncWaitOp>(
+          existingBarrier))
+    triton::gpu::BarrierOp::create(b, loc, triton::gpu::AddrSpace::Local);
   ROCDL::SchedBarrier::create(b, loc, ROCDL::SchedGroupMask::none);
 }
 
@@ -423,9 +437,10 @@ private:
       }
     }
 
-    SmallVector<BlockInfo> clusterInfo;
+    BufferIndexAnalysis bufferIndex(forOp->getParentOfType<triton::FuncOp>());
+    SmallVector<StageAccesses> clusterInfo;
     for (auto cb : clusterBlocks)
-      clusterInfo.push_back(buildBlockInfoFromBlock(cb, allocation));
+      clusterInfo.push_back(getStageAccesses(cb, *allocation, bufferIndex));
     int numClusters = clusterInfo.size();
 
     // Check if any cluster has explicit priority.
@@ -436,9 +451,8 @@ private:
 
     // Normally, we don't expect a pipelined loop begins with a barrier
     // but sometimes required by memory prefetching pattern.
-    auto topBar = existingBarrierMap.find(0);
     auto bottomBar = existingBarrierMap.find(numClusters);
-    bool hasTopBarrier = topBar != existingBarrierMap.end();
+    bool hasTopBarrier = existingBarrierMap.contains(0);
     bool hasBottomBarrier = bottomBar != existingBarrierMap.end();
     if (bottomBar != existingBarrierMap.end()) {
       // validatePipelinedForBody guarantees we cannot have both top and
@@ -494,10 +508,9 @@ private:
 
       if (auto exBar = existingBarrierMap.find(i);
           exBar != existingBarrierMap.end()) {
-        // FIXME: If bars[i] is true, wrapping a non-LOCAL pre-existing
-        // barrier is not enough to satisfy LDS ordering.  For now we rely on
-        // the producer to place such barriers only where no local fence is
-        // needed.
+        // FIXME: Non-LOCAL barriers other than group waits do not acquire
+        // a local fence in wrapExistingBarrier. They must occur only where
+        // bars[i] is false.
         wrapExistingBarrier(b, loc, clusterOps[i], exBar->second,
                             anyHasPriority, emitPriorityAtBoundary);
       } else {
@@ -605,9 +618,11 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
     clusterBlocks.push_back(&exec->getRegion(0).front());
   }
 
-  SmallVector<BlockInfo> clusterInfo;
+  BufferIndexAnalysis bufferIndex(
+      clusterOps.front()->getParentOfType<triton::FuncOp>());
+  SmallVector<StageAccesses> clusterInfo;
   for (auto *cb : clusterBlocks)
-    clusterInfo.push_back(buildBlockInfoFromBlock(cb, allocation));
+    clusterInfo.push_back(getStageAccesses(cb, *allocation, bufferIndex));
 
   bool anyHasPriority = llvm::any_of(clusterOps, [](scf::ExecuteRegionOp op) {
     return op->hasAttr("triton.warp_pipeline.priority");
@@ -635,9 +650,9 @@ static void emitPipelinedFlat(SmallVector<scf::ExecuteRegionOp> &clusterOps,
     }
 
     if (existingBarrier) {
-      // FIXME: If bars[i] is true, wrapping a non-LOCAL pre-existing barrier
-      // is not enough to satisfy LDS ordering.  For now we rely on the
-      // producer to place such barriers only where no local fence is needed.
+      // FIXME: Non-LOCAL barriers other than group waits do not acquire
+      // a local fence in wrapExistingBarrier. They must occur only where
+      // bars[i] is false.
       wrapExistingBarrier(b, loc, clusterOps[i], existingBarrier,
                           anyHasPriority);
     } else {
@@ -853,11 +868,15 @@ static bool isCrossPipelineSafe(ArrayRef<Block *> loopBlocks,
   assert(!loopBars.empty() &&
          "expected at least one cluster in the prior loop");
 
-  SmallVector<BlockInfo> mergedInfo;
+  // These pipelines are siblings. Any indexed source or index base common
+  // to both is defined outside the first loop and keeps its binding.
+  BufferIndexAnalysis bufferIndex(
+      cast<FunctionOpInterface>(allocation->getOperation()));
+  SmallVector<StageAccesses> mergedInfo;
   for (auto *b : loopBlocks)
-    mergedInfo.push_back(buildBlockInfoFromBlock(b, allocation));
+    mergedInfo.push_back(getStageAccesses(b, *allocation, bufferIndex));
   for (auto *b : nextBlocks)
-    mergedInfo.push_back(buildBlockInfoFromBlock(b, allocation));
+    mergedInfo.push_back(getStageAccesses(b, *allocation, bufferIndex));
 
   SmallVector<bool> mergedBars;
   mergedBars.reserve(K + M);
@@ -884,8 +903,7 @@ static bool isCrossPipelineSafe(ArrayRef<Block *> loopBlocks,
       int barrierLoc = (dist == 1) ? dst : dst - 1;
       if (isCovered(src, barrierLoc))
         continue;
-      if (!mergedInfo[src].isIntersected(
-              mergedInfo[dst], mlir::triton::AMD::membarFilter, allocation))
+      if (!hasConflict(mergedInfo[src], mergedInfo[dst], *allocation))
         continue;
       LDBG("cross-pipeline LDS dep (a_"
            << i << ", b_" << j << ") uncovered at slot " << barrierLoc);

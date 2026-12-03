@@ -18,7 +18,7 @@ triton-utils pass_rate --reports ./reports
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - `gh` CLI (GitHub CLI) - required for downloading reports from CI
 
 ## Installation
@@ -134,6 +134,14 @@ CLI will error out by default if a test has multiple results for different test 
 
 # Or exclude one of the test suites (can be added multiple times)
 --ignore-testsuite <test_suite_name>
+```
+
+##### Tests with multiple outcome tags
+
+CLI will error out by default if a testcase has more than one `failure`/`error`/`skipped` tag (common scenario: an xdist worker crash in teardown of a failed test). To count such a test once as failed:
+
+```bash
+--allow-multiple-outcome-tags
 ```
 
 ##### Status filtering
@@ -280,7 +288,7 @@ Use `--wheel-set` (repeatable) to filter by predefined wheel sets:
 
 | Preset | Packages |
 |--------|----------|
-| `torch` | torch, torchvision, torchaudio, timm |
+| `torch` | torch, torchvision, torchaudio, torchao, timm |
 | `triton` | triton |
 | `bench` | triton_kernels_benchmark |
 | `pti` | intel_pti |

@@ -5,6 +5,7 @@
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/Triton/Transforms/ArithTypeConversion.h"
 #include "triton/Dialect/Triton/Transforms/FunctionTypeConversion.h"
 #include "triton/Tools/Sys/GetEnv.h"
@@ -16,7 +17,9 @@
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Operation.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Pass/Pass.h"
@@ -228,6 +231,13 @@ Value generateOther(OpBuilder &builder, Location loc, Type scalarTy,
                     ArrayRef<int64_t> blockShape,
                     Value paddingOption = nullptr) {
   auto blockTy = RankedTensorType::get(blockShape, scalarTy);
+  if (isa<triton::PackedFloat4E2M1Type, Float8E8M0FNUType>(scalarTy)) {
+    // Descriptor zero padding fills the encoded bytes with zero bits.
+    auto bitsTy = blockTy.clone(builder.getI8Type());
+    auto zero =
+        arith::ConstantOp::create(builder, loc, builder.getZeroAttr(bitsTy));
+    return triton::BitcastOp::create(builder, loc, blockTy, zero);
+  }
   if (paddingOption && mlir::isa<FloatType>(scalarTy)) {
     auto floatTy = mlir::cast<FloatType>(scalarTy);
     auto nan = llvm::APFloat::getNaN(floatTy.getFloatSemantics());
@@ -299,6 +309,14 @@ SmallVector<mlir::Value> castToI64(OpBuilder &builder,
   auto i64Type = builder.getI64Type();
   return llvm::map_to_vector(values, [&](mlir::Value v) {
     return builder.createOrFold<arith::ExtSIOp>(v.getLoc(), i64Type, v);
+  });
+}
+
+SmallVector<mlir::Value> castUnsignedToI64(OpBuilder &builder,
+                                           mlir::ValueRange values) {
+  auto i64Type = builder.getI64Type();
+  return llvm::map_to_vector(values, [&](mlir::Value v) {
+    return builder.createOrFold<arith::ExtUIOp>(v.getLoc(), i64Type, v);
   });
 }
 
@@ -635,8 +653,9 @@ struct RewriteContiguousGather
 
     // Create tt.descriptor_load with offsets [baseOffset, yOffset].
     SmallVector<Value> indices = {setup->baseOffset, gatherOp.getYOffset()};
-    auto descLoadOp = triton::DescriptorLoadOp::create(rewriter, loc, resultTy,
-                                                       newMakeDesc, indices);
+    auto descLoadOp = triton::DescriptorLoadOp::create(
+        rewriter, loc, resultTy, newMakeDesc, indices,
+        /*cachePolicy=*/Attribute());
 
     // TF32 rounding for f32 types is handled by RewriteLoadPattern
     // when it converts the DescriptorLoadOp in the subsequent phase.
@@ -693,7 +712,8 @@ struct RewriteMultiRangeGather
           rewriter, loc, rewriter.getI32IntegerAttr(range.start));
       SmallVector<Value> indices = {startOffset, gatherOp.getYOffset()};
       auto load = triton::DescriptorLoadOp::create(
-          rewriter, loc, setup->sliceTy, desc, indices);
+          rewriter, loc, setup->sliceTy, desc, indices,
+          /*cachePolicy=*/Attribute());
       loads.push_back(load.getResult());
     }
 
@@ -724,7 +744,6 @@ struct RewriteMultiRangeGather
             triton::TransOp::create(rewriter, loc, joined, transOrder);
         next.push_back(triton::ReshapeOp::create(rewriter, loc, catTy,
                                                  transposed,
-                                                 /*allowReorder=*/false,
                                                  /*efficientLayout=*/false));
       }
       current = std::move(next);
@@ -844,7 +863,7 @@ struct RewriteMakeTensorDesc : OpConversionPattern<triton::MakeTensorDescOp> {
     SmallVector<mlir::Value> ptrShapeStridesPaddingOption;
     llvm::append_values(ptrShapeStridesPaddingOption, adaptor.getBase());
     llvm::append_range(ptrShapeStridesPaddingOption,
-                       castToI64(rewriter, adaptor.getShape()));
+                       castUnsignedToI64(rewriter, adaptor.getShape()));
     llvm::append_range(ptrShapeStridesPaddingOption, adaptor.getStrides());
     auto paddingOption = mlir::arith::ConstantOp::create(
         rewriter, op.getLoc(), rewriter.getI1Type(),
@@ -875,7 +894,7 @@ struct RewriteLoadPattern : OpConversionPattern<triton::DescriptorLoadOp> {
     auto newLoad = triton::LoadOp::create(
         rewriter, loc, generatePtr(rewriter, loc, blockShape, desc, offsets),
         generateMask(rewriter, loc, blockShape, desc, offsets), other,
-        triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL, false);
+        op.getCachePolicyAttr());
     newLoad->setAttrs(filterSegmentSizes(op->getAttrs()));
 
     Value result = newLoad.getResult();
@@ -912,8 +931,7 @@ struct RewriteStorePattern : OpConversionPattern<triton::DescriptorStoreOp> {
 
     auto newStore = rewriter.replaceOpWithNewOp<triton::StoreOp>(
         op, generatePtr(rewriter, loc, blockShape, desc, offsets), op.getSrc(),
-        generateMask(rewriter, loc, blockShape, desc, offsets),
-        triton::CacheModifier::NONE, triton::EvictionPolicy::NORMAL);
+        generateMask(rewriter, loc, blockShape, desc, offsets));
     newStore->setAttrs(filterSegmentSizes(op->getAttrs()));
 
     return llvm::success();
@@ -956,9 +974,7 @@ struct RewriteGatherPattern : OpConversionPattern<triton::DescriptorGatherOp> {
     auto other = generateOther(rewriter, loc,
                                descTy.getSignlessBlockType().getElementType(),
                                blockShape, desc.paddingOption);
-    auto newLoad = triton::LoadOp::create(
-        rewriter, loc, ptr, mask, other, triton::CacheModifier::NONE,
-        triton::EvictionPolicy::NORMAL, false);
+    auto newLoad = triton::LoadOp::create(rewriter, loc, ptr, mask, other);
     newLoad->setAttrs(filterSegmentSizes(op->getAttrs()));
 
     Value result = newLoad.getResult();
@@ -987,8 +1003,7 @@ struct RewriteScatterPattern
     auto [ptr, mask] = generateGatherScatterPtrMask(
         rewriter, loc, blockShape, desc, op.getXOffsets(), op.getYOffset());
     auto newStore = rewriter.replaceOpWithNewOp<triton::StoreOp>(
-        op, ptr, op.getSrc(), mask, triton::CacheModifier::NONE,
-        triton::EvictionPolicy::NORMAL);
+        op, ptr, op.getSrc(), mask);
     newStore->setAttrs(filterSegmentSizes(op->getAttrs()));
 
     return llvm::success();
@@ -1060,7 +1075,9 @@ struct RewriteReducePattern : OpConversionPattern<triton::DescriptorReduceOp> {
 /// Check if a descriptor-typed function argument only feeds DescriptorLoadOp
 /// or DescriptorStoreOp (directly or through loops/conditionals), and does NOT
 /// feed DescriptorGatherOp, DescriptorScatterOp, or DescriptorReduceOp.
-static bool descArgFeedsOnlyLoadStore(Value descArg) {
+static bool
+descArgFeedsOnlyLoadStore(Value descArg,
+                          SmallVectorImpl<triton::DescriptorLoadOp> &loads) {
   SmallVector<Value, 8> worklist;
   SmallPtrSet<Value, 8> visited;
   worklist.push_back(descArg);
@@ -1074,6 +1091,8 @@ static bool descArgFeedsOnlyLoadStore(Value descArg) {
     for (OpOperand &use : cur.getUses()) {
       Operation *user = use.getOwner();
       if (isa<triton::DescriptorLoadOp, triton::DescriptorStoreOp>(user)) {
+        if (auto load = dyn_cast<triton::DescriptorLoadOp>(user))
+          loads.push_back(load);
         hasLoadOrStore = true;
         continue;
       }
@@ -1103,7 +1122,7 @@ static bool descArgFeedsOnlyLoadStore(Value descArg) {
 /// Pre-pass: For public FuncOps with TensorDescType-typed arguments that feed
 /// only DescriptorLoad/Store, expand the function signature and insert a
 /// synthetic MakeTensorDescOp. This makes the descriptor traceable by
-/// findAllMakeTensorDescOps() and enables the 2D block I/O fast path for
+/// findDescriptorDefinitions() and enables the 2D block I/O fast path for
 /// host-side tensor descriptors.
 static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
   moduleOp->walk([](triton::FuncOp funcOp) {
@@ -1147,7 +1166,8 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
       Type elemType = blockType.getElementType();
       Value descArg = entryBlock.getArgument(idx);
 
-      if (!descArgFeedsOnlyLoadStore(descArg))
+      SmallVector<triton::DescriptorLoadOp> loads;
+      if (!descArgFeedsOnlyLoadStore(descArg, loads))
         continue;
 
       // The frontend (tensor_descriptor_type._flatten_ir_types) places i32
@@ -1244,6 +1264,30 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
       oldDescArg.replaceAllUsesWith(syntheticDesc);
       entryBlock.eraseArgument(oldDescIdx);
 
+      // Determine TF32 rounding from the tt.round_f32_to_tf32 attribute on the
+      // descriptor arg (set by the specialization system, like tt.padding
+      // above). Using the attribute rather than the runtime i1 argument keeps
+      // the flag a compile-time constant, so the non-rounding path costs
+      // nothing instead of paying for a select on every loaded element.
+      bool roundF32 = false;
+      if (descArgAttrs) {
+        if (auto roundAttr = dyn_cast_or_null<IntegerAttr>(
+                descArgAttrs.get("tt.round_f32_to_tf32")))
+          roundF32 = roundAttr.getValue().getZExtValue() != 0;
+      }
+
+      // MakeTensorDescOp has no TF32 flag, round the loaded values instead.
+      if (elemType.isF32() && roundF32) {
+        for (triton::DescriptorLoadOp load : loads) {
+          Value x = load.getResult();
+          SmallVector<OpOperand *> uses(llvm::make_pointer_range(x.getUses()));
+          builder.setInsertionPointAfter(load);
+          Value rounded = roundF32ToTF32(builder, load.getLoc(), x);
+          for (OpOperand *use : uses)
+            use->set(rounded);
+        }
+      }
+
       // Update the function type.
       funcOp.setType(FunctionType::get(ctx, entryBlock.getArgumentTypes(),
                                        funcType.getResults()));
@@ -1251,7 +1295,7 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
       // Set tt.divisibility based on host TensorDescriptor guarantees:
       //   base: always 16-byte aligned
       //   non-last strides: stride * elem_bytes % 16 == 0
-      unsigned elemBytes = elemType.getIntOrFloatBitWidth() / 8;
+      unsigned elemBytes = getIntOrFloatOrPtrBitWidth(elemType) / 8;
       unsigned strideDivisibility = 16 / std::max(1u, elemBytes);
 
       pendingAttrs.push_back({basePtr, 16});
@@ -1295,6 +1339,295 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
   });
 }
 
+// One of the gather admission checks (all are listed at the DescriptorGatherOp
+// case below): column offset 0, elements of at least 8 bits (so no i1), and a
+// row access proven 16-byte aligned.
+// Power-of-two divisors, not floors, keep non-power-of-two hints from
+// overclaiming.
+static bool isAlignedNativeGather(triton::DescriptorGatherOp op,
+                                  intel::ModuleAxisInfoAnalysis &axisInfo) {
+  if (!matchPattern(op.getYOffset(), m_Zero()))
+    return false;
+  Type elemTy = getElementTypeOrSelf(op.getType());
+  if (!elemTy.isIntOrFloat() || elemTy.getIntOrFloatBitWidth() < 8)
+    return false;
+  AxisInfo *info = axisInfo.getAxisInfo(op.getDesc());
+  if (!info || info->getRank() < 2)
+    return false;
+  constexpr int64_t kAlignBytes = 16;
+  auto pow2Divisor = [](int64_t v) { return v & -v; };
+  int64_t elemBytes = elemTy.getIntOrFloatBitWidth() / 8;
+  return pow2Divisor(info->getDivisibility(1)) >= kAlignBytes &&
+         pow2Divisor(info->getContiguity(1)) * elemBytes >= kAlignBytes;
+}
+
+// The two classes where IGC was shown to schedule the native lowering better
+// than the pointer expansion (B580), within their measured ranges: f16/bf16
+// tiles used only as tt.dot A operands, whose loads reach SLM unconverted, up
+// to 8 KiB per warp on 2 or 4 warps; and f8E4M3FN tiles used only by
+// tt.fp_to_fp at 2-4 KiB per warp on 4 warps.
+static bool isMeasuredNativeGatherClass(triton::DescriptorGatherOp op,
+                                        int numWarps) {
+  auto type = cast<RankedTensorType>(op.getType());
+  Type elemTy = type.getElementType();
+  int64_t bytesPerWarp = type.getNumElements() *
+                         elemTy.getIntOrFloatBitWidth() / 8 /
+                         std::max(numWarps, 1);
+  Value result = op.getResult();
+  if (elemTy.isF16() || elemTy.isBF16())
+    return (numWarps == 2 || numWarps == 4) && bytesPerWarp <= 8192 &&
+           !result.use_empty() &&
+           llvm::all_of(result.getUses(), [](OpOperand &use) {
+             return isa<triton::DotOp>(use.getOwner()) &&
+                    use.getOperandNumber() == 0;
+           });
+  return isa<Float8E4M3FNType>(elemTy) && numWarps == 4 &&
+         bytesPerWarp >= 2048 && bytesPerWarp <= 4096 && !result.use_empty() &&
+         llvm::all_of(result.getUsers(), [](Operation *user) {
+           return isa<triton::FpToFpOp>(user);
+         });
+}
+
+// Scatter admission, width and alignment: 16- or 32-bit elements (the
+// block-write widths) and a row access at column y proven 16-byte aligned.
+// The contiguity term of that proof also implies a unit last stride.
+static bool isAlignedNativeScatter(triton::DescriptorScatterOp op,
+                                   intel::ModuleAxisInfoAnalysis &axisInfo) {
+  unsigned bits =
+      getIntOrFloatOrPtrBitWidth(op.getSrc().getType().getElementType());
+  if (bits != 16 && bits != 32)
+    return false;
+  return axisInfo.isDescriptorRow16ByteAligned(op.getDesc(), op.getYOffset(),
+                                               bits);
+}
+
+// Scatter admission, source: a tt.dot result reached only through element
+// casts and scf.for results, so it likely gets a DPAS layout. A wrong guess
+// costs only speed.
+static bool isDotFedScatterSource(Value src) {
+  while (Operation *def = src.getDefiningOp()) {
+    if (isa<triton::DotOp>(def))
+      return true;
+    if (auto forOp = dyn_cast<scf::ForOp>(def))
+      src = forOp.getYieldedValues()[cast<OpResult>(src).getResultNumber()];
+    else if (isa<arith::TruncFOp, arith::ExtFOp, triton::FpToFpOp,
+                 triton::BitcastOp, arith::BitcastOp, arith::TruncIOp,
+                 arith::ExtSIOp, arith::ExtUIOp, arith::SIToFPOp,
+                 arith::UIToFPOp, arith::FPToSIOp, arith::FPToUIOp>(def))
+      src = def->getOperand(0);
+    else
+      return false;
+  }
+  return false;
+}
+
+static llvm::SmallSetVector<triton::MakeTensorDescOp, 4>
+collectCandidateMakeTensorDescOps(Operation *op, int numWarps,
+                                  bool nativeGatherClasses) {
+  const bool keepNativeGathers =
+      !tools::getBoolEnv("TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER");
+  const bool keepNativeScatters =
+      !tools::getBoolEnv("TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_SCATTER");
+  // Built on the IR as it is now (after the greedy pre-rewrites), and only if
+  // a gather or a scatter may stay native.
+  std::optional<intel::ModuleAxisInfoAnalysis> axisInfo;
+  auto mayStayNative = [&](Operation *access) {
+    return (keepNativeGathers && isa<triton::DescriptorGatherOp>(access)) ||
+           (keepNativeScatters && isa<triton::DescriptorScatterOp>(access));
+  };
+  if (op->walk([&](Operation *access) {
+          return mayStayNative(access) ? WalkResult::interrupt()
+                                       : WalkResult::advance();
+        }).wasInterrupted())
+    axisInfo.emplace(cast<ModuleOp>(op));
+  llvm::SmallSetVector<triton::MakeTensorDescOp, 4> candidateMakeTensorDescOps;
+  llvm::SmallSetVector<triton::MakeTensorDescOp, 4> unhandledMakeTensorDescOps;
+  SmallVector<llvm::SmallSetVector<triton::MakeTensorDescOp, 4>> descGroups;
+  op->walk([&](Operation *op) {
+    TypeSwitch<Operation *>(op)
+        .Case<triton::DescriptorLoadOp>([&](triton::DescriptorLoadOp op) {
+          triton::intel::DescriptorDefinitions defs =
+              triton::intel::findDescriptorDefinitions(op.getDesc());
+          // Candidates that disagree on `padding` leave the descriptor-native
+          // path with no compile-time fill value (#8102): the load would
+          // silently get PAD_ZERO even on the branch that asked for PAD_NAN.
+          // The pointer expansion carries padding as a runtime i1 and selects
+          // the fill per branch, so route those descriptors to it. An empty
+          // trace is NOT divergence -- it is already a non-candidate via
+          // allSatisfy, so it must not be evicted here.
+          bool divergentPadding = !defs.empty() && !defs.consistentPadding();
+          for (triton::MakeTensorDescOp d : defs) {
+            candidateMakeTensorDescOps.insert(d);
+            if (divergentPadding)
+              unhandledMakeTensorDescOps.insert(d);
+          }
+        })
+        .Case<triton::DescriptorStoreOp>([&](triton::DescriptorStoreOp op) {
+          // Stores carry no padding, so there is nothing to diverge on.
+          for (triton::MakeTensorDescOp d :
+               triton::intel::findDescriptorDefinitions(op.getDesc()))
+            candidateMakeTensorDescOps.insert(d);
+        })
+        .Case<triton::DescriptorGatherOp>([&](triton::DescriptorGatherOp op) {
+          // A gather stays native (lowered as ttig.descriptor_gather) only
+          // where that lowering matches the pointer expansion: zero padding,
+          // a unit last stride, isAlignedNativeGather and
+          // isMeasuredNativeGatherClass.
+          triton::intel::DescriptorDefinitions defs =
+              triton::intel::findDescriptorDefinitions(op.getDesc());
+          bool keepNative =
+              keepNativeGathers &&
+              defs.consistentPadding() == triton::PaddingOption::PAD_ZERO &&
+              defs.allSatisfy([](triton::MakeTensorDescOp d) {
+                return matchPattern(d.getStrides().back(), m_One());
+              }) &&
+              isAlignedNativeGather(op, *axisInfo) &&
+              (!nativeGatherClasses ||
+               isMeasuredNativeGatherClass(op, numWarps));
+          for (triton::MakeTensorDescOp d : defs)
+            (keepNative ? candidateMakeTensorDescOps
+                        : unhandledMakeTensorDescOps)
+                .insert(d);
+        })
+        .Case<triton::DescriptorScatterOp>([&](triton::DescriptorScatterOp op) {
+          // A scatter stays native (lowered as ttig.descriptor_scatter) where
+          // that lowering should take its block-write arm:
+          // isDotFedScatterSource and isAlignedNativeScatter.
+          bool keepNative = keepNativeScatters &&
+                            isDotFedScatterSource(op.getSrc()) &&
+                            isAlignedNativeScatter(op, *axisInfo);
+          for (triton::MakeTensorDescOp d :
+               triton::intel::findDescriptorDefinitions(op.getDesc()))
+            (keepNative ? candidateMakeTensorDescOps
+                        : unhandledMakeTensorDescOps)
+                .insert(d);
+        })
+        .Case<triton::DescriptorReduceOp>([&](triton::DescriptorReduceOp op) {
+          for (triton::MakeTensorDescOp d :
+               triton::intel::findDescriptorDefinitions(op.getDesc()))
+            unhandledMakeTensorDescOps.insert(d);
+        })
+        .Case<triton::CallOp, triton::ReturnOp>([&](auto op) {
+          // A descriptor in a function signature is unconditionally illegal
+          // (see the `FuncOp` legality below), so a descriptor crossing a
+          // call boundary always expands and the maker has to follow. Only
+          // operands need this: a call *result* already traces to nothing.
+          for (Value v : op->getOperands())
+            if (isa<triton::TensorDescType>(v.getType()))
+              for (triton::MakeTensorDescOp d :
+                   triton::intel::findDescriptorDefinitions(v))
+                unhandledMakeTensorDescOps.insert(d);
+        })
+        .Default([](auto) {});
+
+    // Legality is decided per op over all of its descriptor-typed operands
+    // and results, so their producers form one group that must be converted
+    // together. A region op additionally converts as a unit with its region
+    // terminators, so what they pass back joins the group.
+    llvm::SmallSetVector<triton::MakeTensorDescOp, 4> group;
+    bool hasUntraceable = false;
+    auto addDefs = [&](Value v) {
+      if (!isa<triton::TensorDescType>(v.getType()))
+        return;
+      triton::intel::DescriptorDefinitions defs =
+          triton::intel::findDescriptorDefinitions(v);
+      if (defs.empty()) {
+        hasUntraceable = true;
+        return;
+      }
+      for (triton::MakeTensorDescOp d : defs)
+        group.insert(d);
+    };
+    for (Value operand : op->getOperands())
+      addDefs(operand);
+    for (Value result : op->getResults())
+      addDefs(result);
+    // The op's own results collapse to an empty trace as soon as one incoming
+    // edge is untraceable, which hides the makers on the other edges: they are
+    // then seen only at their own terminator, stay native, and leave that
+    // terminator at the pre-expansion arity. Reach the edges directly (#8256).
+    if (isa<RegionBranchOpInterface>(op))
+      for (Region &region : op->getRegions())
+        for (Block &block : region)
+          for (Value v : block.getTerminator()->getOperands())
+            addDefs(v);
+    // An untraceable descriptor contributes no producer, so the closure below
+    // has nothing to spread from -- yet it already makes this op illegal
+    // (`tracesToCandidates` is false for an empty trace), leaving the op
+    // converted around producers that stay unconverted. Mirror the predicate:
+    // evict the group outright (#8170).
+    if (hasUntraceable)
+      unhandledMakeTensorDescOps.insert(group.begin(), group.end());
+    if (group.size() > 1)
+      descGroups.push_back(std::move(group));
+    return WalkResult::advance();
+  });
+
+  // With `buildMaterializations = false` legality cannot be mixed within a
+  // group: one producer leaving the descriptor path (evicted, or never a
+  // candidate) drags every traced producer that shares an op -- or that op's
+  // region terminators -- with it. Close the evicted set over the groups.
+  auto isEvicted = [&](triton::MakeTensorDescOp d) {
+    return unhandledMakeTensorDescOps.contains(d) ||
+           !candidateMakeTensorDescOps.contains(d);
+  };
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (const llvm::SmallSetVector<triton::MakeTensorDescOp, 4> &group :
+         descGroups) {
+      if (!llvm::any_of(group, isEvicted))
+        continue;
+      for (triton::MakeTensorDescOp d : group)
+        changed |= unhandledMakeTensorDescOps.insert(d);
+    }
+  }
+  for (triton::MakeTensorDescOp maker : unhandledMakeTensorDescOps)
+    candidateMakeTensorDescOps.remove(maker);
+  return candidateMakeTensorDescOps;
+}
+
+static bool splitDirectDescriptorUses(
+    Operation *op,
+    const llvm::SmallSetVector<triton::MakeTensorDescOp, 4> &candidates) {
+  SmallVector<std::pair<triton::MakeTensorDescOp, SmallVector<OpOperand *>>>
+      splits;
+  // Snapshot original makers and operand uses before inserting any clones.
+  op->walk([&](triton::MakeTensorDescOp maker) {
+    if (candidates.contains(maker))
+      return;
+
+    SmallVector<OpOperand *> directUses;
+    bool hasOtherUses = false;
+    for (OpOperand &use : maker.getResult().getUses()) {
+      bool isDirectUse =
+          TypeSwitch<Operation *, bool>(use.getOwner())
+              .Case<triton::DescriptorLoadOp, triton::DescriptorStoreOp>(
+                  [&](auto access) { return &use == &access.getDescMutable(); })
+              .Default([](Operation *) { return false; });
+      if (isDirectUse)
+        directUses.push_back(&use);
+      else
+        hasOtherUses = true;
+    }
+    if (!directUses.empty() && hasOtherUses)
+      splits.emplace_back(maker, std::move(directUses));
+  });
+
+  IRRewriter rewriter(op->getContext());
+  for (auto &[maker, directUses] : splits) {
+    // A clone feeding only direct accesses is a candidate with one
+    // maker/padding, no untraceable sibling or structural multi-producer group.
+    // The original retains all fallback connections.
+    rewriter.setInsertionPointAfter(maker);
+    auto nativeMaker = cast<triton::MakeTensorDescOp>(rewriter.clone(*maker));
+    for (OpOperand *use : directUses)
+      rewriter.modifyOpInPlace(use->getOwner(),
+                               [&] { use->set(nativeMaker.getResult()); });
+  }
+  return !splits.empty();
+}
+
 /**
  * @brief This implements the pass for converting triton tensor descriptor
  * loads/stores into indexed loads/stores.
@@ -1320,12 +1653,15 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
 class TritonRewriteTensorDescriptorToPointerPass
     : public triton::intel::impl::TritonRewriteTensorDescriptorToPointerBase<
           TritonRewriteTensorDescriptorToPointerPass> {
+public:
+  using Base::Base;
+
   void runOnOperation() override {
     Operation *op = getOperation();
 
     // Pre-pass: Synthesize MakeTensorDescOps for host-side tensor descriptor
     // function arguments. This enables the 2D block I/O fast path by making
-    // descriptors traceable via findAllMakeTensorDescOps().
+    // descriptors traceable via findDescriptorDefinitions().
     synthesizeDescriptorsFromFuncArgs(op);
 
     // Pre-pass: Rewrite contiguous DescriptorGatherOps/DescriptorScatterOps to
@@ -1356,28 +1692,14 @@ class TritonRewriteTensorDescriptorToPointerPass
       (void)applyPatternsGreedily(op, std::move(patterns));
     }
 
+    // Split after the greedy pre-rewrites: they replace gathers/scatters with
+    // new direct descriptor loads/stores, which the split must see.
     llvm::SmallSetVector<triton::MakeTensorDescOp, 4>
-        candidateMakeTensorDescOps;
-    llvm::SmallSetVector<triton::MakeTensorDescOp, 4>
-        unhandledMakeTensorDescOps;
-    op->walk([&](Operation *op) {
-      TypeSwitch<Operation *>(op)
-          .Case<triton::DescriptorLoadOp, triton::DescriptorStoreOp>(
-              [&](auto op) {
-                for (auto d :
-                     triton::intel::findAllMakeTensorDescOps(op.getDesc()))
-                  candidateMakeTensorDescOps.insert(d);
-              })
-          .Case<triton::DescriptorGatherOp, triton::DescriptorScatterOp,
-                triton::DescriptorReduceOp>([&](auto op) {
-            for (auto d : triton::intel::findAllMakeTensorDescOps(op.getDesc()))
-              unhandledMakeTensorDescOps.insert(d);
-          })
-          .Default([](auto) {});
-      return WalkResult::advance();
-    });
-    for (auto op : unhandledMakeTensorDescOps)
-      candidateMakeTensorDescOps.remove(op);
+        candidateMakeTensorDescOps = collectCandidateMakeTensorDescOps(
+            op, numWarps, nativeGatherClasses);
+    if (splitDirectDescriptorUses(op, candidateMakeTensorDescOps))
+      candidateMakeTensorDescOps =
+          collectCandidateMakeTensorDescOps(op, numWarps, nativeGatherClasses);
 
     mlir::ConversionTarget target(getContext());
     target.addDynamicallyLegalDialect<mlir::arith::ArithDialect,
@@ -1391,17 +1713,30 @@ class TritonRewriteTensorDescriptorToPointerPass
           // Check if all tensor descriptor values in the op trace back to
           // candidate MakeTensorDescOps.
           auto allDescValuesAreCandidate = [&](Operation *op) {
-            for (Value operand : op->getOperands()) {
-              if (!isa<triton::TensorDescType>(operand.getType()))
-                continue;
-              auto allDescs = triton::intel::findAllMakeTensorDescOps(operand);
-              if (allDescs.empty())
-                return false;
-              if (!llvm::all_of(allDescs, [&](auto d) {
+            auto tracesToCandidates = [&](Value v) {
+              // allSatisfy is false for an empty trace, which is what we want:
+              // an untraceable descriptor is not a candidate.
+              return triton::intel::findDescriptorDefinitions(v).allSatisfy(
+                  [&](triton::MakeTensorDescOp d) {
                     return candidateMakeTensorDescOps.contains(d);
-                  }))
+                  });
+            };
+            for (Value operand : op->getOperands())
+              if (isa<triton::TensorDescType>(operand.getType()) &&
+                  !tracesToCandidates(operand))
                 return false;
-            }
+            // Results matter too: an op that only *produces* a non-candidate
+            // descriptor (an scf.if yielding one, a tt.call returning one)
+            // would otherwise stay legal while
+            // populateSCFStructuralTypeConversions /
+            // populateFunctionTypeConversions rewrite its yield/callee 1->N,
+            // leaving a signature that no longer matches its own body. Upstream
+            // marks an op illegal on operands OR results; this restores that
+            // invariant while keeping the candidate carve-out. See #8166.
+            for (Value result : op->getResults())
+              if (isa<triton::TensorDescType>(result.getType()) &&
+                  !tracesToCandidates(result))
+                return false;
             return true;
           };
 
@@ -1411,6 +1746,8 @@ class TritonRewriteTensorDescriptorToPointerPass
               })
               .Default([&](auto *op) { return allDescValuesAreCandidate(op); });
         });
+    // Unconditional: a signature descriptor expands whether or not its maker
+    // is a candidate, which is why `tt.call` / `tt.return` operands evict.
     target.addDynamicallyLegalOp<triton::FuncOp>([](triton::FuncOp funcOp) {
       return !hasATensorDescriptorType(funcOp.getFunctionType().getInputs()) &&
              !hasATensorDescriptorType(funcOp.getFunctionType().getResults());
