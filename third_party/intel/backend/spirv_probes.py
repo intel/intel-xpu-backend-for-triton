@@ -310,6 +310,14 @@ _F4_CONVERSIONS_IR = _builtin_calls_probe_ir(
     ('_Z36__builtin_spirv_ConvertE2M1ToFP16EXTDv8_i', '<8 x half>', '<8 x i4>', 'i32'),
     ('_Z36__builtin_spirv_ConvertE2M1ToBF16EXTDv16_i', '<16 x bfloat>', '<16 x i4>', 'i64'),
 )
+# 256B prefetch: one block of 8 rows of 128 x 16 bits, a shape the lowering emits (`getBlockIOPrefetchTileSize`).
+_PREFETCH_256B_IR = _LLVM_HEADER + """
+declare spir_func void @_Z36__spirv_Subgroup2DBlockPrefetchINTELiiiiPU3AS1viiiDv2_i(i32, i32, i32, i32, ptr addrspace(1), i32, i32, i32, <2 x i32>) nounwind
+define spir_kernel void @probe(ptr addrspace(1) %p, i32 %bw, i32 %bh, i32 %pitch, <2 x i32> %xy) {
+  call spir_func void @_Z36__spirv_Subgroup2DBlockPrefetchINTELiiiiPU3AS1viiiDv2_i(i32 2, i32 128, i32 8, i32 1, ptr addrspace(1) %p, i32 %bw, i32 %bh, i32 %pitch, <2 x i32> %xy)
+  ret void
+}
+"""
 
 
 def _ocloc_builds(device_arch: str, spirv: bytes) -> bool:
@@ -401,6 +409,7 @@ _TARGET_JIT_PROBES: dict[str, bytes | str] = {
     'has_subgroup_matrix_multiply_accumulate_bfloat8': _BF8_DPAS_IR,
     'has_f8_conversions': _F8_CONVERSIONS_IR,
     'has_f4_conversions': _F4_CONVERSIONS_IR,
+    'has_256b_prefetch': _PREFETCH_256B_IR,
 }
 # Baseline `parse_options` JIT probes warmed alongside target probes so a cold process spawns one worker total.
 _OPTION_JIT_PROBES: tuple[bytes, ...] = (
@@ -537,3 +546,12 @@ def accepts_f4_conversions(native: bool, device_arch: str, device_id: int | None
                            driver_version: str | None = None) -> bool:
     """Whether the FP4 (E2M1) -> FP16/BF16 conversion builtins build for this compile."""
     return _builds(native, device_arch, device_id, _F4_CONVERSIONS_IR, driver_version)
+
+
+def accepts_256b_prefetch(native: bool, device_arch: str, device_id: int | None,
+                          driver_version: str | None = None) -> bool:
+    """Whether a 2D block prefetch with 256-byte rows builds for this compile.
+
+    Before 2.38, IGC does not check the shape against the platform and builds it for any part with 2D block I/O.
+    """
+    return _builds(native, device_arch, device_id, _PREFETCH_256B_IR, driver_version)

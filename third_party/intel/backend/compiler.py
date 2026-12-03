@@ -5,8 +5,8 @@ from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, 
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
-from .spirv_probes import (accepts_16bit_atomics, accepts_bf8_dpas, accepts_f4_conversions, accepts_f8_conversions,
-                           accepts_long_vector, accepts_maximum_registers, accepts_scaled_dpas,
+from .spirv_probes import (accepts_16bit_atomics, accepts_256b_prefetch, accepts_bf8_dpas, accepts_f4_conversions,
+                           accepts_f8_conversions, accepts_long_vector, accepts_maximum_registers, accepts_scaled_dpas,
                            accepts_subgroup_bitcast_shuffle, warm_jit_probes)
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
@@ -330,6 +330,12 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             'has_f8_conversions': accepts_f8_conversions,
             'has_f4_conversions': accepts_f4_conversions,
         }
+        # IGC builds a 256B prefetch even for parts without it unless it checks the block shape against the platform,
+        # which its SPIR-V 2D block builtin resolver does. Kernels use that resolver on the same drivers
+        # (`has_spirv_2d_block_io`), so only those are probed, and only for the JIT; with the AOT knobs on, the target's
+        # value is kept.
+        if not native and has_spirv_2d_block_io(driver_version):
+            probes['has_256b_prefetch'] = accepts_256b_prefetch
         memo_key = (native, self.device_arch, device_id, driver_version)
         probed_values = _TARGET_PROBE_CACHE.get(memo_key, {})
         missing = [] if is_lts else [name for name in probes if name not in tgt_prop and name not in probed_values]
@@ -359,7 +365,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         def probed(name):
             if name in tgt_prop:
                 return tgt_prop[name]
-            if is_lts:
+            if is_lts or name not in probes:
                 return False
             return probed_values[name]
 
@@ -393,8 +399,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             'has_subgroup_scaled_matrix_multiply_accumulate_fp4', False)
         dev_prop['has_f4_conversions'] = probed('has_f4_conversions')
         dev_prop['has_f8_conversions'] = probed('has_f8_conversions')
-        dev_prop['has_256b_prefetch'] = tgt_prop.get('has_256b_prefetch', False)
-        # Same Xe3P+ gate as 256B prefetch pending separate driver prop.
+        dev_prop['has_256b_prefetch'] = probed('has_256b_prefetch')
+        # Not probed: follows a target-reported 256B prefetch only (Xe3P+ gate), pending a separate driver prop.
         dev_prop['has_256b_load_store'] = tgt_prop.get('has_256b_prefetch', False)
         dev_prop['has_rounded_divide_sqrt'] = tgt_prop.get('has_rounded_divide_sqrt', not is_lts)
         dev_prop['has_sigmoid'] = tgt_prop.get('has_sigmoid', False)

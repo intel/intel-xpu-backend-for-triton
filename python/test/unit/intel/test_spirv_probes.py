@@ -5,6 +5,7 @@ missing library and where the LLVM IR probes are translated to SPIR-V.
 """
 
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -17,6 +18,7 @@ import triton.backends.intel.spirv_probes as spirv_probes
 from triton.backends.compiler import GPUTarget
 
 LTS, ROLLING = "1.3.30049+10", "1.6.35096+9"
+SHAPE_CHECKED = "1.13.39122"  # IGC 2.38: checks 2D block shapes against the platform
 READY = "SPIRV_PROBE_READY"
 TARGET_PROBES = {
     "has_16bit_atomics": "accepts_16bit_atomics",
@@ -56,7 +58,7 @@ def _make_target(driver_version, **tgt_prop):
 def _stub_compiler_probes(monkeypatch):
     """Replace every probe `compiler` calls with one that records its name and returns True."""
     calls = []
-    for name in (*TARGET_PROBES.values(), *OPTION_PROBES):
+    for name in (*TARGET_PROBES.values(), *OPTION_PROBES, "accepts_256b_prefetch"):
         monkeypatch.setattr(compiler, name, lambda *args, name=name: calls.append(name) or True)
     monkeypatch.setattr(compiler, "warm_jit_probes", lambda *args: None)
     return calls
@@ -126,6 +128,30 @@ def test_lts_probes_only_long_vector(monkeypatch):
     opts = compiler.XPUBackend(_make_target(LTS, device_id=1)).parse_options({})
     assert calls == ["accepts_long_vector"]
     assert _option_flags(opts) == (True, False, False)
+
+
+@pytest.mark.parametrize(
+    "driver_version, aot, reported, probed", [
+        (LTS, False, None, False),
+        (None, False, None, False),
+        (ROLLING, False, None, False),
+        (SHAPE_CHECKED, False, None, True),
+        (SHAPE_CHECKED, False, False, False),
+        (SHAPE_CHECKED, True, None, False),
+        (SHAPE_CHECKED, True, True, False),
+    ], ids=["lts", "unknown_version", "igc_before_2_38", "igc_2_38", "reported_false", "aot", "aot_reported_true"])
+def test_256b_prefetch_probed_only_where_igc_checks_the_shape(monkeypatch, driver_version, aot, reported, probed):
+    # Before 2.38, IGC builds a 256B prefetch even for parts without it. With the AOT knobs on, the target's value is
+    # kept.
+    if aot:
+        monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")
+    calls = _stub_compiler_probes(monkeypatch)
+    extra = {} if reported is None else {"has_256b_prefetch": reported}
+    props = compiler.XPUBackend(_make_target(driver_version, **extra)).properties
+    assert ("accepts_256b_prefetch" in calls) is probed
+    assert props["has_256b_prefetch"] is (probed or bool(reported))
+    # The 256-bit loads and stores follow the target only, never a probed prefetch.
+    assert props["has_256b_load_store"] is bool(reported)
 
 
 def test_parse_target_memo_probes_only_what_is_missing(monkeypatch):
@@ -210,7 +236,9 @@ def test_disk_cache_keeps_only_definitive_results(monkeypatch, tmp_path):
     assert len(list((tmp_path / "cache" / "spirv_probes").iterdir())) == 1
 
 
-def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkeypatch, tmp_path):
+@pytest.mark.parametrize("driver_version, n_probes", [(ROLLING, 8), (SHAPE_CHECKED, 9)])
+def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkeypatch, tmp_path, driver_version,
+                                                                          n_probes):
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
     monkeypatch.setattr(spirv_probes, "_llvm_ir_to_spirv", lambda ir: f"SPV:{hash(ir)}".encode())
     spawns = []
@@ -221,13 +249,14 @@ def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkey
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
     for _ in range(2):  # A cold process, then a warm one: in-process caches cleared, disk cache kept.
-        backend = compiler.XPUBackend(_make_target(ROLLING, device_id=77))
+        backend = compiler.XPUBackend(_make_target(driver_version, device_id=77))
         assert _option_flags(backend.parse_options({})) == (True, True, True)
         assert all(backend.properties[key] is True for key in TARGET_PROBES)
+        assert backend.properties["has_256b_prefetch"] is (n_probes == 9)
         _clear_all_probe_caches()
         monkeypatch.setattr(spirv_probes, "_probe_library_path", _no_call)
-    assert spawns == [8]  # the five target probes and the three option probes, in one helper
-    assert len(list((tmp_path / "cache" / "spirv_probes").iterdir())) == 8
+    assert spawns == [n_probes]  # the target probes and the three option probes, in one helper
+    assert len(list((tmp_path / "cache" / "spirv_probes").iterdir())) == n_probes
 
 
 # "slow" times out while still reporting, so a fresh helper retries probe 2; in "hang" the fresh helper gets nowhere
@@ -330,7 +359,15 @@ def test_probe_exception_warns_and_returns_false(monkeypatch):
     ("_BF8_DPAS_IR", b"SPV_INTEL_subgroup_matrix_multiply_accumulate_float8"),
     ("_F8_CONVERSIONS_IR", b"SPV_EXT_float8"),
     ("_F4_CONVERSIONS_IR", b"SPV_EXT_ocp_microscaling_types"),
+    ("_PREFETCH_256B_IR", b"SPV_INTEL_2d_block_io"),
 ])
 def test_ir_probe_needs_the_extension(probe_ir, extension):
     # The probe module makes the calls the lowering makes, so it needs the same extension.
     assert extension in spirv_probes._llvm_ir_to_spirv(getattr(spirv_probes, probe_ir))
+
+
+def test_prefetch_probe_has_256_byte_rows():
+    # Rows of at most 64 bytes build on every part with 2D block I/O, so such a probe would pass anywhere.
+    call = re.search(r"PrefetchINTEL\w*\(i32 (\d+), i32 (\d+), i32 \d+, i32 (\d+),", spirv_probes._PREFETCH_256B_IR)
+    elem_bytes, width, blocks = map(int, call.groups())
+    assert elem_bytes * width * blocks == 256
