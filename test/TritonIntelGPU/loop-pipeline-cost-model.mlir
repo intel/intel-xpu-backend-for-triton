@@ -110,8 +110,8 @@ module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32
     tt.return %r : tensor<256x256xf32, #dpas>
   }
 
-  // COM: A stored K x M and B stored N x K, both transposed after the load: the model does not price
-  // COM: an operand fed through a tt.trans, so keep both.
+  // COM: A stored K x M and B stored N x K, both transposed after the load: only B is gapped, and dropping a
+  // COM: gapped B was never measured, so keep both.
   // CHECK-LABEL: tt.func public @gapped_b_keeps_both
   // CHECK:         ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<256x32xbf16>
   tt.func public @gapped_b_keeps_both(%descA: !tt.tensordesc<32x256xbf16>, %descB: !tt.tensordesc<256x32xbf16>) -> tensor<256x256xf32, #dpas> {

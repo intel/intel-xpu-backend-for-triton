@@ -339,8 +339,9 @@ def test_block_tdesc_column_major_load(threads_per_warp, device, tmp_path: pathl
     expected = torch.mm(A.to(torch.float32), B_stored.to(torch.float32).T)
     torch.testing.assert_close(C, expected, atol=1e-1, rtol=1e-2)
     assert 'spirv_Subgroup2DBlockStoreINTEL' in llir or 'GenISA.LSC2DBlockWrite' in llir
-    load_count = llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
-    assert load_count >= 2
+    # B and its tt.trans become one transposed 2D block load.
+    assert 'spirv_Subgroup2DBlockLoadTransposeINTEL' in llir or re.search(
+        r'GenISA\.LSC2DBlockRead\.\w+\([^)]*i1 true, i1 \w+, i32 \d+\)', llir)
 
 
 # ---------------------------------------------------------------------------

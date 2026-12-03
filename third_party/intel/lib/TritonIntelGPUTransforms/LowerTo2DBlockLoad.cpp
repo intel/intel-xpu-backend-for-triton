@@ -102,6 +102,13 @@ public:
     // it to DescriptorLoadOpConversion.
     bool lowerToLoad =
         !tt::tools::getBoolEnv("TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD");
+    SmallVector<tt::DescriptorLoadOp> descLoadOps;
+    mod.walk([&](tt::DescriptorLoadOp op) { descLoadOps.push_back(op); });
+    for (tt::DescriptorLoadOp op : descLoadOps)
+      if (!isDescriptorLoadRowMajor(op)) {
+        op.emitOpError("does not support block_io = \"column_major\"");
+        return signalPassFailure();
+      }
     if (!has2DBlockIO && !lowerToLoad)
       return;
 
@@ -123,13 +130,6 @@ public:
       });
     }
 
-    SmallVector<tt::DescriptorLoadOp> descLoadOps;
-    mod.walk([&](tt::DescriptorLoadOp op) { descLoadOps.push_back(op); });
-    for (tt::DescriptorLoadOp op : descLoadOps)
-      if (!isDescriptorLoadRowMajor(op)) {
-        op.emitOpError("does not support block_io = \"column_major\"");
-        return signalPassFailure();
-      }
     DominanceInfo domInfo(mod);
     if (!has2DBlockIO) {
       for (auto op : descLoadOps)

@@ -355,8 +355,8 @@ Liveness::ValueSetT RegisterPressureAnalysis::computeLiveValues(
 }
 
 /// True if \p value is a descriptor load whose only user is the tt.trans
-/// \p point, in its block. A tt.trans moves no registers, so the two results
-/// are one tile, as the column_major load that this pair replaced was.
+/// \p point, in its block. A tt.trans moves no registers, so the load result
+/// and the tt.trans result are one tile.
 static bool isFoldedIntoTrans(Value value, Operation *point) {
   auto transOp = dyn_cast<triton::TransOp>(point);
   return transOp && transOp.getSrc() == value && value.hasOneUse() &&

@@ -1,7 +1,7 @@
 // RUN: triton-opt %s -tritonintelgpu-hoist-layout-conversions="grf-mode=128" | FileCheck %s
 
-// COM: The 32x16 descriptor load and its tt.trans are one tile. Counted twice at
-// COM: the tt.trans, the projected function peak rejected this hoist.
+// COM: The 32x16 descriptor load and its tt.trans count as one tile, so hoisting
+// COM: the convert stays within the function peak.
 // CHECK-LABEL: @hoist_past_transposed_descriptor_load
 // CHECK: ttg.convert_layout {{.*}} -> tensor<8x16xf16, #ttg.dot_op
 // CHECK: tt.trans

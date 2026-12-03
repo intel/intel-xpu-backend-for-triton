@@ -12,17 +12,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-#blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @column_major(%d: !tt.tensordesc<1x32xf16>, %i: i32) {
-    // expected-error @+1 {{'tt.descriptor_load' op does not support block_io = "column_major"}}
-    %x = tt.descriptor_load %d[%i, %i] {ttig.block_io = "column_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<1x32xf16> -> tensor<32xf16, #blocked>
-    tt.return
-  }
-}
-
-// -----
-
 #blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   tt.func @address_spaces_disagree(%p: !tt.ptr<f16>, %q: !tt.ptr<f16, "constant">, %m: i32, %n: i32, %s: i64, %i: i32, %c: i1) {

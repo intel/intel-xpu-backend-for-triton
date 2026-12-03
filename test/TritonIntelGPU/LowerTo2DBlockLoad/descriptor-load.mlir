@@ -355,3 +355,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     tt.return %1, %0 : tensor<32x64xf16, #dot1>, tensor<64x32xf16, #linear>
   }
 }
+
+// -----
+
+// COM: A tt.trans that is not an inner-dims transpose is kept, even when its
+// COM: result type could be loaded transposed: the 2D block load can only
+// COM: transpose the inner two dims.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4, 2], repCluster = [1, 1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear_o = #ttg.linear<{register = [[1, 0, 0], [2, 0, 0], [4, 0, 0], [8, 0, 0], [16, 0, 0], [0, 0, 32], [0, 1, 0]], lane = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8]], warp = [[0, 0, 16], [0, 0, 0], [0, 0, 0]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: tt.func @descriptor_load_trans_outer_dims
+  tt.func @descriptor_load_trans_outer_dims(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i32, %arg4: i64, %arg5: i64, %batch_idx: i32) -> tensor<2x32x64xf16, #dot1> {
+    %c1_i64 = arith.constant 1 : i64
+    %c0_i32 = arith.constant 0 : i32
+    %desc = tt.make_tensor_descriptor %arg0, [%arg1, %arg2, %arg3], [%arg4, %arg5, %c1_i64] : <f16>, <32x2x64xf16>
+    // CHECK: %[[LOAD:.*]] = ttig.2d_block_load {{.*}} {row_major}
+    // CHECK: tt.trans %[[LOAD]] {order = array<i32: 1, 0, 2>}
+    %0 = tt.descriptor_load %desc[%batch_idx, %c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<32x2x64xf16> -> tensor<32x2x64xf16, #linear_o>
+    %1 = tt.trans %0 {order = array<i32: 1, 0, 2>} : tensor<32x2x64xf16, #linear_o> -> tensor<2x32x64xf16, #dot1>
+    tt.return %1 : tensor<2x32x64xf16, #dot1>
+  }
+}
