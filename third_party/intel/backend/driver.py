@@ -93,7 +93,8 @@ def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]
         return include_dir, []
 
     sycl_dirs = []
-    for f in importlib.metadata.files("intel-sycl-rt"):
+    # files() is None for a dist-info without a RECORD: such an install offers nothing to find.
+    for f in importlib.metadata.files("intel-sycl-rt") or []:
         # sycl/sycl.hpp and sycl/CL/sycl.hpp results in both folders
         # being add: include and include/sycl.
         if "sycl.hpp" in f.name:

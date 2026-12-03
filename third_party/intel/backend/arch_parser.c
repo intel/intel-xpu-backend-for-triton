@@ -6,7 +6,9 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include <cstdint>
 #include <iostream>
+#include <type_traits>
 
 #include <sycl/sycl.hpp>
 
@@ -21,8 +23,42 @@
 // against the oldest headers of the runtime PyTorch links. So an architecture
 // that not every supported release names is matched by its value, the device's
 // Level Zero IP version, which is the same in every release.
-#define ARCH(value)                                                            \
-  static_cast<sycl::ext::oneapi::experimental::architecture>(value##ull)
+namespace arch_value {
+constexpr uint64_t intel_gpu_bmg_g31 = 0x0000000500800000;
+constexpr uint64_t intel_gpu_ptl_h = 0x0000000780000400;
+constexpr uint64_t intel_gpu_ptl_u = 0x0000000780400100;
+constexpr uint64_t intel_gpu_nvl_s = 0x0000000781000400;
+constexpr uint64_t intel_gpu_nvl_u = 0x0000000781400400;
+constexpr uint64_t intel_gpu_nvl_p = 0x00000008c2800000;
+constexpr uint64_t intel_gpu_cri = 0x00000008c2c00000;
+} // namespace arch_value
+
+// Each value is checked against its enumerator whenever the headers name it.
+// __SYCL_COMPILER_VERSION cannot tell which headers do, as release lines
+// overlap: 2025.3.3 (20260319) names three of these and 2026.0.0 (20260331)
+// six, so a 2025.3 patch built after 2026.0.0 would have the newer version
+// without the other three. CRI is first named in 2026.2.0.
+#define CHECK_ARCH(name)                                                       \
+  template <typename A, typename = void>                                       \
+  struct check_##name : std::true_type {};                                     \
+  template <typename A>                                                        \
+  struct check_##name<A, std::void_t<decltype(A::name)>>                       \
+      : std::bool_constant<static_cast<uint64_t>(A::name) ==                   \
+                           arch_value::name> {};                               \
+  static_assert(                                                               \
+      check_##name<sycl::ext::oneapi::experimental::architecture>::value,      \
+      "arch_value::" #name " differs from its value in the SYCL headers");
+
+CHECK_ARCH(intel_gpu_bmg_g31)
+CHECK_ARCH(intel_gpu_ptl_h)
+CHECK_ARCH(intel_gpu_ptl_u)
+CHECK_ARCH(intel_gpu_nvl_s)
+CHECK_ARCH(intel_gpu_nvl_u)
+CHECK_ARCH(intel_gpu_nvl_p)
+CHECK_ARCH(intel_gpu_cri)
+
+#define ARCH(name)                                                             \
+  static_cast<sycl::ext::oneapi::experimental::architecture>(arch_value::name)
 
 extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   sycl::ext::oneapi::experimental::architecture sycl_arch =
@@ -36,7 +72,7 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_arl_s:
     arch = "arl_s";
     break;
-  case ARCH(0x0000000500800000): // intel_gpu_bmg_g31
+  case ARCH(intel_gpu_bmg_g31):
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21:
     arch = "bmg";
     break;
@@ -52,22 +88,22 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc:
     arch = "pvc";
     break;
-  case ARCH(0x0000000780000400): // intel_gpu_ptl_h
+  case ARCH(intel_gpu_ptl_h):
     arch = "ptl_h";
     break;
-  case ARCH(0x0000000780400100): // intel_gpu_ptl_u
+  case ARCH(intel_gpu_ptl_u):
     arch = "ptl_u";
     break;
-  case ARCH(0x0000000781000400): // intel_gpu_nvl_s
+  case ARCH(intel_gpu_nvl_s):
     arch = "nvl_s";
     break;
-  case ARCH(0x0000000781400400): // intel_gpu_nvl_u
+  case ARCH(intel_gpu_nvl_u):
     arch = "nvl_u";
     break;
-  case ARCH(0x00000008c2800000): // intel_gpu_nvl_p
+  case ARCH(intel_gpu_nvl_p):
     arch = "nvl_p";
     break;
-  case ARCH(0x00000008c2c00000): // intel_gpu_cri
+  case ARCH(intel_gpu_cri):
     arch = "cri";
     break;
   case sycl::ext::oneapi::experimental::architecture::unknown:

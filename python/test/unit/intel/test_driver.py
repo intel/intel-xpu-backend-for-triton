@@ -439,6 +439,32 @@ def test_find_sycl_prefers_pytorch_runtime(monkeypatch, recwarn, tmp_path: pathl
         assert not warned, f"unexpected warnings: {warned}"
 
 
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_find_sycl_with_wheel_without_record(monkeypatch, recwarn, tmp_path: pathlib.Path):
+    """An `intel-sycl-rt` install whose dist-info has no RECORD (`importlib.metadata.files()` is None) is skipped.
+
+    `find_sycl` also looks at the wheel when `icpx` is found, so a missing RECORD must not fail the search.
+    """
+    find_sycl_from_wheel = intel_driver._find_sycl_from_wheel
+    oneapi, _, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime=None)
+    # The real wheel finder, reading the metadata faked below.
+    monkeypatch.setattr(intel_driver, "_find_sycl_from_wheel", find_sycl_from_wheel)
+
+    def metadata(name):
+        if name == "intel-sycl-rt":
+            return {"version": "2026.0.0"}
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "metadata", metadata)
+    monkeypatch.setattr(importlib.metadata, "files", lambda name: None)
+
+    assert intel_driver._find_sycl_from_wheel(["include"]) == (["include"], [])
+    include_dir, sycl_dirs, use_sycl_compiler = intel_driver.find_sycl([])
+    assert sycl_dirs == [str(oneapi / "lib")]
+    assert use_sycl_compiler
+    assert not [str(w.message) for w in recwarn]
+
+
 @pytest.mark.parametrize("torch_runtime, builds_against", [
     pytest.param("sycl9.dll", "wheel", id="issue_8200"),
     pytest.param("SYCL8.dll", "oneapi", id="pytorch_links_icpx_runtime"),  # DLL names are case-insensitive
@@ -731,6 +757,18 @@ _ARCHITECTURES = {
     0x9900000000000000: "unknown",
 }
 
+# The architectures every SYCL release Triton builds against names, which `arch_parser.c` matches by enumerator.
+_ARCHITECTURES_EVERY_RELEASE_NAMES = {
+    "intel_gpu_dg2_g10": 0x000000030dc00800,
+    "intel_gpu_pvc": 0x000000030f000700,
+    "intel_gpu_arl_s": 0x0000000311800400,
+    "intel_gpu_mtl_h": 0x0000000311c00400,
+    "intel_gpu_arl_h": 0x0000000312800400,
+    "intel_gpu_bmg_g21": 0x0000000500400400,
+    "intel_gpu_lnl_m": 0x0000000501000400,
+    "unknown": 0x9900000000000000,
+}
+
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="host compilers are looked up as on Linux")
 def test_parse_device_arch_does_not_depend_on_sycl_headers(tmp_path: pathlib.Path):
@@ -744,16 +782,7 @@ def test_parse_device_arch_does_not_depend_on_sycl_headers(tmp_path: pathlib.Pat
     if cxx is None:
         pytest.skip("no host C++ compiler")
     # Headers that name only the architectures every SYCL release Triton builds against names.
-    names = ", ".join(f"{name} = {value:#x}" for name, value in [
-        ("intel_gpu_dg2_g10", 0x000000030dc00800),
-        ("intel_gpu_pvc", 0x000000030f000700),
-        ("intel_gpu_arl_s", 0x0000000311800400),
-        ("intel_gpu_mtl_h", 0x0000000311c00400),
-        ("intel_gpu_arl_h", 0x0000000312800400),
-        ("intel_gpu_bmg_g21", 0x0000000500400400),
-        ("intel_gpu_lnl_m", 0x0000000501000400),
-        ("unknown", 0x9900000000000000),
-    ])
+    names = ", ".join(f"{name} = {value:#x}" for name, value in _ARCHITECTURES_EVERY_RELEASE_NAMES.items())
     (tmp_path / "sycl").mkdir()
     (tmp_path / "sycl" / "sycl.hpp").write_text(
         "#include <cstdint>\n#define __SYCL_COMPILER_VERSION 20240000\n"
@@ -770,6 +799,42 @@ def test_parse_device_arch_does_not_depend_on_sycl_headers(tmp_path: pathlib.Pat
 
     assert {value: parser.parse_device_arch(value) for value in _ARCHITECTURES} == _ARCHITECTURES
     assert parser.parse_device_arch(0x000000030e000500) == ""  # intel_gpu_acm_g11: not one Triton knows
+
+
+# The architectures `arch_parser.c` matches by value, as `device_architecture.def` names them.
+_ARCHITECTURES_BY_VALUE = {
+    "intel_gpu_bmg_g31": 0x0000000500800000,
+    "intel_gpu_ptl_h": 0x0000000780000400,
+    "intel_gpu_ptl_u": 0x0000000780400100,
+    "intel_gpu_nvl_s": 0x0000000781000400,
+    "intel_gpu_nvl_u": 0x0000000781400400,
+    "intel_gpu_nvl_p": 0x00000008c2800000,
+    "intel_gpu_cri": 0x00000008c2c00000,
+}
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="host compilers are looked up as on Linux")
+@pytest.mark.parametrize("wrong", [None, *_ARCHITECTURES_BY_VALUE])
+def test_parse_device_arch_checks_its_values_against_sycl_headers(tmp_path: pathlib.Path, wrong):
+    """`arch_parser.c` fails to build against headers that give one of its values to another architecture."""
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if cxx is None:
+        pytest.skip("no host C++ compiler")
+    # Headers that name all of them, as SYCL 2026.2 does.
+    names = ", ".join(f"{name} = {value:#x}" for name, value in _ARCHITECTURES_EVERY_RELEASE_NAMES.items())
+    names += "".join(f", {name} = {value + (name == wrong):#x}" for name, value in _ARCHITECTURES_BY_VALUE.items())
+    (tmp_path / "sycl").mkdir()
+    (tmp_path / "sycl" / "sycl.hpp").write_text(
+        "#include <cstdint>\n#define __SYCL_COMPILER_VERSION 20260930\n"
+        f"namespace sycl::ext::oneapi::experimental {{ enum class architecture : uint64_t {{ {names} }}; }}\n")
+    source = pathlib.Path(intel_driver.__file__).with_name("arch_parser.c")
+    build = subprocess.run(
+        [cxx, "-x", "c++", "-std=c++17", "-fsyntax-only", "-I",
+         str(tmp_path), str(source)], capture_output=True, text=True)
+    if wrong is None:
+        assert build.returncode == 0, build.stderr
+    else:
+        assert build.returncode != 0 and f"arch_value::{wrong} differs" in build.stderr, build.stderr
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the libraries mapped into this process")
