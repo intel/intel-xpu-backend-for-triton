@@ -15,7 +15,6 @@ import torch
 
 import triton
 import triton.language as tl
-from triton.language.target_info import is_xpu_cri
 
 DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
@@ -28,8 +27,10 @@ def native_binary_auto_grf_kernel(z_ptr, BLOCK: tl.constexpr):
     tl.store(z_ptr + off, a + result)
 
 
-# CRI's larger (512-GRF) register file needs a bigger tile to spill; other
-# targets already spill at 8K (see test_auto_grf in test_driver.py).
-BLOCK = 1024 * 32 if is_xpu_cri() else 1024 * 8
+# A target that escalates to 512 GRFs needs a bigger tile to spill; the 256-GRF
+# ones already spill at 8K (see test_auto_grf in test_driver.py).
+MAX_GRF_MODE = triton.compiler.make_backend(
+    triton.runtime.driver.active.get_current_target()).properties["max_grf_mode"]
+BLOCK = 1024 * 32 if MAX_GRF_MODE == "512" else 1024 * 8
 z = torch.empty(BLOCK, dtype=torch.int32, device=DEVICE)
 native_binary_auto_grf_kernel[(1, )](z, BLOCK=BLOCK, num_warps=2, generate_native_code=True)
