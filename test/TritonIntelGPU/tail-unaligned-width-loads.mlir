@@ -496,6 +496,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [2, 2], A = [16, 16], B = [16, 32], C = [16, 32]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 #dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#bt = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_subgroup_matrix_multiply_accumulate} {
   // CHECK-LABEL: tt.func public @dpas_gemm(
   // MBP-LABEL: tt.func public @dpas_gemm(
@@ -583,5 +584,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
       scf.yield %d : tensor<64x32xf32, #dpas>
     }
     tt.return %r : tensor<64x32xf32, #dpas>
+  }
+
+  // COM: A transposed operand is patched after the transpose, so tt.trans still reads the load and can fold into a
+  // COM: column-major load.
+  // CHECK-LABEL: tt.func public @trans_operand(
+  // CHECK: %[[L:.*]] = tt.descriptor_load
+  // CHECK: scf.if
+  // CHECK: tt.load
+  // CHECK: tt.trans %[[L]]
+  // CHECK: %[[CB:.*]] = ttg.convert_layout {{.*}} -> tensor<32x32xf16, #ttg.dot_op<{opIdx = 1
+  // CHECK: tt.expand_dims {{.*}} {axis = 1 : i32}
+  // CHECK: arith.select {{.*}}, %[[CB]] :
+  // CHECK: tt.dot
+  // MBP-LABEL: tt.func public @trans_operand(
+  // MBP-NOT: tt.descriptor_load {{[^{"]*(\{[^"]*\})?}} : !tt.tensordesc
+  // MBP: tt.return
+  tt.func public @trans_operand(%b: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %y: i32 {tt.divisibility = 32 : i32}, %ta: tensor<64x32xf16, #blocked>) -> tensor<64x32xf32, #dpas> {
+    %c1_i64 = arith.constant 1 : i64
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %K = arith.constant 67 : i32
+    %ldb = arith.constant 128 : i64
+    %zero = arith.constant dense<0.000000e+00> : tensor<64x32xf32, #dpas>
+    %db = tt.make_tensor_descriptor %b, [%c32_i32, %K], [%ldb, %c1_i64] : !tt.ptr<f16>, !tt.tensordesc<32x32xf16, #blocked>
+    %tb = tt.descriptor_load %db[%c0_i32, %y] : !tt.tensordesc<32x32xf16, #blocked> -> tensor<32x32xf16, #blocked>
+    %tt = tt.trans %tb {order = array<i32: 1, 0>} : tensor<32x32xf16, #blocked> -> tensor<32x32xf16, #bt>
+    %ca = ttg.convert_layout %ta : tensor<64x32xf16, #blocked> -> tensor<64x32xf16, #dot0>
+    %cb = ttg.convert_layout %tt : tensor<32x32xf16, #bt> -> tensor<32x32xf16, #dot1>
+    %d = tt.dot %ca, %cb, %zero, inputPrecision = tf32 : tensor<64x32xf16, #dot0> * tensor<32x32xf16, #dot1> -> tensor<64x32xf32, #dpas>
+    tt.return %d : tensor<64x32xf32, #dpas>
   }
 }

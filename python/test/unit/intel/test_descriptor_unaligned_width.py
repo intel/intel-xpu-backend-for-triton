@@ -87,6 +87,9 @@ def test_gemm(dtype, K, trans_b, a_regs, iv, device):
     k, _, _ = _run_gemm(dtype, K, trans_b, iv, 1, device, a_regs=a_regs)
     # A transposed B tile goes through shared memory when A is loaded too.
     _assert_block_io(k, no_slm=not trans_b or a_regs)
+    if trans_b:
+        # The transpose folds into a column-major load in the loop that merges too.
+        assert "tt.trans" not in k.asm["ttgir"]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.int8])
