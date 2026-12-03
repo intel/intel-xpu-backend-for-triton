@@ -622,6 +622,9 @@ def test_descriptor_overlapping_strides_out_of_range_middle_pads(device, with_al
 # 32 f16 elements (64 bytes) against a 64-element (128-byte) head, so rows
 # overlap. A strided view allows that, but a 2D block message needs a pitch no
 # narrower than its width, so the load must read the right values without one.
+# The test checks that the load stays unfused, not that it has no 2D block
+# loads: the unfused rank-3 load may use them over its inner [HEADS, HEAD_DIM]
+# plane, whose pitch is S1.
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
 def test_descriptor_middle_pitch_below_width(device, with_allocator):
@@ -634,9 +637,7 @@ def test_descriptor_middle_pitch_below_width(device, with_allocator):
 
     view = torch.as_strided(a, (TOKENS, HEADS, HEAD_DIM), (S0, S1, 1))
     torch.testing.assert_close(out, view[:, HEAD].to(torch.float32))
-    llir = kernel.asm["llir"]
-    n2d = llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
-    assert n2d == 0, "2D block load with a pitch below its width"
+    assert f"!tt.tensordesc<{TOKENS}x1x{HEAD_DIM}x" in kernel.asm["ttir"], "fused with a pitch below its width"
 
 
 @triton.jit
@@ -666,9 +667,7 @@ def test_descriptor_middle_pitch_below_runtime_width(device, with_allocator):
 
     view = torch.as_strided(a, (TOKENS, HEADS, HEAD_DIM), (S0, S1, 1))
     torch.testing.assert_close(out, view[:, HEAD, :BLOCK_D].to(torch.float32))
-    llir = kernel.asm["llir"]
-    n2d = llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
-    assert n2d == 0, "2D block load with a pitch below its width"
+    assert f"!tt.tensordesc<{TOKENS}x1x{BLOCK_D}x" in kernel.asm["ttir"], "fused with a pitch below its width"
 
 
 @triton.jit
