@@ -33,7 +33,7 @@ namespace ttg = mlir::triton::gpu;
 namespace ttgi = mlir::triton::gpu::intel;
 namespace prefetchcost = mlir::triton::gpu::intel::prefetchcost;
 
-static Attribute allTransitiveUsesHaveDotEncoding(Value val);
+static Attribute allTransitiveUsesHaveDotLayout(Value val);
 
 namespace {
 
@@ -60,7 +60,7 @@ struct PrefetchCandidate {
 
   /// Whether all transitive uses of \p op's result feed a dot operation.
   static bool feedsDot(Operation *op) {
-    return allTransitiveUsesHaveDotEncoding(op->getResult(0)) != nullptr;
+    return allTransitiveUsesHaveDotLayout(op->getResult(0)) != nullptr;
   }
 };
 
@@ -446,7 +446,7 @@ static void appendToYield(scf::ForOp forOp, ArrayRef<Value> newOperands) {
   yieldOp->erase();
 }
 
-static Attribute getDotEncodingFromUser(Operation *user) {
+static Attribute getDotLayoutFromUser(Operation *user) {
   if (user->getNumResults() != 1)
     return nullptr;
 
@@ -458,13 +458,13 @@ static Attribute getDotEncodingFromUser(Operation *user) {
   Attribute layout = tensorType.getEncoding();
   if (isa<ttg::SharedEncodingTrait, ttg::BlockedEncodingAttr,
           ttg::LinearEncodingAttr>(layout))
-    return allTransitiveUsesHaveDotEncoding(res);
+    return allTransitiveUsesHaveDotLayout(res);
   return llvm::dyn_cast_or_null<ttg::DotOperandEncodingAttr>(layout);
 }
 
 /// If all the transitive uses of the given value are the A or B operand of a
 /// dot in the same layout, return that layout. Otherwise return nullptr.
-static Attribute allTransitiveUsesHaveDotEncoding(Value val) {
+static Attribute allTransitiveUsesHaveDotLayout(Value val) {
   Attribute attr;
   LDBG("Checking users of " << val);
   for (Operation *user : val.getUsers()) {
@@ -479,7 +479,7 @@ static Attribute allTransitiveUsesHaveDotEncoding(Value val) {
       if (val == scaledDot.getA() || val == scaledDot.getB())
         dotAttr = encoding;
     } else {
-      dotAttr = getDotEncodingFromUser(user);
+      dotAttr = getDotLayoutFromUser(user);
     }
     if (!dotAttr || (attr != nullptr && attr != dotAttr)) {
       LDBG("no dot attribute found for user: " << *user);

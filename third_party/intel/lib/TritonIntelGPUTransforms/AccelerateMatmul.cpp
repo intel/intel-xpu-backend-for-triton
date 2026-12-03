@@ -549,7 +549,9 @@ public:
       if (emulatedMixed &&
           !emulatedMixedFp4FitsRegisters(op, mod, warpsPerTile, grfEntries))
         return rewriter.notifyMatchFailure(
-            op, "A and the accumulator take most of the registers");
+            op, "A and the accumulator of a warp take more than three "
+                "quarters of the registers, or the accumulator more than a "
+                "quarter (see emulatedMixedFp4FitsRegisters)");
     }
 
     size_t rank = retShape.size();
