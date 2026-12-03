@@ -280,9 +280,17 @@ static bool emulatedMixedFp4FitsRegisters(tt::DotScaledOp op, ModuleOp mod,
   ArrayRef<int64_t> shape = op.getType().getShape();
   int64_t m = shape[0], n = shape[1];
   int64_t k = op.getA().getType().getShape()[1];
-  // Rounded up, so that the estimate is never below the registers taken.
-  int64_t rows = llvm::divideCeil(m, warps[0]);
-  int64_t cols = llvm::divideCeil(n, warps[1]);
+  std::optional<ttgi::DpasEncodingAttr::DPASCapability> dpasCap =
+      ttgi::DpasEncodingAttr::getDPASCapability(mod);
+  if (!dpasCap)
+    return false;
+  // Rounded up, so that the estimate is never below the registers taken, and at
+  // least a DPAS tile: a warp that the shape does not fill (more warps than
+  // tiles along a dimension) still holds a whole one.
+  int64_t rows =
+      std::max<int64_t>(llvm::divideCeil(m, warps[0]), dpasCap->repeatCount);
+  int64_t cols =
+      std::max<int64_t>(llvm::divideCeil(n, warps[1]), dpasCap->executionSize);
   int64_t laneBytes = ttg::TritonGPUDialect::getThreadsPerWarp(mod) * 4;
   int64_t aRegs = llvm::divideCeil(rows * k * 2, laneBytes);
   int64_t cRegs = llvm::divideCeil(rows * cols * 4, laneBytes);
