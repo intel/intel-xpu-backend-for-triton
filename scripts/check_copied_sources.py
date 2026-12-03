@@ -6,9 +6,10 @@ A copy names its original in two comment lines, anywhere in the file:
     copied-from-sha256: <sha256 of the original's content>
 
 Without options, every copy whose original changed is reported with the commits that changed it. After porting what
-applies to the copy, `--update` records the new hashes. `--headers-only` (the pre-commit hook) only checks that each
-header names an existing original. `--changed-since <rev>` (CI) reports only the copies that differ from <rev> or
-whose original does. Staged files are hashed, so line-ending conversion in the checkout does not affect the check.
+applies to a copy, `--update <copy>...` records its new hashes. `--headers-only` (the pre-commit hook) only checks that
+each header is complete and names an existing original. `--changed-since <rev>` (CI) reports only the copies that
+differ from <rev> or whose original does. Staged files are hashed, so line-ending conversion in the checkout does not
+affect the check.
 """
 
 import argparse
@@ -19,7 +20,7 @@ import subprocess
 import sys
 
 SCRIPT = "scripts/check_copied_sources.py"
-HEADER = re.compile(rb"copied-from: *(\S+)[ \t]*\r?\n[^\n]*copied-from-sha256: *([0-9a-f]{64})")
+HEADER = re.compile(rb"copied-from: *(\S+)[ \t]*\r?\n[^\n]*copied-from-sha256: *([0-9a-f]{64})\b")
 
 
 def git(*args):
@@ -36,8 +37,10 @@ def sha256(content):
 
 
 def copies():
-    result = subprocess.run(["git", "grep", "--cached", "-l", "-z", "copied-from-sha256:", "--", ".", f":!{SCRIPT}"],
-                            capture_output=True, check=False)
+    result = subprocess.run([
+        "git", "grep", "--cached", "-l", "-z", "-e", "copied-from:", "-e", "copied-from-sha256:", "--", ".",
+        f":!{SCRIPT}"
+    ], capture_output=True, check=False)
     if result.returncode > 1:  # 1 means no file matches
         sys.exit(result.stderr.decode())
     return [path for path in result.stdout.decode().split("\0") if path]
@@ -73,10 +76,12 @@ def update(copy):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--headers-only", action="store_true", help="only check that each header names an existing file")
+    mode.add_argument("--headers-only", action="store_true",
+                      help="only check that each header is complete and names an existing file")
     mode.add_argument("--changed-since", metavar="REV",
                       help="only report copies that differ from REV or whose original does")
-    mode.add_argument("--update", action="store_true", help="record the current hashes of the originals")
+    mode.add_argument("--update", nargs="+", metavar="COPY",
+                      help="record the current hashes of these copies' originals")
     return parser.parse_args()
 
 
@@ -84,9 +89,9 @@ def check(copy, args, changed):
     """Print the problems of one copy and return (broken header or missing original, behind its original)."""
     content = staged(copy)
     headers = HEADER.findall(content)
-    broken = len(headers) != content.count(b"copied-from-sha256:")
+    broken = content.count(b"copied-from:") != len(headers) or content.count(b"copied-from-sha256:") != len(headers)
     if broken:
-        print(f"{copy}: every copied-from-sha256 line needs a copied-from: <path> line right above it")
+        print(f"{copy}: each copied-from: <path> line needs a copied-from-sha256: <64 hex digits> line right below it")
     behind = outdated = False
     for path, recorded in headers:
         original, recorded = path.decode(), recorded.decode()
@@ -102,7 +107,7 @@ def check(copy, args, changed):
             for line in commits_since(original, recorded):
                 print(f"  {line}")
             behind = True
-    if args.update and outdated:
+    if outdated and copy in (args.update or ()):
         update(copy)
     return broken, behind
 
@@ -112,17 +117,25 @@ def main():
     toplevel = git("rev-parse", "--show-toplevel")
     if toplevel is None:
         sys.exit("not in a git repository")
-    os.chdir(toplevel.decode().strip())
+    toplevel = os.path.realpath(toplevel.decode().strip())
+    if args.update:
+        args.update = [os.path.relpath(os.path.realpath(path), toplevel).replace(os.sep, "/") for path in args.update]
+    os.chdir(toplevel)
+    found = copies()
+    unknown = set(args.update or ()) - set(found)
+    if unknown:
+        sys.exit("no copied-from header in " + ", ".join(sorted(unknown)))
     changed = None
     if args.changed_since:
         diff = git("diff", "--cached", "--name-only", "-z", args.changed_since)
         if diff is None:
             sys.exit(f"cannot compare with {args.changed_since}")
         changed = set(diff.decode().split("\0"))
-    results = [check(copy, args, changed) for copy in copies()]
-    if any(behind for _, behind in results):
-        print(f"Port what applies to the copies, then run python3 {SCRIPT} --update.")
-    return 1 if any(broken or behind for broken, behind in results) else 0
+    results = {copy: check(copy, args, changed) for copy in found}
+    behind = [copy for copy, (_, is_behind) in results.items() if is_behind]
+    if behind:
+        print(f"Port what applies to these copies, then run: python3 {SCRIPT} --update " + " ".join(behind))
+    return 1 if behind or any(broken for broken, _ in results.values()) else 0
 
 
 if __name__ == "__main__":
