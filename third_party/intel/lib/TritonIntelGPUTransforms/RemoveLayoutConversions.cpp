@@ -1,3 +1,4 @@
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -1319,7 +1320,7 @@ void LayoutRematerialization::rewriteSlice(
     SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
     ttg::ConvertLayoutOp convertOp, IRMapping &mapping) {
-  bool enableForLoopSupport = mlir::triton::tools::getBoolEnv(
+  bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
   SetVector<Operation *> opsToRewrite;

@@ -1,4 +1,5 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
+#include "intel/include/Utils/GetEnv.h"
 
 #include "intel/include/Analysis/RegisterPressure.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
@@ -1345,7 +1346,7 @@ class TritonIntelGPUHoistLayoutConversionsPass
     }
     settleFunction();
 
-    if (mlir::triton::tools::getBoolEnv("TRITON_INTEL_HLC_STATS")) {
+    if (mlir::triton::intel_env::getBoolEnv("TRITON_INTEL_HLC_STATS")) {
       llvm::errs() << "[HoistLayoutConversions] considered=" << NumConsidered
                    << " hoisted=" << NumHoisted
                    << " rejected_function_peak_exact="

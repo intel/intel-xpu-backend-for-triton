@@ -10,8 +10,9 @@ compiled binary is served from the on-disk cache. That is worst for the
 There are three ways a knob can legitimately reach the key, and
 `test_every_intel_knob_is_cache_classified` requires every knob to use one:
 
-1. Its env var is in `CACHE_INVALIDATING_ENV_VARS` (`Tools/Sys/GetEnv.h`).
-   `get_cache_invalidating_env_vars()` reads that set out of the *process
+1. Its env var is in the backend's `CACHE_INVALIDATING_ENV_VARS`
+   (`intel/include/Utils/GetEnv.h`), whose values `XPUBackend.hash()` folds in.
+   `intel.get_cache_invalidating_env_vars()` reads that set out of the *process
    environment*, so this works for a knob read only from Python just as well as
    for one read from C++ -- and `knobs.base_knobs.__set__` mirrors programmatic
    assignment into `os.environ`, so it covers that too. This is the only option
@@ -35,6 +36,7 @@ from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton._internal_testing import is_xpu
 from triton.backends.intel.compiler import XPUOptions
+from triton.backends.intel.native import intel
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.runtime import driver
 from triton.runtime.cache import get_cache_key
@@ -135,13 +137,13 @@ def test_every_intel_knob_is_cache_classified():
 def test_knob_env_var_is_cache_invalidating(knob, monkeypatch):
     env_var = knobs.intel.knob_descriptors[knob].key
     monkeypatch.setenv(env_var, "1")
-    assert env_var in get_cache_invalidating_env_vars()
+    assert env_var in intel.get_cache_invalidating_env_vars()
 
 
 @pytest.mark.parametrize("env_var", INVALIDATING_RAW_ENV_VARS)
 def test_raw_env_var_is_cache_invalidating(env_var, monkeypatch):
     monkeypatch.setenv(env_var, "1")
-    assert env_var in get_cache_invalidating_env_vars()
+    assert env_var in intel.get_cache_invalidating_env_vars()
 
 
 @pytest.mark.parametrize("knob, field", sorted(KNOBS_REFLECTED_IN_OPTIONS.items()))
