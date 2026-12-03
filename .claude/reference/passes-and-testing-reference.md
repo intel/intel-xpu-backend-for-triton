@@ -225,6 +225,8 @@ module attributes {
 
 ### Architecture Detection Functions
 
+Kept for out-of-tree callers; in python/test, tutorials, benchmarks and utils use `xpu_properties()` or the compiled kernel instead (pre-commit hook `no-xpu-arch-name-checks`).
+
 From `triton/_internal_testing.py`:
 
 ```python
@@ -249,6 +251,7 @@ is_xpu_xe3p()    # Same as is_xpu_cri()
 ### Device Capability Checks
 
 From `triton/_internal_testing.py`:
+- `xpu_properties(target=None)`: the Intel backend's properties for `target` (default: the current device), the keys the compiler decides from
 - `check_type_supported(dtype, device)` — xfails on unsupported dtypes (e.g., float64)
 - `check_threads_supported(num_warps, threads_per_warp, device)` — xfails on unsupported warp/workgroup sizes
 

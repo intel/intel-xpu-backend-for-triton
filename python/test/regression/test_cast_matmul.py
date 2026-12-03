@@ -11,9 +11,8 @@ import pytest
 import torch
 
 import triton
-import triton.runtime as tr
 import triton.language as tl
-from triton._internal_testing import is_hip_cdna3, is_cuda, is_hip
+from triton._internal_testing import is_hip_cdna3, is_cuda, is_hip, xpu_properties
 
 pytestmark = pytest.mark.enable_warmup(min_capability=9)
 
@@ -97,8 +96,7 @@ def test_cast_matmul(M, K, N, BLOCK_K, BLOCK_M, BLOCK_N, w_dtype, x_dtype, out_d
         pytest.xfail("skip the same input dtype")
     if "float64" in (x_dtype, w_dtype) and any(t.startswith("float8") for t in (x_dtype, w_dtype)):
         pytest.xfail("FP8 to FP64 conversion is not supported")
-    if device == "xpu" and "float64" in (w_dtype,
-                                         x_dtype) and not tr.driver.active.get_current_target().arch['has_fp64']:
+    if device == "xpu" and "float64" in (w_dtype, x_dtype) and not xpu_properties()['has_fp64']:
         pytest.xfail("float64 not supported on current xpu hardware")
     x_dtype: torch.dtype = getattr(torch, x_dtype)
     w_dtype: torch.dtype = getattr(torch, w_dtype)
