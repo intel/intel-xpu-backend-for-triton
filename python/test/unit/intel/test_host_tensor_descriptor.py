@@ -13,13 +13,13 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 
 def _has_2d_block_io():
     """Check if current device supports 2D block I/O."""
-    return triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False)
+    return xpu_properties()['has_2d_block_io']
 
 
 @triton.jit
