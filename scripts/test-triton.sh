@@ -58,6 +58,7 @@ TEST:
     --sglang-kda
     --sglang-spec
     --sglang-memory
+    --sglang-diffusion
     --sglang-e2e
     --install-sglang
     --install-sgl-kernel-xpu
@@ -124,6 +125,7 @@ TEST_SGLANG_GDN=false
 TEST_SGLANG_KDA=false
 TEST_SGLANG_SPEC=false
 TEST_SGLANG_MEMORY=false
+TEST_SGLANG_DIFFUSION=false
 TEST_SGLANG_E2E=false
 INSTALL_SGLANG=false
 INSTALL_SGL_KERNEL_XPU=false
@@ -338,6 +340,11 @@ while (( $# != 0 )); do
       ;;
     --sglang-memory)
       TEST_SGLANG_MEMORY=true
+      TEST_DEFAULT=false
+      shift
+      ;;
+    --sglang-diffusion)
+      TEST_SGLANG_DIFFUSION=true
       TEST_DEFAULT=false
       shift
       ;;
@@ -1018,6 +1025,7 @@ run_sglang_tests() {
   run_sglang_kda_tests
   run_sglang_spec_tests
   run_sglang_memory_tests
+  run_sglang_diffusion_tests
   run_sglang_e2e_tests
 }
 
@@ -1140,6 +1148,20 @@ run_sglang_memory_tests() {
   TRITON_TEST_SUITE=sglang_memory \
     run_pytest_command -vvv \
       test/registered/kernels/ops/memory/test_paged_allocator.py
+}
+
+run_sglang_diffusion_tests() {
+  echo "********************************************************"
+  echo "******  Running SGLang diffusion tests           *******"
+  echo "********************************************************"
+
+  enter_sglang_test_env
+  # Wan causal-VAE cache kernels (Wan2.2 VAE encode/decode).
+  # Only these tests of test_layout.py: the rest of the file covers CUDA-only kernels.
+  TRITON_TEST_SUITE=sglang_diffusion \
+    run_pytest_command -vvv \
+      test/registered/kernels/ops/diffusion/test_layout.py::test_cat_pad_channels_last_3d_bitwise \
+      test/registered/kernels/ops/diffusion/test_layout.py::test_dup_up3d_add_bitwise
 }
 
 run_sglang_e2e_tests() {
@@ -1710,6 +1732,9 @@ test_triton() {
   fi
   if [ "$TEST_SGLANG_MEMORY" == true ]; then
     run_sglang_memory_tests
+  fi
+  if [ "$TEST_SGLANG_DIFFUSION" == true ]; then
+    run_sglang_diffusion_tests
   fi
   if [ "$TEST_SGLANG_E2E" == true ]; then
     run_sglang_e2e_tests
