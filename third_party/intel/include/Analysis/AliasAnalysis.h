@@ -46,8 +46,9 @@ namespace mlir::triton::intel {
 ///
 /// Every two tracked pointers MayAlias: distinct entry-block pointer arguments
 /// can point into one buffer, and the analysis has no offset or range
-/// reasoning to prove two pointers disjoint. The root sets are exposed through
-/// `getPointerRoots` for callers that reason about arguments themselves.
+/// reasoning to prove two pointers disjoint. `getPointerRoots` reports
+/// provenance (which arguments a pointer comes from); distinct roots do not
+/// imply NoAlias.
 ///
 /// If the dataflow solver fails to initialize, `getPointerRoots` reports
 /// every pointer as `NotTracked`.

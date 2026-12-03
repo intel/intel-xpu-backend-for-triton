@@ -321,7 +321,7 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
       const AliasInfo &info = lattice->getValue();
       if (info.isUnknown() || info.isUninitialized()) {
         // Uninitialized (bottom) also treated as Unknown: the solver never
-        // resolved this pointer, so we cannot prove NoAlias.
+        // resolved this pointer, so its roots are not known.
         snap.unknown = true;
       } else {
         for (Value r : info.getRoots())
@@ -351,6 +351,8 @@ AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
     return peers;
 
   // Any two tracked ops may alias (see the class comment).
+  // `queryOp` is in `memOps` here, so `memOps.size() - 1` cannot wrap.
+  peers.reserve(memOps.size() - 1);
   for (Operation *op : memOps)
     if (op != queryOp)
       peers.push_back(op);
