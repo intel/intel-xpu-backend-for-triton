@@ -23,6 +23,7 @@ from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
 from triton.backends.driver import expand_signature, get_kernel_argument_layout, wrap_handle_tensordesc_impl
 from . import native
+from .errors import IntelGPUError
 
 # A hard-coded cache version that can be updated when we know that the cached file is invalid and
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
@@ -324,6 +325,10 @@ class SpirvUtils:
         self.shared_library.init_PyKernelArgType.restype = ctypes.py_object
         self.shared_library.init_PyKernelArgType.argtypes = tuple()
 
+        self.shared_library.set_intel_gpu_error_class.restype = ctypes.py_object
+        self.shared_library.set_intel_gpu_error_class.argtypes = (ctypes.py_object, )
+        self.shared_library.set_intel_gpu_error_class(IntelGPUError)
+
     def __getattribute__(self, name):
         if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "sycl_queue_memset",
                     "build_signature_metadata", "init_PyKernelArgType"):
@@ -354,7 +359,6 @@ class SpirvUtils:
         try:
             *loaded, build_flags = self.shared_library.load_binary(args)
         except Exception as e:
-            from .errors import IntelGPUError
             from triton.runtime.errors import OutOfResources
             if isinstance(e, OutOfResources):
                 raise
@@ -817,6 +821,7 @@ class XPULauncher(object):
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
         self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
+        self._benchmark_state = triton.runtime.driver.active._benchmark_state
         # load_binary replaces them with the flags the loader settled on.
         self.build_flags = metadata.build_flags
         # Last, so that a launcher whose construction fails leaves no record.
@@ -870,6 +875,9 @@ class XPULauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
+        launched_grf_modes = self._benchmark_state.launched_grf_modes
+        if launched_grf_modes is not None:
+            launched_grf_modes.append(_grf_mode_of(kernel_metadata))
         global_scratch = None
         profile_scratch = None
         # Most kernels need no scratch memory; skip the allocator setup on the launch hot path for them.
@@ -917,10 +925,49 @@ class XPULauncher(object):
                     args)
 
 
+@lru_cache
+def _zero_fill_kernel():
+    """L2 flush kernel that can be compiled in any GRF mode."""
+    import triton.language as tl
+
+    @triton.jit
+    def _zero_fill(ptr, n, BLOCK: tl.constexpr):
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        tl.store(ptr + offs, tl.zeros([BLOCK], dtype=ptr.dtype.element_ty), mask=offs < n)
+
+    return _zero_fill
+
+
+def _grf_mode_of(metadata):
+    """GRF mode a kernel runs in, as a `grf_mode` launch option."""
+    if metadata.grf_mode == "auto":
+        return "default"  # IGC picks the mode, which is not visible here
+    if metadata.grf_mode != "default":
+        return metadata.grf_mode  # explicit: 128, 160, 192, 256 or 512
+    # The mode of a `default` kernel can still be raised by the large-GRF retry, which sets a build flag.
+    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", metadata.build_flags)
+    return match.group(1) if match else "default"
+
+
+def _has_launch_hooks():
+    """Whether a launch hook is registered. The knobs hold hook chains, but code may also assign a function or None."""
+    hooks = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
+    return any(getattr(hook, "calls", hook) for hook in hooks)
+
+
+class _BenchmarkState(threading.local):
+    """State of the autotune benchmarker, one copy per thread so that concurrent benchmarks do not share it."""
+    # GRF mode of the L2 flush kernel.
+    flush_grf_mode = "default"
+    # GRF modes of the kernels launched while the benchmark waits to learn the mode of its kernel, else None.
+    launched_grf_modes = None
+
+
 class XPUDriver(DriverBase):
 
     def __init__(self):
         self.launcher_cls = XPULauncher
+        self._benchmark_state = _BenchmarkState()
         try:
             from torch._C import _xpu_getCurrentRawStream, _xpu_getDevice
             self.get_current_device = _xpu_getDevice
@@ -1023,17 +1070,45 @@ class XPUDriver(DriverBase):
         return ty_to_cpp(ty)
 
     def get_benchmarker(self):
+        return self._grf_matched_do_bench
+
+    def _grf_matched_do_bench(self, fn, *args, **kwargs):
+        """Flush L2 in the GRF mode of the first timed kernel, so its runs pay no GRF-mode switch (#8465)."""
         from triton.testing import do_bench
-        return do_bench
+
+        state = self._benchmark_state
+        saved = state.flush_grf_mode, state.launched_grf_modes  # a benchmark can run inside another one
+        state.launched_grf_modes = []
+        try:
+            return do_bench(fn, *args, **kwargs)
+        finally:
+            state.flush_grf_mode, state.launched_grf_modes = saved
 
     def get_empty_cache_for_benchmark(self):
         import torch
+
+        state = self._benchmark_state
+        if state.launched_grf_modes is not None:
+            # `do_bench` gets here once, after its first run of the kernel and before it estimates the run time.
+            launched, state.launched_grf_modes = state.launched_grf_modes, None
+            state.flush_grf_mode = launched[0] if launched else "default"
 
         # We maintain a buffer of 256 MB that we clear
         # before each kernel call to make sure that the L2 cache
         # doesn't contain any input data before the run
         cache_size = 256 * 1024 * 1024
-        return torch.empty(int(cache_size // 4), dtype=torch.int, device='xpu')
+        cache = torch.empty(int(cache_size // 4), dtype=torch.int, device='xpu')
+        if state.flush_grf_mode != "default":
+            # Compile the flush kernel now, so that its compile time does not end up in that estimate.
+            self.clear_cache(cache)
+        return cache
 
     def clear_cache(self, cache):
-        cache.zero_()
+        grf_mode = self._benchmark_state.flush_grf_mode
+        if grf_mode == "default" or _has_launch_hooks():
+            # A launch hook (for example the profiler) would treat the flush kernel as a kernel of the user.
+            cache.zero_()
+        else:
+            block = 1024
+            _zero_fill_kernel()[(triton.cdiv(cache.numel(), block), )](cache, cache.numel(), BLOCK=block,
+                                                                       grf_mode=grf_mode)

@@ -39,33 +39,28 @@
 static std::vector<std::pair<sycl::device, ze_device_handle_t>>
     g_sycl_l0_device_list;
 
-// Cache for IntelGPUError exception class
+// IntelGPUError, set by `set_intel_gpu_error_class`: the backend's package
+// name differs between builds, so it is not imported here by name.
 static PyObject *g_intel_gpu_error_class = nullptr;
 // Cache for OutOfResources exception class (autotune-friendly)
 static PyObject *g_out_of_resources_class = nullptr;
 
+extern "C" EXPORT_FUNC PyObject *set_intel_gpu_error_class(PyObject *cls) {
+  if (cls == nullptr || !PyExceptionClass_Check(cls)) {
+    PyErr_SetString(PyExc_TypeError, "expected an exception class");
+    return NULL;
+  }
+  Py_INCREF(cls);
+  PyObject *prev = g_intel_gpu_error_class;
+  g_intel_gpu_error_class = cls;
+  Py_XDECREF(prev);
+  Py_RETURN_NONE;
+}
+
 static PyObject *getIntelGPUErrorClass() {
-  if (g_intel_gpu_error_class != nullptr) {
-    return g_intel_gpu_error_class;
-  }
-
-  PyObject *module = PyImport_ImportModule("triton.backends.intel.errors");
-  if (module == nullptr) {
-    PyErr_SetString(PyExc_ImportError,
-                    "cannot import triton.backends.intel.errors");
-    return NULL;
-  }
-
-  g_intel_gpu_error_class = PyObject_GetAttrString(module, "IntelGPUError");
-  Py_DECREF(module);
-
-  if (g_intel_gpu_error_class == nullptr) {
-    PyErr_SetString(
-        PyExc_AttributeError,
-        "cannot find IntelGPUError in triton.backends.intel.errors");
-    return NULL;
-  }
-
+  if (g_intel_gpu_error_class == nullptr)
+    PyErr_SetString(PyExc_RuntimeError,
+                    "set_intel_gpu_error_class was not called");
   return g_intel_gpu_error_class;
 }
 
@@ -620,9 +615,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   // JIT time and has no access to the module attributes the compile-time
   // consumers read. Default "256" preserves this call's own pre-existing
   // behaviour on a missing argument (it previously resolved to "unknown",
-  // which already selected 256) -- the same absence-preserves-status-quo
-  // principle as `RegisterPressure.cpp`'s divergent 512 default; see that
-  // file's comment if either fallback's rationale ever changes.
+  // which already selected 256).
   const char *resolvedMaxGRFMode =
       (maxGRFMode != nullptr && maxGRFMode[0] != '\0') ? maxGRFMode : "256";
 
@@ -1691,6 +1684,8 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
 
   if (launchFailed) {
     PyObject *exc_class = getIntelGPUErrorClass();
+    if (!exc_class)
+      PyErr_Clear();
     PyErr_Format(exc_class ? exc_class : PyExc_RuntimeError,
                  "Error during Intel kernel launch: %s", launchError.c_str());
     PyBuffer_Release(&signature);

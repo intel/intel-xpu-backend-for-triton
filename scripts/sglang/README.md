@@ -34,6 +34,7 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 | `--sglang-kda` | `registered/attention/test_kda_kernels.py` |
 | `--sglang-spec` | `registered/spec/dspark/test_dspark_kernel_parity.py` |
 | `--sglang-memory` | `registered/kernels/ops/memory/test_paged_allocator.py` |
+| `--sglang-diffusion` | `registered/kernels/ops/diffusion/test_layout.py`: `test_cat_pad_channels_last_3d_bitwise`, `test_dup_up3d_add_bitwise` |
 | `--sglang-e2e` | `registered/xpu/test_xpu_basic.py` |
 
 Two things to know before editing this:
@@ -164,6 +165,26 @@ and hardcodes `device="cuda"`; `sglang-test-fix.patch` switches both to
 |---|---|
 | `alloc_extend_kernel`, `alloc_decode_kernel` | `kernels/ops/memory/allocator.py` |
 
+`--sglang-diffusion`, the Wan causal-VAE cache kernels that Wan2.2 T2V/I2V run in
+VAE encode and decode (#9050):
+
+| Kernels | Source |
+|---|---|
+| `_cat_pad_cl3d` (`cat_pad_channels_last_3d`), `_dup_up3d_add_kernel` (`dup_up3d_add`) | `kernels/ops/diffusion/layout/wan_causal_cache_triton.py` |
+
+Both tests compare bitwise against the aten chain the kernels replace. The rest
+of `test_layout.py` tests other kernels, outside #9050, and is not run. Some of
+them are CUDA-only (FlashAttention varlen, the CUDA causal-Conv3d JIT, the USP
+head-merge JIT), and the NHWC upsample test hardcodes `"cuda"` although the
+kernel is Triton. The Triton tests for `head_group_copy_triton.py`,
+`ulysses_qkv_triton.py` and `varlen_pack_pad_triton.py` already pass on XPU with
+the patch applied. `test_wan_cached_conv_chunk_loop_bitwise` reaches `_cat_pad_cl3d` through the Wan
+VAE too, but needs `sgl_kernel` (`multimodal_gen/runtime/layers/activation.py`)
+and `cache_dit`, so it is left out as well. `sglang-test-fix.patch` makes the
+device, the module gate and the RNG seeding device-agnostic, and
+`install-sglang.sh` installs `imageio` and `diffusers` from the diffusion extra,
+which the file's `sglang.multimodal_gen` imports need.
+
 `--sglang-e2e`. The only suite that runs a real forward pass, so the only one
 that reaches these two - every other suite builds `ForwardBatch` directly and
 passes `positions` in by hand, bypassing `ForwardBatch.init_new`:
@@ -196,9 +217,10 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 | `--sglang-moe` | 110 passed | 46s |
 | `--sglang-mamba` | 940 passed, 16 skipped upstream | 19s |
 | `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 30 passed, 1 skipped upstream; the other five files: 147 passed, 5 skipped | 9s + 19s |
-| `--sglang-kda` | 1 passed, 19 skipped upstream | 18s |
+| `--sglang-kda` | 16 passed, 5 skipped (4 CUDA-only, 1 ROCm-only) | 190s |
 | `--sglang-spec` | 1 passed, 20 subtests | 35s |
 | `--sglang-memory` | 2 passed, 120 subtests | 38s |
+| `--sglang-diffusion` | 60 passed | 41s |
 | `--sglang-e2e` | not measured locally - needs model weights and a server launch | - |
 
 ## Known gaps
@@ -245,7 +267,17 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   lever for that; it moves the cost to the first call per configuration and
   needs `icpx` at test time, which the CI shell already provides via
   `setvars.sh`.
-- **CUDA-only tests.** Three of four `test_kda_kernels.py` classes skip themselves.
+- **CUDA-only KDA tests.** Four `test_kda_kernels.py` tests skip on XPU: SGLang
+  turns packed decode off on XPU (`supports_packed_decode`, and
+  `supports_packed_decode_safe_gate` is `is_cuda()`), and `match_cutedsl_decode`
+  emits PTX inline asm. The Triton packed-decode kernel itself is covered by the
+  direct `TestKDAPackedDecode` cases.
+- **`_rotary_embedding_kernel`** (`kernels/ops/diffusion/rope/rotary_triton.py`,
+  the Wan DiT RoPE, #9050) has no SGLang test to enable: upstream only tests
+  its torch fallback (`unit/utils/test_diffusion_torch_fallback.py`, CPU). The
+  GPU tests that reach `apply_rotary_embedding` only use it as a reference,
+  inside FlashInfer-based (`test_rmsnorm_interleaved_rope.py`) or full-model
+  (`test_model_fast_paths.py`) tests.
 - **e2e is smoke only.** `--sglang-e2e` asserts throughput, not numerics, so a
   subtly wrong position id or token-pool write still passes. No SGLang test
   checks those two kernels against a reference.
@@ -282,7 +314,7 @@ Matrix entries, one report artifact each, aggregated by the `reports` job:
 | `sglang-quant` | `--sglang-quant` |
 | `sglang-moe` | `--sglang-moe` |
 | `sglang-mamba` | `--sglang-mamba` |
-| `sglang-rest` | `--sglang-gdn`, `--sglang-kda`, `--sglang-spec`, `--sglang-memory` |
+| `sglang-rest` | `--sglang-gdn`, `--sglang-kda`, `--sglang-spec`, `--sglang-memory`, `--sglang-diffusion` |
 | `sglang-e2e` | `--sglang-e2e` |
 
 The short suites share `sglang-rest`, like `vllm-rest`. `sglang-e2e` gets its own
