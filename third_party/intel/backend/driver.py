@@ -17,7 +17,8 @@ from functools import cached_property, lru_cache
 from triton import knobs
 import triton
 from triton.runtime import _allocation
-from triton.runtime.build import _build, platform_key, _load_module_from_path
+from triton.runtime.build import platform_key, _load_module_from_path
+from .build import _build
 from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
