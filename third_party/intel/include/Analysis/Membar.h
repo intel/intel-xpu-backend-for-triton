@@ -4,9 +4,12 @@
 #include "triton/Analysis/Allocation.h"
 
 namespace mlir {
-namespace triton::membar {
+namespace triton {
+class BufferRegionAnalysis;
+namespace membar {
 struct SMemAccess;
 }
+} // namespace triton
 namespace intel {
 /// Intel-specific callback to filter operations that need no barriers between
 /// each other.
@@ -17,6 +20,14 @@ namespace intel {
 bool membarFilter(const triton::membar::SMemAccess &source,
                   const triton::membar::SMemAccess &sink,
                   Allocation & /*allocation*/);
+
+/// Place shared memory barriers with the upstream Membar cut solver. This is
+/// membar::placeBarriers in Shared mode with `membarFilter`, plus two Intel
+/// changes: `membarFilter` also sees implicit scratch accesses, and when it
+/// costs nothing extra, barriers stay out of the range between a shared memory
+/// read and the last use of the value it read.
+LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
+                            triton::BufferRegionAnalysis &regions);
 } // namespace intel
 } // namespace mlir
 
