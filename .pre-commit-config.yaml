@@ -89,7 +89,7 @@ repos:
       exclude: ^third_party/intel/include/Utils/GetEnv\.h$
 
     # The backend's C++ module is `libtriton.intel` only in tree; `triton.backends.intel.native` finds it in both
-    # builds.
+    # builds. `third_party/proton` is intentionally outside `files` (its instrumentation hook is in-tree-only, #8552).
     - id: no-libtriton-intel-imports
       name: Import the Intel C++ module through triton.backends.intel.native
       language: pygrep
