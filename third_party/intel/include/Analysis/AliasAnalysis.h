@@ -44,19 +44,21 @@ namespace mlir::triton::intel {
 ///   - an "unknown" marker, meaning the origin is opaque (e.g., passes
 ///     through `arith.select`, or any producer not in the passthrough set).
 ///
-/// Two pointers MayAlias iff either has the unknown marker, or their root
-/// sets intersect. An unknown pointer conservatively MayAlias every tracked
-/// pointer.
+/// Every two tracked pointers MayAlias: distinct entry-block pointer arguments
+/// can point into one buffer, and the analysis has no offset or range
+/// reasoning to prove two pointers disjoint. `getPointerRoots` reports
+/// provenance (which arguments a pointer comes from); distinct roots do not
+/// imply NoAlias.
 ///
-/// If the dataflow solver fails to initialize, every query conservatively
-/// returns the full set of memory-effect ops in the function (minus self).
+/// If the dataflow solver fails to initialize, `getPointerRoots` reports
+/// every pointer as `NotTracked`.
 class AliasAnalysis {
 public:
   explicit AliasAnalysis(triton::FuncOp func);
 
-  /// Returns all memory-effect ops in the same function whose pointer operand
-  /// may alias `queryOp`'s pointer, in program order. Excludes `queryOp`
-  /// itself. An empty result means no aliasing peer was found.
+  /// Returns every other tracked op in the same function, in program order:
+  /// any two tracked ops may alias (see the class comment). Excludes
+  /// `queryOp` itself.
   /// `queryOp` must be a tracked op. Tracked ops fall into two categories:
   ///   1. "Modeled" types — `tt.load`, `tt.store`, `tt.atomic_rmw`,
   ///      `tt.atomic_cas`, and any `tt.descriptor_*` op.
@@ -96,16 +98,6 @@ public:
   PointerRootsResult getPointerRoots(mlir::Value ptr) const;
 
 private:
-  /// Returns true if the snapshots for pointers `a` and `b` may alias.
-  /// Either snapshot being `unknown` (opaque origin or missing from the map)
-  /// forces MayAlias; otherwise their root sets must intersect.
-  bool mayAlias(mlir::Value a, mlir::Value b) const;
-
-  /// `true` when dataflow initialization failed — forces every query to return
-  /// the full memOps list (minus self). This is a correctness fallback, not
-  /// policy.
-  bool pessimizeAll = false;
-
   /// Snapshot of the dataflow lattice element for a tracked pointer.
   struct RootSnapshot {
     /// Set of root SSA values this pointer may resolve to. Only meaningful

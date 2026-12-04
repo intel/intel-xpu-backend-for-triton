@@ -290,8 +290,7 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
     // ops fall back to the descriptor value as an opaque sentinel, and the
     // other four types (load/store/atomic_rmw/atomic_cas) directly return
     // a required operand. For interface-tracked ops, `ptr` may be null:
-    // the op has no pointer-like operand and will be treated as a universal
-    // MayAlias peer by `getAliasingMemOps`.
+    // the op has no pointer-like operand.
     assert((!modeled || ptr) && "modeled op returned null pointer");
     memOps.push_back(op);
     memOpPtrs.push_back(ptr); // may be null for interface-tracked ops
@@ -301,17 +300,14 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
   std::unique_ptr<DataFlowSolver> solver = createDataFlowSolver();
   AliasDataflow *analysis = solver->load<AliasDataflow>();
   if (failed(solver->initializeAndRun(func))) {
-    LDBG("dataflow solver failed; pessimizing every query");
-    pessimizeAll = true;
+    LDBG("dataflow solver failed; no pointer roots recorded");
     return;
   }
 
   // Snapshot AliasInfo for every tracked memory-op pointer.
   auto snapshotRoots = [&](Value ptr) {
     // Interface-tracked ops with no pointer-like operand are tracked with a
-    // null ptr; they act as universal MayAlias peers and are handled
-    // purely by the short-circuit in `getAliasingMemOps`, not by the
-    // pointer-roots map.
+    // null ptr and have no roots to record.
     if (!ptr)
       return;
     if (pointerRoots.contains(ptr))
@@ -325,7 +321,7 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
       const AliasInfo &info = lattice->getValue();
       if (info.isUnknown() || info.isUninitialized()) {
         // Uninitialized (bottom) also treated as Unknown: the solver never
-        // resolved this pointer, so we cannot prove NoAlias.
+        // resolved this pointer, so its roots are not known.
         snap.unknown = true;
       } else {
         for (Value r : info.getRoots())
@@ -354,44 +350,15 @@ AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
   if (!queryTracked)
     return peers;
 
-  Value qPtr = getMemOpPointer(queryOp);
-  // qPtr may be null: interface-tracked op with no pointer-like operand.
-  // Such an op acts as a universal MayAlias peer in both directions.
-
-  if (pessimizeAll) {
-    for (Operation *op : memOps)
-      if (op != queryOp)
-        peers.push_back(op);
-    return peers;
-  }
-
-  for (auto [mPtr, mOp] : llvm::zip(memOpPtrs, memOps)) {
-    if (mOp == queryOp)
-      continue;
-    // Null qPtr or null peer ptr: one side has no resolvable pointer, so
-    // MayAlias conservatively. Otherwise consult the dataflow snapshot.
-    if (!qPtr || !mPtr || mayAlias(qPtr, mPtr))
-      peers.push_back(mOp);
-  }
+  // Any two tracked ops may alias (see the class comment).
+  // `queryOp` is in `memOps` here, so `memOps.size() - 1` cannot wrap.
+  peers.reserve(memOps.size() - 1);
+  for (Operation *op : memOps)
+    if (op != queryOp)
+      peers.push_back(op);
 
   LDBG("getAliasingMemOps(" << *queryOp << "): " << peers.size() << " peer(s)");
   return peers;
-}
-
-bool AliasAnalysis::mayAlias(Value a, Value b) const {
-  auto itA = pointerRoots.find(a);
-  auto itB = pointerRoots.find(b);
-  // A pointer with no entry is treated as Unknown (it was never seeded).
-  bool aUnknown = itA == pointerRoots.end() || itA->second.unknown;
-  bool bUnknown = itB == pointerRoots.end() || itB->second.unknown;
-  if (aUnknown || bUnknown)
-    return true;
-  const DenseSet<Value> &ra = itA->second.roots;
-  const DenseSet<Value> &rb = itB->second.roots;
-  for (const Value &v : ra)
-    if (rb.count(v))
-      return true;
-  return false;
 }
 
 AliasAnalysis::PointerRootsResult
