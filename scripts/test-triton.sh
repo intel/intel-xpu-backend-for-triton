@@ -1103,6 +1103,9 @@ run_sglang_gdn_tests() {
   # Triton kernels of the Qwen3.5 hybrid layers: the GDN projection splits and
   # gated RMSNorm, and the QK norm and sigmoid output gate of the attention
   # layers. sglang-test-fix.patch makes them device-agnostic.
+  # test/manual/layers/test_fused_sigmoid_mul.py is not registered upstream, but
+  # it is the only test of the 3D strided gate qwen3_5.py passes; it already
+  # uses get_device().
   TRITON_TEST_SUITE=sglang_gdn \
     run_pytest_command -vvv \
       test/registered/attention/test_chunk_gated_delta_rule.py \
@@ -1110,6 +1113,7 @@ run_sglang_gdn_tests() {
       test/registered/attention/test_gdn_prefill_layout.py \
       test/registered/kernels/ops/attention/test_gdn_mis_output.py \
       test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py \
+      test/manual/layers/test_fused_sigmoid_mul.py \
       test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
 }
 
@@ -1189,6 +1193,7 @@ run_liger_install() {
     cd Liger-Kernel
     git checkout "$(<../benchmarks/third_party/liger/liger-pin.txt)"
     echo "Liger-Kernels commit: '$(git rev-parse HEAD)'"
+    # liger-fix.patch is anchored to the commit in liger-pin.txt; regenerate it when the pin changes
     git apply ../benchmarks/third_party/liger/liger-fix.patch --allow-empty
     cd ..
   fi
@@ -1196,7 +1201,8 @@ run_liger_install() {
   if ! pip list | grep "liger_kernel" ; then
     # Liger requires transformers<5.0
     # https://github.com/linkedin/Liger-Kernel/issues/978
-    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets -e Liger-Kernel
+    # pillow: without it the multimodal tests (llava, mllama, paligemma, gemma3) fail or are skipped
+    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets pillow -e Liger-Kernel
   fi
 }
 
@@ -1208,6 +1214,8 @@ run_liger_tests() {
 
   run_liger_install
   run_test_deps_install
+  # Needed for --skip-from-file with scripts/skiplist/*/liger.txt
+  pip install 'pytest-skip>=0.3.0'
   TRITON_TEST_SUITE=liger \
     run_pytest_command -vvv Liger-Kernel/test/
 }
