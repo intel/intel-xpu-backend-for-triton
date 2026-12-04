@@ -1,16 +1,22 @@
-# Clones PyTorch (or loads from cache) to directory "pytorch".
-# Uses the existing Python.
+# Clones PyTorch (or loads from cache) to directory "pytorch", or to "<workspace>/pytorch" when workspace is set.
+# Uses the existing Python; on Windows, the venv in .venv when there is one.
 # Within one workflow run, one job can upload the wheel (upload_artifact) and the others install it (download_artifact).
-# Across runs, a cache miss installs the wheel that wheels-pytorch-linux.yml built on main when the cache key matches.
+# Across runs, a cache miss installs the wheel that wheels-pytorch-linux.yml (on Windows wheels-pytorch-windows.yml)
+# built on main when the cache key matches.
+# On Windows, only source mode is supported.
 # Sets the following environment variables:
 # * PYTORCH_REPO
 # * PYTORCH_COMMIT_ID
 # * PYTORCH_VERSION
+# * PYTORCH_PATH
 name: setup-pytorch
 description: Build and install PyTorch wheels
 inputs:
+  workspace:
+    description: Directory for the PyTorch tree as a bash path (Windows callers pass a short one such as /c/gh<run_id>), keep empty for the current directory
+    default: ""
   oneapi:
-    description: Directory with oneAPI BaseKit
+    description: Directory with oneAPI BaseKit (Linux only)
     default: /opt/intel/oneapi
   repository:
     description: Repository name with owner
@@ -25,7 +31,7 @@ inputs:
     description: "enabled, read-only (load from cache, never save) or disabled"
     default: enabled
   lts:
-    description: Build for LTS driver (limits TORCH_XPU_ARCH_LIST to pvc only)
+    description: Build for LTS driver (limits TORCH_XPU_ARCH_LIST to pvc only, Linux only)
     default: "false"
   upload_artifact:
     description: Upload the PyTorch wheel as an artifact with this name (source mode), keep empty to skip
@@ -78,8 +84,18 @@ runs:
           echo "PYTHON_VERSION=$PYTHON_VERSION" >> "$GITHUB_ENV"
         fi
 
+    - name: Set PyTorch path
+      shell: bash
+      run: |
+        if [[ -n "${{ inputs.workspace }}" ]]; then
+          echo "PYTORCH_PATH=${{ inputs.workspace }}/pytorch" | tee -a "$GITHUB_ENV"
+        else
+          echo "PYTORCH_PATH=pytorch" | tee -a "$GITHUB_ENV"
+        fi
+
     # PyTorch build process expects Intel oneAPI in /opt/intel/oneapi
     - name: Set up oneAPI
+      if: runner.os == 'Linux'
       shell: bash
       run: |
         if [[ -d /opt/intel/oneapi ]]; then
@@ -91,24 +107,49 @@ runs:
         sudo mkdir -p /opt/intel
         sudo ln -sfT ${{ inputs.oneapi }} /opt/intel/oneapi
 
+    # The compiler version stands for the oneAPI installation in the Windows cache key
+    - name: Identify oneAPI version (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+        $oneapi_version = @(icx --version)[0]
+        echo "ONEAPI_VERSION=$oneapi_version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    # Windows keys have their own prefix, so a Linux wheel or cache entry never matches a Windows one
     - name: Generate PyTorch cache key
       id: generate-pytorch-cache-key
       shell: bash
       env:
-        # Increase this value to reset cache, also after changing the Build PyTorch step
+        # Increase this value to reset cache, also after changing a Build PyTorch step
         CACHE_NUMBER: 20
       run: |
-        ONEAPI_LINK=$(readlink /opt/intel/oneapi || true)
-        ONEAPI_KEY=$(sha256sum /opt/intel/installed.txt 2> /dev/null | cut -d\  -f1 || true)
+        if [[ "${{ runner.os }}" == "Windows" ]]; then
+          ONEAPI_LINK=""
+          ONEAPI_KEY="$ONEAPI_VERSION"
+          KEY_PREFIX=pytorch-windows
+        else
+          ONEAPI_LINK=$(readlink /opt/intel/oneapi || true)
+          ONEAPI_KEY=$(sha256sum /opt/intel/installed.txt 2> /dev/null | cut -d\  -f1 || true)
+          KEY_PREFIX=pytorch
+        fi
         PYTORCH_CACHE_KEY=$(echo $PYTHON_VERSION $PYTORCH_COMMIT_ID ${{ hashFiles('scripts/patch-pytorch.sh', 'scripts/patch/**') }} ${{ inputs.mode }}${ONEAPI_KEY}${ONEAPI_LINK} ${{ inputs.lts }} | sha256sum - | cut -d\  -f1)
         echo "PYTORCH_CACHE_KEY=$PYTORCH_CACHE_KEY" | tee -a "$GITHUB_ENV"
-        echo "pytorch_cache_key=pytorch-$PYTORCH_CACHE_KEY-$CACHE_NUMBER" >> "$GITHUB_OUTPUT"
+        echo "pytorch_cache_key=$KEY_PREFIX-$PYTORCH_CACHE_KEY-$CACHE_NUMBER" >> "$GITHUB_OUTPUT"
+
+    # The Windows runners are not known to have /cache, so the Windows cache uses a directory created here
+    - name: Create PyTorch cache directory (Windows)
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        mkdir -p /c/pytorch-cache
 
     - name: Load PyTorch from a cache
       id: pytorch-cache
       uses: ./.github/actions/load
       with:
-        path: pytorch
+        root: ${{ runner.os == 'Windows' && '/c/pytorch-cache' || '/cache' }}
+        path: ${{ env.PYTORCH_PATH }}
         key: ${{ steps.generate-pytorch-cache-key.outputs.pytorch_cache_key }}
         enabled: ${{ inputs.cache != 'disabled' }}
 
@@ -128,6 +169,9 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        PRODUCER: ${{ runner.os == 'Windows' && 'wheels-pytorch-windows.yml' || 'wheels-pytorch-linux.yml' }}
+        ARTIFACT_PREFIX: ${{ runner.os == 'Windows' && 'pytorch-windows-py' || 'pytorch-py' }}
+        VENV_BIN: ${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}
       run: |
         LOCAL_KEY="${{ steps.generate-pytorch-cache-key.outputs.pytorch_cache_key }}"
         if [[ -n "${{ inputs.download_artifact }}" ]]; then
@@ -152,9 +196,9 @@ runs:
         # A separate venv keeps triton-utils dependencies out of the job's environment
         if ! {
           python -m venv "$RUNNER_TEMP/triton-utils-venv" &&
-          "$RUNNER_TEMP/triton-utils-venv/bin/pip" install "$GITHUB_WORKSPACE/scripts/triton_utils" &&
-          "$RUNNER_TEMP/triton-utils-venv/bin/triton-utils" wheels \
-            --latest-wf-run-pattern .github/workflows/wheels-pytorch-linux.yml \
+          "$RUNNER_TEMP/triton-utils-venv/$VENV_BIN/pip" install "$GITHUB_WORKSPACE/scripts/triton_utils" &&
+          "$RUNNER_TEMP/triton-utils-venv/$VENV_BIN/triton-utils" wheels \
+            --latest-wf-run-pattern ".github/workflows/$PRODUCER" \
             --wheel-set torch \
             --python-version "$PYTHON_VERSION" \
             -D "$RUNNER_TEMP/pytorch-main-wheel" \
@@ -163,7 +207,7 @@ runs:
           echo "::notice::PyTorch wheel lookup on main failed, building from source"
           exit 0
         fi
-        WHEEL_DIR="$RUNNER_TEMP/pytorch-main-wheel/pytorch-py$PYTHON_VERSION"
+        WHEEL_DIR="$RUNNER_TEMP/pytorch-main-wheel/$ARTIFACT_PREFIX$PYTHON_VERSION"
         if [[ ! -f "$WHEEL_DIR/pytorch-cache-key.txt" ]]; then
           echo "::notice::No PyTorch wheel for Python $PYTHON_VERSION on main, building from source"
           exit 0
@@ -182,6 +226,11 @@ runs:
     - name: Clone PyTorch repository
       if: ${{ steps.pytorch-cache.outputs.status == 'miss' }}
       uses: actions/checkout@v5
+      # On Windows, check out symlinks as plain files: the save action's cp -rLT fails on them (one in a submodule points to its parent)
+      env:
+        GIT_CONFIG_COUNT: ${{ runner.os == 'Windows' && '1' || '0' }}
+        GIT_CONFIG_KEY_0: core.symlinks
+        GIT_CONFIG_VALUE_0: 'false'
       with:
         repository: ${{ env.PYTORCH_REPO }}
         ref: ${{ env.PYTORCH_COMMIT_ID }}
@@ -189,15 +238,24 @@ runs:
         submodules: ${{ inputs.mode == 'source' && steps.find-wheel.outputs.found != 'true' && 'recursive' || 'false' }}
         path: pytorch
 
+    # actions/checkout clones only inside the job's workspace
+    - name: Move PyTorch repository to the workspace
+      if: ${{ steps.pytorch-cache.outputs.status == 'miss' && inputs.workspace != '' }}
+      shell: bash
+      run: |
+        rm -rf "$PYTORCH_PATH"
+        mkdir -p "$(dirname "$PYTORCH_PATH")"
+        mv -T pytorch "$PYTORCH_PATH"
+
     - name: Apply additional PR patches
       if: ${{ steps.pytorch-cache.outputs.status == 'miss' && inputs.repository == 'pytorch/pytorch' && inputs.mode == 'source' }}
       shell: bash
       run: |
-        cd pytorch
-        ../scripts/patch-pytorch.sh
+        cd "$PYTORCH_PATH"
+        "$GITHUB_WORKSPACE/scripts/patch-pytorch.sh"
 
     - name: Build PyTorch
-      if: ${{ steps.pytorch-cache.outputs.status == 'miss' && inputs.mode == 'source' && steps.find-wheel.outputs.found != 'true' }}
+      if: ${{ runner.os == 'Linux' && steps.pytorch-cache.outputs.status == 'miss' && inputs.mode == 'source' && steps.find-wheel.outputs.found != 'true' }}
       shell: bash
       run: |
         source ${{ inputs.oneapi }}/setvars.sh
@@ -209,7 +267,7 @@ runs:
           export TORCH_XPU_ARCH_LIST="pvc,bmg,dg2,arl-h,mtl-h"
         fi
 
-        cd pytorch
+        cd "$PYTORCH_PATH"
         # FIXME: Compatibility with versions of CMake older than 3.5 has been removed, this brakes compilation of third_party/protobuf:
         # CMake Error at third_party/protobuf/cmake/CMakeLists.txt:2 (cmake_minimum_required)
         pip install 'cmake<4.0.0'
@@ -223,31 +281,73 @@ runs:
         USE_XCCL=1 USE_STATIC_MKL=1 python -m build --wheel --no-isolation 2>&1 | grep -v \
           "Double arithmetic operation is not supported on this platform with FP64 conversion emulation mode (poison FP64 kernels is enabled)." | grep -v '^$'
 
+    # The same build as scripts/install-pytorch.sh on Windows
+    - name: Build PyTorch (Windows)
+      if: ${{ runner.os == 'Windows' && steps.pytorch-cache.outputs.status == 'miss' && inputs.mode == 'source' && steps.find-wheel.outputs.found != 'true' }}
+      shell: pwsh
+      # PyTorch's CMake clones torch-xpu-ops here; check out its symlinks as plain files too (see Clone PyTorch repository)
+      env:
+        GIT_CONFIG_COUNT: '1'
+        GIT_CONFIG_KEY_0: core.symlinks
+        GIT_CONFIG_VALUE_0: 'false'
+      run: |
+        if (Test-Path .venv\Scripts\activate.ps1) { .venv\Scripts\activate.ps1 }
+        Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+        # Required to build on Windows
+        $env:CMAKE_SHARED_LINKER_FLAGS = "/FORCE:MULTIPLE"
+        $env:CMAKE_MODULE_LINKER_FLAGS = "/FORCE:MULTIPLE"
+        $env:CMAKE_EXE_LINKER_FLAGS = "/FORCE:MULTIPLE"
+        $env:TORCH_XPU_ARCH_LIST = "bmg,dg2,arl-h,mtl-h"
+        bash -c @'
+        set -euo pipefail
+        cd $PYTORCH_PATH
+        pip install 'cmake<4.0.0'
+        pip install -r requirements.txt
+        pip install cmake ninja
+        # Ref https://github.com/pytorch/pytorch/blob/8c2e45008282cf5202b72a0ecb0c2951438abeea/.ci/pytorch/windows/setup_build.bat#L23
+        curl -k https://s3.amazonaws.com/ossci-windows/libuv-1.40.0-h8ffe710_0.tar.bz2 -o libuv-1.40.0-h8ffe710_0.tar.bz2
+        mkdir -p libuv-1.40.0
+        tar -xvjf libuv-1.40.0-h8ffe710_0.tar.bz2 -C libuv-1.40.0
+        export libuv_ROOT=$PWD/libuv-1.40.0/Library
+        cp $libuv_ROOT/bin/uv.dll torch/lib/uv.dll
+        USE_XCCL=1 USE_STATIC_MKL=1 python -m build --wheel --no-isolation
+        '@
+
     - name: Use PyTorch wheel
       if: ${{ steps.find-wheel.outputs.found == 'true' }}
       shell: bash
+      env:
+        PRODUCER: ${{ runner.os == 'Windows' && 'wheels-pytorch-windows.yml' || 'wheels-pytorch-linux.yml' }}
       run: |
-        mkdir -p pytorch/dist
-        cp "${{ steps.find-wheel.outputs.dir }}"/*.whl pytorch/dist/
+        mkdir -p "$PYTORCH_PATH/dist"
+        cp "${{ steps.find-wheel.outputs.dir }}"/*.whl "$PYTORCH_PATH/dist/"
         if [[ "${{ steps.find-wheel.outputs.from }}" == "main" ]]; then
-          echo "::notice::Installing the PyTorch wheel from the latest wheels-pytorch-linux.yml run on main"
+          echo "::notice::Installing the PyTorch wheel from the latest $PRODUCER run on main"
         fi
 
     - name: Install PyTorch (built from source)
-      if: ${{ inputs.mode == 'source' }}
+      if: ${{ runner.os == 'Linux' && inputs.mode == 'source' }}
       shell: bash
       run: |
         source ${{ inputs.oneapi }}/setvars.sh
-        pip install pytorch/dist/*.whl
+        pip install "$PYTORCH_PATH"/dist/*.whl
+
+    - name: Install PyTorch (Windows)
+      if: ${{ runner.os == 'Windows' && inputs.mode == 'source' }}
+      shell: pwsh
+      run: |
+        if (Test-Path .venv\Scripts\activate.ps1) { .venv\Scripts\activate.ps1 }
+        bash -c 'pip install "$PYTORCH_PATH"/dist/*.whl'
 
     - name: Install PyTorch (from wheels)
-      if: ${{ inputs.mode == 'wheels' }}
+      if: ${{ runner.os == 'Linux' && inputs.mode == 'wheels' }}
       shell: bash
       run: |
         source ${{ inputs.oneapi }}/setvars.sh
         pip install torch --index-url https://download.pytorch.org/whl/nightly/xpu
 
     - name: Get PyTorch version
+      if: runner.os == 'Linux'
       shell: bash
       run: |
         source ${{ inputs.oneapi }}/setvars.sh
@@ -259,7 +359,7 @@ runs:
       shell: bash
       run: |
         mkdir -p "$RUNNER_TEMP/pytorch-wheel-upload"
-        cp pytorch/dist/*.whl "$RUNNER_TEMP/pytorch-wheel-upload/"
+        cp "$PYTORCH_PATH"/dist/*.whl "$RUNNER_TEMP/pytorch-wheel-upload/"
         echo "${{ steps.generate-pytorch-cache-key.outputs.pytorch_cache_key }}" > "$RUNNER_TEMP/pytorch-wheel-upload/pytorch-cache-key.txt"
         echo "$PYTORCH_COMMIT_ID" > "$RUNNER_TEMP/pytorch-wheel-upload/pytorch-commit.txt"
 
@@ -274,12 +374,32 @@ runs:
         compression-level: 0
         retention-days: ${{ inputs.upload_retention_days }}
 
+    # Keep the build directory (large, not needed to install the wheel) out of the host cache on Windows
+    - name: Remove PyTorch build directory (Windows)
+      if: ${{ runner.os == 'Windows' && steps.pytorch-cache.outputs.status == 'miss' }}
+      shell: bash
+      run: |
+        rm -rf "$PYTORCH_PATH/build"
+
     # A wheel from download_artifact may have another key (a mismatch only warns), keep it out of the cache.
     # A wheel from main has this runner's key, so its tree (no submodules, no build directory) is cached.
     - name: Save PyTorch to a cache
       if: ${{ steps.pytorch-cache.outputs.status == 'miss' && steps.find-wheel.outputs.from != 'run' }}
       uses: ./.github/actions/save
       with:
+        root: ${{ runner.os == 'Windows' && '/c/pytorch-cache' || '/cache' }}
         path: ${{ steps.pytorch-cache.outputs.path }}
         dest: ${{ steps.pytorch-cache.outputs.dest }}
         enabled: ${{ inputs.cache == 'enabled' }}
+
+    # After the upload and the cache save; in the producer (upload_artifact) an import failure on this runner
+    # does not fail the run, so the wheel is still shared with other runs
+    - name: Get PyTorch version (Windows)
+      if: runner.os == 'Windows'
+      continue-on-error: ${{ inputs.upload_artifact != '' }}
+      shell: pwsh
+      run: |
+        if (Test-Path .venv\Scripts\activate.ps1) { .venv\Scripts\activate.ps1 }
+        Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+        python -c 'import torch; print(torch.__version__)' | Tee-Object -Variable PYTORCH_VERSION
+        echo "PYTORCH_VERSION=$PYTORCH_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
