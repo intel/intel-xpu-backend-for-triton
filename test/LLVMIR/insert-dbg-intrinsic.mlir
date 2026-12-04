@@ -67,3 +67,53 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
     llvm.return
   }
 }
+
+// -----
+
+// COM: A tensor value (a struct holding the thread's elements) is described as
+// COM: one array variable, with one fragment per element.
+#loc = loc("tensor.py":1:0)
+#loc1 = loc("tensor.py":2:0)
+#loc2 = loc("tensor.py":3:0)
+#loc3 = loc("x"(#loc1))
+#loc4 = loc("y"(#loc2))
+// CHECK: #[[FLOAT:di_basic_type[0-9]*]] = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "float", sizeInBits = 32, encoding = DW_ATE_float>
+// CHECK: #[[ARRAY:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_array_type, {{.*}}baseType = #[[FLOAT]], sizeInBits = 64, elements = #llvm.di_subrange<count = 2 : i64>>
+// CHECK: #[[X:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "x", {{.*}}type = #[[ARRAY]]>
+// CHECK-NOT: name = "x"
+// CHECK: llvm.func @tensor_kernel
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @tensor_kernel(%arg0: f32, %arg1: f32) {
+    // CHECK: llvm.intr.dbg.value #[[X]] #llvm.di_expression<[DW_OP_LLVM_fragment(0, 32)]> = %arg0 : f32
+    // CHECK: llvm.intr.dbg.value #[[X]] #llvm.di_expression<[DW_OP_LLVM_fragment(32, 32)]> = %arg1 : f32
+    %0 = llvm.mlir.undef : !llvm.struct<(f32, f32)> loc(#loc3)
+    %1 = llvm.insertvalue %arg0, %0[0] : !llvm.struct<(f32, f32)> loc(#loc3)
+    %2 = llvm.insertvalue %arg1, %1[1] : !llvm.struct<(f32, f32)> loc(#loc3)
+    %3 = llvm.extractvalue %2[0] : !llvm.struct<(f32, f32)> loc(#loc4)
+    llvm.return
+  } loc(#loc)
+}
+
+// -----
+
+// COM: With one element per thread, the variable keeps the element's scalar
+// COM: type and gets no fragment: LLVM rejects a fragment that covers the
+// COM: entire variable.
+#loc = loc("tensor.py":1:0)
+#loc1 = loc("tensor.py":2:0)
+#loc2 = loc("tensor.py":3:0)
+#loc3 = loc("x"(#loc1))
+#loc4 = loc("y"(#loc2))
+// CHECK: #[[INT:di_basic_type[0-9]*]] = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "int", sizeInBits = 32, encoding = DW_ATE_signed>
+// CHECK-NOT: DW_TAG_array_type
+// CHECK: #[[X:di_local_variable[0-9]*]] = #llvm.di_local_variable<{{.*}}name = "x", {{.*}}type = #[[INT]]>
+// CHECK: llvm.func @single_element_kernel
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @single_element_kernel(%arg0: i32) {
+    // CHECK: llvm.intr.dbg.value #[[X]] = %arg0 : i32
+    %0 = llvm.mlir.undef : !llvm.struct<(i32)> loc(#loc3)
+    %1 = llvm.insertvalue %arg0, %0[0] : !llvm.struct<(i32)> loc(#loc3)
+    %2 = llvm.extractvalue %1[0] : !llvm.struct<(i32)> loc(#loc4)
+    llvm.return
+  } loc(#loc)
+}
