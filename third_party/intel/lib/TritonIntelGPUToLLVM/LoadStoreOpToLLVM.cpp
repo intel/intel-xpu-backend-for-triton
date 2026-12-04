@@ -1,5 +1,6 @@
 #include "Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -99,7 +100,8 @@ static bool hasEpilogueMath(Value storedVal) {
 static bool allowStoreColumnBlockFold(Operation *op, Value storedVal) {
   auto mod = op->getParentOfType<ModuleOp>();
   return !mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName()) &&
-         !tools::getBoolEnv("TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE") &&
+         !mlir::triton::intel_env::getBoolEnv(
+             "TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE") &&
          !hasEpilogueMath(storedVal);
 }
 
@@ -696,10 +698,10 @@ struct LoadStoreConversionBase {
     // bypass this path entirely). Predicating them costs IGC's folding of the
     // uniformly-true predicates that the control-flow form exposes; that trade
     // measured favorable on Xe2, see issue #7090.
-    static const std::optional<bool> usePredicatedLoad =
-        tools::isEnvValueBool(tools::getStrEnv("TRITON_INTEL_PREDICATED_LOAD"));
+    static const std::optional<bool> usePredicatedLoad = tools::isEnvValueBool(
+        mlir::triton::intel_env::getStrEnv("TRITON_INTEL_PREDICATED_LOAD"));
     static const std::optional<bool> usePredicatedStore = tools::isEnvValueBool(
-        tools::getStrEnv("TRITON_INTEL_PREDICATED_STORE"));
+        mlir::triton::intel_env::getStrEnv("TRITON_INTEL_PREDICATED_STORE"));
 
     // SPIRV predicated load/store does not support volatile qualifier.
     if constexpr (std::is_same_v<OpType, LoadOp>) {
@@ -943,7 +945,7 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
       return false;
 
     std::optional<bool> enableBlockIOForAllLayout =
-        mlir::triton::tools::isEnvValueBool(mlir::triton::tools::getStrEnv(
+        mlir::triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
             "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
 
     // Only lower operation with dpas layout encoding.
@@ -1002,7 +1004,7 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
       return false;
 
     std::optional<bool> enableBlockIOForAllLayout =
-        mlir::triton::tools::isEnvValueBool(mlir::triton::tools::getStrEnv(
+        mlir::triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
             "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
     if (enableBlockIOForAllLayout.has_value() &&
         !enableBlockIOForAllLayout.value() && !hasDpasEncoding(tensorTy) &&
@@ -1260,8 +1262,9 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
           numDPASOperandsPerLoad(dpasLayout.getDPASInstShapeC());
       // Block 2D loads multiple Cs.
       if (cfg.numElemsPerLoad >= elemsPerLanePerDPASInst) {
-        static const bool multipleCPerLoad = triton::tools::getBoolEnv(
-            "TRITON_INTEL_2DBLOCK_MULTIPLE_C_MATRICES_PER_LOAD");
+        static const bool multipleCPerLoad =
+            mlir::triton::intel_env::getBoolEnv(
+                "TRITON_INTEL_2DBLOCK_MULTIPLE_C_MATRICES_PER_LOAD");
         // Use the C instruction shape only when the clamped tile holds it.
         if (!isTransposeRequired && !multipleCPerLoad && numDPASOperands) {
           assert(numPackedVals == 1 &&
@@ -2464,7 +2467,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     if (!type || op.getIsVolatile() || valueElemTy.isInteger(1) ||
         cast<PointerType>(getElementTypeOrSelf(op.getPtr().getType()))
                 .getAddressSpace() != PtrAddrSpace::Global ||
-        tools::getBoolEnv("TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
+        mlir::triton::intel_env::getBoolEnv(
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
       return std::nullopt;
     std::optional<SubGroupBlockRead> read = matchSubGroupBlockRead(
         type,
@@ -3657,7 +3661,8 @@ struct DescriptorLoadOpConversion
                            RankedTensorType resultType, Type valueElemTy,
                            unsigned descRank, ArrayRef<int32_t> blockLevelDims,
                            PaddingOption padding) const {
-    if (tools::getBoolEnv("TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
+    if (mlir::triton::intel_env::getBoolEnv(
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
       return std::nullopt;
     std::optional<SubGroupBlockRead> read = matchSubGroupBlockRead(
         resultType,

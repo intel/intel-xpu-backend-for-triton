@@ -601,17 +601,6 @@ void init_gluon_ir(py::module_ &m) {
              return ttg::AMDWmmaEncodingAttr::get(
                  ctx, version, ctaLayout, transposed, cgaLayout, instrShape);
            })
-      .def("get_intel_dpas_layout",
-           [](GluonOpBuilder &self, unsigned repeatCount,
-              unsigned systolicDepth, unsigned executionSize,
-              unsigned opsPerChannel, std::vector<unsigned> &warpsPerCTA,
-              std::vector<unsigned> &repCluster,
-              unsigned threadsPerWarp) -> Attribute {
-             auto ctx = self.getContext();
-             return ttg::intel::DpasEncodingAttr::get(
-                 ctx, repeatCount, systolicDepth, executionSize, opsPerChannel,
-                 warpsPerCTA, repCluster, threadsPerWarp);
-           })
       .def("get_padded_shared_layout",
            [](GluonOpBuilder &self, std::vector<unsigned> &intervals,
               std::vector<unsigned> &paddings,
