@@ -610,6 +610,10 @@ class intel_knobs(base_knobs):
     disable_optimize_load_masks: env_bool = env_bool("TRITON_INTEL_DISABLE_OPTIMIZE_LOAD_MASKS", False)
     disable_canonicalize_pointers: env_bool = env_bool("TRITON_INTEL_DISABLE_CANONICALIZE_POINTERS", True)
     enable_loop_distribution: env_bool = env_bool("TRITON_INTEL_ENABLE_LOOP_DISTRIBUTION", False)
+    # Run loop distribution only on the loops its profitability cost model
+    # accepts. `enable_loop_distribution` takes precedence and distributes
+    # every legal loop.
+    enable_loop_distribution_cost_model: env_bool = env_bool("TRITON_INTEL_ENABLE_LOOP_DISTRIBUTION_COST_MODEL", False)
     enable_sub_32_dpas: env_bool = env_bool("TRITON_INTEL_ENABLE_DPAS_FOR_WARP_SIZE_32", False)
     # Default for the `prefetch_cost_model` option: let the pipeliner drop a gapped dot operand's prefetch
     # (issue #8652). Off by default, since whether that wins depends on the launch and the operand pitches.

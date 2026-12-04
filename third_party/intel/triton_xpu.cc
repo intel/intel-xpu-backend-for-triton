@@ -204,8 +204,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
       "add_reduce_variable_liveness",
       gpu::intel::createTritonIntelGPUReduceVariableLiveness, std::string,
       bool);
-  ADD_PASS_WRAPPER_0("add_loop_distribute",
-                     gpu::intel::createTritonIntelGPULoopDistribute);
+  ADD_PASS_OPTION_WRAPPER_4("add_loop_distribute",
+                            gpu::intel::createTritonIntelGPULoopDistribute,
+                            bool, unsigned, std::string, std::string);
   ADD_PASS_WRAPPER_0("add_code_sinking",
                      gpu::intel::createTritonIntelGPUCodeSinking);
   ADD_PASS_WRAPPER_0("add_annotate_cache_control",
