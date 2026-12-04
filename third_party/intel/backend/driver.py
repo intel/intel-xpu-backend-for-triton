@@ -877,7 +877,7 @@ class XPULauncher(object):
                  launch_exit_hook, *args):
         launched_grf_modes = self._benchmark_state.launched_grf_modes
         if launched_grf_modes is not None:
-            launched_grf_modes.append(_grf_mode_of(kernel_metadata))
+            launched_grf_modes.append(_grf_mode_of(kernel_metadata.grf_mode, self.build_flags))
         global_scratch = None
         profile_scratch = None
         # Most kernels need no scratch memory; skip the allocator setup on the launch hot path for them.
@@ -938,14 +938,14 @@ def _zero_fill_kernel():
     return _zero_fill
 
 
-def _grf_mode_of(metadata):
+def _grf_mode_of(grf_mode, build_flags):
     """GRF mode a kernel runs in, as a `grf_mode` launch option."""
-    if metadata.grf_mode == "auto":
+    if grf_mode == "auto":
         return "default"  # IGC picks the mode, which is not visible here
-    if metadata.grf_mode != "default":
-        return metadata.grf_mode  # explicit: 128, 160, 192, 256 or 512
+    if grf_mode != "default":
+        return grf_mode  # explicit: 128, 160, 192, 256 or 512
     # The mode of a `default` kernel can still be raised by the large-GRF retry, which sets a build flag.
-    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", metadata.build_flags)
+    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", build_flags)
     return match.group(1) if match else "default"
 
 

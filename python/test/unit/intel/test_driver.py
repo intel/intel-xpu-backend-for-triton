@@ -910,8 +910,7 @@ def test_benchmarker_warms_up_flush_before_estimate(device, monkeypatch, grf_mod
     ("512", "", "512"),
 ])
 def test_grf_mode_of(grf_mode, build_flags, expected):
-    metadata = collections.namedtuple("Metadata", ["grf_mode", "build_flags"])(grf_mode, build_flags)
-    assert _grf_mode_of(metadata) == expected
+    assert _grf_mode_of(grf_mode, build_flags) == expected
 
 
 def test_benchmarker_concurrent_threads(device, monkeypatch):
