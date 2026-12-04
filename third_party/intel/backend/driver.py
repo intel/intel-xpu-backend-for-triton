@@ -759,6 +759,16 @@ def serialize_args(args, constants, signature, dir_path):
         json.dump(args_dict, json_file, indent=4)
 
 
+def _kernel_cache_dir(kernel_hash: str) -> str:
+    cache = get_cache_manager(kernel_hash)
+    cache_dir = getattr(cache, "cache_dir", None)
+    if cache_dir is None:
+        cache_dir = getattr(getattr(cache, "_file_cache_manager", None), "cache_dir", None)
+    if not cache_dir:
+        raise RuntimeError(f"{type(cache).__name__} does not provide a local cache directory for dumping")
+    return cache_dir
+
+
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -775,8 +785,9 @@ class XPULauncher(object):
 
         # Serialize KernelArguments for TritonKernelRunner
         self.serialize_kernel_args = knobs.intel.enable_dump_kernel_args
-        self.cache_dir = metadata.cache_dir
-        self.dump_dir = self._resolve_dump_dir(metadata.cache_dir)
+        if self.serialize_kernel_args:
+            self.cache_dir = _kernel_cache_dir(metadata.hash)
+            self.dump_dir = self._resolve_dump_dir(self.cache_dir)
         self.print_dump_kernel_args_info = knobs.intel.print_dump_kernel_args_info
         self.constants = constants
         self.signature = signature

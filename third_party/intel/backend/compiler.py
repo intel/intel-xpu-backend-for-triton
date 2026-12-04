@@ -7,6 +7,7 @@ from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
 from .spirv_probes import accepts_long_vector, accepts_maximum_registers, accepts_subgroup_bitcast_shuffle
 from triton import knobs
+from .driver import _kernel_cache_dir
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import OutOfResources
 
@@ -896,7 +897,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if knobs.intel.dump_shader_info:
             # The IGC (Intel Graphic Compiler) only parses the options at first time in JIT-ing the binary per process.
             # Have to use the `ocloc` to generate the binary in sub-process to work around the limitation.
-            shader_dump_opt = f" -igc_opts ',DumpToCustomDir={metadata['cache_dir']},ShaderDumpEnable=1'"
+            shader_dump_opt = f" -igc_opts ',DumpToCustomDir={_kernel_cache_dir(metadata['hash'])},ShaderDumpEnable=1'"
 
         metadata["generate_native_code"] = options.generate_native_code
 
