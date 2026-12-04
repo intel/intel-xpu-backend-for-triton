@@ -50,7 +50,8 @@ RankedTensorType getContributorType(Operation *op) {
   return type;
 }
 
-// Whether `load` is a pointer load narrower than a contributor of its key.
+// Whether `load` is a pointer load narrower than a contributor of its key and
+// reading under 128 bits per lane, the most Coalesce gives a load by itself.
 bool isCandidate(tt::LoadOp load, const DenseMap<Key, unsigned> &maxWidths) {
   auto type = dyn_cast<RankedTensorType>(load.getType());
   if (!type || !isa_and_present<ttg::BlockedEncodingAttr>(type.getEncoding()) ||
@@ -64,7 +65,9 @@ bool isCandidate(tt::LoadOp load, const DenseMap<Key, unsigned> &maxWidths) {
     ptr = cvt.getSrc();
   if (isa<BlockArgument>(ptr))
     return false;
-  return maxWidths.lookup(getKey(type)) > getVectorWidth(type);
+  unsigned width = getVectorWidth(type);
+  return width * getIntOrFloatOrPtrBitWidth(type.getElementType()) < 128 &&
+         maxWidths.lookup(getKey(type)) > width;
 }
 
 // Whether provenance crosses `op`. Accepted ops keep the shape and order, so a

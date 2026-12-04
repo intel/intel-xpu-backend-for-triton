@@ -339,3 +339,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// COM: A load reading 128 bits per lane is no candidate: the f32 load keeps its 4.
+// COM: Nor is it an origin: at max-origins=1 the 64-bit bf16 load still widens to 8.
+// CHECK-DAG: #[[$VEC4:blocked[0-9]*]] = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [8, 1], order = [1, 0]}>
+// CHECK-DAG: #[[$VEC8:blocked[0-9]*]] = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+// BOUND: #[[$B_VEC8:blocked[0-9]*]] = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 2], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: @at_128_bits
+  // BOUND-LABEL: @at_128_bits
+  tt.func public @at_128_bits(%arg0: !tt.tensordesc<128x32xbf16>, %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<bf16> {tt.divisibility = 8 : i32}) {
+    %c0_i32 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %arg0[%c0_i32, %c0_i32] : !tt.tensordesc<128x32xbf16> -> tensor<128x32xbf16, #blocked>
+    %1 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %2 = tt.expand_dims %1 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x32xi32, #blocked>
+    %3 = tt.broadcast %2 : tensor<1x32xi32, #blocked> -> tensor<128x32xi32, #blocked>
+    %4 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<128x32x!tt.ptr<f32>, #blocked>
+    %5 = tt.addptr %4, %3 : tensor<128x32x!tt.ptr<f32>, #blocked>, tensor<128x32xi32, #blocked>
+    // CHECK: %[[F32_PTRS:.*]] = ttg.convert_layout %{{.*}} -> tensor<128x32x!tt.ptr<f32>, #[[$VEC4]]>
+    // CHECK-NEXT: tt.load %[[F32_PTRS]] : tensor<128x32x!tt.ptr<f32>, #[[$VEC4]]>
+    %6 = tt.load %5 : tensor<128x32x!tt.ptr<f32>, #blocked>
+    %7 = tt.splat %arg2 : !tt.ptr<bf16> -> tensor<128x32x!tt.ptr<bf16>, #blocked>
+    %8 = tt.addptr %7, %3 : tensor<128x32x!tt.ptr<bf16>, #blocked>, tensor<128x32xi32, #blocked>
+    // CHECK: %[[BF16_PTRS:.*]] = ttg.convert_layout %{{.*}} : tensor<128x32x!tt.ptr<bf16>, #[[$VEC4]]> -> tensor<128x32x!tt.ptr<bf16>, #[[$VEC8]]>
+    // CHECK-NEXT: tt.load %[[BF16_PTRS]] : tensor<128x32x!tt.ptr<bf16>, #[[$VEC8]]>
+    // BOUND: tt.load %{{.*}} : tensor<128x32x!tt.ptr<bf16>, #[[$B_VEC8]]>
+    %9 = tt.load %8 : tensor<128x32x!tt.ptr<bf16>, #blocked>
+    %10 = arith.extf %0 : tensor<128x32xbf16, #blocked> to tensor<128x32xf32, #blocked>
+    %11 = arith.mulf %10, %6 : tensor<128x32xf32, #blocked>
+    %12 = arith.extf %9 : tensor<128x32xbf16, #blocked> to tensor<128x32xf32, #blocked>
+    %13 = arith.addf %11, %12 : tensor<128x32xf32, #blocked>
+    tt.store %5, %13 : tensor<128x32x!tt.ptr<f32>, #blocked>
+    tt.return
+  }
+}
