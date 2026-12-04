@@ -4,7 +4,7 @@ from .native import intel
 from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
-from .extension_utils import query_device_extensions
+from .extension_utils import query_device_facts
 from .spirv_probes import accepts_long_vector, accepts_maximum_registers, accepts_subgroup_bitcast_shuffle
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
@@ -72,6 +72,8 @@ class XPUOptions:
     instrumentation_mode: str = ""
     fpsan_homomorphic_casts: bool = False
     core_clock_rate: int = 0  # kHz, scales the in-kernel cycle counter
+    # Bytes of shared local memory, from `properties['local_mem_size']`; None skips the shared-memory limit check.
+    local_mem_size: int | None = None
     is_lts: bool = True
     # Whether the SPIR-V 2D block I/O builtins can be used (#8858); see `has_spirv_2d_block_io`.
     has_spirv_2d_block_io: bool = True
@@ -83,9 +85,11 @@ class XPUOptions:
     allow_maximum_registers: bool = True
     allow_subgroup_bitcast_shuffle: bool = False
     # Largest GRF mode the backend's automatic escalation will ever select
-    # for this target ("256" everywhere except "cri", which gets "512"); see
-    # `get_max_grf_mode`, the single source of truth for this policy.
+    # for this target, from `properties['max_grf_mode']` (see `GRF_MODES`).
     max_grf_mode: str = "256"
+    # Width in bytes of one GRF register on this target (32 or 64), from
+    # `properties['grf_register_size']` (see `grf_register_size_for`).
+    grf_register_size: int = 64
 
     def __post_init__(self):
         default_libdir = Path(__file__).parent / 'lib'
@@ -103,6 +107,10 @@ class XPUOptions:
     def hash(self):
         key = '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    def sinks_in_loop_loads(self) -> bool:
+        """Whether ReduceVariableLiveness runs and sinks in-loop dot operand loads."""
+        return self.reduce_variable_liveness and self.in_loop_sink
 
 
 # The largest rebuild threshold that keeps every *accepted* kernel strictly below
@@ -171,50 +179,45 @@ def extract_spill_size_from_zebin(file):
     return 0
 
 
+# The explicit `grf_mode` register counts each `device_arch` accepts besides 'default' and 'auto'; the largest is
+# the mode the automatic escalation selects. Keyed on the arch name because no device query reports the GRF sizes
+# yet. The single source of the GRF policy: `parse_target` turns it into `properties['grf_modes']` and
+# `properties['max_grf_mode']` for every entry point.
+GRF_MODES = {"cri": ("128", "160", "192", "256", "512")}
+DEFAULT_GRF_MODES = ("128", "256")
+# The modes a large-GRF retry can select: `-cl-intel-<n>-GRF-per-thread` exists only for these, and `driver.c`
+# reads no other `max_grf_mode`.
+RETRY_GRF_MODES = tuple(mode for mode in GRF_MODE_BUILD_FLAGS if mode != 'auto')
+
+
+def grf_modes_for(device_arch: str | None) -> tuple[str, ...]:
+    return GRF_MODES.get(device_arch, DEFAULT_GRF_MODES)
+
+
 def get_max_grf_mode(arch: dict) -> str:
     """
-    Returns the largest GRF mode the backend's automatic escalation paths
-    will ever select for a target ("automatic" is load-bearing: an explicit
-    `grf_mode='512'` bypasses this, and a `num_warps > 32` kernel on
-    `grf_mode='default'` gets no automatic escalation at all, see
-    `make_spv`/`make_zebin`).
+    Deprecated: read `properties['max_grf_mode']` of the target's backend, which holds for every entry point.
 
-    This is the single source of truth for the "cri" vs. everything-else GRF
-    policy. `parse_target` calls this once per target to populate
-    `dev_prop['max_grf_mode']` (see the `tgt_prop.get('max_grf_mode', ...)`
-    call there for how a driver- or out-of-tree-arch-module-supplied override
-    participates, the same mechanism every other per-target capability in
-    this file uses), from which it reaches every consumer as
-    `opt.max_grf_mode`: `annotate_module`'s `ttig.max_grf_mode` module
-    attribute (read by `RegisterPressureAnalysis::getGRFBytesPerHardwareThread`
-    to resolve its `UnknownGRFSizeAssumption::Largest` case for both
-    `grf_mode='default'` and `grf_mode='auto'`), `metadata["max_grf_mode"]` (via
-    `options.__dict__`, handed to `driver.c`'s `load_binary` so the JIT
-    large-GRF retry escalates to the same mode), and `make_zebin`'s ocloc
-    auto-large-GRF retry flag.
-
-    Arguments:
-      arch: the `target.arch` dict for the current device.
-
-    Returns:
-      "512" if the target is "cri", otherwise "256".
+    Keyed on the driver-only 'arch' key, so a target without it (Inductor, a user `GPUTarget`) gets the default
+    policy here even on CRI.
     """
-    return "512" if arch.get("arch") == "cri" else "256"
+    return max(grf_modes_for(arch.get("arch")), key=int)
 
 
 def get_grf_modes(arch: dict) -> tuple[str, ...]:
     """
-    Returns the explicit `grf_mode` register counts a target accepts, besides
-    'default' and 'auto'. "cri" additionally accepts 160, 192 and 512, which
-    every other target (PVC, BMG, ...) rejects.
+    Deprecated: read `properties['grf_modes']` of the target's backend, which holds for every entry point.
 
-    Arguments:
-      arch: the `target.arch` dict for the current device.
-
-    Returns:
-      ("128", "160", "192", "256", "512") if the target is "cri", otherwise ("128", "256").
+    Keyed on the driver-only 'arch' key, like `get_max_grf_mode`.
     """
-    return ("128", "160", "192", "256", "512") if arch.get("arch") == "cri" else ("128", "256")
+    return grf_modes_for(arch.get("arch"))
+
+
+# A GRF register holds one 32-bit value per lane of the native SIMD width, the smallest sub-group size: 32 B on DG2,
+# MTL and ARL, 64 B on PVC, Xe2 and later. Keyed on `sub_group_sizes`, a device fact, not on the arch name, which
+# `arch_parser.c` leaves empty for SKUs it does not list. `parse_target` turns it into `properties['grf_register_size']`.
+def grf_register_size_for(sub_group_sizes) -> int:
+    return 4 * min(sub_group_sizes)
 
 
 def accepts_default_grf(spill_size, is_lts):
@@ -263,7 +266,7 @@ def min_dot_size(device_props: Union[Dict, GPUTarget]):
 
 
 class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
-    arch_to_impl = {}  # Architecture id to backend implementation class mapping
+    arch_to_impl = {}  # (architecture id, TRITON_INTEL_DEVICE_ARCH) to backend implementation class mapping
     binary_ext = "spv"
     target_arch = "spir64"
 
@@ -276,13 +279,14 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             raise TypeError("target.arch is not a dict")
         if cls is not XPUBackend:
             return super().__new__(cls)
-        arch = target.arch.get("architecture", 0)
+        # The knob is part of the key so that setting it later in the process takes effect.
+        arch = (target.arch.get("architecture", 0), knobs.intel.device_arch)
         if (impl := cls.arch_to_impl.get(arch, None)) is None:
             # Try to find an arch-specific implementation in the .arch.<name> submodule.
-            if not (dev_arch := knobs.intel.device_arch):
+            if not (dev_arch := arch[1]):
                 dirname = os.path.dirname(os.path.realpath(__file__))
-                parser = compile_module_from_src(src=Path(os.path.join(dirname, "arch_parser.c")).read_text(),
-                                                 name="arch_utils")
+                parser = compile_module_from_src(
+                    src=Path(os.path.join(dirname, "arch_parser.c")).read_text(encoding="utf-8"), name="arch_utils")
                 dev_arch = parser.parse_device_arch(target.arch.get('architecture', 0))
             mod_name = f"{__package__}.arch.{dev_arch}"
             try:
@@ -309,8 +313,14 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         return tgt_prop.get('core_clock_rate') or 0
 
     def parse_target(self, tgt_prop) -> dict:
+        if '__intel_already_queried_extensions__' not in tgt_prop:
+            # Targets the driver did not build (Inductor's, user `GPUTarget`s, AOT) lack the device-only keys; the
+            # driver runs the same query. Queried facts win over the caller's keys, as on the driver path.
+            tgt_prop = {**tgt_prop, **query_device_facts(tgt_prop.get('device_id'))}
         dev_prop = {}
         dev_prop['name'] = tgt_prop.get('name', 'xpu')
+        dev_prop['device_arch'] = self.device_arch
+        dev_prop['device_id'] = tgt_prop.get('device_id')
         dev_prop['platform_name'] = tgt_prop.get('platform_name', None)
         dev_prop['vendor'] = tgt_prop.get('vendor', None)
         dev_prop['version'] = tgt_prop.get('version', None)
@@ -320,6 +330,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         dev_prop['max_num_sub_groups'] = tgt_prop.get('max_num_sub_groups', None)
         dev_prop['sub_group_sizes'] = tgt_prop.get('sub_group_sizes', None)
         dev_prop['has_fp64'] = tgt_prop.get('has_fp64', None)
+        dev_prop['local_mem_size'] = tgt_prop.get('local_mem_size', None)
         dev_prop['has_subgroup_matrix_multiply_accumulate_bfloat8'] = tgt_prop.get(
             'has_subgroup_matrix_multiply_accumulate_bfloat8', False)
         dev_prop['has_subgroup_matrix_multiply_accumulate_tensor_float32'] = tgt_prop.get(
@@ -356,34 +367,39 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # so loops keep every prefetch; kXe2Discrete is calibrated against the reported value (19000 on the B580).
         dev_prop['memory_clock_rate'] = tgt_prop.get('memory_clock_rate') or 0
         dev_prop['is_lts'] = is_lts
+        # Whether the driver's JIT accepts the SPIR-V 2D block I/O builtins; an AOT compile asks `ocloc` instead.
+        dev_prop['jit_has_spirv_2d_block_io'] = has_spirv_2d_block_io(tgt_prop.get('driver_version'))
+        # Whether the driver's JIT lowers bf16 -> f32 as a plain `fpext`; an AOT compile asks `ocloc` instead.
+        dev_prop['jit_has_bf16_fpext'] = has_bf16_fpext(tgt_prop.get('driver_version'))
+        dev_prop['grf_modes'] = grf_modes_for(self.device_arch)
         # Largest GRF mode the backend's automatic escalation will ever select
-        # for this target; see `get_max_grf_mode`. A driver- or out-of-tree
+        # for this target; see `GRF_MODES`. A driver- or out-of-tree
         # arch-module-supplied override wins, same as every other capability
         # above. Unlike its siblings, an invalid value here is not merely
         # cosmetic: `make_zebin` interpolates it directly into an `ocloc`
         # flag (hard failure on a typo), `driver.c`'s JIT retry silently
         # falls back to 256 for anything that isn't exactly "512"/"128", and
-        # `RegisterPressureAnalysis` silently falls back to 512 for anything
-        # that isn't exactly "128"/"256": three different interpretations of
-        # the same bad value, with the worst combination (a permissive
-        # 512-byte pressure budget paired with a 256-GRF hardware ceiling)
-        # silently reproducing a register-pressure undercount.
+        # `AccelerateMatmul` falls back to 256 for anything non-numeric.
         # Validate here, once, so every downstream consumer agrees, against
-        # `get_grf_modes` rather than a fixed list so an override cannot name a
-        # mode an explicit `grf_mode` request would reject as unknown.
-        dev_prop['max_grf_mode'] = tgt_prop.get('max_grf_mode', get_max_grf_mode(tgt_prop))
-        if dev_prop['max_grf_mode'] not in (grf_modes := get_grf_modes(tgt_prop)):
+        # the `grf_modes` a retry can select, so an override cannot name a
+        # mode an explicit `grf_mode` request would reject as unknown, nor one
+        # with no retry flag (CRI's '160' and '192').
+        retry_modes = tuple(mode for mode in dev_prop['grf_modes'] if mode in RETRY_GRF_MODES)
+        dev_prop['max_grf_mode'] = tgt_prop.get('max_grf_mode', max(retry_modes, key=int))
+        if dev_prop['max_grf_mode'] not in retry_modes:
             raise AssertionError(f"invalid max_grf_mode override {dev_prop['max_grf_mode']!r}: must be one of "
-                                 f"{grf_modes} on {tgt_prop.get('arch')}")
-
-        if '__intel_already_queried_extensions__' not in tgt_prop:
-            # All GPUs with the same device_id have the same extensions, so we just
-            # need to query any GPU device
-            device_id = tgt_prop.get("device_id")
-            extensions = query_device_extensions(device_id)
-            dev_prop.update(extensions)
-            dev_prop['__intel_already_queried_extensions__'] = True
-
+                                 f"{retry_modes} on {self.device_arch}")
+        # Width in bytes of one GRF register on this target; see
+        # `grf_register_size_for`. A driver- or out-of-tree arch-module-supplied
+        # override wins, as for `max_grf_mode`, and is validated here for the
+        # same reason: `RegisterPressureAnalysis` silently falls back to 32 for
+        # anything other than 32 or 64.
+        if (grf_register_size := tgt_prop.get('grf_register_size')) is None:
+            grf_register_size = grf_register_size_for(dev_prop['sub_group_sizes'])
+        dev_prop['grf_register_size'] = grf_register_size
+        if grf_register_size not in (32, 64):
+            raise AssertionError(f"invalid grf_register_size {grf_register_size!r}: must be one of (32, 64) on "
+                                 f"{self.device_arch}")
         return dev_prop
 
     def parse_options(self, opts) -> Any:
@@ -392,10 +408,12 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         args["core_clock_rate"] = self.properties['core_clock_rate']
         args["is_lts"] = self.properties['is_lts']
         args["max_grf_mode"] = self.properties['max_grf_mode']
+        args["local_mem_size"] = self.properties['local_mem_size']
+        args["grf_register_size"] = self.properties['grf_register_size']
         grf_mode = args.get("grf_mode", XPUOptions.grf_mode)
-        if grf_mode not in ("default", "auto") and grf_mode not in (grf_modes := get_grf_modes(self.target.arch)):
+        if grf_mode not in ("default", "auto") and grf_mode not in (grf_modes := self.properties['grf_modes']):
             raise RuntimeError(f"Unknown grf_mode: {grf_mode}; expected 'default', 'auto' or one of {grf_modes} "
-                               f"on {self.target.arch.get('arch')}")
+                               f"on {self.device_arch}")
         args["enable_fp_fusion"] = knobs.language.fp_fusion_enabled(args.get("enable_fp_fusion"))
         if "in_loop_sink" not in args:
             args["in_loop_sink"] = knobs.intel.in_loop_sink
@@ -409,7 +427,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # SPIR-V -- `ocloc` for an AOT (`generate_native_code`) compile,
         # otherwise the installed driver's own JIT via Level Zero.
         native = options.generate_native_code
-        device_id = self.target.arch.get("device_id")
+        device_id = self.properties["device_id"]
         options.allow_long_vector = accepts_long_vector(native, self.device_arch, device_id)
         # `accepts_maximum_registers` returns True for LTS (but should return False)
         options.allow_maximum_registers = (not options.is_lts
@@ -417,9 +435,11 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         options.allow_subgroup_bitcast_shuffle = (not options.is_lts and accepts_subgroup_bitcast_shuffle(
             native, self.device_arch, device_id))
         # Like the probes above: `ocloc` consumes the SPIR-V of an AOT compile, the driver that of a JIT one.
-        igc_version = (get_ocloc_version() if native else None) or self.target.arch.get("driver_version")
-        options.has_spirv_2d_block_io = has_spirv_2d_block_io(igc_version)
-        options.has_bf16_fpext = has_bf16_fpext(igc_version)
+        ocloc_version = get_ocloc_version() if native else None
+        options.has_spirv_2d_block_io = (has_spirv_2d_block_io(ocloc_version)
+                                         if ocloc_version else self.properties['jit_has_spirv_2d_block_io'])
+        options.has_bf16_fpext = (has_bf16_fpext(ocloc_version)
+                                  if ocloc_version else self.properties['jit_has_bf16_fpext'])
         return options
 
     @staticmethod
@@ -548,6 +568,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                            and not knobs.intel.disable_store_l1_write_back)
         module_opts.block_io_base_alignment = properties["block_io_base_alignment"]
         module_opts.max_grf_mode = opt.max_grf_mode
+        module_opts.grf_register_size = opt.grf_register_size
 
     @classmethod
     @track
@@ -558,7 +579,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttir.add_rewrite_tensor_descriptor_to_pointer(pm, opt.num_warps)
         passes.common.add_cse(pm)
         intel.passes.ttir.add_reassociate_dot_scale(pm, knobs.intel.fast_math)
-        passes.ttir.add_triton_licm(pm)
+        intel.passes.ttir.add_triton_licm(pm)
         intel.passes.ttir.add_remove_masks(pm)
         intel.passes.ttir.add_stride_versioning(pm)
         intel.passes.ttir.add_descriptor_versioning(pm)
@@ -584,8 +605,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         passes.ttir.add_loop_unroll(pm)
         pm.run(mod, 'make_ttir')
 
-        driver_version = metadata["target"].arch.get("driver_version")
-        if cls.is_lts(driver_version) and intel.has_precise_divide_sqrt(mod):
+        if opt.is_lts and intel.has_precise_divide_sqrt(mod):
             metadata["build_flags"] = "-cl-fp32-correctly-rounded-divide-sqrt"
 
         return mod
@@ -598,7 +618,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         pm.enable_debug()
         module_opts = intel.passes.ttgpuir.AnnotateModuleOptions()
         cls.annotate_module(module_opts, properties, opt)
-        module_opts.is_lts = cls.is_lts(metadata["target"].arch.get("driver_version"))
+        module_opts.is_lts = opt.is_lts
         module_opts.use_cl_rounded_divide_sqrt = (module_opts.is_lts and intel.has_precise_divide_sqrt(mod))
         module_opts.is_fast_math = knobs.intel.fast_math
         intel.passes.ttgpuir.add_triton_annotate_module(pm, module_opts)
@@ -627,13 +647,12 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             passes.common.add_canonicalizer(pm)
 
         intel.passes.ttgpuir.add_accelerate_matmul(pm, opt.grf_mode, opt.fold_trans)
-        intel.passes.ttgpuir.add_stage_large_fma_dots_via_slm(pm, metadata["target"].arch.get("local_mem_size") or 0,
-                                                              True)
+        intel.passes.ttgpuir.add_stage_large_fma_dots_via_slm(pm, properties["local_mem_size"] or 0, True)
         intel.passes.ttgpuir.add_materialize_block_pointer(pm, knobs.intel.descriptor_block_io_relayout)
         intel.passes.ttgpuir.add_remove_layout_conversions(pm)
         intel.passes.ttgpuir.add_fold_fp_to_fp(pm)
         intel.passes.ttgpuir.add_optimize_dot_operands(pm)
-        intel.passes.ttgpuir.add_hoist_layout_conversions(pm, opt.grf_mode)
+        intel.passes.ttgpuir.add_hoist_layout_conversions(pm, opt.grf_mode, opt.sinks_in_loop_loads())
         if os.environ.get("TRITON_INTEL_ANNOTATE_LATENCIES", "0") == "1":
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
             passes.ttgpuir.add_schedule_loops(pm)
@@ -655,7 +674,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         passes.ttgpuir.add_fuse_nested_loops(pm)
 
         passes.common.add_canonicalizer(pm)
-        passes.ttir.add_triton_licm(pm)
+        intel.passes.ttir.add_triton_licm(pm)
         passes.common.add_canonicalizer(pm)
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
 
@@ -718,16 +737,16 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
         # Ensure ttig.is_lts is set on the module when the driver is LTS.
         # This is needed for hand-written TTGIR that bypasses annotate_module.
-        driver_version = metadata["target"].arch.get("driver_version")
-        if cls.is_lts(driver_version):
+        if options.is_lts:
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
+        intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
         # nanoseconds.
-        intel.set_core_clock_rate(mod, cls.core_clock_rate(metadata["target"].arch))
+        intel.set_core_clock_rate(mod, options.core_clock_rate)
 
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
@@ -756,13 +775,14 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # config that cannot run anyway. The `ttgpuir-to-llvmir` instrumentation
         # passes have to run first: Proton's `allocate_proton_shared_memory`
         # grows `ttg.shared` to make room for its profiling buffer.
-        max_shared_mem = metadata["target"].arch.get("local_mem_size")
+        max_shared_mem = options.local_mem_size
         if max_shared_mem is not None and metadata["shared"] > max_shared_mem:
             raise OutOfResources(metadata["shared"], max_shared_mem, "shared memory")
 
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
+        intel.passes.ttgpuir.add_mark_fast_math_reassoc_barriers(pm)
         intel.passes.ttgpuir.add_to_llvmir(pm, options.dynamic_shared_memory)
         intel.passes.ttgpuir.add_gen_to_llvm(pm)
         passes.common.add_canonicalizer(pm)
@@ -836,8 +856,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
     @classmethod
     @track
     def make_spv(cls, src, metadata, options):
-        driver_version = metadata["target"].arch.get("driver_version")
-        is_lts = cls.is_lts(driver_version)
+        is_lts = options.is_lts
         probed_extensions = {
             'SPV_EXT_long_vector': options.allow_long_vector,
             'SPV_INTEL_maximum_registers': options.allow_maximum_registers,
@@ -848,7 +867,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         metadata.setdefault("build_flags", "")
         # `metadata["max_grf_mode"]` is already populated from `options.__dict__`
         # at compile-metadata init time (see `XPUOptions.max_grf_mode`, sourced
-        # from `parse_target`'s `get_max_grf_mode` call), covering both the
+        # from `parse_target`'s `GRF_MODES` lookup), covering both the
         # Triton and the Gluon stage lists uniformly. Carried downstream to
         # `make_zebin`'s retry below and to `driver.c`'s JIT retry via the
         # `load_binary` metadata argument.

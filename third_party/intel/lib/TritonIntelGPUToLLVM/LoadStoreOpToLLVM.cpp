@@ -851,9 +851,11 @@ struct LoadStoreConversionBase {
       // masked store whose mask is statically uniform across the vector group,
       // and the fast arm of the two-armed predicated store block. Explicit
       // per-level cache controls are emitted only on the paths that pass a
-      // Load/StoreCacheControl to TritonGEN::Predicated{Load,Store}Op. Which of
-      // the masked arms is taken depends on
-      // TRITON_INTEL_PREDICATED_{LOAD,STORE}, so no arm may rely on the flag.
+      // Load/StoreCacheControl to TritonGEN::Predicated{Load,Store}Op, and on a
+      // volatile `tt.load` other than `cv` (see
+      // getVolatileLoadCacheControls()). Which of the masked arms is taken
+      // depends on TRITON_INTEL_PREDICATED_{LOAD,STORE}, so no arm may rely on
+      // the flag.
       //
       // NOTE: for `cs` this is a deliberate approximation. `L1S_L3S` cannot be
       // expressed on a plain store, so the only choice is between bypassing L3
@@ -879,6 +881,27 @@ struct LoadStoreConversionBase {
     default:
       return false;
     }
+  }
+
+  // A volatile load must not hit a stale L1 line: L1 is not coherent across
+  // Xe-cores. Bypass L1 and keep L3 cached (L1UC_L3C, LSC `.uc.ca`), whatever
+  // the cache hint, except `cv` which keeps its exact `nontemporal` encoding.
+  // The decoration rides on the plain `llvm.load`: InstCombine never retypes a
+  // volatile load, so the metadata survives (unlike non-volatile loads, see
+  // getNonTemporalFlag()).
+  TritonGEN::DecorationCacheControlAttr
+  getVolatileLoadCacheControls(triton::LoadOp op, Builder &builder) const {
+    if (!op.getIsVolatile() ||
+        getCachePolicy(op.getCachePolicyAttr()).cacheModifier ==
+            triton::CacheModifier::CV)
+      return {};
+    using Ctl = TritonGEN::LoadCacheControlDecorationEnum;
+    return builder.getAttr<TritonGEN::DecorationCacheControlAttr>(
+        SmallVector<Attribute>{
+            builder.getAttr<TritonGEN::LoadCacheControlDecorationAttr>(
+                0, Ctl::Uncached, 0),
+            builder.getAttr<TritonGEN::LoadCacheControlDecorationAttr>(
+                1, Ctl::Cached, 0)});
   }
 
 protected:
@@ -2463,7 +2486,6 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
 
     Location loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    MLIRContext *ctx = rewriter.getContext();
     unsigned numElems = ptrElems.size();
     Type readTy = read->vec == 1 ? Type(read->wordTy)
                                  : Type(vec_ty(read->wordTy, read->vec));
@@ -2472,16 +2494,14 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                        : Type(vec_ty(valueElemTy, read->chunkElems));
     TritonGEN::LoadCacheControl cacheControl = tritonToIntelCacheModifier(op);
     auto emitReads = [&]() {
-      // Lane l holds word l of each read group, so lane 0's address is this
-      // lane's minus l words.
-      Value laneId = getLaneAndWarpId(rewriter, loc).first;
-      Value laneOffset =
-          b.sub(b.i32_val(0), b.mul(laneId, b.i32_val(read->chunkElems)));
       SmallVector<Value> vals(numElems);
       for (unsigned g = 0; g < read->numGroups; ++g) {
         unsigned reg0 = g << read->groupShift;
-        Value ptr0 =
-            b.gep(ptr_ty(ctx, 1), valueElemTy, ptrElems[reg0], laneOffset);
+        // FIXME: Remove this workaround once the IGC bug is fixed, see
+        // https://github.com/intel/intel-xpu-backend-for-triton/issues/8959.
+        // The address is the same in every lane, but IGC can crash on its
+        // lane-dependent form, so broadcast lane 0's pointer.
+        Value ptr0 = targetInfo.shuffleIdx(rewriter, loc, ptrElems[reg0], 0);
         Value words = TritonGEN::SubGroupBlockReadOp::create(
             rewriter, loc, readTy, ptr0, cacheControl);
         for (unsigned j = 0; j < read->vec; ++j) {
@@ -2650,9 +2670,13 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       Value addrElem = b.bitcast(ptrElems[vecStart], ptr_ty(ctx, 1 /*global*/));
       uint32_t alignment = nWords * width / 8;
       auto createLoadWithAttrs = [&]() {
-        return SmallVector<Value>{b.load(retTy, addrElem, alignment,
-                                         op.getIsVolatile(),
-                                         getNonTemporalFlag(op))};
+        LLVM::LoadOp load = b.load(retTy, addrElem, alignment,
+                                   op.getIsVolatile(), getNonTemporalFlag(op));
+        if (TritonGEN::DecorationCacheControlAttr cacheControls =
+                getVolatileLoadCacheControls(op, rewriter))
+          load->setAttr(TritonGEN::TritonGENDialect::getCacheControlsAttrName(),
+                        cacheControls);
+        return SmallVector<Value>{load};
       };
 
       // FIXME: this is a workaround for IGC bug. For details see
@@ -3678,7 +3702,11 @@ struct DescriptorLoadOpConversion
                        : Type(vec_ty(valueElemTy, read->chunkElems));
     TritonGEN::LoadCacheControl cacheControl = tritonToIntelCacheModifier(op);
     auto emitReads = [&]() {
-      Value warpId = getLaneAndWarpId(rewriter, loc).second;
+      // IGC sees the sub-group id as uniform, but not tid / threadsPerWarp.
+      Value warpId = arith::IndexCastOp::create(
+          rewriter, loc, i32_ty,
+          mlir::gpu::SubgroupIdOp::create(rewriter, loc,
+                                          /*upperBound=*/nullptr));
       SmallVector<Value> vals(numElems);
       for (unsigned g = 0; g < read->numGroups; ++g) {
         auto coords =
@@ -5733,12 +5761,11 @@ static LogicalResult lowerBlockLoad2D(
       mlir::gpu::SubgroupIdOp::create(rewriter, loc,
                                       /*upperBound=*/nullptr));
 
-  // A stride=0 (broadcast-row) load reads only row 0 of a 1-row surface, so
-  // messages that differ only in their row read the same data. Group them by
-  // their static offsets along the other dimensions and issue one 2D block
-  // load per group instead of one per message. A tile height of 1 is not a
-  // broadcast: a non-broadcast load whose messages are single rows also gets
-  // base_height 1, and each of its messages reads a different row.
+  // Messages that read the same data share one 2D block load: those at equal
+  // static offsets, which register replication produces, and, for a stride=0
+  // (broadcast-row) load of a 1-row surface, those that differ only in row. A
+  // tile height of 1 is not a broadcast: a non-broadcast load of single-row
+  // messages also gets base_height 1, and each message reads a different row.
   bool broadcastRows =
       staticBaseHeight && *staticBaseHeight == 1 && cfg.tileHeight > 1;
   // A broadcast row has a zero row stride, so its memory is row major
@@ -5749,18 +5776,23 @@ static LogicalResult lowerBlockLoad2D(
   for (size_t elemIdx = 0; elemIdx < cfg.numElems;
        elemIdx += cfg.numElemsPerLoad)
     msgElemIdxs.push_back(elemIdx);
-  // groupOf[i] is the index of the first message of message i's group.
+  // groupOf[i] is the index of the first message of message i's group, and
+  // exactLeader[i] that of the first one at the same offsets in every dim.
   SmallVector<size_t> groupOf(msgElemIdxs.size());
+  SmallVector<size_t> exactLeader(msgElemIdxs.size());
   {
-    std::map<SmallVector<int32_t>, size_t> firstMsgOfKey;
+    std::map<SmallVector<int32_t>, size_t> firstMsgAtOffsets, firstMsgOfKey;
     for (auto [i, elemIdx] : llvm::enumerate(msgElemIdxs)) {
-      groupOf[i] = i;
-      if (!broadcastRows)
-        continue;
       unsigned registerIdx =
           cfg.regMapping.apply({{kRegister, elemIdx}})[0].second;
       auto staticOffsets = llEncoding.apply(
           {{kRegister, registerIdx}, {kLane, 0}, {kWarp, 0}, {kBlock, 0}});
+      SmallVector<int32_t> offsets =
+          llvm::to_vector(llvm::make_second_range(staticOffsets));
+      exactLeader[i] = firstMsgAtOffsets.try_emplace(offsets, i).first->second;
+      groupOf[i] = exactLeader[i];
+      if (!broadcastRows)
+        continue;
       SmallVector<int32_t> key;
       for (auto [dim, offset] : llvm::enumerate(staticOffsets))
         if (static_cast<int>(dim) != cfg.rowDim)
@@ -5790,13 +5822,14 @@ static LogicalResult lowerBlockLoad2D(
   SmallVector<SubTileAddress> addrs(msgElemIdxs.size());
   if (anyShared)
     for (auto [i, elemIdx] : llvm::enumerate(msgElemIdxs))
-      addrs[i] = addressOf(elemIdx);
+      addrs[i] =
+          exactLeader[i] == i ? addressOf(elemIdx) : addrs[exactLeader[i]];
   // A shared load reads when any member's predicate holds, so it reads no
   // address the per-message loads would not; each member then applies its
   // own predicate when it is unpacked.
   SmallVector<Value> groupPred(msgElemIdxs.size());
   for (auto [i, g] : llvm::enumerate(groupOf)) {
-    if (groupSize[g] < 2)
+    if (groupSize[g] < 2 || exactLeader[i] != i)
       continue;
     if (static_cast<size_t>(g) == i) {
       groupPred[g] = addrs[i].pred;
@@ -5807,20 +5840,22 @@ static LogicalResult lowerBlockLoad2D(
     }
   }
 
-  // A shared load may have read for another member: a member with a predicate
+  // A broadcast load may have read for another row: a member with a predicate
   // and no `other` zero-fills explicitly instead of relying on the hardware's
   // out-of-bounds fill. `otherElems` is empty for `other = None` and for a
   // zero `other` (isZeroFillConst drops it), so those loads always take this.
+  // Other shared loads read under each member's own predicate and need no fill.
   SmallVector<Value> zeroElems;
-  if (anyShared && otherElems.empty()) {
+  if (anyShared && broadcastRows && otherElems.empty()) {
     Type elemTy = getElementTypeOrSelf(cfg.unpackedType);
     zeroElems.assign(cfg.numElems,
                      LLVM::ConstantOp::create(rewriter, loc, elemTy,
                                               rewriter.getZeroAttr(elemTy)));
   }
   auto memberOtherOf = [&](const SubTileAddress &addr) -> ArrayRef<Value> {
-    return addr.pred && otherElems.empty() ? ArrayRef<Value>(zeroElems)
-                                           : otherElems;
+    return broadcastRows && addr.pred && otherElems.empty()
+               ? ArrayRef<Value>(zeroElems)
+               : otherElems;
   };
 
   SmallVector<Value> unpackedLoadedVals(cfg.numElems);

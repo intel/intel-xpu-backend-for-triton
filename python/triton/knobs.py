@@ -628,6 +628,8 @@ class intel_knobs(base_knobs):
     # `ocloc query CL_DEVICE_EXTENSIONS`. If not set, a compiler calls `ocloc` in runtime to get
     # the actual device extensions.
     device_extensions: env_opt_str = env_opt_str("TRITON_INTEL_DEVICE_EXTENSIONS")
+    # The driver caches its target with the arch it read first: after changing this, clear
+    # `driver.active._construct_target`'s cache, or the target's 'arch' and `properties['device_arch']` disagree.
     device_arch: env_opt_str = env_opt_str("TRITON_INTEL_DEVICE_ARCH")
     # SYCL compiler Triton needs to be compatible with when generating kernel launchers
     sycl_compiler: env_opt_str = env_opt_str("TRITON_INTEL_SYCL_COMPILER")

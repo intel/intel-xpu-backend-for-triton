@@ -24,6 +24,7 @@
 #include "intel/include/TritonGENToLLVM/Passes.h"
 #include "intel/include/TritonIntelGPUToLLVM/Passes.h"
 #include "intel/lib/Target/LLVMIR/LLVMPasses.h"
+#include "intel/lib/TritonIntelGPUTransforms/Pipeliner/PrefetchCostModel.h"
 
 #include "intel/include/Target/SPIRV/SPIRVTranslation.h"
 #include "triton/Tools/LLVMOptions.h"
@@ -79,6 +80,8 @@ void init_triton_intel_passes_ttir(py::module_ &&m) {
                      intel::createTritonIntelSimplifySignedArithmetic);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi",
                      intel::createTritonIntelGPUFoldTrueCmpI);
+  ADD_PASS_WRAPPER_0("add_triton_licm",
+                     intel::createTritonIntelLoopInvariantCodeMotion);
   ADD_FUNC_PASS_WRAPPER_0("add_prepare_if_combining",
                           intel::createTritonIntelGPUPrepareIfCombining);
   ADD_PASS_OPTION_WRAPPER_1("add_reassociate_dot_scale",
@@ -94,6 +97,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                             std::string, bool);
   ADD_PASS_WRAPPER_0("add_fold_fp_to_fp",
                      gpu::intel::createTritonIntelGPUFoldFpToFp);
+  ADD_PASS_WRAPPER_0(
+      "add_mark_fast_math_reassoc_barriers",
+      gpu::intel::createTritonIntelGPUMarkFastMathReassocBarriers);
   ADD_PASS_OPTION_WRAPPER_2(
       "add_stage_large_fma_dots_via_slm",
       gpu::intel::createTritonIntelGPUStageLargeFMADotsViaSLM, unsigned, bool);
@@ -113,9 +119,10 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                      gpu::intel::createTritonIntelGPURemoveLayoutConversions);
   ADD_PASS_WRAPPER_0("add_optimize_dot_operands",
                      gpu::intel::createTritonIntelGPUOptimizeDotOperands);
-  ADD_PASS_OPTION_WRAPPER_1(
+  ADD_PASS_OPTION_WRAPPER_2(
       "add_hoist_layout_conversions",
-      gpu::intel::createTritonIntelGPUHoistLayoutConversions, std::string);
+      gpu::intel::createTritonIntelGPUHoistLayoutConversions, std::string,
+      bool);
 
   py::class_<gpu::intel::TritonAnnotateModuleOptions>(m,
                                                       "AnnotateModuleOptions")
@@ -174,7 +181,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
       .def_rw("block_io_base_alignment",
               &gpu::intel::TritonAnnotateModuleOptions::blockIOBaseAlignment)
       .def_rw("max_grf_mode",
-              &gpu::intel::TritonAnnotateModuleOptions::maxGRFMode);
+              &gpu::intel::TritonAnnotateModuleOptions::maxGRFMode)
+      .def_rw("grf_register_size",
+              &gpu::intel::TritonAnnotateModuleOptions::grfRegisterSize);
   ADD_PASS_OPTION_WRAPPER_1("add_triton_annotate_module",
                             gpu::intel::createTritonAnnotateModule,
                             gpu::intel::TritonAnnotateModuleOptions);
@@ -441,6 +450,18 @@ void init_triton_intel(py::module_ &m) {
       mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
   });
 
+  // Mirrors TRITON_INTEL_FAST_MATH, which set_fast_math applies to every
+  // input, on the module: Gluon and `.ttgir` inputs bypass annotate_module.
+  m.def("set_fast_math_attr", [](mlir::ModuleOp &mod, bool fastMath) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getFastMathAttrName();
+    if (!fastMath)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
   // Also clears the attribute, so a stale one is never kept.
   m.def("set_use_bf16_fpext", [](mlir::ModuleOp &mod, bool useFPExt) {
     using namespace mlir::triton::gpu::intel;
@@ -471,18 +492,39 @@ void init_triton_intel(py::module_ &m) {
     }
   });
 
+  // Whether the pipeliner's prefetch cost model has constants for this device
+  // and these facts, i.e. whether `prefetch_cost_model=True` can drop a
+  // prefetch. Same arguments and units as `add_pipeline`.
+  m.def("prefetch_cost_model_calibrated",
+        [](const std::string &deviceArch, unsigned coreClockKhz,
+           unsigned memClockMhz) {
+          namespace pc = mlir::triton::gpu::intel::prefetchcost;
+          return pc::getDevice(deviceArch, {.coreClockHz = coreClockKhz * 1e3,
+                                            .memClockHz = memClockMhz * 1e6})
+              .has_value();
+        });
+
   // Set fast-math flags on floating-point instructions.
   // The fastMath parameter is resolved by the Python layer from
   // TRITON_INTEL_FAST_MATH and TORCHINDUCTOR_USE_FAST_MATH env vars.
   // https://github.com/intel/intel-xpu-backend-for-triton/issues/3862
+  // Instructions with triton_gen.keep_fp_math metadata get the flags of the
+  // default math even under fast math: their results rely on them not being
+  // reassociated with the instructions around them.
+  static constexpr llvm::StringRef keepFPMathName =
+      mlir::triton::TritonGEN::TritonGENDialect::getKeepFPMathAttrName();
   m.def("set_fast_math",
         [](llvm::Module *mod, bool enableFpFusion, bool fastMath) {
           using namespace llvm;
+          unsigned keepFPMath = mod->getContext().getMDKindID(keepFPMathName);
           for (Function &func : *mod) {
             for (Instruction &inst : instructions(func)) {
+              bool keep = inst.getMetadata(keepFPMath);
+              if (keep)
+                inst.setMetadata(keepFPMath, nullptr);
               if (auto *op = dyn_cast<FPMathOperator>(&inst)) {
                 FastMathFlags FMF;
-                if (fastMath) {
+                if (fastMath && !keep) {
                   FMF.setFast(true);
                 } else if (enableFpFusion) {
                   if (op->getOpcode() == Instruction::FAdd ||

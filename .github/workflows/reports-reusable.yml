@@ -119,35 +119,35 @@ jobs:
 
       - name: Pass rate
         run: |
-          triton-utils pass_rate --reports reports --save-to-json pass_rate.json --merge-test-results --tests-with-multiple-testsuites
+          triton-utils pass_rate --reports reports --save-to-json pass_rate.json --merge-test-results --tests-with-multiple-testsuites --allow-multiple-outcome-tags
 
       # --- Stats by testsuite ---
 
       - name: Stats by testsuite (sorted by name)
         run: |
-          triton-utils stats --reports reports --level testsuite --pretty --merge --long-names --multiple-suites
+          triton-utils stats --reports reports --level testsuite --pretty --merge --long-names --multiple-suites --allow-multiple-outcome-tags
 
       - name: Stats by testsuite (sorted by skipped)
         run: |
-          triton-utils stats --reports reports --level testsuite --pretty --merge --long-names --multiple-suites --sort-by skipped
+          triton-utils stats --reports reports --level testsuite --pretty --merge --long-names --multiple-suites --sort-by skipped --allow-multiple-outcome-tags
 
       - name: Stats by testsuite (sorted by time)
         run: |
-          triton-utils stats --reports reports --level testsuite --pretty --merge --long-names --multiple-suites --sort-by time
+          triton-utils stats --reports reports --level testsuite --pretty --merge --long-names --multiple-suites --sort-by time --allow-multiple-outcome-tags
 
       # --- Stats by test ---
 
       - name: Stats by test (sorted by name)
         run: |
-          triton-utils stats --reports reports --level test --pretty --merge --long-names --multiple-suites
+          triton-utils stats --reports reports --level test --pretty --merge --long-names --multiple-suites --allow-multiple-outcome-tags
 
       - name: Stats by test (sorted by skipped)
         run: |
-          triton-utils stats --reports reports --level test --pretty --merge --long-names --multiple-suites --sort-by skipped
+          triton-utils stats --reports reports --level test --pretty --merge --long-names --multiple-suites --sort-by skipped --allow-multiple-outcome-tags
 
       - name: Stats by test (sorted by time)
         run: |
-          triton-utils stats --reports reports --level test --pretty --merge --long-names --multiple-suites --sort-by time
+          triton-utils stats --reports reports --level test --pretty --merge --long-names --multiple-suites --sort-by time --allow-multiple-outcome-tags
 
       # --- Comparison with another run ---
 
@@ -179,12 +179,12 @@ jobs:
       - name: Comparison by testsuite
         if: inputs.compare_run_id != ''
         run: |
-          triton-utils compare --r reports --r2 reports_compare --level testsuite --merge --long-names --multiple-suites
+          triton-utils compare --r reports --r2 reports_compare --level testsuite --merge --long-names --multiple-suites --allow-multiple-outcome-tags
 
       - name: Comparison by test
         if: inputs.compare_run_id != ''
         run: |
-          triton-utils compare --r reports --r2 reports_compare --level test --merge --long-names --multiple-suites
+          triton-utils compare --r reports --r2 reports_compare --level test --merge --long-names --multiple-suites --allow-multiple-outcome-tags
 
       # --- Upload artifacts ---
 

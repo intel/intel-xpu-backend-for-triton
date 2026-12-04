@@ -39,33 +39,28 @@
 static std::vector<std::pair<sycl::device, ze_device_handle_t>>
     g_sycl_l0_device_list;
 
-// Cache for IntelGPUError exception class
+// IntelGPUError, set by `set_intel_gpu_error_class`: the backend's package
+// name differs between builds, so it is not imported here by name.
 static PyObject *g_intel_gpu_error_class = nullptr;
 // Cache for OutOfResources exception class (autotune-friendly)
 static PyObject *g_out_of_resources_class = nullptr;
 
+extern "C" EXPORT_FUNC PyObject *set_intel_gpu_error_class(PyObject *cls) {
+  if (cls == nullptr || !PyExceptionClass_Check(cls)) {
+    PyErr_SetString(PyExc_TypeError, "expected an exception class");
+    return NULL;
+  }
+  Py_INCREF(cls);
+  PyObject *prev = g_intel_gpu_error_class;
+  g_intel_gpu_error_class = cls;
+  Py_XDECREF(prev);
+  Py_RETURN_NONE;
+}
+
 static PyObject *getIntelGPUErrorClass() {
-  if (g_intel_gpu_error_class != nullptr) {
-    return g_intel_gpu_error_class;
-  }
-
-  PyObject *module = PyImport_ImportModule("triton.backends.intel.errors");
-  if (module == nullptr) {
-    PyErr_SetString(PyExc_ImportError,
-                    "cannot import triton.backends.intel.errors");
-    return NULL;
-  }
-
-  g_intel_gpu_error_class = PyObject_GetAttrString(module, "IntelGPUError");
-  Py_DECREF(module);
-
-  if (g_intel_gpu_error_class == nullptr) {
-    PyErr_SetString(
-        PyExc_AttributeError,
-        "cannot find IntelGPUError in triton.backends.intel.errors");
-    return NULL;
-  }
-
+  if (g_intel_gpu_error_class == nullptr)
+    PyErr_SetString(PyExc_RuntimeError,
+                    "set_intel_gpu_error_class was not called");
   return g_intel_gpu_error_class;
 }
 
@@ -335,17 +330,21 @@ struct KernelInfo {
   uint32_t kernel_num_args;
 };
 
-void freeKernel(PyObject *p) {
-  KernelInfo *info =
-      reinterpret_cast<KernelInfo *>(PyCapsule_GetPointer(p, "kernel"));
-  delete info->kernel;
-  delete info;
-}
+// `CompiledKernel.module` owns the bundle and the kernel.
+// `CompiledKernel.function` is the kernel as an integer (KernelInfo*), like a
+// CUfunction, and is valid only while its module is alive.
+struct ModuleInfo {
+  sycl::kernel_bundle<sycl::bundle_state::executable> *bundle;
+  KernelInfo *kernel;
+};
 
-void freeKernelBundle(PyObject *p) {
-  delete reinterpret_cast<
-      sycl::kernel_bundle<sycl::bundle_state::executable> *>(
-      PyCapsule_GetPointer(p, "kernel_bundle"));
+void freeModule(PyObject *p) {
+  ModuleInfo *m = reinterpret_cast<ModuleInfo *>(
+      PyCapsule_GetPointer(p, "triton_xpu_module"));
+  delete m->kernel->kernel;
+  delete m->kernel;
+  delete m->bundle;
+  delete m;
 }
 
 // Scratch/spill accounting for one compiled kernel.
@@ -533,7 +532,7 @@ struct BuildFlags {
 
   // Appends the `-cl-intel-<n>-GRF-per-thread` flag for GRF mode `mode`
   // ("128", "256" or "512"). The mode is decided by the Python compiler
-  // backend (see `get_max_grf_mode` in compiler.py); an unrecognised value
+  // backend (see `GRF_MODES` in compiler.py); an unrecognised value
   // falls back to 256, the mode every currently-supported target other than
   // "cri" auto-escalates to.
   void addGRFSizeFlag(const char *mode) {
@@ -617,14 +616,12 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   }
 
   // Largest GRF mode this target auto-escalates to, decided in Python
-  // (`get_max_grf_mode` in compiler.py, carried via `metadata["max_grf_mode"]`)
+  // (`GRF_MODES` in compiler.py, carried via `metadata["max_grf_mode"]`)
   // and handed over rather than re-derived here: this retry runs per-kernel at
   // JIT time and has no access to the module attributes the compile-time
   // consumers read. Default "256" preserves this call's own pre-existing
   // behaviour on a missing argument (it previously resolved to "unknown",
-  // which already selected 256) -- the same absence-preserves-status-quo
-  // principle as `RegisterPressure.cpp`'s divergent 512 default; see that
-  // file's comment if either fallback's rationale ever changes.
+  // which already selected 256).
   const char *resolvedMaxGRFMode =
       (maxGRFMode != nullptr && maxGRFMode[0] != '\0') ? maxGRFMode : "256";
 
@@ -724,7 +721,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
 
       if (PyErr_Occurred()) {
         if (firstBuildFailed) {
-          // Retry also failed — propagate the original error.
+          // Retry also failed - propagate the original error.
           PyErr_Restore(orig_type, orig_value, orig_tb);
           return NULL;
         } else {
@@ -739,7 +736,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
         }
       } else {
         if (firstBuildFailed) {
-          // Retry succeeded — discard the saved original error.
+          // Retry succeeded - discard the saved original error.
           Py_XDECREF(orig_type);
           Py_XDECREF(orig_value);
           Py_XDECREF(orig_tb);
@@ -779,7 +776,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       }
     } catch (const std::exception &e) {
       if (firstBuildFailed) {
-        // Retry also failed — propagate the original error.
+        // Retry also failed - propagate the original error.
         PyErr_Restore(orig_type, orig_value, orig_tb);
         return NULL;
       }
@@ -829,12 +826,12 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       fun->get_info<sycl::info::kernel::num_args>();
   KernelInfo *kernel_info = new KernelInfo{fun, kernel_num_args};
 
-  auto kernel_py = PyCapsule_New(reinterpret_cast<void *>(kernel_info),
-                                 "kernel", freeKernel);
-  auto kernel_bundle_py = PyCapsule_New(reinterpret_cast<void *>(mod),
-                                        "kernel_bundle", freeKernelBundle);
+  auto kernel_py = PyLong_FromVoidPtr(reinterpret_cast<void *>(kernel_info));
+  auto module_py =
+      PyCapsule_New(reinterpret_cast<void *>(new ModuleInfo{mod, kernel_info}),
+                    "triton_xpu_module", freeModule);
   last_build_flag = build_flags;
-  return Py_BuildValue("(NNiii)", kernel_bundle_py, kernel_py, n_regs,
+  return Py_BuildValue("(NNiii)", module_py, kernel_py, n_regs,
                        spillsToPyInt(n_spills.slotsPerLane()), n_max_threads);
 }
 
@@ -1556,6 +1553,16 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
     return NULL;
   }
 
+  // Before the enter hook, so that a bad handle runs no hook.
+  KernelInfo *kernel_info =
+      reinterpret_cast<KernelInfo *>(PyLong_AsVoidPtr(py_kernel));
+  if (kernel_info == nullptr) {
+    if (!PyErr_Occurred())
+      PyErr_SetString(PyExc_ValueError, "null kernel handle");
+    PyBuffer_Release(&signature);
+    return NULL;
+  }
+
   // extract kernel metadata
   PyObject *num_warps_attr = PyObject_GetAttr(kernel_metadata, num_warps_str);
   int num_warps = PyLong_AsLong(num_warps_attr);
@@ -1661,10 +1668,6 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
     PyBuffer_Release(&signature);
     return NULL;
   }
-  KernelInfo *kernel_info =
-      reinterpret_cast<KernelInfo *>(PyCapsule_GetPointer(py_kernel, "kernel"));
-  if (kernel_info == nullptr)
-    return NULL;
 
   // A rejected submit throws `sycl::exception` on this thread. It must not
   // unwind out of the ctypes entry point, where it would reach
@@ -1685,6 +1688,8 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
 
   if (launchFailed) {
     PyObject *exc_class = getIntelGPUErrorClass();
+    if (!exc_class)
+      PyErr_Clear();
     PyErr_Format(exc_class ? exc_class : PyExc_RuntimeError,
                  "Error during Intel kernel launch: %s", launchError.c_str());
     PyBuffer_Release(&signature);

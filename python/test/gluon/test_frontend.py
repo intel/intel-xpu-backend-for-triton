@@ -1618,11 +1618,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 
 @gluon.jit
-def tcgen05_mma_scaled_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.constexpr, scale_layout: ttgl.constexpr):
+def tcgen05_mma_scaled_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.constexpr, scale_layout: ttgl.constexpr,
+                              shared_scale: ttgl.constexpr):
     a = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], nvmma_layout)
     b = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], nvmma_layout)
     scale_a = blackwell.allocate_tensor_memory(ttgl.int8, [128, 32], scale_layout)
     scale_b = blackwell.allocate_tensor_memory(ttgl.int8, [128, 32], scale_layout)
+    if shared_scale is not None:
+        scale = ttgl.allocate_shared_memory(ttgl.int8, [128, 32], ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]))
+        if shared_scale == "a":
+            scale_a = scale
+        else:
+            scale_b = scale
     acc = blackwell.allocate_tensor_memory(ttgl.float16, [128, 128], acc_layout)
     blackwell.tcgen05_mma_scaled(a, b, acc, scale_a, scale_b, "e5m2", "e5m2")
 
@@ -1656,13 +1663,19 @@ def test_tmem_scales_layout_roundtrip(target, scale_layout):
     run_parser(tmem_scales_layout_roundtrip_kernel, *make_args(scale_layout), target=target)
 
 
-def test_tcgen05_mma_scaled():
+@pytest.mark.parametrize("shared_scale", [None, "a", "b"])
+def test_tcgen05_mma_scaled(shared_scale):
     nvmma_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16, rank=2)
     scale_layout = TensorMemoryScalesLayout()
     acc_layout = TensorMemoryLayout([128, 128], col_stride=2)
 
-    mod = run_parser(tcgen05_mma_scaled_kernel, *make_args(nvmma_layout, acc_layout, scale_layout),
-                     target=BLACKWELL_TARGET)
+    args = make_args(nvmma_layout, acc_layout, scale_layout, shared_scale)
+    if shared_scale is not None:
+        with pytest.raises(CompilationError, match=f"{shared_scale}_scale must be a tensor memory descriptor"):
+            run_parser(tcgen05_mma_scaled_kernel, *args, target=BLACKWELL_TARGET)
+        return
+
+    mod = run_parser(tcgen05_mma_scaled_kernel, *args, target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
         anonymize_ir(mod.str_nodebug()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
@@ -1800,6 +1813,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
 }
 """)
+
+
+@gluon.jit
+def warpgroup_mma_explicit_none_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.constexpr):
+    a = ttgl.allocate_shared_memory(ttgl.float8e4nv, [128, 128], nvmma_layout)
+    b = ttgl.allocate_shared_memory(ttgl.float8e4nv, [128, 128], nvmma_layout)
+    acc = ttgl.full([128, 128], 0, dtype=ttgl.float32, layout=acc_layout)
+    # CHECK: ttng.warp_group_dot {{.*}} {[[ATTRS:.*]]} :
+    hopper.warpgroup_mma(a, b, acc)
+    # CHECK: ttng.warp_group_dot {{.*}} {[[ATTRS]]} :
+    hopper.warpgroup_mma(a, b, acc, precision=None, max_num_imprecise_acc=None)
+
+
+def test_warpgroup_mma_explicit_none():
+    nvmma_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=8, rank=2)
+    mma_layout = ttgl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, 32, 32])
+    run_filecheck_test(warpgroup_mma_explicit_none_kernel, *make_args(nvmma_layout, mma_layout), target=HOPPER_TARGET)
 
 
 @gluon.jit
@@ -2764,6 +2794,38 @@ def test_to_linear_layout(layout, shape, capsys):
         assert "cols=" in out
     else:
         assert "DistributedLinearLayout" in out or "SharedLinearLayout" in out
+
+
+@pytest.mark.parametrize("size,message", [(3, "Shape element 0 must be a power of 2"),
+                                          (2**21, "exceeds triton maximum tensor numel")])
+def test_to_linear_layout_invalid_shape(size, message):
+
+    @gluon.jit
+    def kernel(SIZE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        ttgl.to_linear_layout(layout, [SIZE])
+
+    with pytest.raises(CompilationError, match=message):
+        run_parser(kernel, args=(size, ), target=AMPERE_TARGET)
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_to_linear_layout_padded(partitioned):
+    layout = ttgl.PaddedSharedLayout.with_identity_for([[64, 16]], [256, 64], [1, 0])
+    if partitioned:
+        layout = PartitionedSharedLayout(2, 2, 0, layout)
+
+    @gluon.jit
+    def kernel(LAYOUT: ttgl.constexpr):
+        ttgl.to_linear_layout(LAYOUT, [256, 64])
+
+    with pytest.raises(CompilationError, match="padded shared layouts have no linear layout representation"):
+        run_parser(kernel, args=(layout, ), target=HIP_TARGET_CDNA5)
+
+
+def test_distributed_linear_layout_invalid_shape():
+    with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
+        ttgl.DistributedLinearLayout([[1], [2]], [], [], [], [3])
 
 
 @filecheck_test
@@ -4371,38 +4433,49 @@ def _get_amd_scaled_downcast(target):
 
 
 @pytest.mark.parametrize("target", [HIP_TARGET_CDNA4, HIP_TARGET_CDNA5], ids=["cdna4", "cdna5"])
-@pytest.mark.parametrize("dtype,ir_dtype", [(ttgl.float16, "f16"), (ttgl.float32, "f32")])
-def test_amd_scaled_downcast_fp4_float_dtypes(target, dtype, ir_dtype):
+@pytest.mark.parametrize("dtype,ir_dtype", [(ttgl.float16, "f16"), (ttgl.bfloat16, "bf16"), (ttgl.float32, "f32")])
+@pytest.mark.parametrize("scale_factor", [2, 8])
+def test_amd_scaled_downcast_fp4_float_dtypes(target, dtype, ir_dtype, scale_factor, capfd):
     scaled_downcast = _get_amd_scaled_downcast(target)
+    threads_per_warp = [8, target.warp_size // 8]
 
     @gluon.jit
-    def kernel():
-        unpacked_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [8, 8], [1, 1], [1, 0])
-        scale_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [8, 8], [1, 1], [1, 0])
+    def kernel(SCALE_FACTOR: ttgl.constexpr, THREADS_PER_WARP: ttgl.constexpr):
+        unpacked_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], THREADS_PER_WARP, [1, 1], [1, 0])
+        scale_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8 // SCALE_FACTOR], THREADS_PER_WARP, [1, 1], [1, 0])
         input = ttgl.full([16, 64], 1.0, dtype, unpacked_layout)
-        scale = ttgl.full([16, 8], 0x7F, ttgl.uint8, scale_layout)
+        scale = ttgl.full([16, 64 // SCALE_FACTOR], 0x7F, ttgl.uint8, scale_layout)
         scaled_downcast(input, scale, "e2m1", axis=1)
 
-    module = run_parser(kernel, *make_args(num_warps=1), target=target)
-    module_text = module.str_nodebug()
-    assert "amdg.scaled_downcast_fp4" in module_text
-    assert f"tensor<16x64x{ir_dtype}" in module_text
+    if target == HIP_TARGET_CDNA5 and scale_factor == 2:
+        with pytest.raises(RuntimeError, match="error encountered during parsing"):
+            run_parser(kernel, *make_args(scale_factor, threads_per_warp, num_warps=1), target=target)
+        assert ("each scale block along the scaled axis must cover a multiple of 8 fp4 values (4 packed bytes), "
+                "but got 2 fp4 values (1 packed byte) per scale") in capfd.readouterr().err
+        return
+
+    module = run_parser(kernel, *make_args(scale_factor, threads_per_warp, num_warps=1), target=target)
+    op_line = next(line for line in module.str_nodebug().splitlines() if "amdg.scaled_downcast_fp4" in line)
+    assert re.search(
+        rf": tensor<16x64x{ir_dtype}, #\w+>, tensor<16x{64 // scale_factor}xi8, #\w+> -> tensor<16x32xi8, #\w+>",
+        op_line), op_line
 
 
 @pytest.mark.parametrize("target", [HIP_TARGET_CDNA4, HIP_TARGET_CDNA5], ids=["cdna4", "cdna5"])
 @pytest.mark.parametrize("fp8_format,ir_dtype", [("e4m3", "f8E4M3FN"), ("e5m2", "f8E5M2")])
 def test_amd_scaled_downcast_fp8_cdna(target, fp8_format, ir_dtype):
     scaled_downcast = _get_amd_scaled_downcast(target)
+    threads_per_warp = [8, target.warp_size // 8]
 
     @gluon.jit
-    def kernel(FORMAT: ttgl.constexpr):
-        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [8, 8], [1, 1], [1, 0])
-        scale_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [8, 8], [1, 1], [1, 0])
+    def kernel(FORMAT: ttgl.constexpr, THREADS_PER_WARP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], THREADS_PER_WARP, [1, 1], [1, 0])
+        scale_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], THREADS_PER_WARP, [1, 1], [1, 0])
         input = ttgl.full([16, 64], 1.0, ttgl.bfloat16, layout)
         scale = ttgl.full([16, 8], 0x7F, ttgl.uint8, scale_layout)
         scaled_downcast(input, scale, FORMAT, axis=1)
 
-    module = run_parser(kernel, *make_args(fp8_format, num_warps=1), target=target)
+    module = run_parser(kernel, *make_args(fp8_format, threads_per_warp, num_warps=1), target=target)
     module_text = module.str_nodebug()
     assert "amdg.scaled_downcast_fp8" in module_text
     assert f"-> tensor<16x64x{ir_dtype}" in module_text
@@ -6119,3 +6192,24 @@ def test_tma_cache_policy_frontend_invalid(kind, policy, message):
     with pytest.raises(CompilationError, match=message):
         run_parser(tma_cache_policy_kernel, *make_args(make_tma_cache_policy_desc(kind=kind), False, policy, kind,
                                                        False), target=BLACKWELL_TARGET)
+
+
+@pytest.mark.parametrize("helper", ["mfma_scale", "wmma_scale", "padded"])
+def test_amd_layout_helper_shape_validation(helper):
+    if helper == "wmma_scale":
+        parent = ttgl.amd.AMDWMMALayout(3, True, [[0, 1], [1, 0]], instr_shape=[16, 16, 64])
+        layout = ttgl.DotOperandLayout(0, parent, 16)
+        fn = ttgl.amd.cdna5.get_wmma_scale_layout
+        args = (layout, [48, 4])
+    elif helper == "mfma_scale":
+        parent = ttgl.amd.AMDMFMALayout(4, [16, 16, 128], True, [1, 1])
+        layout = ttgl.DotOperandLayout(0, parent, 16)
+        fn = ttgl.amd.cdna4.get_mfma_scale_layout
+        args = (layout, [48, 4])
+    else:
+        parent = ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2])
+        layout = ttgl.DotOperandLayout(0, parent, 4)
+        fn = ttgl.amd.cdna4.compute_efficient_padded_shared_layout
+        args = (layout, [48, 64], ttgl.float16)
+    with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
+        fn(*args)
