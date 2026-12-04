@@ -34,6 +34,12 @@ struct TestRegisterPressurePass
                      "instead of the per-block peaks"),
       llvm::cl::init(false)};
 
+  Option<bool> modelAllocation{
+      *this, "model-allocation",
+      llvm::cl::desc("count registers as the backend shares them "
+                     "(RegisterPressureOptions::modelAllocation)"),
+      llvm::cl::init(false)};
+
   void runOnOperation() override {
     Operation *op = getOperation();
     auto mod = cast<ModuleOp>(op);
@@ -45,7 +51,9 @@ struct TestRegisterPressurePass
 
       // Build the analysis once per function; print() reports peak pressure
       // for every block, including those nested in loops.
-      triton::gpu::intel::RegisterPressureAnalysis analysis(func);
+      triton::gpu::intel::RegisterPressureOptions options;
+      options.modelAllocation = modelAllocation;
+      triton::gpu::intel::RegisterPressureAnalysis analysis(func, options);
       if (!perOp) {
         analysis.print(os);
         return;
