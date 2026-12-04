@@ -7,54 +7,20 @@
 //===----------------------------------------------------------------------===//
 
 #include <iostream>
-#include <type_traits>
 
 #include <sycl/sycl.hpp>
+
+// Which architectures the SYCL headers name depends on the release, and
+// __SYCL_COMPILER_VERSION does not reliably tell (release lines overlap, e.g.
+// 2025.2.2 has a higher value than 2025.3.0). The headers define a
+// __SYCL_TARGET_INTEL_GPU_<NAME>__ macro for each architecture they name, so
+// test for that instead.
 
 #if defined(_WIN32)
 #define EXPORT_FUNC __declspec(dllexport)
 #else
 #define EXPORT_FUNC __attribute__((visibility("default")))
 #endif
-
-// Which architectures the SYCL headers name depends on the release, and
-// __SYCL_COMPILER_VERSION does not reliably tell (release lines overlap, e.g.
-// 2025.2.2 has a higher value than 2025.3.0). So ask the headers: an
-// architecture they do not name is simply not matched. The helpers are
-// templates so that the comparison with a missing enumerator is discarded
-// instead of failing to compile.
-#define OPTIONAL_ARCH(name, str)                                               \
-  template <typename A, typename = void>                                       \
-  struct has_##name : std::false_type {};                                      \
-  template <typename A>                                                        \
-  struct has_##name<A, std::void_t<decltype(A::name)>> : std::true_type {};    \
-  template <typename A> const char *match_##name(A arch) {                     \
-    if constexpr (has_##name<A>::value) {                                      \
-      if (arch == A::name)                                                     \
-        return str;                                                            \
-    }                                                                          \
-    return nullptr;                                                            \
-  }
-
-OPTIONAL_ARCH(intel_gpu_bmg_g31, "bmg")
-OPTIONAL_ARCH(intel_gpu_ptl_h, "ptl_h")
-OPTIONAL_ARCH(intel_gpu_ptl_u, "ptl_u")
-OPTIONAL_ARCH(intel_gpu_nvl_s, "nvl_s")
-OPTIONAL_ARCH(intel_gpu_nvl_u, "nvl_u")
-OPTIONAL_ARCH(intel_gpu_nvl_p, "nvl_p")
-OPTIONAL_ARCH(intel_gpu_cri, "cri")
-
-template <typename A> const char *optional_arch_name(A arch) {
-  const char *name = nullptr;
-  (name = match_intel_gpu_bmg_g31(arch)) ||
-      (name = match_intel_gpu_ptl_h(arch)) ||
-      (name = match_intel_gpu_ptl_u(arch)) ||
-      (name = match_intel_gpu_nvl_s(arch)) ||
-      (name = match_intel_gpu_nvl_u(arch)) ||
-      (name = match_intel_gpu_nvl_p(arch)) ||
-      (name = match_intel_gpu_cri(arch));
-  return name;
-}
 
 extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   sycl::ext::oneapi::experimental::architecture sycl_arch =
@@ -68,6 +34,9 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_arl_s:
     arch = "arl_s";
     break;
+#ifdef __SYCL_TARGET_INTEL_GPU_BMG_G31__
+  case sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31:
+#endif
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21:
     arch = "bmg";
     break;
@@ -83,15 +52,42 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc:
     arch = "pvc";
     break;
+#ifdef __SYCL_TARGET_INTEL_GPU_PTL_H__
+  case sycl::ext::oneapi::experimental::architecture::intel_gpu_ptl_h:
+    arch = "ptl_h";
+    break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_PTL_U__
+  case sycl::ext::oneapi::experimental::architecture::intel_gpu_ptl_u:
+    arch = "ptl_u";
+    break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_NVL_S__
+  case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_s:
+    arch = "nvl_s";
+    break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_NVL_U__
+  case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_u:
+    arch = "nvl_u";
+    break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_NVL_P__
+  case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_p:
+    arch = "nvl_p";
+    break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_CRI__
+  case sycl::ext::oneapi::experimental::architecture::intel_gpu_cri:
+    arch = "cri";
+    break;
+#endif
   case sycl::ext::oneapi::experimental::architecture::unknown:
     arch = "unknown";
     break;
   default:
-    if (const char *name = optional_arch_name(sycl_arch))
-      arch = name;
-    else
-      std::cerr << "device architecture not recognized: "
-                << (uint64_t)sycl_arch << std::endl;
+    std::cerr << "device architecture not recognized: " << (uint64_t)sycl_arch
+              << std::endl;
   }
 
   return arch;
