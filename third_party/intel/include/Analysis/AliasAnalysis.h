@@ -21,17 +21,19 @@ namespace mlir::triton::intel {
 /// Function-local alias analysis.
 ///
 /// For a given memory-effect op, returns all other memory-effect ops in
-/// the same function whose pointer operand may alias the query op's
-/// pointer, in program order. Tracks:
+/// the same function whose pointers may alias the query op's pointers, in
+/// program order. Tracks:
 ///   - "Modeled" ops with known pointer resolution:
 ///     `tt.load/store/atomic_rmw/atomic_cas` and the five
 ///     `tt.descriptor_*` ops (base resolved through
 ///     `findMakeTensorDescOp`).
-///   - Any other op implementing `MemoryEffectOpInterface` with at
-///     least one `MemoryEffects::Read` or `MemoryEffects::Write`
-///     effect. For these, the pointer is the first pointer-like
-///     operand; if none exists, the op acts as a universal peer
-///     (MayAlias with every tracked op).
+///   - Any other op implementing `MemoryEffectOpInterface`, through the
+///     Read and Write effects it declares on global memory (GlobalMemory
+///     or the default resource). Its pointers are the operands those
+///     effects name. An effect that names no operand means the op may
+///     access any global memory, so the op is a universal peer (MayAlias
+///     with every tracked op). Ops whose effects are all on other
+///     resources, such as shared memory, are not tracked.
 ///
 /// Construct once per `tt::FuncOp`; query per `tt::LoadOp`. Cross-function
 /// aliasing (through call sites) is out of scope — Triton backends inline
@@ -54,14 +56,15 @@ class AliasAnalysis {
 public:
   explicit AliasAnalysis(triton::FuncOp func);
 
-  /// Returns all memory-effect ops in the same function whose pointer operand
-  /// may alias `queryOp`'s pointer, in program order. Excludes `queryOp`
+  /// Returns all memory-effect ops in the same function whose pointers may
+  /// alias `queryOp`'s pointers, in program order. Excludes `queryOp`
   /// itself. An empty result means no aliasing peer was found.
   /// `queryOp` must be a tracked op. Tracked ops fall into two categories:
   ///   1. "Modeled" types — `tt.load`, `tt.store`, `tt.atomic_rmw`,
   ///      `tt.atomic_cas`, and any `tt.descriptor_*` op.
   ///   2. Any op implementing `MemoryEffectOpInterface` with a
-  ///      `MemoryEffects::Read` or `MemoryEffects::Write` effect.
+  ///      `MemoryEffects::Read` or `MemoryEffects::Write` effect on global
+  ///      memory.
   /// Passing any other op returns an empty ArrayRef.
   /// Callers use `isa<tt::StoreOp>(op)` / `isa<tt::AtomicRMWOp>(op)` /
   /// `isa<tt::DescriptorLoadOp>(op)` etc. to classify peers.
@@ -119,9 +122,10 @@ private:
   /// Maps a pointer-typed Value to its lattice snapshot.
   llvm::DenseMap<mlir::Value, RootSnapshot> pointerRoots;
 
-  /// The pointer operand of every tracked memory-effect op in the function.
-  /// Parallel to `memOps`.
-  llvm::SmallVector<mlir::Value> memOpPtrs;
+  /// The pointers through which every tracked memory-effect op accesses
+  /// global memory; empty when the op may access any global memory. Parallel
+  /// to `memOps`.
+  llvm::SmallVector<llvm::SmallVector<mlir::Value, 1>> memOpPtrs;
 
   /// Every memory-effect op in the function, in program order. Parallel to
   /// `memOpPtrs`.
