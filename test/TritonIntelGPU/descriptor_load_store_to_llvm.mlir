@@ -1,4 +1,4 @@
-// RUN: env TRITON_INTEL_PREDICATED_LOAD=1 env TRITON_INTEL_PREDICATED_STORE=1 triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s
+// RUN: env TRITON_INTEL_PREDICATED_LOAD=1 env TRITON_INTEL_PREDICATED_STORE=1 triton-opt %s -split-input-file --convert-scf-to-cf --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s
 
 // Test that tt.descriptor_load and tt.descriptor_store are converted to LLVM
 // gather loads/stores when going through the Intel GPU to LLVM conversion.
@@ -671,12 +671,12 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// Test divisible descriptor load inside an scf.for loop:
-// The loop induction variable has lb=0, step=4 (both divisible by block_shape=4),
-// so isDivisible(iv, 4) returns true. The shape is divisible by 4 too.
-// Both dimensions qualify for BLOCK-LEVEL checks: dim0 uses the IV directly as
-// the base offset (no per-thread index added to the predicate), dim1 uses the
-// constant zero offset directly.
+// Test a descriptor load in a loop with lb=0, step=4 and a shape divisible by
+// block_shape=4. Membar works on the CFG, so the RUN line lowers scf.for to
+// branches first, like compiler.py does. Then the IV is just a block argument
+// and isDivisible can't prove it is a multiple of 4, so dim0 gets per-thread
+// checks on IV + per-thread index. dim1 still uses the constant zero offset
+// (block-level check).
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 4], order = [1, 0]}>
 
@@ -694,19 +694,15 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
     // COM: The descriptor is built outside the loop and reused inside.
     // CHECK: llvm.insertvalue %{{.*}}, %{{.*}}[4] : !llvm.struct<(i64, i64, i64, i64, ptr<1>)>
 
-    // Loop with lb=0, step=4: isDivisible(iv, 4) is true because lb=0 and step=4
-    // are both divisible by block_shape=4. Both dims qualify for block-level checks.
-    // CHECK: scf.for %[[IV:.*]] = %{{.*}} to %{{.*}} step %{{.*}} iter_args
+    // COM: Loop header: the IV is the first block argument.
+    // CHECK: ^bb{{[0-9]+}}(%[[IV:[0-9]+]]: i32, %{{[0-9]+}}: i32):
     %result = scf.for %iv = %c0_i32 to %arg1 step %c4_i32 iter_args(%accum = %c0_i32) -> i32 : i32 {
-      // Inside the loop, dim0 uses the IV directly as the block-level predicate.
-      // No per-thread index is added to %[[IV]] in the icmps — only in the GEP.
+      // Verify dim0 adds the IV to the per-thread index
+      // CHECK: %[[IDX:.*]] = llvm.add %{{.*}}, %[[IV]] : i32
 
-      // Verify GEP adds the IV to per-thread index for pointer arithmetic
-      // CHECK: llvm.add %{{.*}}, %[[IV]] : i32
-
-      // Verify block-level check for dim0: IV used directly in icmp (not IV+per_thread)
-      // CHECK: llvm.icmp "sge" %[[IV]], %{{.*}} : i32
-      // CHECK: llvm.icmp "slt" %[[IV]], %{{.*}} : i32
+      // Verify the dim0 bounds checks use that sum (per-thread check)
+      // CHECK: llvm.icmp "sge" %[[IDX]], %{{.*}} : i32
+      // CHECK: llvm.icmp "slt" %[[IDX]], %{{.*}} : i32
 
       // Verify predicated load inside loop
       // CHECK: triton_gen.predicated_load %{{.*}}, %{{.*}}, %{{.*}} {cache_control = Default} : (!llvm.ptr<1>, i1, i32) -> i32
