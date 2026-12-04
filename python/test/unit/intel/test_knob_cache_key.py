@@ -28,6 +28,8 @@ runtime-only dump switch) belongs in `CACHE_NEUTRAL_KNOBS` with a reason, the
 Python-side counterpart of `CACHE_NEUTRAL_ENV_VARS`.
 """
 
+import os
+
 import pytest
 
 import triton
@@ -177,8 +179,10 @@ def test_backend_env_vars_preserve_raw_value_and_empty(monkeypatch):
     monkeypatch.setenv("TRITON_INTEL_ANNOTATE_LATENCIES", "1")
     assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_ANNOTATE_LATENCIES"] == "1"
 
-    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "")
-    assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_FAST_MATH"] == ""
+    if os.name != "nt":
+        # On Windows CRT _wputenv_s deletes the variable when set to "", so getenv cannot see it.
+        monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "")
+        assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_FAST_MATH"] == ""
 
     monkeypatch.delenv("TRITON_INTEL_FAST_MATH", raising=False)
     assert "TRITON_INTEL_FAST_MATH" not in intel.get_cache_invalidating_env_vars()
