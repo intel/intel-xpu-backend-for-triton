@@ -7,6 +7,8 @@ on:
     paths:
       - .github/workflows/third-party-tests.yml
       - benchmarks/third_party/liger/liger-pin.txt
+      - benchmarks/third_party/liger/liger-fix.patch
+      - scripts/skiplist/default/liger.txt
   workflow_dispatch:
     inputs:
       runner_label:
@@ -34,7 +36,7 @@ concurrency:
 permissions: read-all
 
 env:
-  PYTHON_VERSION: "3.12"
+  PYTHON_VERSION: "3.11"
   TAG: ${{ inputs.tag || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || (github.event_name == 'schedule' && 'ci') || 'test' }}
 
 jobs:
@@ -46,7 +48,7 @@ jobs:
       - linux
       - gpu
       - ${{ inputs.runner_label || 'max1100' }}
-    timeout-minutes: 120
+    timeout-minutes: 240
     defaults:
       run:
         shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"

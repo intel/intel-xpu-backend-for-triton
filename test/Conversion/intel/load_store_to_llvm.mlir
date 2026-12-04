@@ -19,8 +19,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %12 = tt.load %6 {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_normal>} : tensor<256x!tt.ptr<f32>, #blocked0>
     %14 = tt.load %6 {cachePolicy = #tt.cache_policy<cache_modifier = cs, eviction_policy = evict_normal>} : tensor<256x!tt.ptr<f32>, #blocked0>
     %16 = tt.load %6 {cachePolicy = #tt.cache_policy<cache_modifier = cv, eviction_policy = evict_normal>} : tensor<256x!tt.ptr<f32>, #blocked0>
-    // COM: isVolatile
-    // CHECK-COUNT-2: llvm.load volatile {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xi32>
+    // COM: isVolatile -> L1UC_L3C.
+    // CHECK-COUNT-2: llvm.load volatile {{.*}} <alignment = 16> {triton_gen.DecorationCacheControlINTEL = #triton_gen.decoration_cache_control<#triton_gen.load_cache_control<0, Uncached, 0>, #triton_gen.load_cache_control<1, Cached, 0>>} : !llvm.ptr<1> -> vector<4xi32>
     // COM: `ca` -> L1C_L3C, the hardware default, so no annotation.
     // CHECK-COUNT-2: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xi32>
     // COM: `cg` -> L1UC_L3C, and `cs` -> L1S_L3C, both keep L3 cached. Neither is
@@ -306,6 +306,59 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttig.sup
     %c0_i32 = arith.constant 0 : i32
     %val = tt.descriptor_load %desc[%c0_i32] {cachePolicy = #tt.cache_policy<cache_modifier = cs, eviction_policy = evict_normal>} : !tt.tensordesc<256xf32> -> tensor<256xf32, #blocked0>
     // CHECK-COUNT-8: triton_gen.predicated_load {{.*}} {cache_control = L1S_L3C} : (!llvm.ptr<1>, i1, i32) -> i32
+    tt.return
+  }
+}
+
+// -----
+
+// COM: A splat integer 'other' is packed into the fallback word of a masked
+// COM: vector load. Negative values must be packed from the element bits, not
+// COM: from the sign-extended value: i8 -2 is 0xFEFEFEFE in a 32-bit word and
+// COM: 0xFEFE in a 16-bit word, i16 -2 is 0xFFFEFFFE.
+
+#b4 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+#b2 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: masked_load_negative_other_i8
+  tt.func @masked_load_negative_other_i8(%p: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %n: i32 {tt.divisibility = 16 : i32}) {
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #b4>
+    %s = tt.splat %p : !tt.ptr<i8> -> tensor<64x!tt.ptr<i8>, #b4>
+    %a = tt.addptr %s, %r : tensor<64x!tt.ptr<i8>, #b4>, tensor<64xi32, #b4>
+    %ns = tt.splat %n : i32 -> tensor<64xi32, #b4>
+    %m = arith.cmpi slt, %r, %ns : tensor<64xi32, #b4>
+    %o = arith.constant dense<-2> : tensor<64xi8, #b4>
+    // CHECK: [[OTHER:%.*]] = llvm.mlir.constant(-16843010 : i32) : i32
+    // CHECK: triton_gen.predicated_load {{.*}}, [[OTHER]] {{.*}} : (!llvm.ptr<1>, i1, i32) -> i32
+    %v = tt.load %a, %m, %o : tensor<64x!tt.ptr<i8>, #b4>
+    tt.return
+  }
+
+  // CHECK-LABEL: masked_load_negative_other_i16
+  tt.func @masked_load_negative_other_i16(%p: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %n: i32 {tt.divisibility = 16 : i32}) {
+    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #b2>
+    %s = tt.splat %p : !tt.ptr<i16> -> tensor<32x!tt.ptr<i16>, #b2>
+    %a = tt.addptr %s, %r : tensor<32x!tt.ptr<i16>, #b2>, tensor<32xi32, #b2>
+    %ns = tt.splat %n : i32 -> tensor<32xi32, #b2>
+    %m = arith.cmpi slt, %r, %ns : tensor<32xi32, #b2>
+    %o = arith.constant dense<-2> : tensor<32xi16, #b2>
+    // CHECK: [[OTHER:%.*]] = llvm.mlir.constant(-65538 : i32) : i32
+    // CHECK: triton_gen.predicated_load {{.*}}, [[OTHER]] {{.*}} : (!llvm.ptr<1>, i1, i32) -> i32
+    %v = tt.load %a, %m, %o : tensor<32x!tt.ptr<i16>, #b2>
+    tt.return
+  }
+
+  // CHECK-LABEL: masked_load_negative_other_i8_vec2
+  tt.func @masked_load_negative_other_i8_vec2(%p: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %n: i32 {tt.divisibility = 16 : i32}) {
+    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #b2>
+    %s = tt.splat %p : !tt.ptr<i8> -> tensor<32x!tt.ptr<i8>, #b2>
+    %a = tt.addptr %s, %r : tensor<32x!tt.ptr<i8>, #b2>, tensor<32xi32, #b2>
+    %ns = tt.splat %n : i32 -> tensor<32xi32, #b2>
+    %m = arith.cmpi slt, %r, %ns : tensor<32xi32, #b2>
+    %o = arith.constant dense<-2> : tensor<32xi8, #b2>
+    // CHECK: [[OTHER:%.*]] = llvm.mlir.constant(-258 : i16) : i16
+    // CHECK: triton_gen.predicated_load {{.*}}, [[OTHER]] {{.*}} : (!llvm.ptr<1>, i1, i16) -> i16
+    %v = tt.load %a, %m, %o : tensor<32x!tt.ptr<i8>, #b2>
     tt.return
   }
 }

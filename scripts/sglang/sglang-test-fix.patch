@@ -739,3 +739,711 @@ index 0c9e2c01df..256de0081d 100644
  else:
      from sglang.kernels.ops.attention.flash_attention import (
          flash_attn_varlen_func,
+diff --git a/test/registered/attention/test_kda_kernels.py b/test/registered/attention/test_kda_kernels.py
+index 811655ec27..792963f8a7 100644
+--- a/test/registered/attention/test_kda_kernels.py
++++ b/test/registered/attention/test_kda_kernels.py
+@@ -34,7 +34,10 @@ def _normalize_qk_reference(X, Y, K: tl.constexpr, BK: tl.constexpr):
+     tl.store(Y + offsets, x * reciprocal_norm, tl.arange(0, BK) < K)
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestRecurrentQKNormalization(unittest.TestCase):
+     def test_fused_matches_pre_normalized_inputs(self):
+         torch.manual_seed(42)
+@@ -216,7 +219,10 @@ class TestKDAFusedSigmoidGatingRecurrent(unittest.TestCase):
+         self.assertTrue(torch.allclose(last_state, last_state_ref))
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAGateChunkCumsum(unittest.TestCase):
+     """Test kda_gate_chunk_cumsum against torch reference (gate activation + cumsum)."""
+ 
+@@ -240,17 +246,18 @@ class TestKDAGateChunkCumsum(unittest.TestCase):
+ 
+     def _run_case(self, B, T_per_seq, H, K, use_bias, use_varlen):
+         T = B * T_per_seq
++        device = get_device()
+         torch.manual_seed(42)
+-        raw_g = torch.randn(1, T, H, K, dtype=torch.bfloat16, device="cuda")
+-        A_log = torch.randn(H, dtype=torch.float32, device="cuda") * 0.5
++        raw_g = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
++        A_log = torch.randn(H, dtype=torch.float32, device=device) * 0.5
+         dt_bias = (
+-            torch.randn(H * K, dtype=torch.float32, device="cuda") * 0.1
++            torch.randn(H * K, dtype=torch.float32, device=device) * 0.1
+             if use_bias
+             else None
+         )
+         cu_seqlens = (
+             torch.arange(
+-                0, (B + 1) * T_per_seq, T_per_seq, dtype=torch.long, device="cuda"
++                0, (B + 1) * T_per_seq, T_per_seq, dtype=torch.long, device=device
+             )
+             if use_varlen
+             else None
+@@ -312,7 +319,10 @@ class TestKDAGateChunkCumsum(unittest.TestCase):
+         )
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAChunkExponentDomain(CustomTestCase):
+     """Guard KDA prefill against mixing natural-log gates with exp2 kernels."""
+ 
+@@ -448,7 +458,10 @@ class TestKDAChunkExponentDomain(CustomTestCase):
+                 self.assertLess(state_error, 1e-2, f"state error={state_error:.3%}")
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAPackedDecode(unittest.TestCase):
+     """Verify ``fused_recurrent_kda_packed_decode`` matches the existing decode
+     path (split + unflatten + ``fused_sigmoid_gating_delta_rule_update``)."""
+@@ -638,6 +651,9 @@ class TestKDAPackedDecode(unittest.TestCase):
+             o_packed.float(), o_baseline.float(), atol=2e-2, rtol=1e-2
+         )
+ 
++    @unittest.skipIf(
++        torch.xpu.is_available(), "XPU routes decode to the non-packed kernel"
++    )
+     def test_production_shapes_through_dispatcher(self):
+         """Go through ``TritonKDAKernel.packed_decode`` with the exact tensor
+         shapes the KimiDeltaAttention model produces at decode time, so the
+@@ -711,7 +727,10 @@ class TestKDAPackedDecode(unittest.TestCase):
+             rtol=1e-2,
+         )
+ 
+-    @unittest.skipIf(torch.version.hip, "Safe-gate packed decode is CUDA-only")
++    @unittest.skipIf(
++        torch.version.hip or torch.xpu.is_available(),
++        "Safe-gate packed decode is CUDA-only",
++    )
+     def test_safe_gate_packed_decode_stays_on_triton(self):
+         """Safe-gate layers take packed decode on CUDA, on the triton kernel: the
+         row-streaming kernel is slower at their 8-32 heads per rank."""
+@@ -733,7 +752,10 @@ class TestKDAPackedDecode(unittest.TestCase):
+                 self._run_packed(*inputs, 8, 128, 128)
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAVerifyDecodeParity(CustomTestCase):
+     """With ``match_cutedsl_decode`` a T-token verify launch must reproduce the
+     T single-token launches a decode loop runs over a BF16 state pool, bit for
+@@ -812,7 +834,10 @@ class TestKDAVerifyDecodeParity(CustomTestCase):
+         )
+         return decode_output, decode_state, verify_output, verify_state[slots]
+ 
+-    @unittest.skipIf(torch.version.hip, "match_cutedsl_decode is NVIDIA-only")
++    @unittest.skipIf(
++        torch.version.hip or torch.xpu.is_available(),
++        "match_cutedsl_decode is NVIDIA-only",
++    )
+     def test_bf16_state_verify_matches_single_token_launches(self):
+         for K in (128, 64):
+             with self.subTest(head_dim=K):
+@@ -841,7 +866,10 @@ class TestKDAVerifyDecodeParity(CustomTestCase):
+             verify_output.float(), decode_output.float(), atol=2e-2, rtol=1e-2
+         )
+ 
+-    @unittest.skipIf(torch.version.hip, "match_cutedsl_decode is NVIDIA-only")
++    @unittest.skipIf(
++        torch.version.hip or torch.xpu.is_available(),
++        "match_cutedsl_decode is NVIDIA-only",
++    )
+     def test_fp32_state_pool_is_not_rounded(self):
+         _, decode_state, _, verify_state = self._run_decode_loop_and_verify(
+             B=2, T=16, H=4, K=128, state_dtype=torch.float32, match_decode=True
+diff --git a/test/registered/kernels/ops/memory/test_paged_allocator.py b/test/registered/kernels/ops/memory/test_paged_allocator.py
+index 44db6fec06..c0e4d1dbe6 100644
+--- a/test/registered/kernels/ops/memory/test_paged_allocator.py
++++ b/test/registered/kernels/ops/memory/test_paged_allocator.py
+@@ -7,14 +7,20 @@ from sglang.kernels.ops.memory.allocator import (
+     alloc_decode_kernel,
+     alloc_extend_kernel,
+ )
+-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
++from sglang.srt.utils import get_device, get_device_module
++from sglang.test.ci.ci_register import (
++    register_amd_ci,
++    register_cuda_ci,
++    register_xpu_ci,
++)
+ from sglang.test.test_utils import CustomTestCase
+ 
+ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+ register_amd_ci(est_time=15, stage="jit-kernel-unit", runner_config="amd")
++register_xpu_ci(est_time=15, suite="stage-b-test-1-gpu-xpu")
+ 
+ 
+-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA or HIP")
++@unittest.skipUnless(get_device_module().is_available(), "requires an accelerator")
+ class TestPagedAllocator(CustomTestCase):
+     def test_masked_batch_scan_matches_reference(self):
+         # Include batches below, at, and above the shared scan-width boundary.
+@@ -56,6 +62,7 @@ class TestPagedAllocator(CustomTestCase):
+     def _check_allocation(
+         self, prefixes, extensions, page_size, dtype, offset, decode=False
+     ):
++        device = get_device()
+         seq_lens = [prefix + ext for prefix, ext in zip(prefixes, extensions)]
+         last_locs = [
+             (2000 + i * 4) * page_size + (prefix - 1) % page_size if prefix else -1
+@@ -66,7 +73,7 @@ class TestPagedAllocator(CustomTestCase):
+             for prefix, seq in zip(prefixes, seq_lens)
+         )
+         free_page_storage = (
+-            torch.arange(needed_pages + offset + 8, device="cuda", dtype=torch.int64)
++            torch.arange(needed_pages + offset + 8, device=device, dtype=torch.int64)
+             * 3
+             + 100
+         )
+@@ -84,12 +91,12 @@ class TestPagedAllocator(CustomTestCase):
+                 expected.append(page * page_size + token % page_size)
+             page_cursor += (remaining + page_size - 1) // page_size
+ 
+-        pre = torch.tensor(prefixes, dtype=dtype, device="cuda")
+-        seq = torch.tensor(seq_lens, dtype=dtype, device="cuda")
+-        last = torch.tensor(last_locs, dtype=torch.int64, device="cuda")
++        pre = torch.tensor(prefixes, dtype=dtype, device=device)
++        seq = torch.tensor(seq_lens, dtype=dtype, device=device)
++        last = torch.tensor(last_locs, dtype=torch.int64, device=device)
+         # Sentinels also detect writes outside the requested output range.
+         output = torch.full(
+-            (len(expected) + 2,), -777, dtype=torch.int64, device="cuda"
++            (len(expected) + 2,), -777, dtype=torch.int64, device=device
+         )
+         batch_size = len(prefixes)
+         if decode:
+diff --git a/test/registered/attention/test_gdn_fused_split_head_ratios.py b/test/registered/attention/test_gdn_fused_split_head_ratios.py
+index 5e34974061..7b1c90f87a 100644
+--- a/test/registered/attention/test_gdn_fused_split_head_ratios.py
++++ b/test/registered/attention/test_gdn_fused_split_head_ratios.py
+@@ -5,10 +5,18 @@ import torch
+ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+     fused_qkvzba_split_reshape_cat_contiguous,
+ )
+-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
++from sglang.srt.utils import get_device, get_device_module
++from sglang.test.ci.ci_register import (
++    register_amd_ci,
++    register_cuda_ci,
++    register_xpu_ci,
++)
+ 
+ register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-small")
+ register_amd_ci(est_time=6, suite="stage-b-test-1-gpu-small-amd")
++register_xpu_ci(est_time=7, suite="stage-b-test-1-gpu-xpu")
++
++DEVICE = get_device()
+ 
+ 
+ def _reference_split(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, head_v):
+@@ -31,7 +39,7 @@ def _reference_split(mixed_qkvz, mixed_ba, num_heads_qk, num_heads_v, head_qk, h
+     )
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(not get_device_module().is_available(), "Test requires a GPU")
+ class TestGdnFusedSplitHeadRatios(unittest.TestCase):
+     """The fused contiguous split must be exact for every supported v/k head
+     ratio, including the non-power-of-two ratio 3 of the dense 27B hybrids
+@@ -47,9 +55,9 @@ class TestGdnFusedSplitHeadRatios(unittest.TestCase):
+         total_qkvz = (
+             2 * self.NUM_HEADS_QK * self.HEAD_QK + 2 * num_heads_v * self.HEAD_V
+         )
+-        mixed_qkvz = torch.randn(batch, total_qkvz, dtype=torch.bfloat16, device="cuda")
++        mixed_qkvz = torch.randn(batch, total_qkvz, dtype=torch.bfloat16, device=DEVICE)
+         mixed_ba = torch.randn(
+-            batch, 2 * num_heads_v, dtype=torch.bfloat16, device="cuda"
++            batch, 2 * num_heads_v, dtype=torch.bfloat16, device=DEVICE
+         )
+ 
+         got_qkv, got_z, got_b, got_a = fused_qkvzba_split_reshape_cat_contiguous(
+diff --git a/test/registered/attention/test_gdn_prefill_layout.py b/test/registered/attention/test_gdn_prefill_layout.py
+index 752b2e750a..74e132cb30 100644
+--- a/test/registered/attention/test_gdn_prefill_layout.py
++++ b/test/registered/attention/test_gdn_prefill_layout.py
+@@ -18,12 +18,16 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+ from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
+ from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+-from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.srt.utils import get_device, get_device_module
++from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
+ 
+ register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
++register_xpu_ci(est_time=13, suite="stage-b-test-1-gpu-xpu")
+ 
++DEVICE = get_device()
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++
++@unittest.skipIf(not get_device_module().is_available(), "Test requires a GPU")
+ class TestGdnPrefillLayout(unittest.TestCase):
+     TOKENS = 33
+     NUM_QK_HEADS = 2
+@@ -36,37 +40,37 @@ class TestGdnPrefillLayout(unittest.TestCase):
+             with self.subTest(batch_size=len(seq_lens)):
+                 dim, width = 768, 4
+                 batch_size = len(seq_lens)
+-                lengths = torch.tensor(seq_lens, device="cuda", dtype=torch.int32)
++                lengths = torch.tensor(seq_lens, device=DEVICE, dtype=torch.int32)
+                 starts = torch.cat([lengths.new_zeros(1), lengths.cumsum(0)]).int()
+                 # Preserve the token-major projection view, including the unused Z.
+                 qkv = torch.randn(
+-                    sum(seq_lens), dim + 256, device="cuda", dtype=torch.bfloat16
++                    sum(seq_lens), dim + 256, device=DEVICE, dtype=torch.bfloat16
+                 )[:, :dim]
+-                cache_indices = torch.randperm(batch_size + 2, device="cuda")[
++                cache_indices = torch.randperm(batch_size + 2, device=DEVICE)[
+                     :batch_size
+                 ]
+                 cache_indices = cache_indices.int()
+                 cache_indices[-1] = -1
+                 states = torch.randn(
+-                    batch_size + 2, dim, width - 1, device="cuda", dtype=qkv.dtype
++                    batch_size + 2, dim, width - 1, device=DEVICE, dtype=qkv.dtype
+                 )
+                 expected_states = states.clone()
+                 layer = SimpleNamespace(
+                     conv_weights=torch.randn(
+-                        dim, width, device="cuda", dtype=qkv.dtype
++                        dim, width, device=DEVICE, dtype=qkv.dtype
+                     ),
+-                    bias=torch.randn(dim, device="cuda", dtype=qkv.dtype),
++                    bias=torch.randn(dim, device=DEVICE, dtype=qkv.dtype),
+                     activation="silu",
+                 )
+                 batch = SimpleNamespace(
+                     forward_mode=ForwardMode.MIXED,
+                     tbo_parent_token_range=None,
+                     extend_seq_lens_cpu=seq_lens,
+-                    extend_prefix_lens=torch.ones(batch_size, device="cuda"),
++                    extend_prefix_lens=torch.ones(batch_size, device=DEVICE),
+                 )
+                 batch.extend_prefix_lens[0] = 0
+                 backend = object.__new__(GDNAttnBackend)
+-                backend.device = "cuda"
++                backend.device = DEVICE
+                 backend.mis_metadata = None
+                 backend.forward_metadata = ForwardMetadata(
+                     query_start_loc=starts, mamba_cache_indices=cache_indices
+@@ -94,13 +98,13 @@ class TestGdnPrefillLayout(unittest.TestCase):
+             self.TOKENS,
+             qkv_dim + self.NUM_V_HEADS * self.HEAD_DIM,
+             dtype=dtype,
+-            device="cuda",
++            device=DEVICE,
+         )
+         ba = torch.randn(
+             self.TOKENS,
+             2 * self.NUM_V_HEADS,
+             dtype=dtype,
+-            device="cuda",
++            device=DEVICE,
+         )
+         return (qkvz, ba), qwen3_5_gdn_prefill_projection_views(
+             qkvz,
+@@ -182,9 +186,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
+                         self.TOKENS * self.NUM_V_HEADS,
+                         self.HEAD_DIM,
+                         dtype=dtype,
+-                        device="cuda",
++                        device=DEVICE,
+                     )
+-                    weight = torch.randn(self.HEAD_DIM, dtype=dtype, device="cuda")
++                    weight = torch.randn(self.HEAD_DIM, dtype=dtype, device=DEVICE)
+                     expected = rms_norm_gated(
+                         x=x,
+                         weight=weight,
+@@ -206,7 +210,7 @@ class TestGdnPrefillLayout(unittest.TestCase):
+                     norm = RMSNorm(
+                         self.HEAD_DIM,
+                         dtype=dtype,
+-                        device="cuda",
++                        device=DEVICE,
+                         norm_before_gate=norm_before_gate,
+                     )
+                     norm.weight.data.copy_(weight)
+diff --git a/test/registered/kernels/ops/attention/test_gdn_mis_output.py b/test/registered/kernels/ops/attention/test_gdn_mis_output.py
+index 7a094e5248..242b7c03d3 100644
+--- a/test/registered/kernels/ops/attention/test_gdn_mis_output.py
++++ b/test/registered/kernels/ops/attention/test_gdn_mis_output.py
+@@ -15,13 +15,17 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+ from sglang.srt.layers.attention.linear import gdn_backend
+ from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
+ from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
+-from sglang.test.ci.ci_register import register_cuda_ci
++from sglang.srt.utils import get_device, get_device_module
++from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
+ from sglang.test.test_utils import CustomTestCase
+ 
+ register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
++register_xpu_ci(est_time=30, suite="stage-b-test-1-gpu-xpu")
+ 
++DEVICE = get_device()
+ 
+-@unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
++
++@unittest.skipUnless(get_device_module().is_available(), "GPU required")
+ class TestGDNMISOutput(CustomTestCase):
+     @torch.inference_mode()
+     def test_mapped_chunk_output_preserves_unmapped_positions_and_state(self):
+@@ -32,29 +36,29 @@ class TestGDNMISOutput(CustomTestCase):
+                         torch.manual_seed(45)
+                         total = 90
+                         q = torch.randn(
+-                            1, total, 2, dimension * 2, device="cuda", dtype=dtype
++                            1, total, 2, dimension * 2, device=DEVICE, dtype=dtype
+                         )[..., ::2]
+                         k = torch.randn_like(q)
+                         v = torch.randn(
+-                            1, total, 4, dimension, device="cuda", dtype=dtype
++                            1, total, 4, dimension, device=DEVICE, dtype=dtype
+                         )
+                         state = (
+-                            torch.randn(7, 4, dimension, dimension, device="cuda") * 0.1
++                            torch.randn(7, 4, dimension, dimension, device=DEVICE) * 0.1
+                         )
+                         expected_state, before = state.clone(), state.clone()
+                         args = dict(
+                             q=q,
+                             k=k,
+                             v=v,
+-                            g=-torch.rand(1, total, 4, device="cuda"),
+-                            beta=torch.rand(1, total, 4, device="cuda"),
++                            g=-torch.rand(1, total, 4, device=DEVICE),
++                            beta=torch.rand(1, total, 4, device=DEVICE),
+                             initial_state_indices=torch.tensor(
+                                 [2, 3, 5, 6] if update else [2, 2, 5, 2],
+-                                device="cuda",
++                                device=DEVICE,
+                                 dtype=torch.int32,
+                             ),
+                             cu_seqlens=torch.tensor(
+-                                [0, 1, 8, 25, 90], device="cuda", dtype=torch.int32
++                                [0, 1, 8, 25, 90], device=DEVICE, dtype=torch.int32
+                             ),
+                             inplace_update=update,
+                             use_qk_l2norm_in_kernel=True,
+@@ -65,11 +69,11 @@ class TestGDNMISOutput(CustomTestCase):
+                         destination = torch.full(
+                             (1, total + 31, 4, dimension),
+                             123,
+-                            device="cuda",
++                            device=DEVICE,
+                             dtype=dtype,
+                         )
+                         mapping = (
+-                            torch.randperm(total + 31, device="cuda")[:total]
++                            torch.randperm(total + 31, device=DEVICE)[:total]
+                             .to(index_dtype)
+                             .contiguous()
+                         )
+@@ -84,7 +88,7 @@ class TestGDNMISOutput(CustomTestCase):
+                             actual[:, mapping.long()], expected, rtol=0, atol=0
+                         )
+                         untouched = torch.ones(
+-                            total + 31, device="cuda", dtype=torch.bool
++                            total + 31, device=DEVICE, dtype=torch.bool
+                         )
+                         untouched[mapping.long()] = False
+                         self.assertTrue(bool(torch.all(actual[:, untouched] == 123)))
+@@ -97,16 +101,16 @@ class TestGDNMISOutput(CustomTestCase):
+     @torch.inference_mode()
+     def test_graph_tables_and_mapped_output_forward_through_dispatcher(self):
+         torch.manual_seed(11)
+-        q = torch.randn(1, 128, 2, 64, device="cuda", dtype=torch.bfloat16)
+-        state = torch.randn(5, 2, 64, 64, device="cuda")
+-        cu_seqlens = torch.tensor([0, 65, 128], device="cuda", dtype=torch.int32)
++        q = torch.randn(1, 128, 2, 64, device=DEVICE, dtype=torch.bfloat16)
++        state = torch.randn(5, 2, 64, 64, device=DEVICE)
++        cu_seqlens = torch.tensor([0, 65, 128], device=DEVICE, dtype=torch.int32)
+         args = dict(
+             q=q,
+             k=torch.randn_like(q),
+             v=torch.randn_like(q),
+-            g=-torch.rand(1, 128, 2, device="cuda"),
+-            beta=torch.rand(1, 128, 2, device="cuda"),
+-            cache_indices=torch.tensor([1, 3], device="cuda", dtype=torch.int32),
++            g=-torch.rand(1, 128, 2, device=DEVICE),
++            beta=torch.rand(1, 128, 2, device=DEVICE),
++            cache_indices=torch.tensor([1, 3], device=DEVICE, dtype=torch.int32),
+             query_start_loc=cu_seqlens,
+         )
+         expected_state, actual_state = state.clone(), state.clone()
+@@ -122,9 +126,9 @@ class TestGDNMISOutput(CustomTestCase):
+             use_qk_l2norm_in_kernel=True,
+         )
+         chunk_indices = prepare_chunk_indices(cu_seqlens, 64)
+-        offsets = torch.tensor([0, 2, 3], device="cuda", dtype=torch.int32)
++        offsets = torch.tensor([0, 2, 3], device=DEVICE, dtype=torch.int32)
+         mapped = torch.full_like(q, 123)
+-        indices = torch.arange(127, -1, -1, device="cuda")
++        indices = torch.arange(127, -1, -1, device=DEVICE)
+         actual, _, actual_h = TritonGDNKernel().extend(
+             **args,
+             ssm_states=actual_state,
+@@ -176,7 +180,7 @@ class TestGDNMISOutput(CustomTestCase):
+                         torch.manual_seed(53)
+                         channels = sum(head * dim for head, dim in zip(heads, dims))
+                         storage = torch.randn(
+-                            num_tokens, channels * 2, device="cuda", dtype=dtype
++                            num_tokens, channels * 2, device=DEVICE, dtype=dtype
+                         )
+                         packed = (
+                             storage[:, ::2]
+@@ -239,7 +243,7 @@ class TestGDNMISOutput(CustomTestCase):
+                     torch.manual_seed(46)
+                     tokens, heads, key_heads, dim = 198, 4, 2, 128
+                     channels = (key_heads * 2 + heads) * dim
+-                    slots = torch.tensor([3], device="cuda")
++                    slots = torch.tensor([3], device=DEVICE)
+                     backend = object.__new__(gdn_backend.GDNAttnBackend)
+                     backend.mis_metadata = gdn_backend.build_gdn_mis_metadata(
+                         SimpleNamespace(
+@@ -250,7 +254,7 @@ class TestGDNMISOutput(CustomTestCase):
+                                 torch.tensor([query_len, 68, 132, 197])
+                             ],
+                             input_ids=torch.zeros(
+-                                tokens + 3, device="cuda", dtype=torch.int64
++                                tokens + 3, device=DEVICE, dtype=torch.int64
+                             ),
+                         ),
+                         cache_indices=slots,
+@@ -278,21 +282,21 @@ class TestGDNMISOutput(CustomTestCase):
+                         k_dim=key_heads * dim,
+                         v_dim=heads * dim,
+                         conv_weights=torch.randn(
+-                            channels, 4, device="cuda", dtype=dtype
++                            channels, 4, device=DEVICE, dtype=dtype
+                         )
+                         * 0.1,
+                         bias=None,
+                         activation="silu",
+-                        A_log=torch.randn(heads, device="cuda"),
+-                        dt_bias=torch.zeros(heads, device="cuda", dtype=dtype),
++                        A_log=torch.randn(heads, device=DEVICE),
++                        dt_bias=torch.zeros(heads, device=DEVICE, dtype=dtype),
+                     )
+                     inputs = torch.randn(
+-                        tokens + 3, channels, device="cuda", dtype=dtype
++                        tokens + 3, channels, device=DEVICE, dtype=dtype
+                     )
+-                    a = torch.randn(tokens + 3, heads, device="cuda", dtype=dtype)
++                    a = torch.randn(tokens + 3, heads, device=DEVICE, dtype=dtype)
+                     b = torch.randn_like(a)
+-                    conv = torch.randn(6, channels, 3, device="cuda", dtype=dtype)
+-                    ssm = torch.randn(6, heads, dim, dim, device="cuda")
++                    conv = torch.randn(6, channels, 3, device=DEVICE, dtype=dtype)
++                    ssm = torch.randn(6, heads, dim, dim, device=DEVICE)
+                     expected_conv, expected_ssm = conv.clone(), ssm.clone()
+                     args = dict(
+                         layer=layer,
+@@ -340,7 +344,7 @@ class TestGDNMISOutput(CustomTestCase):
+                 tokens, dimension = 3, 128
+                 channels = heads * dimension * 3
+                 packed = torch.randn(
+-                    tokens, channels, device="cuda", dtype=torch.bfloat16
++                    tokens, channels, device=DEVICE, dtype=torch.bfloat16
+                 )
+                 backend = object.__new__(gdn_backend.GDNAttnBackend)
+                 backend.kernel_dispatcher = SimpleNamespace(
+@@ -359,10 +363,10 @@ class TestGDNMISOutput(CustomTestCase):
+                     conv_weights=None,
+                     bias=None,
+                     activation="silu",
+-                    A_log=torch.randn(heads, device="cuda"),
+-                    dt_bias=torch.randn(heads, device="cuda", dtype=packed.dtype),
++                    A_log=torch.randn(heads, device=DEVICE),
++                    dt_bias=torch.randn(heads, device=DEVICE, dtype=packed.dtype),
+                 )
+-                index = torch.tensor([0], device="cuda")
++                index = torch.tensor([0], device=DEVICE)
+                 with (
+                     patch.object(
+                         gdn_backend,
+@@ -375,21 +379,21 @@ class TestGDNMISOutput(CustomTestCase):
+                     backend._forward_mis_segments(
+                         layer=layer,
+                         mixed_qkv=packed,
+-                        a=torch.randn(tokens, heads, device="cuda", dtype=packed.dtype),
+-                        b=torch.randn(tokens, heads, device="cuda", dtype=packed.dtype),
++                        a=torch.randn(tokens, heads, device=DEVICE, dtype=packed.dtype),
++                        b=torch.randn(tokens, heads, device=DEVICE, dtype=packed.dtype),
+                         conv_states=torch.empty(
+-                            1, channels, 3, device="cuda", dtype=packed.dtype
++                            1, channels, 3, device=DEVICE, dtype=packed.dtype
+                         ),
+                         conv_cache_indices=index,
+                         has_initial_states=torch.zeros(
+-                            1, device="cuda", dtype=torch.bool
++                            1, device=DEVICE, dtype=torch.bool
+                         ),
+                         query_start_loc=torch.tensor(
+-                            [0, tokens], device="cuda", dtype=torch.int32
++                            [0, tokens], device=DEVICE, dtype=torch.int32
+                         ),
+                         seq_lens_cpu=[tokens],
+                         ssm_states=torch.empty(
+-                            1, heads, dimension, dimension, device="cuda"
++                            1, heads, dimension, dimension, device=DEVICE
+                         ),
+                         ssm_cache_indices=index,
+                         inplace_update=True,
+@@ -413,16 +417,16 @@ class TestGDNMISOutput(CustomTestCase):
+ 
+     @torch.inference_mode()
+     def test_invalid_mapped_output_rejected_before_launch(self):
+-        q = torch.empty(1, 3, 2, 64, device="cuda", dtype=torch.bfloat16)
++        q = torch.empty(1, 3, 2, 64, device=DEVICE, dtype=torch.bfloat16)
+         out = torch.empty_like(q)
+-        indices = torch.arange(3, device="cuda")
++        indices = torch.arange(3, device=DEVICE)
+         base = dict(
+             q=q,
+             k=q,
+             v=q,
+-            g=torch.zeros(1, 3, 2, device="cuda"),
+-            beta=torch.zeros(1, 3, 2, device="cuda"),
+-            cu_seqlens=torch.tensor([0, 3], device="cuda", dtype=torch.int32),
++            g=torch.zeros(1, 3, 2, device=DEVICE),
++            beta=torch.zeros(1, 3, 2, device=DEVICE),
++            cu_seqlens=torch.tensor([0, 3], device=DEVICE, dtype=torch.int32),
+             out=out,
+             output_indices=indices,
+         )
+@@ -432,16 +436,16 @@ class TestGDNMISOutput(CustomTestCase):
+             {"cu_seqlens": None},
+             {"out": out.float()},
+             {"out": out.transpose(1, 2)},
+-            {"out": torch.empty(1, 3, 2, 128, device="cuda", dtype=q.dtype)[..., ::2]},
++            {"out": torch.empty(1, 3, 2, 128, device=DEVICE, dtype=q.dtype)[..., ::2]},
+             {"out": out.cpu()},
+             {"output_indices": indices.float()},
+             {"output_indices": indices[:2]},
+             {"output_indices": indices.cpu()},
+-            {"output_indices": torch.arange(6, device="cuda")[::2]},
++            {"output_indices": torch.arange(6, device=DEVICE)[::2]},
+             {"q": q.detach().requires_grad_()},
+             {
+                 "initial_state": torch.empty(
+-                    1, 2, 64, 64, device="cuda", requires_grad=True
++                    1, 2, 64, 64, device=DEVICE, requires_grad=True
+                 )
+             },
+         ):
+diff --git a/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py b/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py
+index 5155ca98e4..1a9b9caa08 100644
+--- a/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py
++++ b/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py
+@@ -3,12 +3,18 @@ import sys
+ import pytest
+ import torch
+ 
+-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
++from sglang.srt.utils import get_device
++from sglang.test.ci.ci_register import (
++    register_amd_ci,
++    register_cuda_ci,
++    register_xpu_ci,
++)
+ 
+ register_cuda_ci(est_time=4, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+ register_amd_ci(est_time=4, stage="jit-kernel-unit", runner_config="amd")
++register_xpu_ci(est_time=4, suite="stage-b-test-1-gpu-xpu")
+ 
+-DEVICE = "cuda"
++DEVICE = get_device()
+ 
+ 
+ def reference_sigmoid_gate_mul(x, gate):
+diff --git a/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py b/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
+index 4a6a149ca3..b7e3b09804 100644
+--- a/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
++++ b/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
+@@ -5,9 +5,11 @@ import pytest
+ import torch
+ 
+ from sglang.srt.models.utils import fused_qk_gemma_rmsnorm_with_gate
+-from sglang.test.ci.ci_register import register_amd_ci
++from sglang.srt.utils import get_device
++from sglang.test.ci.ci_register import register_amd_ci, register_xpu_ci
+ 
+ register_amd_ci(est_time=20, stage="jit-kernel-unit", runner_config="amd")
++register_xpu_ci(est_time=20, suite="stage-b-test-1-gpu-xpu")
+ 
+ 
+ def reference_qk_gemma_rmsnorm_with_gate(
+@@ -42,7 +44,7 @@ def reference_qk_gemma_rmsnorm_with_gate(
+     return q_out, k_out, gate
+ 
+ 
+-DEVICE = "cuda"
++DEVICE = get_device()
+ DTYPE = torch.bfloat16
+ 
+ SEQ_LENS = [1, 2, 4, 7, 16, 128]
+diff --git a/test/registered/kernels/ops/diffusion/test_layout.py b/test/registered/kernels/ops/diffusion/test_layout.py
+index 86aecfd074..37a7c3b039 100644
+--- a/test/registered/kernels/ops/diffusion/test_layout.py
++++ b/test/registered/kernels/ops/diffusion/test_layout.py
+@@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends import (
+     flash_attn as _fa_backend,
+ )
+ from sglang.multimodal_gen.runtime.layers.attention.layer import build_varlen_mask_meta
++from sglang.srt.utils import get_device, get_device_module
+ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+ 
+ register_cuda_ci(est_time=110, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+@@ -53,9 +54,11 @@ register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-large")
+ register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
+ register_amd_ci(est_time=15, suite="nightly-amd-kernel-1-gpu", nightly=True)
+ 
+-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
++pytestmark = pytest.mark.skipif(
++    not get_device_module().is_available(), reason="an accelerator is required"
++)
+ 
+-DEVICE = "cuda"
++DEVICE = get_device()
+ 
+ 
+ def _cl3d(shape, dtype):
+@@ -634,7 +637,7 @@ def _ref_cat_pad(x, cache, padding):
+     ],
+ )
+ def test_cat_pad_channels_last_3d_bitwise(dtype, c, t, h, w, cache_t, pads, x_layout):
+-    torch.cuda.manual_seed(0)
++    get_device_module().manual_seed(0)
+     x = _video(x_layout, (1, c, t, h, w), dtype)
+     cache = None
+     if cache_t:
+@@ -681,7 +684,7 @@ def test_cat_pad_channels_last_3d_bitwise(dtype, c, t, h, w, cache_t, pads, x_la
+ def test_dup_up3d_add_bitwise(
+     dtype, c_in, c_out, t, h, w, ft, fs, drop, main_layout, src_layout
+ ):
+-    torch.cuda.manual_seed(0)
++    get_device_module().manual_seed(0)
+     repeats = c_out * ft * fs * fs // c_in
+     src = _video(src_layout, (1, c_in, t, h, w), dtype)
+     t_out = t * ft - (ft - 1 if drop else 0)

@@ -149,18 +149,30 @@ llvm.func @triton_gen.dpas.bf16_accum(%c: vector<8xbf16>, %a : vector<8xi16>, %b
 
 llvm.func @triton_gen.sub_group_block_read(%ptr: !llvm.ptr<3>) {
   // CHECK:     llvm.func @triton_gen.sub_group_block_read(%arg0: !llvm.ptr<3>) {
-  // CHECK:       llvm.call spir_funccc @_Z30intel_sub_group_block_read_us2PU3AS3t(%arg0) {convergent, {{.*}} : (!llvm.ptr<3>) -> vector<2xi16>
-  %ret = triton_gen.sub_group_block_read %ptr : !llvm.ptr<3> -> vector<2xi16>
+  // CHECK:       llvm.call spir_funccc @_Z30intel_sub_group_block_read_us2PU3AS3t(%arg0) {convergent,
+  // CHECK-NOT:   triton_gen.DecorationCacheControlINTEL
+  // CHECK-SAME:  : (!llvm.ptr<3>) -> vector<2xi16>
+  %ret = triton_gen.sub_group_block_read %ptr {cache_control = Default} : !llvm.ptr<3> -> vector<2xi16>
   llvm.return
 }
 
 // -----
 
-// CHECK: llvm.func spir_funccc @_Z31intel_sub_group_block_write_us2PU3AS3tDv2_t(!llvm.ptr<3>, vector<2xi16>) attributes {memory_effects = #llvm.memory_effects<other = none, argMem = readwrite, inaccessibleMem = none, errnoMem = none, targetMem0 = none, targetMem1 = none>, no_unwind, will_return}
+llvm.func @triton_gen.sub_group_block_read(%ptr: !llvm.ptr<1>) {
+  // CHECK:     llvm.func @triton_gen.sub_group_block_read(%arg0: !llvm.ptr<1>) {
+  // CHECK:       llvm.call spir_funccc @_Z29intel_sub_group_block_read_uiPU3AS1j(%arg0) {{{.*}}, triton_gen.DecorationCacheControlINTEL = #triton_gen.decoration_cache_control<#triton_gen.load_cache_control<0, Uncached, 0>, #triton_gen.load_cache_control<1, Cached, 0>>, {{.*}}} : (!llvm.ptr<1>) -> i32
+  %ret = triton_gen.sub_group_block_read %ptr {cache_control = L1UC_L3C} : !llvm.ptr<1> -> i32
+  llvm.return
+}
+
+// -----
+
+// CHECK: llvm.func spir_funccc @_Z31intel_sub_group_block_write_us2PU3AS3tDv2_t(!llvm.ptr<3>, vector<2xi16>) attributes {convergent, memory_effects = #llvm.memory_effects<other = none, argMem = readwrite, inaccessibleMem = none, errnoMem = none, targetMem0 = none, targetMem1 = none>, no_unwind, will_return}
 
 llvm.func @triton_gen.sub_group_block_write(%ptr: !llvm.ptr<3>, %val : vector<2xi16>) {
   // CHECK:     llvm.func @triton_gen.sub_group_block_write(%arg0: !llvm.ptr<3>, %arg1: vector<2xi16>) {
-  // CHECK:       llvm.call spir_funccc @_Z31intel_sub_group_block_write_us2PU3AS3tDv2_t(%arg0, %arg1) {{.*}} : (!llvm.ptr<3>, vector<2xi16>) -> ()
+  // CHECK:       llvm.call spir_funccc @_Z31intel_sub_group_block_write_us2PU3AS3tDv2_t(%arg0, %arg1) {convergent,
+  // CHECK-SAME:  : (!llvm.ptr<3>, vector<2xi16>) -> ()
   triton_gen.sub_group_block_write %ptr, %val : !llvm.ptr<3>, vector<2xi16>
   llvm.return
 }
@@ -394,9 +406,39 @@ module attributes {ttig.support_subgroup_bitcast_shuffle} {
 
 // -----
 
+// The builtin takes at most 16 elements per side, so wider shuffles are split
+// into consecutive chunks. Shapes it cannot express keep the GenISA intrinsic.
+module attributes {ttig.support_subgroup_bitcast_shuffle} {
+  // CHECK-LABEL: llvm.func @triton_gen.sub_group_bitcast_shuffle_spirv_split(
+  // CHECK-SAME:    [[VAL:%.*]]: vector<32xi8>
+  llvm.func @triton_gen.sub_group_bitcast_shuffle_spirv_split(%val : vector<32xi8>) -> vector<8xi32> {
+    // CHECK: [[C0:%.*]] = llvm.shufflevector [[VAL]], [[VAL]] [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] : vector<32xi8>
+    // CHECK: [[R0:%.*]] = llvm.call spir_funccc @_Z42__spirv_SubgroupBitcastShuffleINTEL_Ruint4Dv16_c([[C0]]) {{.*}} : (vector<16xi8>) -> vector<4xi32>
+    // CHECK: [[E0:%.*]] = llvm.extractelement [[R0]]
+    // CHECK: [[C1:%.*]] = llvm.shufflevector [[VAL]], [[VAL]] [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] : vector<32xi8>
+    // CHECK: [[R1:%.*]] = llvm.call spir_funccc @_Z42__spirv_SubgroupBitcastShuffleINTEL_Ruint4Dv16_c([[C1]]) {{.*}} : (vector<16xi8>) -> vector<4xi32>
+    // CHECK: [[E4:%.*]] = llvm.extractelement [[R1]]
+    // CHECK: llvm.insertelement [[E0]], {{.*}} : vector<8xi32>
+    // CHECK: llvm.mlir.constant(4 : i32)
+    // CHECK-NEXT: llvm.insertelement [[E4]], {{.*}} : vector<8xi32>
+    %0 = triton_gen.sub_group_bitcast_shuffle %val : vector<32xi8> -> vector<8xi32>
+    llvm.return %0 : vector<8xi32>
+  }
+
+  // CHECK-LABEL: llvm.func @triton_gen.sub_group_bitcast_shuffle_genisa_fallback(
+  llvm.func @triton_gen.sub_group_bitcast_shuffle_genisa_fallback(%val : vector<20xi32>) -> vector<80xi8> {
+    // CHECK: llvm.call spir_funccc @llvm.genx.GenISA.SubgroupBitcastShuffle.v80i8.v20i32(%arg0)
+    %0 = triton_gen.sub_group_bitcast_shuffle %val : vector<20xi32> -> vector<80xi8>
+    llvm.return %0 : vector<80xi8>
+  }
+}
+
+// -----
+
 llvm.func @triton_gen.sub_group_gather_load(%addrs: vector<32xi64>, %preds: vector<32xi1>) -> vector<1xi64> {
   // CHECK-LABEL: llvm.func @triton_gen.sub_group_gather_load(
-  // CHECK: [[RET:%.*]] = llvm.inline_asm{{.*}}"{{.*}}lsc_load.ugm{{.*}}", "=rw,rw.u,rw.u" {{.*}} : (vector<32xi64>, vector<32xi1>) -> vector<1xi64>
+  // Predicated-off channels are zeroed after the load, from a predicate computed before it.
+  // CHECK: [[RET:%.*]] = llvm.inline_asm{{.*}}"{{.*}}cmp.ne (M1_NM, 32) NPRED 0x1:b $2{{.*}}lsc_load.ugm{{.*}}\0A  (NPRED) mov (M1_NM, 32) RET(0, 0)<1> 0x0:uq\0A}", "=rw,rw.u,rw.u" {{.*}} : (vector<32xi64>, vector<32xi1>) -> vector<1xi64>
   // CHECK: llvm.return [[RET]] : vector<1xi64>
   %0 = triton_gen.sub_group_gather_load %addrs, %preds : (vector<32xi64>, vector<32xi1>) -> vector<1xi64>
   llvm.return %0 : vector<1xi64>

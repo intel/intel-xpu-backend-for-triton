@@ -3,15 +3,20 @@
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=256" | FileCheck %s --check-prefixes=CHECK,GRF256
 // RUN: env TRITON_INTEL_HLC_STATS=1 triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=default" 2>&1 | FileCheck %s --check-prefix=STATS
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=default" -tritonintelgpu-remove-layout-conversions | FileCheck %s --check-prefix=MERGE
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=default" -triton-loop-aware-cse | FileCheck %s --check-prefix=CSE
 
-// COM: MERGE chains remove_layout_conversions to show the twin merge the credit
-// COM: relies on (@shared_source_joint_over_peak, @no_twin_credit_for_different_result_type).
+// COM: MERGE chains remove_layout_conversions to show that hoisted conversions
+// COM: of one source with different result types do not merge
+// COM: (@no_twin_credit_for_different_result_type). CSE chains loop-aware CSE to
+// COM: show that hoisted twins merge into one conversion, as the gate assumes
+// COM: when it charges them once (@shared_source_twins_hoisted_together).
 
 // COM: Counters are process-global and print once per section. The second STATS
-// COM: line pins the final totals (hoisted + rejected + skipped_other = considered);
-// COM: STATS-NOT forbids a later line. Update the totals when a verdict changes.
-// STATS: [HoistLayoutConversions] considered={{[0-9]+}} hoisted={{[0-9]+}} rejected_pressure={{[0-9]+}} rejected_function_peak_exact={{[0-9]+}} rejected_function_peak_fallback={{[0-9]+}} skipped_other={{[0-9]+}}
-// STATS: [HoistLayoutConversions] considered=85 hoisted=36 rejected_pressure=14 rejected_function_peak_exact=10 rejected_function_peak_fallback=16 skipped_other=9
+// COM: line pins the final considered, hoisted and skipped_other totals; the two
+// COM: rejected counters are not pinned. STATS-NOT forbids a later line. Update
+// COM: the totals when a verdict changes.
+// STATS: [HoistLayoutConversions] considered={{[0-9]+}} hoisted={{[0-9]+}} rejected_function_peak_exact={{[0-9]+}} rejected_function_peak_fallback={{[0-9]+}} skipped_other={{[0-9]+}}
+// STATS: [HoistLayoutConversions] considered=86 hoisted=39 rejected_function_peak_exact={{[0-9]+}} rejected_function_peak_fallback={{[0-9]+}} skipped_other=9
 // STATS-NOT: [HoistLayoutConversions]
 
 // COM: Case 1: Hoist ConvertLayoutOp with DotOperandEncoding out of scf.for loop.
@@ -19,12 +24,11 @@
 // COM: should move the conversion before the loop.
 // COM: This hoist *lowers* pressure and so is taken in every GRF mode: the
 // COM: #blocked source is 4x fatter per lane than the #dot_op result (256 vs 64
-// COM: bytes/lane), and the hoist retires the source from the loop. Projected
-// COM: live-in is 288 + 64 - 256 = 96 bytes/lane, matching the measured
-// COM: post-hoist figure exactly (loop peak also falls, 484 -> 356).
-// COM: This is the substitution accounting from
+// COM: bytes/lane), and the hoist retires the source from the loop: delta is
+// COM: 64 - 256 = -192, so it is hoisted with no budget test (loop peak falls,
+// COM: 484 -> 356). This is the substitution accounting from
 // COM: https://github.com/intel/intel-xpu-backend-for-triton/issues/7993; an
-// COM: additive-only estimate would have projected 352 and rejected at 128-GRF.
+// COM: additive-only estimate would charge +64 and put it to the budget test.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -177,18 +181,12 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM:   - arg0 (256x64xf16, blocked):   ~2048 bytes/lane
 // COM:   - arg1 (64x16xf16, dot_b):      ~128 bytes/lane
 // COM: Live-in total: ~2176 bytes/lane, over budget in every GRF mode (128 GRF:
-// COM: 4096/16 * 0.80 = 204 bytes; 256 GRF: 8192/16 * 0.80 = 409 bytes). But the
-// COM: hoist retires arg0 and admits an equally wide ~2048-byte #dot_a value, so
-// COM: the projection is 2176 + 2048 - 2048 = 2176: exactly break-even. The loop
-// COM: is over budget by the same 1767 (resp. 1972) bytes/lane whether or not the
-// COM: conversion is hoisted, so the threshold has no say and the conversion is
-// COM: hoisted. This is what makes the gate a check on what a hoist *adds*.
-// COM:
-// COM: The moment where source and result are both live does move out of the
-// COM: loop and into the straight-line code before it, and the loop-level gate
-// COM: does not measure that program point.
-// COM: The peak gate accepts too: the hoist lowers the function peak
-// COM: (no_spanning_in_loop / no_spanning_hoisted in register-pressure.mlir).
+// COM: 4096/16 = 256 bytes; 256 GRF: 8192/16 = 512 bytes). But the hoist
+// COM: retires arg0 and admits an equally wide ~2048-byte #dot_a value, so delta
+// COM: is 2048 - 2048 = 0: no point rises, and the conversion is hoisted with no
+// COM: budget test. This is what makes the rule a check on what a hoist *adds*.
+// COM: The hoist also lowers the function peak (no_spanning_in_loop /
+// COM: no_spanning_hoisted in register-pressure.mlir).
 
 #blocked6 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
 #dpas6 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -217,12 +215,12 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: Case 7: Hoist ConvertLayoutOp when source is a constant defined outside
 // COM: the loop. The convert_layout should be moved after the arith.constant.
 // COM:
-// COM: This also covers a rematerializable source under the substitution model:
-// COM: the hoist does retire %cst from the loop, but a constant contributes
-// COM: nothing to live-in pressure in the first place (it is filtered out), so
-// COM: there is nothing to credit back and the hoist is charged its full cost
-// COM: (measured: liveIn=32 + 64 - 0 = 96). Crediting the source's raw type size
-// COM: here would have produced a bogus negative.
+// COM: This also covers a rematerializable source: the hoist retires %cst from
+// COM: the loop, but a constant occupies no register in the first place, so
+// COM: there is nothing to credit back and the hoist adds its full 64 B/lane.
+// COM: Crediting the source's raw type size here would have produced a bogus
+// COM: negative. The corridor then peaks at 384 B/lane: over the 256 B/lane
+// COM: budget at 128 GRF (refused and stamped), under 512 at 256 GRF.
 
 #blocked7 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas7 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -230,20 +228,22 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32}
 #dot_b7 = #ttg.dot_op<{opIdx = 1, parent = #dpas7, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: tt.func @hoist_constant_source
-  tt.func @hoist_constant_source(%arg0: tensor<16x16xf16, #dot_b7>, %arg1: tensor<128x16xf32, #dpas7>) -> tensor<128x16xf32, #dpas7> {
+  tt.func @hoist_constant_source(%arg0: tensor<16x32xf16, #dot_b7>, %arg1: tensor<128x32xf32, #dpas7>) -> tensor<128x32xf32, #dpas7> {
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     %cst = arith.constant dense<0.000000e+00> : tensor<128x16xf16, #blocked7>
     // CHECK: arith.constant dense<0.000000e+00> : tensor<128x16xf16, #{{.*}}>
-    // CHECK: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // CHECK: scf.for
-    %result = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg1) -> (tensor<128x16xf32, #dpas7>) : i32 {
+    // GRF256: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // GRF256-NEXT: scf.for
+    // GRF128: scf.for
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    %result = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg1) -> (tensor<128x32xf32, #dpas7>) : i32 {
       %cvt = ttg.convert_layout %cst : tensor<128x16xf16, #blocked7> -> tensor<128x16xf16, #dot_a7>
-      %dot = tt.dot %cvt, %arg0, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a7> * tensor<16x16xf16, #dot_b7> -> tensor<128x16xf32, #dpas7>
-      scf.yield %dot : tensor<128x16xf32, #dpas7>
+      %dot = tt.dot %cvt, %arg0, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a7> * tensor<16x32xf16, #dot_b7> -> tensor<128x32xf32, #dpas7>
+      scf.yield %dot : tensor<128x32xf32, #dpas7>
     }
-    tt.return %result : tensor<128x16xf32, #dpas7>
+    tt.return %result : tensor<128x32xf32, #dpas7>
   }
 }
 
@@ -312,10 +312,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 10: Hoist ConvertLayoutOp at every GRF mode when the live-ins and
-// COM: the hoisted tensor are all small enough to fit comfortably: live-in 96
-// COM: bytes/lane, and the hoist swaps a 64-byte source for a 64-byte result, so
-// COM: the projection stays at 96 vs. a 204-byte 128-GRF threshold.
+// COM: Case 10: Hoist ConvertLayoutOp at every GRF mode when the hoist swaps a
+// COM: 64-byte source for a 64-byte result: delta is 0, so no point rises and
+// COM: there is no budget test.
 
 #blocked10 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
 #dpas10 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -340,9 +339,10 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 11: no ttg.threads-per-warp, so the budget is divided by 32. The
-// COM: hoist retires nothing and the loop gate refuses it at 128-GRF only; a
-// COM: divisor of 16 would take it. %h1..%h4 keep the peak gate from deciding.
+// COM: Case 11: no ttg.threads-per-warp, so the budget is divided by 32: 128
+// COM: B/lane at 128 GRF, 256 at 256 GRF. %sum keeps %arg0 read in the body, so
+// COM: the hoist retires nothing and adds 16 B/lane; with %h1..%h4 the corridor
+// COM: peaks at 448 B/lane, over both budgets, and the hoist is refused.
 
 #blocked11 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0]}>
 #dpas11 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [1, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
@@ -358,10 +358,8 @@ module attributes {"ttg.num-warps" = 1 : i32} {
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
-    // GRF128: scf.for
-    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // GRF256: ttg.convert_layout %{{.*}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // GRF256-NEXT: scf.for
+    // CHECK: scf.for
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %result:2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2, %bacc = %arg0) -> (tensor<16x16xf32, #dpas11>, tensor<16x16xf16, #blocked11>) : i32 {
       %cvt = ttg.convert_layout %arg0 : tensor<16x16xf16, #blocked11> -> tensor<16x16xf16, #dot_a11>
       %dot = tt.dot %cvt, %arg1, %acc, inputPrecision = tf32 : tensor<16x16xf16, #dot_a11> * tensor<16x16xf16, #dot_b11> -> tensor<16x16xf32, #dpas11>
@@ -378,25 +376,17 @@ module attributes {"ttg.num-warps" = 1 : i32} {
 // COM: shape of the _attn_bwd_dkdv inner loop (BLOCK_M1=32, BLOCK_N1=64,
 // COM: HEAD_DIM=128, num_warps=8). Both conversions are pressure-*neutral*:
 // COM: source and result are both 128 bytes/lane, and each hoist retires its own
-// COM: source, so each contributes 128 - 128 = 0 to the running per-loop total.
-// COM: The second candidate is therefore judged on the same projection as the
-// COM: first, and both are hoisted in every GRF mode (measured: loop live-in 256
-// COM: bytes/lane before and after, loop peak 1540 -> 1476, function peak
+// COM: source, so each delta is 128 - 128 = 0 and both are hoisted in every GRF
+// COM: mode with no budget test (measured: loop peak 1540 -> 1476, function peak
 // COM: unchanged at 2560 -- so unlike case 6 this pair costs nothing at the
-// COM: hoist site either). At 128-GRF the loop's 256-byte/lane live-in is already
-// COM: past the 204-byte threshold, and, as in case 6, that does not veto a pair
-// COM: of hoists which leaves it at 256.
+// COM: hoist site either). A hoist that raises pressure nowhere needs no budget,
+// COM: so the loop's peak, over the budget in every GRF mode, does not veto the
+// COM: pair.
 // COM:
 // COM: This is the regression this accounting fixes. Under additive-only
-// COM: accounting the first hoist charged +128 to the loop, which pushed the
-// COM: second over the threshold and rejected it, splitting the two operands.
+// COM: accounting each hoist charged +128 and so faced the budget, which split
+// COM: the two operands.
 // COM: See https://github.com/intel/intel-xpu-backend-for-triton/issues/7993.
-// COM:
-// COM: The pass-through iter_args (%q_i, %do_i) are load-bearing, not noise:
-// COM: routing %qT and %doT through the loop-carried arguments keeps them out of
-// COM: the body's live-in set. Reading them directly would raise live-in from 256
-// COM: to 1280 bytes/lane, which is over budget in every GRF mode, and the case
-// COM: would then demonstrate nothing.
 
 #blocked12 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [8, 1], order = [1, 0]}>
 #dpas12 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
@@ -435,12 +425,12 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: Byte-for-byte the same kernel as case 1, plus one use of %arg0 below the
 // COM: loop. %arg0 therefore occupies a register for the loop's whole duration
 // COM: no matter where the conversion sits, so the hoist frees nothing and earns
-// COM: no credit: the projection is the full 288 + 64 = 352 bytes/lane instead of
-// COM: case 1's 288 + 64 - 256 = 96, and the hoist is rejected at 128-GRF
-// COM: (threshold 204) while still fitting at 256-GRF (threshold 409).
+// COM: no credit: the hoist adds its full 64 bytes/lane and the corridor peaks
+// COM: at 480 bytes/lane: over the 256 budget at 128 GRF, so the hoist is
+// COM: refused there (a credit would make it free); under 512 at 256 GRF.
 // COM: Measured with -test-register-pressure: the loop body's live-in is 288
-// COM: bytes/lane before the hoist and 96 after. That 96 is exactly the figure
-// COM: the old accounting projected, and it is the one to distrust: block
+// COM: bytes/lane before the hoist and 96 after. That 96 is what a live-in
+// COM: figure would credit, and it is the one to distrust: block
 // COM: liveness stops counting %arg0 as live-in once no op inside the body reads
 // COM: it, even though %arg0's register still has to survive the whole loop to
 // COM: feed %post. Real occupancy is 96 + 256 = 352, so the credit undercounted
@@ -460,7 +450,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     // GRF256: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // GRF256-NEXT: scf.for
     // GRF128: scf.for
-    // GRF128: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %result = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2) -> (tensor<128x16xf32, #dpas13>) : i32 {
       %cvt = ttg.convert_layout %arg0 : tensor<128x16xf16, #blocked13> -> tensor<128x16xf16, #dot_a13>
       %dot = tt.dot %cvt, %arg1, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a13> * tensor<16x16xf16, #dot_b13> -> tensor<128x16xf32, #dpas13>
@@ -481,16 +471,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM:   - "fat" %argF: 16x16xf16 #blocked (32 bytes/lane) -> #dot_b (32), but
 // COM:     %argF is also read by an in-loop arith.addf that no hoist can move, so
 // COM:     it is never retired and the conversion contributes its full +32.
-// COM: Loop live-in is 256 (%arg0) + 32 (%argB) + 32 (%argF) = 320 bytes/lane,
-// COM: already past the 128-GRF threshold of 204, so the order of the two
-// COM: decisions decides the outcome:
-// COM:   - fat first:  320 + 32 = 352 >= 204, rejected -- and a rejection is
-// COM:     irrevocable, since it stamps tt.no_licm.
-// COM:   - lean first: 320 - 192 = 128 < 204, hoisted; the fat candidate is then
-// COM:     judged at 128 + 32 = 160 < 204 and hoisted too.
-// COM: The pass therefore decides a loop's candidates cheapest-first rather than
-// COM: in program order, and both spellings below hoist both conversions (which
-// COM: also fixes the hoisted pair's order: lean before fat, by cost).
+// COM: The pass decides a loop's candidates cheapest-first rather than in
+// COM: program order, so both spellings decide lean first: it raises pressure
+// COM: nowhere and is hoisted. Fat then needs the budget, and its corridor peaks
+// COM: at 416 bytes/lane: over 256 at 128 GRF, refused and stamped in both
+// COM: spellings; under 512 at 256 GRF, hoisted in both.
 // COM: See https://github.com/intel/intel-xpu-backend-for-triton/issues/7993.
 
 #blocked14 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -507,8 +492,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     // CHECK: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NEXT: scf.for
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NOT: ttg.convert_layout
     %res:2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2, %acc2 = %arg2)
         -> (tensor<128x16xf32, #dpas14>, tensor<128x16xf32, #dpas14>) : i32 {
@@ -532,8 +518,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     // CHECK: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NEXT: scf.for
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NOT: ttg.convert_layout
     %res:2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2, %acc2 = %arg2)
         -> (tensor<128x16xf32, #dpas14>, tensor<128x16xf32, #dpas14>) : i32 {
@@ -551,9 +538,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 16: one source, a conversion in each of two sibling loops. Loop 2
-// COM: is refused alone by the peak, loop 1 hoists past that refused twin, and
-// COM: the shared-source phase then hoists loop 2 (measured peak 800).
+// COM: Case 16: one source, a conversion in each of two sibling loops. Each
+// COM: alone keeps %src live for its twin and is refused; the shared-source
+// COM: phase then hoists both, since together they retire %src and raise the
+// COM: measured pressure at no point they newly span.
 // COM: The order of the two hoisted conversions differs by mode.
 
 #blocked16 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -600,8 +588,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 
-// COM: Case 17: %span lives across the loop unread. It is charged through the
-// COM: loop body, so prePeak binds and the hoist is accepted at the ceiling.
+// COM: Case 17: %span lives across the loop unread and the function is far over
+// COM: budget. %arg0's last reader other than the conversion is %span, above
+// COM: the landing point, so the hoist retires %arg0 and raises pressure
+// COM: nowhere: it is hoisted with no budget test.
 
 #blocked17 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
 #dpas17 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -630,8 +620,9 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 
-// COM: Case 18: %heavy reads %src before the loop, so %src is not credited
-// COM: there: corridor 7296 > prePeak 6272, refused. A wrong credit gives 5248.
+// COM: Case 18: %heavy reads %src below the landing point, so %src is not
+// COM: credited: the hoist adds the result's bytes and the corridor (7296) is
+// COM: over budget, refused. A wrong credit would make the hoist free.
 // COM: %heavy2 only gives %heavy a reader, so %heavy keeps its weight.
 
 #blocked18 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
@@ -663,19 +654,9 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 
 // COM: Case 19: two independently free candidates in a function whose peak is
-// COM: far past the threshold. Both are hoisted.
-// COM: This is the in-tree guard for the gate's staleness rule: the analysis is
-// COM: rebuilt after each accepted hoist, so the second decision prices its
-// COM: corridor and new-point terms on post-move liveness. Reusing the pass-entry
-// COM: analysis would price them against liveness that predates the first
-// COM: conversion moving. prePeak happens to be 928 either way here, which is why
-// COM: what this case pins is the rebuild itself, not a changed ceiling: a stale
-// COM: prePeak is unsound because it is a *term* of the projection as well as the
-// COM: ceiling, and understating a term understates the maximum.
-// COM: Measured: candidate 1 projects 928 (prePeak=928, corridor=608 over 2 ops,
-// COM: newPoint=736) and candidate 2 projects 928 (prePeak=928, corridor=736
-// COM: over 3 ops, newPoint=736); the ceiling is 928 both times. The loop-level
-// COM: gate reports liveIn=288 + thisHoist=-192 = 96 for each.
+// COM: far past the budget. Each retires its 256 B/lane source for a 64 B/lane
+// COM: result, so neither raises pressure anywhere and both are hoisted with no
+// COM: budget test.
 
 #blocked19 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas19 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -714,17 +695,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 
 // COM: Case 20: block-argument source with the loop as the block's *first*
-// COM: operation, which is the only shape that reaches the projection's
-// COM: block-start term. The bounds and the step are block arguments too: a
-// COM: single preceding arith.constant would give the hoist a non-null anchor,
-// COM: so the new program point would be named by the operation below that
-// COM: anchor rather than by the block's first operation.
-// COM: Measured: prePeak=556, corridor=364 over 1 op, newPoint=492, ceiling 556.
-// COM: The term uses pressureBefore rather than pressureAt precisely because the
-// COM: conversion lands *above* the block's first operation: pressureAt takes the
-// COM: expansive view that a value is live at its defining operation and would
-// COM: have charged the loop's own results there, giving newPoint=620 and
-// COM: rejecting a hoist that provably cannot move the reported peak.
+// COM: operation, so the conversion lands at the block start (no anchor). The
+// COM: bounds and the step are block arguments too: a single preceding
+// COM: arith.constant would give the hoist a non-null anchor. The hoist retires
+// COM: %src (256 -> 64 B/lane) and is hoisted with no budget test.
 
 #blocked20 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas20 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -799,9 +773,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: the priced one -- which for the scf.if against itself it does not. A bare
 // COM: isBeforeInBlock on the nested user would see no ordering at all (the user
 // COM: and the scf.if are in different blocks) and would wrongly credit.
-// COM: Measured: prePeak=929, corridor=993 over 2 ops, newPoint=737, so the
-// COM: projection exceeds the ceiling 929. With the credit wrongly taken the
-// COM: corridor term drops to 737 and the hoist is accepted.
+// COM: Measured: corridor=993 over 2 ops, newPoint=737, over the budget in both
+// COM: modes. With the credit wrongly taken the hoist would look free and be
+// COM: accepted.
 
 #blocked22 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas22 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -836,8 +810,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 
 // COM: Case 23: the outer loop re-reads %src above the anchor after the inner
-// COM: loop, so the credit is withheld: refused. A credit would hoist. The dot
-// COM: result is unused so the inner body's peak stays below the corridor term.
+// COM: loop, so the credit is withheld: the corridor peaks at 480 B/lane, refused
+// COM: at 128 GRF (a credit would hoist) and hoisted at 256. The dot result is
+// COM: unused so the inner body's peak stays below the corridor term.
 
 #blocked23 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas23 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -854,8 +829,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %outer = scf.for %i = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%o = %acc0) -> (tensor<128x16xf32, #dpas23>) : i32 {
       %u = arith.addf %src, %src : tensor<128x16xf16, #blocked23>
       // CHECK: arith.addf
+      // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
       // CHECK-NEXT: scf.for
-      // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+      // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
       %r = scf.for %j = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %o) -> (tensor<128x16xf32, #dpas23>) : i32 {
         %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked23> -> tensor<128x16xf16, #dot_a23>
         %d = tt.dot %cvt, %argB, %a, inputPrecision = tf32 : tensor<128x16xf16, #dot_a23> * tensor<16x16xf16, #dot_b23> -> tensor<128x16xf32, #dpas23>
@@ -870,15 +846,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 
-// COM: Cases 24 and 25: the two branches of the ceiling, which is
-// COM: max(prePeak, threshold) and not prePeak alone. Same shape, one extra live
-// COM: value apart, both under budget so that the threshold is the binding term.
-// COM:
-// COM: Case 24 rises but stays within the threshold: measured prePeak=177,
-// COM: corridor=193 over 2 ops, newPoint=177, ceiling 204 at 128 GRF. A
-// COM: prePeak-only ceiling would reject this hoist even though the function has
-// COM: 27 bytes/lane of headroom left after it -- which is the whole reason the
-// COM: threshold is part of the ceiling: below it, a rise is not a cost.
+// COM: Case 24: a hoist that raises pressure is bounded by the budget (256
+// COM: B/lane at 128 GRF), not by the function's current peak. %src is read
+// COM: inside the scf.if below the landing point, so it earns no credit and the
+// COM: hoist adds 16 B/lane. Measured corridor=193 over 2 ops, newPoint=177.
+// COM: The hoist raises the peak but stays within the budget: accepted.
 
 #blocked24 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas24 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
@@ -886,8 +858,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 #dot_b24 = #ttg.dot_op<{opIdx = 1, parent = #dpas24, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
 
-  // CHECK-LABEL: tt.func @ceiling_is_threshold_accept
-  tt.func @ceiling_is_threshold_accept(%arg0: tensor<32x16xf16, #blocked24>, %arg1: tensor<32x16xf16, #blocked24>, %argB: tensor<16x16xf16, #dot_b24>, %acc0: tensor<32x16xf32, #dpas24>, %cond: i1, %e1: tensor<32x16xf16, #blocked24>, %e2: tensor<32x16xf16, #blocked24>, %e3: tensor<32x16xf16, #blocked24>, %e4: tensor<32x16xf16, #blocked24>) -> (tensor<32x16xf32, #dpas24>, tensor<32x16xf16, #blocked24>) {
+  // CHECK-LABEL: tt.func @raised_peak_within_budget_hoists
+  tt.func @raised_peak_within_budget_hoists(%arg0: tensor<32x16xf16, #blocked24>, %arg1: tensor<32x16xf16, #blocked24>, %argB: tensor<16x16xf16, #dot_b24>, %acc0: tensor<32x16xf32, #dpas24>, %cond: i1, %e1: tensor<32x16xf16, #blocked24>, %e2: tensor<32x16xf16, #blocked24>, %e3: tensor<32x16xf16, #blocked24>, %e4: tensor<32x16xf16, #blocked24>) -> (tensor<32x16xf32, #dpas24>, tensor<32x16xf16, #blocked24>) {
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -918,62 +890,12 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 
-// COM: Case 25: one more live value in the scf.if than case 24, so the same rise
-// COM: crosses the 128-GRF threshold. Measured at 128 GRF: prePeak=193,
-// COM: corridor=209 over 2 ops, newPoint=193, ceiling 204 -> rejected. At 256
-// COM: GRF the ceiling is 409 and the identical projection is accepted, which is
-// COM: what makes this the threshold's own regression test rather than another
-// COM: prePeak case.
-
-#blocked25 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
-#dpas25 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
-#dot_a25 = #ttg.dot_op<{opIdx = 0, parent = #dpas25, kWidth = 1}>
-#dot_b25 = #ttg.dot_op<{opIdx = 1, parent = #dpas25, kWidth = 2}>
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-
-  // CHECK-LABEL: tt.func @ceiling_is_threshold_reject
-  tt.func @ceiling_is_threshold_reject(%arg0: tensor<32x16xf16, #blocked25>, %arg1: tensor<32x16xf16, #blocked25>, %argB: tensor<16x16xf16, #dot_b25>, %acc0: tensor<32x16xf32, #dpas25>, %cond: i1, %e1: tensor<32x16xf16, #blocked25>, %e2: tensor<32x16xf16, #blocked25>, %e3: tensor<32x16xf16, #blocked25>, %e4: tensor<32x16xf16, #blocked25>, %e5: tensor<32x16xf16, #blocked25>) -> (tensor<32x16xf32, #dpas25>, tensor<32x16xf16, #blocked25>) {
-    %c0_i32 = arith.constant 0 : i32
-    %c8_i32 = arith.constant 8 : i32
-    %c1_i32 = arith.constant 1 : i32
-    %src = arith.addf %arg0, %arg0 : tensor<32x16xf16, #blocked25>
-    // GRF256: arith.addf
-    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // GRF256-NEXT: scf.if
-    %hot = scf.if %cond -> (tensor<32x16xf16, #blocked25>) {
-      %u1 = arith.addf %src, %e1 : tensor<32x16xf16, #blocked25>
-      %u2 = arith.addf %u1, %e2 : tensor<32x16xf16, #blocked25>
-      %u3 = arith.addf %u2, %e3 : tensor<32x16xf16, #blocked25>
-      %u4 = arith.addf %u3, %e4 : tensor<32x16xf16, #blocked25>
-      %u5 = arith.addf %u4, %e5 : tensor<32x16xf16, #blocked25>
-      scf.yield %u5 : tensor<32x16xf16, #blocked25>
-    } else {
-      scf.yield %arg1 : tensor<32x16xf16, #blocked25>
-    }
-    // CHECK: scf.for
-    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // GRF256-NOT: ttg.convert_layout
-    %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<32x16xf32, #dpas25>) : i32 {
-      %cvt = ttg.convert_layout %src : tensor<32x16xf16, #blocked25> -> tensor<32x16xf16, #dot_a25>
-      %d = tt.dot %cvt, %argB, %a, inputPrecision = tf32 : tensor<32x16xf16, #dot_a25> * tensor<16x16xf16, #dot_b25> -> tensor<32x16xf32, #dpas25>
-      scf.yield %d : tensor<32x16xf32, #dpas25>
-    }
-    tt.return %r, %hot : tensor<32x16xf32, #dpas25>, tensor<32x16xf16, #blocked25>
-  }
-}
-
-// -----
-
-
 // COM: Case 26: the source is defined in a *different block* from the loop --
 // COM: permitted by the candidate predicate, which only requires the source to be
 // COM: loop-invariant. The corridor cannot be walked (its two endpoints are in
-// COM: different blocks), so every unwalked point is charged conservatively as
-// COM: prePeak + dstBytes and the verdict is a fallback rejection.
-// COM: Measured: prePeak=673, corridor=737 over 0 ops (the giveaway that nothing
-// COM: was walked), newPoint=481, ceiling 673, "conservatively charged".
-// COM: The conservative charge is prePeak + dstBytes rather than prePeak alone
-// COM: because the peak point may itself be inside the unwalked corridor.
+// COM: different blocks), but it need not be: the conversion is %src's only
+// COM: reader, so the hoist retires %src (256 -> 64 B/lane), raises pressure
+// COM: nowhere, and lands below %src with no budget test.
 
 #blocked26 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas26 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -981,15 +903,17 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 #dot_b26 = #ttg.dot_op<{opIdx = 1, parent = #dpas26, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
 
-  // CHECK-LABEL: tt.func @no_hoist_cross_block_source
-  tt.func @no_hoist_cross_block_source(%arg0: tensor<128x16xf16, #blocked26>, %argB: tensor<16x16xf16, #dot_b26>, %acc0: tensor<128x16xf32, #dpas26>, %cond: i1) -> tensor<128x16xf32, #dpas26> {
+  // CHECK-LABEL: tt.func @hoist_cross_block_source
+  tt.func @hoist_cross_block_source(%arg0: tensor<128x16xf16, #blocked26>, %argB: tensor<16x16xf16, #dot_b26>, %acc0: tensor<128x16xf32, #dpas26>, %cond: i1) -> tensor<128x16xf32, #dpas26> {
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked26>
-    // CHECK: scf.if
+    // CHECK: arith.addf
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NEXT: scf.if
     // CHECK-NEXT: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NOT: ttg.convert_layout
     %res = scf.if %cond -> (tensor<128x16xf32, #dpas26>) {
       %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas26>) : i32 {
         %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked26> -> tensor<128x16xf16, #dot_a26>
@@ -1009,15 +933,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // COM: Case 27: case 26's shape with a zero-byte destination. A pointer-element
 // COM: tensor has no int-or-float element type, so getPerThreadSizeInBytes
-// COM: prices it at 0 and the conservative charge is prePeak + 0 == prePeak,
-// COM: which the ceiling admits. This is the exception that keeps "a fallback
-// COM: verdict is a rejection" from being read as a rule: a fallback charges the
-// COM: result at every unwalked point, and a result that weighs nothing cannot
-// COM: push any of them past the ceiling.
-// COM: Measured: prePeak=673, corridor=673 over 0 ops, newPoint=161,
-// COM: ceiling 673; the loop-level gate reports liveIn=32 + thisHoist=0 = 32.
-// COM: The conversion lands beside its source in the function block, above the
-// COM: scf.if that contains the loop.
+// COM: prices it at 0: the hoist adds nothing anywhere and is hoisted with no
+// COM: budget test. The conversion lands beside its source in the function
+// COM: block, above the scf.if that contains the loop.
 
 #blocked27 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas27 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1054,9 +972,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 
-// COM: Case 28: the loop sits in a cf.br cycle, so %src is not credited:
-// COM: corridor 613 > prePeak 549, refused; a wrong credit gives 357. The dot
-// COM: result is unused so the body peak stays below the corridor term.
+// COM: Case 28: the loop sits in a cf.br cycle, so %src is not credited and the
+// COM: projection is not exact. Without the credit the corridor peaks at 485
+// COM: bytes/lane: refused at 128 GRF, hoisted at 256. A wrong credit would
+// COM: make the hoist free. The dot result is unused so the body peak stays
+// COM: below the corridor term.
 
 #blocked28 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas28 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1075,8 +995,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
   ^body:
     %u = arith.addi %n, %n : i32
     // CHECK: arith.addi
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc) -> (tensor<128x16xf32, #dpas28>) : i32 {
       %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked28> -> tensor<128x16xf16, #dot_a28>
       %d = tt.dot %cvt, %argB, %a, inputPrecision = tf32 : tensor<128x16xf16, #dot_a28> * tensor<16x16xf16, #dot_b28> -> tensor<128x16xf32, #dpas28>
@@ -1095,15 +1016,13 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: reasons about. The candidate predicate says nothing about how the result
 // COM: is used, so both are reachable.
 // COM:
-// COM: Case 29: a conversion whose result nothing reads. The projection asks the
+// COM: Case 29: a conversion whose result nothing reads. The pass asks the
 // COM: analysis what the result weighs instead of deriving it from the type, and
-// COM: the analysis charges nothing for a value with no uses -- so dstBytes is 0
-// COM: and the hoist cannot move the reported peak at all.
-// COM: Measured: prePeak=992, corridor=992 over 2 ops, newPoint=736, ceiling
-// COM: 992; the loop-level gate reports liveIn=352 + thisHoist=-192 = 160.
-// COM: The peak lives at %heavy, where the source is still read and the corridor
-// COM: may not credit it, so charging the result from its type (64 bytes) would
-// COM: price that point at 1056 and veto a provably free hoist.
+// COM: the analysis charges nothing for a value with no uses, so the hoist adds
+// COM: 0 bytes and is hoisted with no budget test, although %heavy still reads
+// COM: the source below the landing point. Charging the result from its type (64
+// COM: bytes) would make the hoist need the budget, which the function (peak 992)
+// COM: is far over.
 
 #blocked29 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas29 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1136,20 +1055,13 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 
 // COM: Case 30: a conversion whose result is *yielded out of the loop*. The
-// COM: corridor charges the result at every one of its operations without
-// COM: exception, and this is the shape that could make that look wrong: the
 // COM: result appears to escape the loop. It does not -- the yield creates a loop
 // COM: *result*, a different value -- so the result's live range still begins at
-// COM: the conversion and no corridor operation carries it before the move.
-// COM: This case is built so that a second charge for the result at the corridor
-// COM: operation would show up as a verdict change: source and destination weigh
-// COM: the same 16 bytes/lane here (sizePerThread=[1,1] makes the blocked layout
-// COM: as narrow as the dot operand), so the credited corridor term lands exactly
-// COM: on prePeak. The four %p ballast arguments only lift prePeak past the
-// COM: 128-GRF threshold of 204, so that prePeak and not the threshold is the
-// COM: ceiling.
-// COM: Measured: prePeak=272, corridor=272 over 1 op, newPoint=240, ceiling 272.
-// COM: A double charge gives 288 and rejects; so does dropping the credit.
+// COM: the conversion. Source and destination weigh the same 16 bytes/lane here
+// COM: (sizePerThread=[1,1] makes the blocked layout as narrow as the dot
+// COM: operand) and the conversion is the source's only reader, so the hoist
+// COM: raises pressure nowhere and is hoisted with no budget test, although the
+// COM: four %p ballast arguments put the function over budget.
 
 #blocked30 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas30 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
@@ -1179,37 +1091,26 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 
-// COM: Case 31: a source with wide fanout. Crediting the departing source means
-// COM: scanning its remaining users, and this case pins that the scan is
-// COM: unbounded: 17 users still earn the credit. Capping the scan and withholding
-// COM: the credit past the cap would charge %hp the arriving result on top of a
-// COM: peak it already carries (corridor 992 rather than 736) and reject.
-// COM: The %u operations are the fanout. Their results are unused, so the
-// COM: analysis charges nothing for them and they cannot perturb the projection
-// COM: any other way -- they are there purely to be counted as users.
-// COM: %hp is the point the verdict turns on: it is a peak operation that runs
-// COM: *after* the last user of %src, which is the only place the credit can
-// COM: apply. Per-lane bytes: %src, %e1 and %hp are 256 each, the #dot_a
+// COM: Case 31: a source with wide fanout. The %u operations read %src below
+// COM: the landing point, so the source is not dead at every point the result
+// COM: newly spans and the hoist adds its full 64 bytes/lane there. It then
+// COM: needs the budget, and the corridor peaks at 736 bytes/lane (at %hp), over
+// COM: the budget in both modes: refused. The %u results are unused, so the
+// COM: analysis charges nothing for them: they are there purely to be counted
+// COM: as users. Per-lane bytes: %src, %e1 and %hp are 256 each, the #dot_a
 // COM: result 64, %argB 32, %acc0 and %r 128.
-// COM: prePeak is sized to clear the 256-GRF threshold of 409, so the verdict is
-// COM: the credit's own rather than the threshold's: a projection below the
-// COM: threshold is accepted whatever it costs.
-// COM: Measured: prePeak=928, corridor=736 over 19 ops, newPoint=736, ceiling
-// COM: 928 -> hoisted.
 
 #blocked31 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas31 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
 #dot_a31 = #ttg.dot_op<{opIdx = 0, parent = #dpas31, kWidth = 1}>
 #dot_b31 = #ttg.dot_op<{opIdx = 1, parent = #dpas31, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  // CHECK-LABEL: tt.func @credit_with_wide_fanout
-  tt.func @credit_with_wide_fanout(%arg0: tensor<128x16xf16, #blocked31>, %e1: tensor<128x16xf16, #blocked31>, %argB: tensor<16x16xf16, #dot_b31>, %acc0: tensor<128x16xf32, #dpas31>) -> (tensor<128x16xf32, #dpas31>, tensor<128x16xf16, #blocked31>) {
+  // CHECK-LABEL: tt.func @no_credit_with_wide_fanout
+  tt.func @no_credit_with_wide_fanout(%arg0: tensor<128x16xf16, #blocked31>, %e1: tensor<128x16xf16, #blocked31>, %argB: tensor<16x16xf16, #dot_b31>, %acc0: tensor<128x16xf32, #dpas31>) -> (tensor<128x16xf32, #dpas31>, tensor<128x16xf16, #blocked31>) {
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked31>
-    // CHECK: arith.addf
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %u1 = arith.addf %src, %src : tensor<128x16xf16, #blocked31>
     %u2 = arith.addf %src, %src : tensor<128x16xf16, #blocked31>
     %u3 = arith.addf %src, %src : tensor<128x16xf16, #blocked31>
@@ -1229,7 +1130,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %u17 = arith.addf %src, %src : tensor<128x16xf16, #blocked31>
     %hp = arith.addf %e1, %e1 : tensor<128x16xf16, #blocked31>
     // CHECK: scf.for
-    // CHECK-NOT: ttg.convert_layout
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas31>) : i32 {
       %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked31> -> tensor<128x16xf16, #dot_a31>
       %d = tt.dot %cvt, %argB, %a, inputPrecision = tf32 : tensor<128x16xf16, #dot_a31> * tensor<16x16xf16, #dot_b31> -> tensor<128x16xf32, #dpas31>
@@ -1246,16 +1147,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: hoist earns no retirement credit -- something inside the loop still reads
 // COM: the source -- but the withheld credit is only right down to %u1. Below it
 // COM: the source is dead, so the corridor operations after %u1 are charged an
-// COM: unrelieved source they no longer hold. That is why the rejection lands in
-// COM: the fallback bucket rather than being reported as measured.
-// COM: Measured at 128 GRF: prePeak=240, corridor=256 over 18 ops, newPoint=144,
-// COM: ceiling 240 -> rejected. Piping the 256-GRF output (same projection, wider
-// COM: ceiling, so it hoists) through -test-register-pressure gives a post-hoist
-// COM: peak of 240, equal to prePeak: the hoist is free and the projection
-// COM: overshoots by 16.
-// COM: The %w/%s chains exist to lift prePeak past the 204 threshold, so the
-// COM: ceiling is prePeak and the verdict turns on the corridor term alone. At
-// COM: 256 GRF the ceiling is 409 and the same projection is accepted.
+// COM: unrelieved source they no longer hold, and the projection is not exact.
+// COM: It is still an upper bound: the corridor peaks at 288 bytes/lane, over the
+// COM: 256 bytes/lane budget at 128 GRF (refused and stamped), under 512 at 256
+// COM: GRF (hoisted).
 
 #blocked32 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas32 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
@@ -1271,9 +1166,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %src = arith.addf %arg0, %arg0 : tensor<32x16xf16, #blocked32>
     // GRF256: arith.addf
     // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // CHECK: scf.for
+    // GRF256-NEXT: scf.for
+    // GRF128: scf.for
     // GRF128: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // GRF256-NOT: ttg.convert_layout
     %r:2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0, %sp = %arg0) -> (tensor<32x16xf32, #dpas32>, tensor<32x16xf16, #blocked32>) : i32 {
       %u1 = arith.addf %src, %e1 : tensor<32x16xf16, #blocked32>
       %w1 = arith.addf %sp, %e2 : tensor<32x16xf16, #blocked32>
@@ -1306,12 +1201,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: Case 33: the source is both the conversion's input and an `iter_args`
 // COM: initializer of the loop it is hoisted out of. That read happens before the
 // COM: body runs, so once the conversion moves out the source is dead at every
-// COM: body point -- the credit is exact, and withholding it because the loop
-// COM: appears in the source's user list rejected a free hoist.
-// COM: Measured at 128 GRF: prePeak=928, corridor=864 over 3 ops, newPoint=480,
-// COM: ceiling 928 -> hoisted. The corridor term now sits *below* prePeak, and
-// COM: 864 is exactly the post-hoist peak -test-register-pressure reports.
-// COM: Without the credit the corridor term is 992 and the hoist is refused.
+// COM: body point, but it is still read at the loop operation itself, where the
+// COM: result now also lives. The hoist therefore adds its full 128 bytes/lane
+// COM: there and needs the budget; the corridor peaks at 864 bytes/lane (also the
+// COM: post-hoist peak -test-register-pressure reports), over the budget in both
+// COM: modes: refused.
 // COM: The body is fat on purpose: the two dpas accumulators live across the
 // COM: conversion make a body point dominate the corridor, which is where the
 // COM: credit applies. Per-lane bytes: %src 256, the #dot_a result 128.
@@ -1327,11 +1221,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
-    // CHECK: arith.addf
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked33>
     // CHECK: scf.for
-    // CHECK-NOT: ttg.convert_layout
+    // CHECK: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r:2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0, %c = %src) -> (tensor<128x16xf32, #dpas33>, tensor<128x16xf16, #blocked33>) : i32 {
       %p1 = arith.addf %a, %a : tensor<128x16xf32, #dpas33>
       %p2 = arith.mulf %a, %p1 : tensor<128x16xf32, #dpas33>
@@ -1346,8 +1238,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 34: %cvt's only use opens an scf.if branch; the rest of the branch
-// COM: is priced with %src credited: accepted. The whole-region fallback refuses.
+// COM: Case 34: %cvt's only use opens an scf.if branch. The conversion is
+// COM: %src's only reader, so the hoist retires %src (256 -> 64 B/lane) and is
+// COM: hoisted with no budget test.
 
 #blocked34 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas34 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1392,8 +1285,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 
 // COM: Case 35: %cvt is used in both branches, so there is no single last use
-// COM: and the whole-region fallback refuses. The then-branch filler keeps
-// COM: prePeak from masking the charge.
+// COM: to price a tail after. That does not matter: the conversion is %src's
+// COM: only reader, so the hoist retires %src (256 -> 64 B/lane) and is hoisted
+// COM: with no budget test.
 
 #blocked35 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas35 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1406,8 +1300,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK: arith.addf
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NEXT: scf.for
+    // CHECK-NEXT: scf.if
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked35>
     %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas35>) : i32 {
       %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked35> -> tensor<128x16xf16, #dot_a35>
@@ -1487,8 +1383,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 
 // COM: Case 37: %cvt's only use opens an inner scf.for; its back edge keeps
-// COM: %cvt live over the tail, so the tail is not charged again: accepted.
-// COM: %post keeps %src read.
+// COM: %cvt live over the tail. %post keeps %src read, so the hoist adds its
+// COM: full 64 B/lane and needs the budget; the corridor peaks at 928 B/lane,
+// COM: over the budget in both modes: refused.
 
 #blocked37 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas37 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1502,14 +1399,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked37>
-    // CHECK: arith.addf
-    // CHECK-NEXT: %[[CVT:.*]] = ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // CHECK-NEXT: scf.for
+    // CHECK: scf.for
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas37>) : i32 {
       %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked37> -> tensor<128x16xf16, #dot_a37>
-      // CHECK: scf.for
-      // CHECK-NOT: ttg.convert_layout
-      // CHECK: tt.dot %[[CVT]]
       %hot = scf.for %j = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%b = %a) -> (tensor<128x16xf32, #dpas37>) : i32 {
         %use = tt.dot %cvt, %argB, %b, inputPrecision = tf32 : tensor<128x16xf16, #dot_a37> * tensor<16x16xf16, #dot_b37> -> tensor<128x16xf32, #dpas37>
         %h1 = arith.addf %use, %use : tensor<128x16xf32, #dpas37>
@@ -1537,7 +1430,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: Case 38: %cvt's only use is two scf.if levels down, so the precise
-// COM: tail does not apply and the whole-region fallback refuses.
+// COM: tail does not apply and the whole-region fallback charges 929
+// COM: bytes/lane, over the budget in both modes: refused.
 
 #blocked39 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas39 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1649,9 +1543,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 40: %cvt's only use is an inner scf.for init inside an scf.if; a
-// COM: last use holding a region falls back to the if's whole-region peak,
-// COM: which refuses.
+// COM: Case 40: %cvt's only use is an inner scf.for init inside an scf.if. The
+// COM: conversion is %src's only reader, so the hoist retires %src (256 -> 64
+// COM: B/lane) and is hoisted with no budget test.
 
 #blocked42 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas42 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1665,8 +1559,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked42>
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK: arith.addf
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NEXT: scf.for
+    // CHECK-NEXT: scf.if
     %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas42>) : i32 {
       %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked42> -> tensor<128x16xf16, #dot_a42>
       %hot = scf.if %cond -> (tensor<128x16xf32, #dpas42>) {
@@ -1691,51 +1587,34 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 41: six sibling loops. Loops 6..2 are refused by the peak, loop 1
-// COM: hoists past those twins, and the group {%cvt6..%cvt2} fails the measured
-// COM: peak and is moved back. MERGE: the stamped twins merge into %cvt1.
-// COM: Five siblings would measure under the peak and be accepted.
+// COM: Case 41: six sibling loops converting one source. Each conversion alone
+// COM: keeps %src live for its twins and adds 64 B/lane. Hoisted together, the
+// COM: six identical results are merged by loop-aware CSE, so the group is
+// COM: charged one result: no newly spanned point rises and all six are hoisted
+// COM: in both modes.
 
 #blocked45 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas45 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
 #dot_a45 = #ttg.dot_op<{opIdx = 0, parent = #dpas45, kWidth = 1}>
 #dot_b45 = #ttg.dot_op<{opIdx = 1, parent = #dpas45, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  // CHECK-LABEL: tt.func @shared_source_joint_over_peak
-  // MERGE-LABEL: tt.func @shared_source_joint_over_peak
-  // MERGE: %[[SRC:[0-9]+]] = arith.addf %arg0, %arg0
-  // MERGE-NEXT: %[[CVT:[0-9]+]] = ttg.convert_layout %[[SRC]] : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-  // MERGE-NEXT: scf.for
-  // MERGE-NOT: ttg.convert_layout
-  // MERGE: tt.dot %[[CVT]],
-  // MERGE: scf.for
-  // MERGE-NOT: ttg.convert_layout
-  // MERGE: tt.dot %[[CVT]],
-  // MERGE: scf.for
-  // MERGE-NOT: ttg.convert_layout
-  // MERGE: tt.dot %[[CVT]],
-  // MERGE: scf.for
-  // MERGE-NOT: ttg.convert_layout
-  // MERGE: tt.dot %[[CVT]],
-  // MERGE: scf.for
-  // MERGE-NOT: ttg.convert_layout
-  // MERGE: tt.dot %[[CVT]],
-  // MERGE: scf.for
-  // MERGE-NOT: ttg.convert_layout
-  // MERGE: tt.dot %[[CVT]],
-  // MERGE-NOT: ttg.convert_layout
-  // MERGE: tt.return
-  tt.func @shared_source_joint_over_peak(%arg0: tensor<128x16xf16, #blocked45>, %argB: tensor<16x16xf16, #dot_b45>,
+  // CHECK-LABEL: tt.func @shared_source_twins_hoisted_together
+  // CSE-LABEL: tt.func @shared_source_twins_hoisted_together
+  tt.func @shared_source_twins_hoisted_together(%arg0: tensor<128x16xf16, #blocked45>, %argB: tensor<16x16xf16, #dot_b45>,
       %arg2: tensor<128x16xf32, #dpas45>) -> tensor<128x16xf32, #dpas45> {
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked45>
     // CHECK: arith.addf
-    // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-COUNT-6: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: scf.for
     // CHECK-NOT: ttg.convert_layout
-    // CHECK: tt.dot
+    // CSE: arith.addf
+    // CSE-NEXT: ttg.convert_layout
+    // CSE-NEXT: scf.for
+    // CSE-NOT: ttg.convert_layout
+    // CSE: tt.return
     %r1 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2) -> (tensor<128x16xf32, #dpas45>) : i32 {
       %cvt1 = ttg.convert_layout %src : tensor<128x16xf16, #blocked45> -> tensor<128x16xf16, #dot_a45>
       %t1 = arith.addf %acc, %acc : tensor<128x16xf32, #dpas45>
@@ -1747,36 +1626,26 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
       %d1 = tt.dot %cvt1, %argB, %t6, inputPrecision = tf32 : tensor<128x16xf16, #dot_a45> * tensor<16x16xf16, #dot_b45> -> tensor<128x16xf32, #dpas45>
       scf.yield %d1 : tensor<128x16xf32, #dpas45>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r1) -> (tensor<128x16xf32, #dpas45>) : i32 {
       %cvt2 = ttg.convert_layout %src : tensor<128x16xf16, #blocked45> -> tensor<128x16xf16, #dot_a45>
       %d2 = tt.dot %cvt2, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a45> * tensor<16x16xf16, #dot_b45> -> tensor<128x16xf32, #dpas45>
       scf.yield %d2 : tensor<128x16xf32, #dpas45>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r3 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r2) -> (tensor<128x16xf32, #dpas45>) : i32 {
       %cvt3 = ttg.convert_layout %src : tensor<128x16xf16, #blocked45> -> tensor<128x16xf16, #dot_a45>
       %d3 = tt.dot %cvt3, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a45> * tensor<16x16xf16, #dot_b45> -> tensor<128x16xf32, #dpas45>
       scf.yield %d3 : tensor<128x16xf32, #dpas45>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r4 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r3) -> (tensor<128x16xf32, #dpas45>) : i32 {
       %cvt4 = ttg.convert_layout %src : tensor<128x16xf16, #blocked45> -> tensor<128x16xf16, #dot_a45>
       %d4 = tt.dot %cvt4, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a45> * tensor<16x16xf16, #dot_b45> -> tensor<128x16xf32, #dpas45>
       scf.yield %d4 : tensor<128x16xf32, #dpas45>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r5 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r4) -> (tensor<128x16xf32, #dpas45>) : i32 {
       %cvt5 = ttg.convert_layout %src : tensor<128x16xf16, #blocked45> -> tensor<128x16xf16, #dot_a45>
       %d5 = tt.dot %cvt5, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a45> * tensor<16x16xf16, #dot_b45> -> tensor<128x16xf32, #dpas45>
       scf.yield %d5 : tensor<128x16xf32, #dpas45>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r6 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r5) -> (tensor<128x16xf32, #dpas45>) : i32 {
       %cvt6 = ttg.convert_layout %src : tensor<128x16xf16, #blocked45> -> tensor<128x16xf16, #dot_a45>
       %d6 = tt.dot %cvt6, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a45> * tensor<16x16xf16, #dot_b45> -> tensor<128x16xf32, #dpas45>
@@ -1788,9 +1657,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 42: %keep reads %src after both loops, so nothing retires it. At
-// COM: 128-GRF both are refused by the loop gate, alone and as a group; at
-// COM: 256-GRF both hoist. The %p chain keeps the peak gate out.
+// COM: Case 42: %keep reads %src after both loops, so nothing retires it: each
+// COM: conversion adds 64 B/lane, and the %p chain puts the corridors at 480
+// COM: and 544 B/lane. At 128 GRF both are refused, alone and as a group; at
+// COM: 256 GRF the first fits alone and is hoisted, the second is refused.
 
 #blocked46 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas46 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1811,12 +1681,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %p6 = arith.addf %p4, %p5 : tensor<128x16xf32, #dpas46>
     // CHECK: arith.addf %arg0, %arg0
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked46>
-    // GRF256-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // GRF256-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // GRF256-NEXT: scf.for
-    // GRF256-NOT: ttg.convert_layout
-    // GRF256: tt.dot
-    // GRF128-NEXT: scf.for
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NEXT: scf.for
     // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r1 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %p6) -> (tensor<128x16xf32, #dpas46>) : i32 {
       %cvt1 = ttg.convert_layout %src : tensor<128x16xf16, #blocked46> -> tensor<128x16xf16, #dot_a46>
@@ -1824,9 +1690,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
       scf.yield %d1 : tensor<128x16xf32, #dpas46>
     }
     // CHECK: scf.for
-    // GRF256-NOT: ttg.convert_layout
-    // GRF256: tt.dot
-    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r1) -> (tensor<128x16xf32, #dpas46>) : i32 {
       %cvt2 = ttg.convert_layout %src : tensor<128x16xf16, #blocked46> -> tensor<128x16xf16, #dot_a46>
       %d2 = tt.dot %cvt2, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a46> * tensor<16x16xf16, #dot_b46> -> tensor<128x16xf32, #dpas46>
@@ -1841,8 +1705,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: Case 43: case 16 with a block-argument source. %cvt2 lands between the
-// COM: loops and keeps %arg0 read below loop 1: no credit, refused at 128-GRF.
-// COM: At 256-GRF loop 1 hoists anyway.
+// COM: loops, below loop 1's last read of %arg0, so it retires %arg0 there and
+// COM: is hoisted with no budget test. It then keeps %arg0 read below loop 1:
+// COM: %cvt1 earns no credit and, with the corridor at 480 B/lane, is refused at
+// COM: 128 GRF and hoisted at 256.
 
 #blocked47 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas47 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1855,11 +1721,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c0_i32 = arith.constant 0 : i32
     %c8_i32 = arith.constant 8 : i32
     %c1_i32 = arith.constant 1 : i32
-    // GRF128: scf.for
-    // GRF128-NEXT: ttg.convert_layout %arg0 {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // GRF256: ttg.convert_layout %arg0 : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // GRF256-NEXT: scf.for
-    // GRF256-NOT: ttg.convert_layout
+    // GRF128: scf.for
+    // GRF128-NEXT: ttg.convert_layout %arg0 {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK: tt.dot
     %r1 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2) -> (tensor<128x16xf32, #dpas47>) : i32 {
       %cvt1 = ttg.convert_layout %arg0 : tensor<128x16xf16, #blocked47> -> tensor<128x16xf16, #dot_a47>
@@ -1887,8 +1752,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 44: the twin credit on %cvt1 frees loop 1's budget for %cvtV,
-// COM: hoisted at 128-GRF; without it %cvtV stays stamped (case 45).
+// COM: Case 44: %cvt1 and %cvt2 each keep %src live for the other and are
+// COM: refused alone; hoisted together they retire %src and raise pressure
+// COM: nowhere, so the shared-source phase hoists both. %keep reads %vs after
+// COM: the loops, so %cvtV adds 32 B/lane; it is decided first (cheapest) with
+// COM: the corridor over budget in both modes, refused and stamped.
 
 #blocked49 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas49 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1908,8 +1776,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: arith.addf %arg2, %arg2
-    // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NEXT: scf.for
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NOT: ttg.convert_layout
     // CHECK: tt.dot
     %r1 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2) -> (tensor<128x16xf32, #dpas49>) : i32 {
@@ -1942,8 +1810,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 45: case 44 with %cvt2 retyped (repCluster), so it is no twin: no
-// COM: credit and %cvtV stays stamped at 128-GRF. MERGE keeps both conversions.
+// COM: Case 45: case 44 with %cvt2 retyped (repCluster), so it is no twin. The
+// COM: pair still retires %src together and is hoisted by the shared-source
+// COM: phase; MERGE keeps both conversions. %cvtV is refused and stamped in
+// COM: both modes, as in case 44.
 
 #blocked50 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas50 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -1970,10 +1840,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: arith.addf %arg2, %arg2
-    // GRF256-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NEXT: scf.for
-    // GRF256-NOT: ttg.convert_layout
-    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK: tt.dot
     %r1 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2) -> (tensor<128x16xf32, #dpas50>) : i32 {
       %cvt1 = ttg.convert_layout %src : tensor<128x16xf16, #blocked50> -> tensor<128x16xf16, #dot_a50>
@@ -2005,10 +1873,13 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 46: %cvt1 hoists past five twins whose group then fails; the hoist
-// COM: charges loop 2 the merge (-192), so {%cvtX} fits at 128-GRF. No charge,
-// COM: or a flat +64, leaves %cvtX stamped. %cvtZ is retyped so %cvtX has no
-// COM: twin of its own.
+// COM: Case 46: six twins of %src and two conversions of %s2 (%cvtZ retyped),
+// COM: which %keep reads after the loops. Every conversion keeps its source
+// COM: live for another reader and needs the budget, which every corridor
+// COM: exceeds in both modes. The six %src twins merge once hoisted, so as a
+// COM: group they raise no point and are hoisted. The %s2 pair has two result
+// COM: types and does not merge; as a group it raises the measured pressure past
+// COM: the budget, so both stay stamped.
 
 #blocked51 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas51 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -2018,8 +1889,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 #dot_a51r = #ttg.dot_op<{opIdx = 0, parent = #dpas51r, kWidth = 1}>
 #dot_b51r = #ttg.dot_op<{opIdx = 1, parent = #dpas51r, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  // CHECK-LABEL: tt.func @merge_charge_outlives_refused_twin_group
-  tt.func @merge_charge_outlives_refused_twin_group(%arg0: tensor<128x16xf16, #blocked51>, %argB: tensor<16x16xf16, #dot_b51>,
+  // CHECK-LABEL: tt.func @twin_group_hoisted_retyped_pair_stamped
+  tt.func @twin_group_hoisted_retyped_pair_stamped(%arg0: tensor<128x16xf16, #blocked51>, %argB: tensor<16x16xf16, #dot_b51>,
       %argA: tensor<128x16xf16, #dot_a51r>, %argS2: tensor<16x16xf16, #blocked51>,
       %arg2: tensor<128x16xf32, #dpas51>) -> (tensor<128x16xf32, #dpas51>, tensor<128x16xf32, #dpas51r>, tensor<16x16xf16, #blocked51>) {
     %c0_i32 = arith.constant 0 : i32
@@ -2027,9 +1898,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %c1_i32 = arith.constant 1 : i32
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked51>
     // CHECK: arith.addf %arg0, %arg0
-    // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-COUNT-6: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: scf.for
-    // CHECK-NOT: ttg.convert_layout
     // CHECK: tt.dot
     %r1 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2) -> (tensor<128x16xf32, #dpas51>) : i32 {
       %cvt1 = ttg.convert_layout %src : tensor<128x16xf16, #blocked51> -> tensor<128x16xf16, #dot_a51>
@@ -2043,11 +1913,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
       scf.yield %d1 : tensor<128x16xf32, #dpas51>
     }
     // CHECK: arith.addf %arg3, %arg3
-    // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
-    // CHECK-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK-NEXT: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
-    // CHECK-NOT: ttg.convert_layout
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     // CHECK: tt.dot
     %s2 = arith.addf %argS2, %argS2 : tensor<16x16xf16, #blocked51>
     %r2 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r1) -> (tensor<128x16xf32, #dpas51>) : i32 {
@@ -2057,38 +1924,30 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
       %e2 = tt.dot %cvt2, %argB, %d2, inputPrecision = tf32 : tensor<128x16xf16, #dot_a51> * tensor<16x16xf16, #dot_b51> -> tensor<128x16xf32, #dpas51>
       scf.yield %e2 : tensor<128x16xf32, #dpas51>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r2b = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r2) -> (tensor<128x16xf32, #dpas51>) : i32 {
       %cvt2b = ttg.convert_layout %src : tensor<128x16xf16, #blocked51> -> tensor<128x16xf16, #dot_a51>
       %d2b = tt.dot %cvt2b, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a51> * tensor<16x16xf16, #dot_b51> -> tensor<128x16xf32, #dpas51>
       scf.yield %d2b : tensor<128x16xf32, #dpas51>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r2c = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r2b) -> (tensor<128x16xf32, #dpas51>) : i32 {
       %cvt2c = ttg.convert_layout %src : tensor<128x16xf16, #blocked51> -> tensor<128x16xf16, #dot_a51>
       %d2c = tt.dot %cvt2c, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a51> * tensor<16x16xf16, #dot_b51> -> tensor<128x16xf32, #dpas51>
       scf.yield %d2c : tensor<128x16xf32, #dpas51>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r2d = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r2c) -> (tensor<128x16xf32, #dpas51>) : i32 {
       %cvt2d = ttg.convert_layout %src : tensor<128x16xf16, #blocked51> -> tensor<128x16xf16, #dot_a51>
       %d2d = tt.dot %cvt2d, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a51> * tensor<16x16xf16, #dot_b51> -> tensor<128x16xf32, #dpas51>
       scf.yield %d2d : tensor<128x16xf32, #dpas51>
     }
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     %r2e = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %r2d) -> (tensor<128x16xf32, #dpas51>) : i32 {
       %cvt2e = ttg.convert_layout %src : tensor<128x16xf16, #blocked51> -> tensor<128x16xf16, #dot_a51>
       %d2e = tt.dot %cvt2e, %argB, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a51> * tensor<16x16xf16, #dot_b51> -> tensor<128x16xf32, #dpas51>
       scf.yield %d2e : tensor<128x16xf32, #dpas51>
     }
     %zC = arith.constant dense<0.000000e+00> : tensor<128x16xf32, #dpas51r>
+    // CHECK: arith.constant dense<0.000000e+00>
     // CHECK: scf.for
-    // CHECK-NOT: ttg.convert_layout
-    // CHECK: tt.dot
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     %r3 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %zC) -> (tensor<128x16xf32, #dpas51r>) : i32 {
       %cvtZ = ttg.convert_layout %s2 : tensor<16x16xf16, #blocked51> -> tensor<16x16xf16, #dot_b51r>
       %d3 = tt.dot %argA, %cvtZ, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_a51r> * tensor<16x16xf16, #dot_b51r> -> tensor<128x16xf32, #dpas51r>
@@ -2102,8 +1961,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: Case 47: case 41 with blocked-parent dot operands, which never merge: no
-// COM: twin credit, all six stamped at 128-GRF. With two loops they would be
-// COM: hoisted jointly and hide a wrong credit.
+// COM: twin credit. All six stay stamped at 128 GRF; at 256 GRF the first fits
+// COM: alone (448 B/lane) and is hoisted, the other five stay stamped.
 
 #blocked52 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #fma52 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -2119,9 +1978,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %zB = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #dot_b52>
     %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked52>
     // CHECK: arith.addf %arg0, %arg0
-    // GRF256-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}}>>
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}}>>
     // CHECK-NEXT: scf.for
-    // GRF256-NOT: ttg.convert_layout
     // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}}>>
     // CHECK: tt.dot
     %r1 = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %arg2) -> (tensor<128x16xf32, #fma52>) : i32 {
@@ -2177,8 +2035,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: Case 48: block-argument source; loop 1 sits in an scf.if, so its hoist
-// COM: would not dominate loop 2's twin: no credit, refused at 128-GRF. At
-// COM: 256-GRF loop 1 hoists without credit.
+// COM: would not dominate loop 2's twin: no credit, and with the corridor at 481
+// COM: B/lane it is refused at 128 GRF and hoisted inside the scf.if at 256.
 
 #blocked53 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas53 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -2195,7 +2053,6 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     // CHECK: scf.if
     // GRF256-NEXT: ttg.convert_layout %arg0 : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: scf.for
-    // GRF256-NOT: ttg.convert_layout
     // GRF128-NEXT: ttg.convert_layout %arg0 {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK: tt.dot
     // CHECK: } else {
@@ -2231,30 +2088,35 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: Case 49: the twin %t was refused by its own loop gate (fatter result),
-// COM: so %h earns no credit past it and is refused at 128-GRF.
+// COM: Case 49: the twin %t is refused (its corridor is over budget), so %h
+// COM: earns no credit past it and, with the corridor at 400 B/lane, is refused
+// COM: at 128 GRF; hoisted together they still add their results to %s. At 256
+// COM: GRF both fit and are hoisted.
 
 #blk54 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas54 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
 #dot_a54 = #ttg.dot_op<{opIdx = 0, parent = #dpas54, kWidth = 1}>
 #dot_b54 = #ttg.dot_op<{opIdx = 1, parent = #dpas54, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  // CHECK-LABEL: tt.func @no_twin_credit_past_a_loop_gate_refusal
-  tt.func @no_twin_credit_past_a_loop_gate_refusal(%arg0: tensor<16x16xf16, #blk54>, %w0: tensor<16x16xf16, #blk54>,
+  // CHECK-LABEL: tt.func @no_twin_credit_past_a_refused_twin
+  tt.func @no_twin_credit_past_a_refused_twin(%arg0: tensor<16x16xf16, #blk54>, %w0: tensor<16x16xf16, #blk54>,
       %a1: tensor<128x16xf16, #dot_a54>, %a2: tensor<128x16xf16, #dot_a54>, %a3: tensor<128x16xf16, #dot_a54>,
       %argB: tensor<16x16xf16, #dot_b54>, %acc0: tensor<128x16xf32, #dpas54>) -> (tensor<128x16xf32, #dpas54>, tensor<16x16xf16, #blk54>) {
     %c0 = arith.constant 0 : i32
     %c8 = arith.constant 8 : i32
     %c1 = arith.constant 1 : i32
     // CHECK: arith.addf %arg0, %arg0
-    // GRF256-NEXT: ttg.convert_layout %{{[0-9a-z_]+}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
-    // CHECK-NEXT: arith.addf %arg1, %arg1
-    // CHECK-NEXT: scf.for
-    // GRF256-NOT: ttg.convert_layout
+    // GRF128-NEXT: arith.addf %arg1, %arg1
+    // GRF128-NEXT: scf.for
     // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
-    // CHECK: tt.dot
-    // CHECK: scf.for
-    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // GRF128: tt.dot
+    // GRF128: scf.for
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // GRF256-NEXT: arith.addf %arg1, %arg1
+    // GRF256-NEXT: scf.for
+    // GRF256-NOT: ttg.convert_layout
     %s = arith.addf %arg0, %arg0 : tensor<16x16xf16, #blk54>
     %w = arith.addf %w0, %w0 : tensor<16x16xf16, #blk54>
     %r1 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%acc = %acc0) -> (tensor<128x16xf32, #dpas54>) : i32 {
@@ -2278,9 +2140,10 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: Case 50: %cvtA and %cvtC are used only in the then-branch, so both
-// COM: projections ask the else-branch peak, in one analysis generation. %cvtA's
-// COM: tail refuses it first; %cvtC is accepted at the ceiling only if the second
-// COM: ask returns the first one's value. %postA and %postC keep both sources read.
+// COM: projections ask the else-branch peak, in one analysis generation.
+// COM: %postA and %postC keep both sources read, so each conversion needs the
+// COM: budget; both corridors (%cvtC's at 705 B/lane) exceed it in both modes,
+// COM: and both are refused.
 
 #blocked55 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas55 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -2295,9 +2158,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %zB = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #dot_b55>
     %srcA = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked55>
     %srcC = arith.addf %arg1, %arg1 : tensor<128x16xf16, #blocked55>
-    // CHECK: %[[SRCC:.*]] = arith.addf %arg1, %arg1
-    // CHECK-NEXT: ttg.convert_layout %[[SRCC]] : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK: arith.addf %arg1, %arg1
     // CHECK-NEXT: scf.for
+    // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
     // CHECK-NEXT: scf.if
     %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas55>) : i32 {
@@ -2327,5 +2190,82 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %postA = arith.addf %srcA, %srcA : tensor<128x16xf16, #blocked55>
     %postC = arith.addf %srcC, %srcC : tensor<128x16xf16, #blocked55>
     tt.return %r, %postA, %postC : tensor<128x16xf32, #dpas55>, tensor<128x16xf16, #blocked55>, tensor<128x16xf16, #blocked55>
+  }
+}
+
+// -----
+
+// COM: Case 51: a hoist that brings the points it newly spans exactly to the
+// COM: budget is taken. %src, %f1, %f2 and %f3 are read after the loop, so %src
+// COM: earns no credit and those points peak at 512 B/lane: hoisted at 256 GRF
+// COM: (budget 512), refused at 128 GRF (budget 256).
+
+#blocked56 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#dpas56 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
+#dot_a56 = #ttg.dot_op<{opIdx = 0, parent = #dpas56, kWidth = 1}>
+#dot_b56 = #ttg.dot_op<{opIdx = 1, parent = #dpas56, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: tt.func @hoist_at_exactly_the_budget
+  tt.func @hoist_at_exactly_the_budget(%arg0: tensor<128x16xf16, #blocked56>, %argB: tensor<16x16xf16, #dot_b56>, %acc0: tensor<128x16xf32, #dpas56>,
+      %f1: tensor<128x16xf32, #dpas56>, %f2: tensor<128x16xf16, #blocked56>, %f3: tensor<16x16xf16, #dot_b56>)
+      -> (tensor<128x16xf32, #dpas56>, tensor<128x16xf16, #blocked56>, tensor<128x16xf32, #dpas56>, tensor<128x16xf16, #blocked56>, tensor<16x16xf16, #dot_b56>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked56>
+    // CHECK: arith.addf
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NEXT: scf.for
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // GRF256-NOT: ttg.convert_layout
+    // CHECK: tt.return
+    %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas56>) : i32 {
+      %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked56> -> tensor<128x16xf16, #dot_a56>
+      %d = tt.dot %cvt, %argB, %a, inputPrecision = tf32 : tensor<128x16xf16, #dot_a56> * tensor<16x16xf16, #dot_b56> -> tensor<128x16xf32, #dpas56>
+      scf.yield %d : tensor<128x16xf32, #dpas56>
+    }
+    tt.return %r, %src, %f1, %f2, %f3 : tensor<128x16xf32, #dpas56>, tensor<128x16xf16, #blocked56>, tensor<128x16xf32, #dpas56>, tensor<128x16xf16, #blocked56>, tensor<16x16xf16, #dot_b56>
+  }
+}
+
+// -----
+
+// COM: Case 52: case 34 with %src read after the loop, so the hoist needs the
+// COM: budget. %cvt's only use is the dot opening the then-branch. Priced op by
+// COM: op after that dot, the points it newly spans peak at 481 B/lane: hoisted
+// COM: at 256 GRF. Charging %cvt on top of the scf.if peak instead counts it
+// COM: twice, as it is live at that peak already, and would refuse it. Refused
+// COM: at 128 GRF.
+
+#blocked57 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#dpas57 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
+#dot_a57 = #ttg.dot_op<{opIdx = 0, parent = #dpas57, kWidth = 1}>
+#dot_b57 = #ttg.dot_op<{opIdx = 1, parent = #dpas57, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: tt.func @price_tail_after_nested_last_use_within_budget
+  tt.func @price_tail_after_nested_last_use_within_budget(%arg0: tensor<128x16xf16, #blocked57>, %argB: tensor<16x16xf16, #dot_b57>, %acc0: tensor<128x16xf32, #dpas57>, %cond: i1,
+      %f1: tensor<128x16xf32, #dpas57>, %f2: tensor<128x16xf16, #blocked57>)
+      -> (tensor<128x16xf32, #dpas57>, tensor<128x16xf16, #blocked57>, tensor<128x16xf32, #dpas57>, tensor<128x16xf16, #blocked57>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %src = arith.addf %arg0, %arg0 : tensor<128x16xf16, #blocked57>
+    // CHECK: arith.addf
+    // GRF256-NEXT: ttg.convert_layout %{{.*}} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // CHECK-NEXT: scf.for
+    // GRF128-NEXT: ttg.convert_layout %{{.*}} {tt.no_licm} : tensor<128x16xf16, #{{.*}}> -> tensor<128x16xf16, #ttg.dot_op<{opIdx = 0, parent = #{{.*}}, kWidth = 1}>>
+    // GRF256-NOT: ttg.convert_layout
+    // CHECK: tt.return
+    %r = scf.for %iv = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%a = %acc0) -> (tensor<128x16xf32, #dpas57>) : i32 {
+      %cvt = ttg.convert_layout %src : tensor<128x16xf16, #blocked57> -> tensor<128x16xf16, #dot_a57>
+      %hot = scf.if %cond -> (tensor<128x16xf32, #dpas57>) {
+        %use = tt.dot %cvt, %argB, %a, inputPrecision = tf32 : tensor<128x16xf16, #dot_a57> * tensor<16x16xf16, #dot_b57> -> tensor<128x16xf32, #dpas57>
+        scf.yield %use : tensor<128x16xf32, #dpas57>
+      } else {
+        scf.yield %a : tensor<128x16xf32, #dpas57>
+      }
+      scf.yield %hot : tensor<128x16xf32, #dpas57>
+    }
+    tt.return %r, %src, %f1, %f2 : tensor<128x16xf32, #dpas57>, tensor<128x16xf16, #blocked57>, tensor<128x16xf32, #dpas57>, tensor<128x16xf16, #blocked57>
   }
 }

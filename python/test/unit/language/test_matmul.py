@@ -1,3 +1,4 @@
+from itertools import product
 import math
 import pytest
 import torch
@@ -5,7 +6,7 @@ import triton
 import triton.language as tl
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor, fp8e8m0_to_float32
 import re
-from triton._internal_testing import is_compile_warmup, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna, is_hip_cdna5, is_xpu, is_xpu_cri, is_rubin, is_blackwell
+from triton._internal_testing import is_compile_warmup, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna, is_hip_cdna5, is_xpu, xpu_properties, is_rubin, is_blackwell
 
 pytestmark = pytest.mark.enable_warmup
 
@@ -163,19 +164,13 @@ def test_simple_matmul(dtype_src_str, dtype_dst_str, BLOCK_M, BLOCK_N, BLOCK_K, 
         pytest.xfail("Skipping unsupported case")
     if "float32" in dtype_src_str and dtype_dst_str == "float16":
         pytest.xfail("Skipping unsupported case")
-    if is_xpu():
-        if dtype_dst_str == "bfloat16":
-            if not is_xpu_cri():
-                pytest.xfail("Skipping unsupported case")
-            else:
-                if "float32" in dtype_src_str:
-                    pytest.xfail("Skipping unsupported case")
-                if "float16" in dtype_src_str:
-                    pytest.xfail("Skipping unsupported case")
+    if is_xpu() and dtype_dst_str == "bfloat16" and ("float32" in dtype_src_str or "float16" in dtype_src_str):
+        # The frontend allows a bf16 result only for bf16 x bf16 or fp8 x fp8 dots on every XPU.
+        pytest.xfail("Skipping unsupported case")
     if "float32" == dtype_src_str and NUM_CTAS > 1:
         pytest.skip("FMA matmul not supported for multiple CTAs")
-    if (BLOCK_M < 64 or (BLOCK_M == 64 and BLOCK_N == 16)) and NUM_CTAS > 1:
-        pytest.skip("multi-CTAs is broken for mmav2")
+    if NUM_CTAS > 1 and BLOCK_N == 16 and (not is_blackwell() or dtype_src_str == "float64"):
+        pytest.skip("Multi-CTA BLOCK_N=16 coverage is limited to Blackwell TF32, FP16, and FP8 inputs")
     if not is_xpu() and EPILOGUE_SUBTILE and (is_hip() or NUM_CTAS > 1 or BLOCK_N >= 512):
         pytest.skip("creates convert layout too big to fit in smem")
     M, N, K = 1024, 512, 256
@@ -223,7 +218,8 @@ def test_simple_matmul(dtype_src_str, dtype_dst_str, BLOCK_M, BLOCK_N, BLOCK_K, 
             and not (precision == "ieee" and (dtype_src_str == "float32" or dtype_src_str == "float64"))):
         assert_mmav5_asm(k, expect_two_ctas=False, num_mma=2)
 
-    if is_xpu_cri() and (dtype_src_str == 'float8e5' and dtype_dst_str in ('float32', 'bfloat16')):
+    if (is_xpu() and dtype_src_str == 'float8e5' and dtype_dst_str in ('float32', 'bfloat16')
+            and re.search(r"ttig\.support_subgroup_matrix_multiply_accumulate_bf8\b", k.asm["ttgir"])):
         llir = k.asm["llir"]
         count = llir.count("__spirv_SubgroupMatrixMultiplyAccumulateINTEL")
         assert count > 0, "The bf8 dpas is not used."
@@ -276,38 +272,129 @@ def test_tma_matmul_mixed_consumers(num_ctas, num_stages, K, warp_specialize, de
 
 
 @pytest.mark.xfail(not is_blackwell(), reason="Requires Blackwell", run=False)
-@pytest.mark.parametrize("reset_period", [0, 2, 4])
-def test_tma_matmul_accumulator_intermediate_read(device, reset_period):
+@pytest.mark.parametrize("num_ctas", [1, 2])
+@pytest.mark.parametrize("num_stages, warp_specialize", [(1, False), (2, False), (2, True)])
+def test_matmul_rhs_from_dot(num_ctas, num_stages, warp_specialize, device):
     from triton.tools.tensor_descriptor import TensorDescriptor
 
     @triton.jit
-    def kernel(A, B, C, RESET_PERIOD: tl.constexpr):
-        acc = tl.zeros((256, 16), tl.float32)
-        for k in range(8):
-            a = A.load([0, k * 16])
-            b = B.load([k * 16, 0])
-            acc = tl.dot(a, b, acc)
-            # Some snapshots are followed by accumulation into the same buffer.
-            if k % 2 == 0:
-                C.store([(k // 2) * 256, 0], acc)
-            if RESET_PERIOD:
-                if k % RESET_PERIOD == 0:
-                    acc = tl.zeros((256, 16), tl.float32)
+    def kernel(Q, K, V, Out, n, NUM_STAGES: tl.constexpr, WARP_SPECIALIZE: tl.constexpr):
+        x = tl.arange(0, 128)
+        q = Q.load([0, 0])
+        acc = tl.full((128, 128), 0, tl.float32)
+        for i in tl.range(n, num_stages=NUM_STAGES, warp_specialize=WARP_SPECIALIZE):
+            k = K.load([128 * i, 0])
+            qk = tl.dot(q, k.T)
+            p = tl.math.exp2(qk * 0.125).to(tl.float16)
+            v = V.load([128 * i, 0])
+            acc = tl.dot(v, p.T, acc)
+        tl.store(Out + x[:, None] * 128 + x[None, :], acc)
 
-    a = torch.ones((256, 128), device=device, dtype=torch.float16)
-    b = torch.ones((128, 16), device=device, dtype=torch.float16)
-    c = torch.empty((1024, 16), device=device, dtype=torch.float32)
-    a_desc = TensorDescriptor.from_tensor(a, [256, 16])
-    b_desc = TensorDescriptor.from_tensor(b, [16, 16])
+    n = 4
+    q = torch.ones((128, 64), device=device, dtype=torch.float16)
+    k = (torch.arange(n, device=device, dtype=torch.float16) / 8).repeat_interleave(128)
+    k = k[:, None].expand(-1, 64).contiguous()
+    v = torch.ones((n * 128, 128), device=device, dtype=torch.float16)
+    out = torch.empty((128, 128), device=device, dtype=torch.float32)
+    descriptors = [TensorDescriptor.from_tensor(t, [128, t.shape[1]]) for t in (q, k, v)]
+
+    # The first dot produces 8*i and the second sums 128 copies of 2**i.
+    expected = 128 * (1 + 2 + 4 + 8)
+    compiled = kernel[(1, )](*descriptors, out, n, NUM_STAGES=num_stages, WARP_SPECIALIZE=warp_specialize,
+                             num_ctas=num_ctas)
+    if is_compile_warmup():
+        return
+    assert torch.all(out == expected)
+    if num_ctas == 2:
+        assert "ttng.cluster_barrier" in compiled.asm["ttgir"]
+        assert "ttng.fence_async_shared {bCluster = true}" in compiled.asm["ttgir"]
+        assert "st.shared::cluster" in compiled.asm["ptx"]
+        assert "fence.proxy.async.shared::cluster" in compiled.asm["ptx"]
+    if warp_specialize:
+        assert "ttg.warp_specialize" in compiled.asm["ttgir"]
+    elif num_stages > 1:
+        prologue = compiled.asm["ttgir"].split("scf.for", 1)[0]
+        assert prologue.count("ttng.async_tma_copy_global_to_local") > 1
+
+
+@pytest.mark.xfail(not is_blackwell(), reason="Requires Blackwell", run=False)
+@pytest.mark.parametrize(
+    "reset_period, reset_value, snapshot, store_after_loop",
+    [(period, value, snapshot, store_after_loop)
+     for period, value in [(0, 0), (2, 0), (2, 1), (4, 0), (4, 1)]
+     for snapshot, store_after_loop in product(["even", "last"], [False, True])] +
+    [(2, 0, snapshot, False) for snapshot in ("before_dot", "after_reset", "next_iteration")],
+)
+def test_tma_matmul_accumulator_intermediate_read(device, reset_period, reset_value, snapshot, store_after_loop):
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    @triton.jit
+    def kernel(A, B, C, RESET_PERIOD: tl.constexpr, RESET_VALUE: tl.constexpr, SNAPSHOT: tl.constexpr,
+               STORE_AFTER_LOOP: tl.constexpr):
+        acc = tl.zeros((256, 16), tl.float32)
+        for k in range(6):
+            a = A.load([0, k * 128])
+            b = B.load([k * 128, 0])
+            if SNAPSHOT == "before_dot":
+                if k > 0 and k % RESET_PERIOD == 0:
+                    acc = tl.full((256, 16), RESET_VALUE, tl.float32)
+            if SNAPSHOT == "before_dot" or SNAPSHOT == "next_iteration":
+                C.store([k * 256, 0], acc)
+
+            acc = tl.dot(a, b, acc)
+            if SNAPSHOT == "even":
+                # The reset must wait for the MMA even on iterations without a snapshot.
+                if k % 2 == 0:
+                    C.store([(k // 2) * 256, 0], acc)
+            elif SNAPSHOT == "last":
+                # Observe the last accumulation before its potential reset.
+                if k == 5:
+                    C.store([0, 0], acc)
+            if RESET_PERIOD and SNAPSHOT != "before_dot":
+                if k % RESET_PERIOD == RESET_PERIOD - 1:
+                    acc = tl.full((256, 16), RESET_VALUE, tl.float32)
+            if SNAPSHOT == "after_reset":
+                C.store([k * 256, 0], acc)
+        if STORE_AFTER_LOOP:
+            # A reset on the last iteration must also reach post-loop users.
+            C.store([(3 if SNAPSHOT == "even" else 1) * 256, 0], acc)
+
+    # Resetting between tiles gives the same input to the next dot whether
+    # the reset runs at the end of one iteration or the start of the next.
+    before_dot, after_dot, after_reset = [], [], []
+    value = 0
+    for k in range(6):
+        before_dot.append(value)
+        value += 128
+        after_dot.append(value)
+        if reset_period and (k + 1) % reset_period == 0:
+            value = reset_value
+        after_reset.append(value)
+    values = {
+        "even": after_dot[::2],
+        "last": after_dot[-1:],
+        "before_dot": before_dot,
+        "after_reset": after_reset,
+        "next_iteration": before_dot,
+    }[snapshot]
+    if store_after_loop:
+        values.append(value)
+
+    a = torch.ones((256, 768), device=device, dtype=torch.float16)
+    b = torch.ones((768, 16), device=device, dtype=torch.float16)
+    c = torch.empty((len(values) * 256, 16), device=device, dtype=torch.float32)
+    a_desc = TensorDescriptor.from_tensor(a, [256, 128])
+    b_desc = TensorDescriptor.from_tensor(b, [128, 16])
     c_desc = TensorDescriptor.from_tensor(c, [256, 16])
-    compiled = kernel[(1, )](a_desc, b_desc, c_desc, reset_period, num_stages=3, num_warps=4)
+    num_stages = 3 if snapshot in ("even", "last") else 2
+    compiled = kernel[(1, )](a_desc, b_desc, c_desc, reset_period, reset_value, snapshot, store_after_loop,
+                             num_stages=num_stages, num_warps=4)
     if is_compile_warmup():
         return
     assert "tcgen05.mma.cta_group::1" in compiled.asm["ptx"]
-
-    values = {0: [16, 48, 80, 112], 2: [16, 32, 32, 32], 4: [16, 32, 64, 32]}[reset_period]
     expected = torch.tensor(values, device=device, dtype=torch.float32)
-    torch.testing.assert_close(c.view(4, 256, 16), expected[:, None, None].expand(4, 256, 16), atol=0, rtol=0)
+    expected = expected[:, None, None].expand(len(values), 256, 16).reshape_as(c)
+    torch.testing.assert_close(c, expected, atol=0, rtol=0)
 
 
 @pytest.mark.xfail(not is_blackwell(), reason="Requires Blackwell", run=False)
@@ -365,6 +452,86 @@ def test_tma_matmul_two_ctas(use_loop, num_stages, transpose_b, num_ctas, device
     assert "multicast" not in ttgir
     assert all(".multicast" not in line for line in compiled.asm["ptx"].splitlines() if "cp.async.bulk.tensor" in line)
     assert "scf.for" in ttgir
+
+
+@pytest.mark.parametrize("then_pure, else_pure", [(True, False), (False, True), (False, False)])
+def test_matmul_pipelined_if_else_side_effects(then_pure, else_pure, device):
+
+    @triton.jit(do_not_specialize=["N"])
+    def kernel(A, B, C, marker, N, THEN_PURE: tl.constexpr, ELSE_PURE: tl.constexpr):
+        rows = tl.arange(0, 64)
+        cols = tl.arange(0, 32)
+        ks = tl.arange(0, 32)
+        acc = tl.zeros((64, 32), tl.float32)
+        for k in tl.range(N, num_stages=3):
+            a = tl.load(A + rows[:, None] * 64 + k * 32 + ks[None, :])
+            b = tl.load(B + (k * 32 + ks[:, None]) * 32 + cols[None, :])
+            acc = tl.dot(a, b, acc)
+            if k % 2 == 0:
+                if not THEN_PURE:
+                    tl.store(marker, 7)
+                value = k + 1
+            else:
+                if not ELSE_PURE:
+                    tl.store(marker + 1, 9)
+                value = k + 2
+            tl.store(marker + 2, value)
+        tl.store(C + rows[:, None] * 32 + cols[None, :], acc)
+
+    a = torch.ones((64, 64), device=device, dtype=torch.float16)
+    b = torch.ones((64, 32), device=device, dtype=torch.float16)
+    c = torch.full((64, 32), -1.0, device=device)
+    marker = torch.full((3, ), -1, device=device, dtype=torch.int32)
+    kernel[(1, )](a, b, c, marker, 0, then_pure, else_pure, num_stages=3, num_warps=4)
+    if is_compile_warmup():
+        return
+    assert marker.tolist() == [-1, -1, -1]
+    assert torch.all(c == 0)
+
+
+@pytest.mark.xfail(not is_blackwell(), reason="Requires Blackwell", run=False)
+@pytest.mark.parametrize("num_ctas", [1, 2])
+def test_tma_matmul_two_ctas_lagging_peer(num_ctas, device):
+    # With operands loaded before the loop, a lagging peer must observe MMA
+    # completion before the leader reuses its completion-barrier slot.
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    @triton.jit(do_not_specialize=["iterations"])
+    def kernel(A, B, C, chain, final_index, iterations, CHAIN_SIZE: tl.constexpr, CHASE_STEPS: tl.constexpr):
+        a = A.load([0, 0])
+        b = B.load([0, 0])
+        acc = tl.zeros((256, 16), tl.float32)
+        rows = tl.arange(0, 256)
+        peer_rows = rows >= 128
+        index = rows * 1024
+        for _ in range(iterations):
+            acc = tl.dot(a, b, acc)
+            for _ in tl.static_range(CHASE_STEPS):
+                index = tl.load(chain + (index & (CHAIN_SIZE - 1)), peer_rows, other=0, cache_modifier=".cg")
+        C.store([0, 0], acc)
+        tl.store(final_index + rows, index)
+
+    iterations, steps, chain_size = 8, 8, 1 << 18
+    a = torch.ones((256, 16), device=device, dtype=torch.float16)
+    b = torch.ones((16, 16), device=device, dtype=torch.float16)
+    c = torch.full((256, 16), -1.0, device=device, dtype=torch.float32)
+    final_index = torch.full((256, ), -1, device=device, dtype=torch.int32)
+    chain = (torch.arange(chain_size, device=device, dtype=torch.int32) + 32) & (chain_size - 1)
+    a_desc = TensorDescriptor(a, a.shape, a.stride(), [256, 16])
+    b_desc = TensorDescriptor(b, b.shape, b.stride(), [16, 16])
+    c_desc = TensorDescriptor(c, c.shape, c.stride(), [256, 16])
+    compiled = kernel[(1, )](a_desc, b_desc, c_desc, chain, final_index, iterations, CHAIN_SIZE=chain_size,
+                             CHASE_STEPS=steps, num_ctas=num_ctas, num_stages=3, num_warps=4)
+    if is_compile_warmup():
+        return
+    assert (f"tcgen05.mma.cta_group::{num_ctas}" in compiled.asm["ptx"])
+    assert compiled.asm["ttgir"].count("ttng.tc_gen5_mma") > 1
+    if num_ctas == 2:
+        assert "ttng.cluster_barrier" in compiled.asm["ttgir"]
+    torch.testing.assert_close(c, torch.full_like(c, 16.0 * iterations), atol=0, rtol=0)
+    rows = torch.arange(256, device=device, dtype=torch.int32)
+    expected_index = torch.where(rows >= 128, (rows * 1024 + 32 * iterations * steps) & (chain_size - 1), 0)
+    torch.testing.assert_close(final_index, expected_index, atol=0, rtol=0)
 
 
 def test_i4_m_minor_join_bk16_matmul(device):
@@ -609,7 +776,8 @@ def test_mxfp(BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, nonKDim, NUM_WARPS, device)
     if is_cuda() and torch.cuda.get_device_capability()[0] == 12:
         ptx = out.asm["ptx"]
         assert "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X" in ptx
-    if is_xpu_cri():
+    if is_xpu() and not is_compile_warmup() and re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b",
+                                                          out.asm["ttgir"]):
         llir = out.asm["llir"]
         count = llir.count("__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL")
         assert count > 0, "Unexpected LLVM IR generated."
@@ -1027,7 +1195,7 @@ def test_blocked_scale_mxfp(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, USE_
 
 
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K", [(128, 128, 64), (128, 64, 128), (64, 128, 32), (128, 256, 32),
-                                                       (256, 64, 32)])
+                                                       (256, 64, 32), (64, 512, 32)])
 @pytest.mark.parametrize("a_trans", [False, True])
 @pytest.mark.parametrize("dtype_src_str", ["float32", "float16", "float8e5"])
 @pytest.mark.skipif(is_hip() or (is_cuda() and torch.cuda.get_device_capability()[0] != 10),
@@ -1066,9 +1234,13 @@ def test_lhs_in_tmem(BLOCK_M, BLOCK_N, BLOCK_K, a_trans, dtype_src_str, device, 
     torch.testing.assert_close(ref_out, output, atol=atol, rtol=rtol)
     if not is_cuda():
         return
-    pattern = r"%\w+\s*=\s*ttng\.tmem_alloc[\s\S]*?tng\.tc_gen5_mma\s+%\w+,"
-    ttgir = k.asm["ttgir"]
-    assert re.search(pattern, ttgir)
+    lhs = re.search(r"ttng\.tc_gen5_mma [^:]*:\s*!ttg\.memdesc<([^>]*)>", k.asm["ttgir"])
+    assert lhs
+    if (BLOCK_M, BLOCK_N) == (64, 512):
+        # D switches TMEM rows between N tiles while A stays on the same rows.
+        assert "#smem" in lhs[1]
+    elif not a_trans:
+        assert "#ttng.tensor_memory" in lhs[1]
 
 
 @triton.jit
@@ -1236,15 +1408,24 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
             pytest.skip("CDNA4 only supports E8M0 scale")
         if (nonKDim == 16 and BLOCK_K < 128) or (nonKDim == 32 and BLOCK_K < 64):
             pytest.skip(f"CDNA4 does not support {BLOCK_K=} for scaled mfma {nonKDim=} variants")
-    elif is_xpu_cri():
-        if scale_type != 'float8_e8m0fnu':
-            pytest.xfail("XPU only supports E8M0 scale")
-        if not pack_along_k:
-            pytest.xfail("Packing along M, N is not supported on XPU")
-        if not (with_a_scale and with_b_scale):
-            pytest.xfail("None aScale/bScale is only tested on AMD backend for now")
     elif is_xpu():
-        pytest.xfail("XPU does not natively support scaled fp4 matmul")
+        props = xpu_properties()
+        if (props['has_subgroup_scaled_matrix_multiply_accumulate']
+                and props['has_subgroup_scaled_matrix_multiply_accumulate_fp4']):
+            # E4M3 scales (NVFP4) are decomposed: the block scaled DPAS only takes E8M0 scales (#8881).
+            if not pack_along_k:
+                pytest.xfail("Packing along M, N is not supported on XPU")
+            if not (with_a_scale and with_b_scale):
+                pytest.xfail("None aScale/bScale is only tested on AMD backend for now")
+        else:
+            # Without the block scaled DPAS, K-packed mxfp4 x mxfp4 is emulated with plain DPAS, except on a bf8 DPAS
+            # target.
+            if (props['has_subgroup_matrix_multiply_accumulate_bfloat8'] or not pack_along_k
+                    or scale_type != "float8_e8m0fnu" or not (with_a_scale and with_b_scale)):
+                pytest.xfail("XPU does not natively support scaled fp4 matmul")
+            if BLOCK_M == 128 and BLOCK_N == 256:
+                # The accumulator spills with 4 warps, and IGC before 2.43.9 miscompiles the spills (#8517).
+                pytest.xfail("IGC miscompiles the spills of the emulated fp4 dot before 2.43.9")
 
     NUM_STAGES = 1
     torch.manual_seed(42)
@@ -1529,10 +1710,16 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
         if (BLOCK_M == 256 or BLOCK_N == 256) and BLOCK_K == 256:
             pytest.skip("Config requires too much shared memory")
     elif is_xpu():
-        if not is_xpu_cri() and not (WITH_A_SCALE and WITH_B_SCALE):
-            pytest.xfail("None scale has not been tested on XPU backend")
-        if not is_xpu_cri() and not (A_DATA_TYPE == "float8e5" and B_DATA_TYPE == "float4"):
-            pytest.xfail(f"(A: {A_DATA_TYPE}, B: {B_DATA_TYPE}) has not been tested on XPU backend")
+        # Scaled DPAS, plus the FP4 feature for float4 x float4 (a mixed dot is upcast first).
+        props = xpu_properties()
+        native = props['has_subgroup_scaled_matrix_multiply_accumulate'] and (
+            props['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] or "float4" != A_DATA_TYPE
+            or "float4" != B_DATA_TYPE)
+        if not native and not (WITH_A_SCALE and WITH_B_SCALE):
+            pytest.xfail("None scale has not been tested on XPU without native scaled DPAS (#9079)")
+        if not native and not (A_DATA_TYPE == "float8e5" and B_DATA_TYPE == "float4"):
+            pytest.xfail(f"(A: {A_DATA_TYPE}, B: {B_DATA_TYPE}) has not been tested on XPU without native scaled DPAS "
+                         "(#9079)")
         if ((BLOCK_M, BLOCK_N, BLOCK_K) == (128, 256, 256) and triton.runtime.driver.active.utils.get_device_properties(
                 triton.runtime.driver.active.get_current_device())["max_shared_mem"] < 196608):
             pytest.xfail("XPU: Not enough shared memory")
@@ -1621,7 +1808,11 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
     if is_blackwell() and not is_rubin():
         ttgir = out.asm["ttgir"]
         assert "fp4Padded = true" in ttgir
-    if is_xpu_cri():
+    ttgir = out.asm["ttgir"] if is_xpu() else ""
+    # BDPAS needs the scaled feature; an fp4 x fp4 dot also needs the FP4 one (a mixed one is upcast first).
+    if re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b",
+                 ttgir) and ("float4" != A_DATA_TYPE or "float4" != B_DATA_TYPE
+                             or re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate_fp4\b", ttgir)):
         llir = out.asm["llir"]
         count = llir.count("__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL")
         assert count > 0, "Unexpected LLVM IR generated."
@@ -1781,7 +1972,8 @@ def test_batched_mxfp(BATCH_SIZE, BLOCK_BATCH_SIZE, BLOCK_M, BLOCK_N, BLOCK_K, N
     if is_cuda() and torch.cuda.get_device_capability()[0] == 12:
         ptx = out.asm["ptx"]
         assert "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X" in ptx
-    if is_xpu_cri():
+    if is_xpu() and not is_compile_warmup() and re.search(r"ttig\.support_subgroup_scaled_matrix_multiply_accumulate\b",
+                                                          out.asm["ttgir"]):
         llir = out.asm["llir"]
         assert "__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL" in llir
 

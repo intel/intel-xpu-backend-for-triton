@@ -17,23 +17,19 @@ from triton_kernels_benchmark import gemm_benchmark
 
 
 def get_cri_matmul_autotune_configs() -> List[triton.Config]:
-    if not gemm_benchmark.is_xpu_cri():
-        return []
-    return [
+    return gemm_benchmark.accepted_grf_mode_configs([
         triton.Config(
             {'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '512'},
             num_stages=2, num_warps=32)
-    ]
+    ])
 
 
 def get_cri_matmul_batched_autotune_configs() -> List[triton.Config]:
-    if not gemm_benchmark.is_xpu_cri():
-        return []
-    return [
+    return gemm_benchmark.accepted_grf_mode_configs([
         triton.Config(
             {'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '512'},
             num_stages=2, num_warps=32)
-    ]
+    ])
 
 
 @triton.autotune(
@@ -52,7 +48,8 @@ def matmul_kernel(
         stride_bk: tl.constexpr, stride_bn: tl.constexpr,  #
         stride_cm: tl.constexpr, stride_cn: tl.constexpr,
         # Meta-parameters
-        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
+        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr,
+        TRANSPOSE_A: tl.constexpr, TRANSPOSE_B: tl.constexpr):  # pylint: disable=unused-argument
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
@@ -107,7 +104,8 @@ def matmul_kernel_batched(
         stride_bz: tl.constexpr, stride_bk: tl.constexpr, stride_bn: tl.constexpr,  #
         stride_cz: tl.constexpr, stride_cm: tl.constexpr, stride_cn: tl.constexpr,
         # Meta-parameters
-        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr):
+        BLOCK_SIZE_M: tl.constexpr, BLOCK_SIZE_N: tl.constexpr, BLOCK_SIZE_K: tl.constexpr, GROUP_SIZE_M: tl.constexpr,
+        TRANSPOSE_A: tl.constexpr, TRANSPOSE_B: tl.constexpr):  # pylint: disable=unused-argument
     bid = tl.program_id(axis=1)
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(M, BLOCK_SIZE_M)
