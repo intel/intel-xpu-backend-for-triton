@@ -1,0 +1,154 @@
+// RUN: triton-opt %s -split-input-file --tritonintelgpu-accelerate-matmul | FileCheck %s
+// RUN: env TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS=1 triton-opt %s -split-input-file --tritonintelgpu-accelerate-matmul | FileCheck %s --check-prefix=NOEMU
+// RUN: triton-opt %s -split-input-file --tritonintelgpu-accelerate-matmul | FileCheck %s --check-prefix=FN
+
+// COM: bf16 x mxfp4 tt.dot_scaled on a target without block-scaled DPAS: A takes the bf16 DPAS operand layout, the
+// COM: packed B the layout of the bf16 B operand with each pair of K values merged into a byte, and its scales that
+// COM: layout with K divided by the 16 bytes of a scale block.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 32], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [32, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 8], order = [1, 0]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // CHECK-DAG: [[$B:#.+]] = #ttg.linear<{register = {{\[}}[1, 0], [2, 0], [4, 0], [0, 16], [8, 0], [16, 0]], lane = {{\[}}[0, 1], [0, 2], [0, 4], [0, 8]], warp = {{\[}}[0, 32], [0, 64], [0, 0], [0, 0], [0, 0]], block = []}>
+  // CHECK-DAG: [[$SCALE:#.+]] = #ttg.linear<{register = {{\[}}[16, 0], [0, 1]], lane = {{\[}}[1, 0], [2, 0], [4, 0], [8, 0]], warp = {{\[}}[32, 0], [64, 0], [0, 0], [0, 0], [0, 0]], block = []}>
+  // CHECK-DAG: [[$DPAS:#.+]] = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 4], repCluster = [2, 2], A = [16, 16], B = [16, 32], C = [16, 32]}>
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4(
+  // CHECK: [[A:%.*]] = ttg.convert_layout {{%.*}} : tensor<128x64xbf16, {{.*}}> -> tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = [[$DPAS]], kWidth = 1}>>
+  // CHECK: [[BB:%.*]] = ttg.convert_layout {{%.*}} : tensor<32x128xi8, {{.*}}> -> tensor<32x128xi8, [[$B]]>
+  // CHECK: [[SB:%.*]] = ttg.convert_layout {{%.*}} : tensor<128x2xi8, {{.*}}> -> tensor<128x2xi8, [[$SCALE]]>
+  // CHECK: tt.dot_scaled [[A]], [[BB]] scale [[SB]], {{%.*}} lhs = bf16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<128x128xf32, [[$DPAS]]>
+  // CHECK: tt.return
+  // NOEMU-LABEL: tt.func @dot_scaled_bf16_fp4(
+  // NOEMU-NOT: tt.dot_scaled
+  // NOEMU: ttg.fp4_to_fp
+  // NOEMU-NOT: tt.dot_scaled
+  // NOEMU: tt.dot %
+  // NOEMU-NOT: tt.dot_scaled
+  // NOEMU: tt.return
+  // FN-LABEL: tt.func @dot_scaled_bf16_fp4(
+  // FN-NOT: ttg.fp4_to_fp
+  // FN-NOT: tt.trans
+  // FN: tt.return
+  tt.func @dot_scaled_bf16_fp4(%a: tensor<128x64xbf16, #blocked2>, %b: tensor<32x128xi8, #blocked>, %scale_b: tensor<128x2xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x64xbf16, #blocked2> * tensor<32x128xi8, #blocked>, tensor<128x2xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
+  // COM: mxfp4 x bf16 is not emulated: it keeps the decomposition, and is not transposed (its scale is on A).
+  // CHECK-LABEL: tt.func @dot_scaled_fp4_bf16(
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot %
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @dot_scaled_fp4_bf16(
+  // FN-NOT: tt.trans
+  // FN-NOT: tt.dot_scaled
+  // FN: tt.return
+  tt.func @dot_scaled_fp4_bf16(%a: tensor<128x32xi8, #blocked2>, %scale_a: tensor<128x2xi8, #blocked1>, %b: tensor<64x128xbf16, #blocked>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a scale %scale_a, %b, %cst lhs = e2m1 rhs = bf16 {fastMath = false} : tensor<128x32xi8, #blocked2>, tensor<128x2xi8, #blocked1> * tensor<64x128xbf16, #blocked> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+}
+
+// -----
+
+// COM: With 4 warps, the bf16 A operand and the accumulator of a warp would take most of the registers: the dot keeps
+// COM: the decomposition, transposed as it is without the emulation.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4_registers(
+  // CHECK: tt.trans
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot %
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @dot_scaled_bf16_fp4_registers(
+  // FN-NOT: tt.dot_scaled
+  // FN: tt.return
+  tt.func @dot_scaled_bf16_fp4_registers(%a: tensor<128x64xbf16, #blocked2>, %b: tensor<32x128xi8, #blocked>, %scale_b: tensor<128x2xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x64xbf16, #blocked2> * tensor<32x128xi8, #blocked>, tensor<128x2xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+}
+
+// -----
+
+// COM: The register budget: the accumulator of a warp may take a quarter of the registers, the 16-bit A operand and
+// COM: the accumulator together three quarters, of the 256 registers. With 16 warps a 128x128 tile is 32x32 per
+// COM: warp: the accumulator takes 64 registers, exactly a quarter, and with K = 128 A takes 128 more, exactly three
+// COM: quarters, so both are emulated; with K = 256 A takes 256 and the dot keeps the decomposition (transposed as
+// COM: without the emulation).
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 16], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [16, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 4], order = [1, 0]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // COM: fp16 x mxfp4, the accumulator at a quarter of the registers.
+  // CHECK-LABEL: tt.func @dot_scaled_fp16_fp4_c_quarter(
+  // CHECK: tt.dot_scaled {{%.*}}, {{%.*}} scale {{%.*}}, {{%.*}} lhs = fp16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<128x128xf32, #mma{{[0-9]*}}>
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @dot_scaled_fp16_fp4_c_quarter(
+  // FN-NOT: ttg.fp4_to_fp
+  // FN-NOT: tt.trans
+  // FN: tt.return
+  tt.func @dot_scaled_fp16_fp4_c_quarter(%a: tensor<128x64xf16, #blocked2>, %b: tensor<32x128xi8, #blocked>, %scale_b: tensor<128x2xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = fp16 rhs = e2m1 {fastMath = false} : tensor<128x64xf16, #blocked2> * tensor<32x128xi8, #blocked>, tensor<128x2xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
+  // COM: A and the accumulator at three quarters of the registers.
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4_a_c_three_quarters(
+  // CHECK: tt.dot_scaled {{%.*}}, {{%.*}} scale {{%.*}}, {{%.*}} lhs = bf16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<128x128xf32, #mma{{[0-9]*}}>
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @dot_scaled_bf16_fp4_a_c_three_quarters(
+  // FN-NOT: ttg.fp4_to_fp
+  // FN-NOT: tt.trans
+  // FN: tt.return
+  tt.func @dot_scaled_bf16_fp4_a_c_three_quarters(%a: tensor<128x128xbf16, #blocked2>, %b: tensor<64x128xi8, #blocked>, %scale_b: tensor<128x4xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x128xbf16, #blocked2> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
+  // COM: A and the accumulator over three quarters of the registers.
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4_a_c_over(
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot %
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @dot_scaled_bf16_fp4_a_c_over(
+  // FN-NOT: tt.dot_scaled
+  // FN: tt.return
+  tt.func @dot_scaled_bf16_fp4_a_c_over(%a: tensor<128x256xbf16, #blocked2>, %b: tensor<128x128xi8, #blocked>, %scale_b: tensor<128x8xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x256xbf16, #blocked2> * tensor<128x128xi8, #blocked>, tensor<128x8xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+}
+
+// -----
+
+// COM: With 8 warps the same 128x128 tile is 64x32 or 32x64 per warp: the accumulator takes 128 registers, half of them,
+// COM: and the dot keeps the decomposition (transposed as without the emulation).
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 8], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 4], order = [1, 0]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // COM: fp16 x mxfp4, the accumulator at half of the registers.
+  // CHECK-LABEL: tt.func @dot_scaled_fp16_fp4_c_half(
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot %
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @dot_scaled_fp16_fp4_c_half(
+  // FN-NOT: tt.dot_scaled
+  // FN: tt.return
+  tt.func @dot_scaled_fp16_fp4_c_half(%a: tensor<128x64xf16, #blocked2>, %b: tensor<32x128xi8, #blocked>, %scale_b: tensor<128x2xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = fp16 rhs = e2m1 {fastMath = false} : tensor<128x64xf16, #blocked2> * tensor<32x128xi8, #blocked>, tensor<128x2xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+}
