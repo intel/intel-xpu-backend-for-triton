@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: lib/Conversion/TritonGPUToLLVM/ReduceOpToLLVM.cpp
+// copied-from-sha256: 921c0cd87846f165feb8b420a0c34e7efbf4accc1278f1f5dd7e35e1654ac907
+// clang-format on
 #include "Utility.h"
 #include "lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h"
 
