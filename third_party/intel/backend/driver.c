@@ -596,12 +596,6 @@ static BinaryGRFMode getSpirvGRFMode(const uint8_t *binary, size_t size) {
   return {};
 }
 
-static BuildFlags last_build_flag("");
-
-extern "C" EXPORT_FUNC PyObject *get_last_selected_build_flags() {
-  return Py_BuildValue("s", last_build_flag().data());
-}
-
 extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   const char *name, *build_flags_ptr, *maxGRFMode = nullptr;
   int shared;
@@ -830,9 +824,11 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   auto module_py =
       PyCapsule_New(reinterpret_cast<void *>(new ModuleInfo{mod, kernel_info}),
                     "triton_xpu_module", freeModule);
-  last_build_flag = build_flags;
-  return Py_BuildValue("(NNiii)", module_py, kernel_py, n_regs,
-                       spillsToPyInt(n_spills.slotsPerLane()), n_max_threads);
+  // The last element is the flags of the build that was kept, so that the
+  // caller learns about an auto-GRF retry.
+  return Py_BuildValue("(NNiiis)", module_py, kernel_py, n_regs,
+                       spillsToPyInt(n_spills.slotsPerLane()), n_max_threads,
+                       build_flags().c_str());
 }
 
 extern "C" EXPORT_FUNC PyObject *init_devices(PyObject *cap) {
