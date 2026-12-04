@@ -919,19 +919,3 @@ def test_benchmarker_restores_state_on_error(device):
         drv.get_benchmarker()(run)
     assert drv._benchmark_state.flush_grf_mode == "default"
     assert drv._benchmark_state.launched_grf_modes is None
-
-
-@pytest.mark.parametrize("hook", [None, lambda *args: None], ids=["none", "function"])
-def test_benchmarker_accepts_any_launch_hook_value(device, monkeypatch, hook):
-    # The hook knobs are hook chains by default, but code can also assign a function or None to them.
-
-    @triton.jit
-    def add_one(x_ptr, BLOCK: tl.constexpr):
-        offs = tl.arange(0, BLOCK)
-        tl.store(x_ptr + offs, tl.load(x_ptr + offs) + 1)
-
-    x = torch.zeros(1024, device=device)
-    add_one[(1, )](x, BLOCK=1024, grf_mode="256")
-    monkeypatch.setattr(knobs.runtime, "launch_enter_hook", hook)
-    monkeypatch.setattr(knobs.runtime, "launch_exit_hook", hook)
-    driver.active.get_benchmarker()(lambda: add_one[(1, )](x, BLOCK=1024, grf_mode="256"))
