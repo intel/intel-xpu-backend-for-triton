@@ -23,7 +23,12 @@ def code_key() -> str:
     libtriton, so nothing in the in-tree build; a hash of the package that ships the backend otherwise."""
     if in_libtriton:
         return ""
-    root = os.path.dirname(os.path.abspath(sys.modules[__package__.partition(".")[0]].__file__))
+    top_pkg = (__package__ or "").partition(".")[0]
+    if top_pkg and top_pkg != "triton":
+        pkg_file = getattr(sys.modules.get(top_pkg), "__file__", None) or __file__
+        root = os.path.realpath(os.path.dirname(os.path.abspath(pkg_file)))
+    else:
+        root = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     h = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")

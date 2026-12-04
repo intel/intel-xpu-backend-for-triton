@@ -171,3 +171,20 @@ def test_knob_changes_the_compile_cache_key(monkeypatch):
     before = _cache_key()
     monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
     assert _cache_key() != before
+
+
+def test_backend_env_vars_preserve_raw_value_and_empty(monkeypatch):
+    monkeypatch.setenv("TRITON_INTEL_ANNOTATE_LATENCIES", "1")
+    assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_ANNOTATE_LATENCIES"] == "1"
+
+    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "")
+    assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_FAST_MATH"] == ""
+
+    monkeypatch.delenv("TRITON_INTEL_FAST_MATH", raising=False)
+    assert "TRITON_INTEL_FAST_MATH" not in intel.get_cache_invalidating_env_vars()
+
+
+def test_backend_env_vars_empty_when_native_missing(monkeypatch):
+    from triton.backends.intel import compiler as intel_compiler
+    monkeypatch.setattr(intel_compiler, "intel", None)
+    assert intel_compiler.XPUBackend.get_cache_invalidating_env_vars() == {}

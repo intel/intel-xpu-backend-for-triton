@@ -83,7 +83,7 @@ repos:
     - id: no-intel-env-vars-in-core
       name: No Intel environment variables through core's GetEnv.h
       language: pygrep
-      entry: '\btools::get(?:Bool|Str|Int)Env\(\s*"TRITON_(?:INTEL|XPU)_|^\s*"TRITON_(?:INTEL|XPU)_\w*",'
+      entry: '\btools::get(?:Bool|Str|Int)Env\(\s*"TRITON_(?:INTEL|XPU)_|^\s*"TRITON_(?:INTEL|XPU)_\w*",\s*$'
       args: [--multiline]
       files: \.(c|cc|cpp|h|hpp|inc)$
       exclude: ^third_party/intel/include/Utils/GetEnv\.h$

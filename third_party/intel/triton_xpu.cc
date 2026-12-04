@@ -280,21 +280,15 @@ void init_triton_intel(py::module_ &m) {
                                   : py::none();
   });
 
-  // The backend's cache-invalidating environment variables that are set, as
-  // core's get_cache_invalidating_env_vars() reports its own: bool-like values
-  // normalized. XPUBackend.hash() folds them into the compile-cache key.
+  // The backend's cache-invalidating environment variables that are set, with
+  // exact values (preserving "1" vs "true" and "" vs unset) for cache keys and
+  // warmup propagation.
   m.def("get_cache_invalidating_env_vars",
         []() -> std::map<std::string, std::string> {
           std::map<std::string, std::string> ret;
           for (const auto &envVar : intel_env::CACHE_INVALIDATING_ENV_VARS) {
-            auto strVal = intel_env::getStrEnv(envVar);
-            if (strVal.empty())
-              continue;
-            auto boolV = intel_env::isEnvValueBool(strVal);
-            if (boolV.has_value())
-              ret[envVar] = boolV.value() ? "true" : "false";
-            else
-              ret[envVar] = strVal;
+            if (auto val = intel_env::getRawEnv(envVar))
+              ret[envVar] = std::move(*val);
           }
           return ret;
         });

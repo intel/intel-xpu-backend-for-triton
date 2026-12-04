@@ -16,6 +16,7 @@
 #include <assert.h>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -73,11 +74,15 @@ inline void assertIsRecognized(const std::string &env) {
 
 static std::mutex getenv_mutex;
 
-inline std::string getStrEnv(const std::string &env) {
+inline std::optional<std::string> getRawEnv(const std::string &env) {
   std::lock_guard<std::mutex> lock(getenv_mutex);
   assertIsRecognized(env);
   const char *cstr = std::getenv(env.c_str());
-  return cstr ? std::string(cstr) : std::string();
+  return cstr ? std::optional<std::string>(cstr) : std::nullopt;
+}
+
+inline std::string getStrEnv(const std::string &env) {
+  return getRawEnv(env).value_or(std::string());
 }
 
 // The value of a cache-invalidating boolean environment variable.
@@ -87,8 +92,6 @@ inline bool getBoolEnv(const std::string &env) {
                  [](unsigned char c) { return std::tolower(c); });
   return str == "on" || str == "true" || str == "1";
 }
-
-using ::mlir::triton::tools::isEnvValueBool;
 } // namespace mlir::triton::intel_env
 
 #endif // TRITON_INTEL_UTILS_GETENV_H

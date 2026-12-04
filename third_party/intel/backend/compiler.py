@@ -990,7 +990,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
     @staticmethod
     def get_cache_invalidating_env_vars():
-        return intel.get_cache_invalidating_env_vars()
+        return {} if intel is None else intel.get_cache_invalidating_env_vars()
 
     def hash(self):
         # The backend's environment variables (intel/include/Utils/GetEnv.h) are not in core's
