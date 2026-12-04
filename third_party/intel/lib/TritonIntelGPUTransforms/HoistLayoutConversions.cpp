@@ -1,13 +1,16 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 
 #include "intel/include/Analysis/RegisterPressure.h"
+#include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Interfaces/LoopLikeInterface.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -15,7 +18,9 @@
 #include "llvm/Support/Debug.h"
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
+#include <tuple>
 
 namespace mlir::triton::gpu::intel {
 #define GEN_PASS_DEF_TRITONINTELGPUHOISTLAYOUTCONVERSIONS
@@ -32,16 +37,16 @@ namespace ttg = mlir::triton::gpu;
 STATISTIC(NumConsidered,
           "Number of convert_layout ops considered for hoisting");
 STATISTIC(NumHoisted, "Number of convert_layout ops hoisted out of loops");
-STATISTIC(NumRejectedPressure,
-          "Number of convert_layout ops rejected due to register pressure");
 STATISTIC(NumRejectedFunctionPeakExact,
           "Number of convert_layout ops rejected because the exactly projected "
-          "whole-function peak pressure would rise past the ceiling");
+          "pressure at a point the result newly spans would exceed the "
+          "budget");
 STATISTIC(
     NumRejectedFunctionPeakFallback,
-    "Number of convert_layout ops rejected on a conservatively charged "
-    "whole-function peak projection (a cap, a structure that could not be "
-    "walked, or a source credit withheld for a refused twin)");
+    "Number of convert_layout ops rejected because a conservatively charged "
+    "projection (a cap, a structure that could not be walked, or a source "
+    "credit withheld for a refused twin) exceeds the budget, or because the "
+    "analysis rebuild cap was reached");
 STATISTIC(NumSkippedOther,
           "Number of convert_layout ops skipped (not eligible)");
 
@@ -62,7 +67,6 @@ enum class SubtreeOrder {
 /// Why a candidate was refused. Refusals are recorded, not applied, so
 /// `reconsiderSharedSources` can overturn them.
 enum class RefusalReason {
-  Pressure,
   FunctionPeakExact,
   FunctionPeakFallback,
 };
@@ -73,8 +77,6 @@ struct Refusal {
   RefusalReason reason;
   /// Set once a joint hoist overturns this refusal.
   bool overturned = false;
-  /// Set once this refusal's loop is charged for a merge (see Twin merges).
-  bool mergeCharged = false;
 };
 
 /// Returns where \p subject sits relative to \p reference. `Unknown` means
@@ -96,11 +98,20 @@ static SubtreeOrder subtreeOrder(Operation *subject, Operation *reference) {
 // Twin merges. A twin is a refused conversion of the same source to the same
 // type. Once the candidate is hoisted, remove_layout_conversions replaces every
 // twin it dominates with its result (not for a dot operand with a blocked
-// parent), so the twin's loop ends up as if the twin were hoisted. The twin's
-// loop is charged the twin's hoistDeltaBytes once, at whichever of the hoist
-// and the refusal comes second (chargeMergedTwins, chargeMergeIntoPriorHoist).
-// A twin in the hoisting loop is only flagged: that loop's delta already
-// charged the result.
+// parent), so the twin's loop ends up as if the twin were hoisted. A refused
+// twin reader therefore makes a withheld source credit a fallback rather than
+// exact (`classifySource`); the merge itself is not priced.
+
+/// True if \p type is a dot operand of a non-blocked parent: the only twins
+/// that merge (see Twin merges).
+static bool twinsCanMerge(Type type) {
+  auto rtType = dyn_cast<RankedTensorType>(type);
+  auto dotEnc =
+      rtType
+          ? dyn_cast_or_null<ttg::DotOperandEncodingAttr>(rtType.getEncoding())
+          : ttg::DotOperandEncodingAttr();
+  return dotEnc && !isa<ttg::BlockedEncodingAttr>(dotEnc.getParent());
+}
 
 /// Returns true if \p twin merges into \p cvtOp's result once \p cvtOp leaves
 /// \p forOp. Below a defining op, the hoisted conversion dominates every use
@@ -108,32 +119,12 @@ static SubtreeOrder subtreeOrder(Operation *subject, Operation *reference) {
 /// so it dominates only twins inside or after \p forOp.
 static bool mergesIntoHoist(ttg::ConvertLayoutOp cvtOp, Operation *twin,
                             scf::ForOp forOp) {
-  auto rtType = dyn_cast<RankedTensorType>(cvtOp.getType());
-  auto dotEnc =
-      rtType
-          ? dyn_cast_or_null<ttg::DotOperandEncodingAttr>(rtType.getEncoding())
-          : ttg::DotOperandEncodingAttr();
-  if (!dotEnc || isa<ttg::BlockedEncodingAttr>(dotEnc.getParent()))
+  if (!twinsCanMerge(cvtOp.getType()))
     return false;
   if (cvtOp.getSrc().getDefiningOp())
     return true;
   SubtreeOrder order = subtreeOrder(twin, forOp);
   return order == SubtreeOrder::Inside || order == SubtreeOrder::After;
-}
-
-/// Appends the index of every non-overturned refusal that merges into
-/// \p cvtOp's hoisted result, whatever `mergeFits` says.
-static void collectMergingTwins(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
-                                ArrayRef<Refusal> refusals,
-                                SmallVectorImpl<unsigned> &twinIdxs) {
-  for (auto [idx, r] : llvm::enumerate(refusals)) {
-    ttg::ConvertLayoutOp otherCvt = r.cvtOp;
-    if (r.overturned || otherCvt.getSrc() != cvtOp.getSrc() ||
-        otherCvt.getType() != cvtOp.getType())
-      continue;
-    if (mergesIntoHoist(cvtOp, otherCvt.getOperation(), forOp))
-      twinIdxs.push_back(idx);
-  }
 }
 
 /// Returns true if hoisting \p cvtOp out of \p forOp retires \p cvtOp's source
@@ -151,12 +142,9 @@ static void collectMergingTwins(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
 /// loops sharing a source the pass reached first (`runOnOperation` visits loops
 /// last-to-first so this view is final).
 ///
-/// \p priorRefusals excuses a refused twin (see Twin merges); \p mergeFits, if
-/// set, must accept one in another, uncharged loop.
-static bool
-hoistRetiresSource(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
-                   ArrayRef<Refusal> priorRefusals = {},
-                   llvm::function_ref<bool(const Refusal &)> mergeFits = {}) {
+/// \p priorRefusals excuses a refused twin (see Twin merges).
+static bool hoistRetiresSource(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
+                               ArrayRef<Refusal> priorRefusals = {}) {
   auto isUnenforceableTwin = [&](Operation *user) {
     auto otherCvt = dyn_cast<ttg::ConvertLayoutOp>(user);
     if (!otherCvt || otherCvt.getSrc() != cvtOp.getSrc() ||
@@ -164,9 +152,8 @@ hoistRetiresSource(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
         !mergesIntoHoist(cvtOp, user, forOp))
       return false;
     for (const Refusal &r : priorRefusals) {
-      if (r.overturned || r.cvtOp != otherCvt)
-        continue;
-      return !mergeFits || r.mergeCharged || r.forOp == forOp || mergeFits(r);
+      if (!r.overturned && r.cvtOp == otherCvt)
+        return true;
     }
     return false;
   };
@@ -236,37 +223,6 @@ static scf::ForOp getHoistCandidateLoop(ttg::ConvertLayoutOp cvtOp) {
   return parentForOp;
 }
 
-/// Returns the signed change, in per-lane bytes, that hoisting \p cvtOp out of
-/// \p forOp would make to the loop body's live-in pressure.
-///
-/// Hoisting is a *substitution*, not an addition: the conversion's result
-/// starts crossing the loop, and when nothing left inside the loop (and nothing
-/// below it) reads the source, that source stops crossing it. Modelling only
-/// the arrival overestimates the cost and rejects hoists that would have
-/// *lowered* pressure -- notably when the source layout is per-lane fatter than
-/// the dot-operand layout it feeds. See
-/// https://github.com/intel/intel-xpu-backend-for-triton/issues/7993.
-///
-/// The credit comes from the analysis rather than the source's type because
-/// `liveInPressure` filters out rematerializable values: a constant source
-/// never occupied the bytes its type suggests.
-///
-/// \p priorRefusals and \p mergeFits are as for `hoistRetiresSource`.
-static int
-hoistDeltaBytes(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
-                const ttg::intel::RegisterPressureAnalysis &analysis,
-                ArrayRef<Refusal> priorRefusals,
-                llvm::function_ref<bool(const Refusal &)> mergeFits = {}) {
-  unsigned hoistBytes =
-      ttg::intel::RegisterPressureAnalysis::getPerThreadSizeInBytes(
-          cvtOp.getType());
-  unsigned retiredBytes =
-      hoistRetiresSource(cvtOp, forOp, priorRefusals, mergeFits)
-          ? analysis.liveInContribution(forOp.getBody(), cvtOp.getSrc())
-          : 0;
-  return static_cast<int>(hoistBytes) - static_cast<int>(retiredBytes);
-}
-
 /// Returns the operation a hoisted \p cvtOp lands immediately *after*, or null
 /// when it lands at the start of \p forOp's block (nothing precedes the loop
 /// and the source has no defining operation to sit below).
@@ -332,8 +288,9 @@ struct SourceLiveness {
   Operation *lastUser = nullptr;
   /// False when no corridor operation may be credited for the source at all.
   bool creditable = false;
-  /// False when reaching that answer took a conservative shortcut, so a
-  /// rejection based on it is not evidence of a real pressure rise.
+  /// False when reaching that answer took a conservative shortcut (the credit
+  /// is withheld where it might be due), so a rejection based on it is not
+  /// evidence of a real pressure rise; an acceptance still is a real fit.
   bool exact = true;
 };
 
@@ -429,6 +386,41 @@ static bool srcDeadAfterMoveAt(const SourceLiveness &srcLiveness, Operation *op,
          srcLiveness.lastUser->isBeforeInBlock(forOp);
 }
 
+/// Returns the change, in per-lane bytes, that hoisting \p cvtOp out of
+/// \p forOp makes at the points its result newly spans: the result arrives
+/// there, and the source leaves only if it is dead after the move at every one
+/// of them (`classifySource`, `srcDeadAfterMoveAt`). A source still read at
+/// some of those points is not credited at all, so a non-positive delta means
+/// that no point rises under \p analysis's count. The credit is also withheld
+/// from a source an enclosing loop's back edge keeps live.
+///
+/// Sizes come from \p analysis (the pass's plain count): a constant source
+/// never occupied the bytes its type suggests, and an unread result occupies
+/// none.
+static int64_t
+substitutionDelta(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
+                  const ttg::intel::RegisterPressureAnalysis &analysis) {
+  int64_t dstBytes = analysis.pressureContribution(cvtOp.getResult());
+  SmallVector<Operation *> srcUsers =
+      llvm::to_vector(cvtOp.getSrc().getUsers());
+  SourceLiveness srcLiveness =
+      classifySource(cvtOp, forOp, srcUsers, /*priorRefusals=*/{});
+  if (!srcLiveness.creditable)
+    return dstBytes;
+  // The newly spanned points of the loop's own block start just below the
+  // anchor and end at the loop, whose body follows: dead at the first of them
+  // is dead at all of them.
+  Block *loopBlock = forOp->getBlock();
+  Operation *anchor = hoistAnchor(cvtOp, forOp);
+  Operation *first = anchor && anchor->getBlock() == loopBlock
+                         ? anchor->getNextNode()
+                         : &loopBlock->front();
+  if (srcLiveness.lastUser && !srcLiveness.lastUser->isBeforeInBlock(first))
+    return dstBytes;
+  return dstBytes -
+         static_cast<int64_t>(analysis.pressureContribution(cvtOp.getSrc()));
+}
+
 /// Returns the last op in \p body that uses \p cvtOp's result, mapping a
 /// nested use to its top-level op in \p body, or null if there is none.
 static Operation *lastBodyUser(ttg::ConvertLayoutOp cvtOp, Block *body) {
@@ -519,58 +511,59 @@ static bool collectCorridor(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
   return true;
 }
 
-/// Returns the peak pressure over the blocks of \p op's regions, memoized in
-/// \p regionPeakCache. Values live across \p op are already in it, so callers
-/// add only the arriving result.
+/// Memo of `regionPeakThroughOp`, keyed by the region-holding op and the values
+/// its peak is asked with.
+using RegionPeakCache =
+    DenseMap<std::tuple<Operation *, Value, Value>, uint64_t>;
+
+/// Returns the peak pressure over the blocks of \p op's regions with \p added
+/// live and \p removed not, memoized in \p regionPeakCache.
 static uint64_t regionPeakThroughOp(
-    Operation *op, const ttg::intel::RegisterPressureAnalysis &analysis,
+    Operation *op, Value added, Value removed,
+    const ttg::intel::RegisterPressureAnalysis &analysis,
     ttg::intel::RegisterPressureAnalysis::QueryCache &queryCache,
-    DenseMap<Operation *, uint64_t> &regionPeakCache) {
-  auto [it, inserted] = regionPeakCache.try_emplace(op, 0);
+    RegionPeakCache &regionPeakCache) {
+  auto [it, inserted] =
+      regionPeakCache.try_emplace(std::make_tuple(op, added, removed), 0);
   if (!inserted)
     return it->second;
 
   uint64_t peak = 0;
   for (Region &region : op->getRegions())
     for (Block &block : region)
-      peak = std::max(peak, static_cast<uint64_t>(
-                                analysis.peakPressure(&block, queryCache)));
+      peak = std::max(peak, static_cast<uint64_t>(analysis.peakPressureWith(
+                                &block, added, removed, queryCache)));
   it->second = peak;
   return peak;
 }
 
-/// Prices each op after \p start in its block as the corridor does, adding
-/// \p dstBytes only where \p cvtResult is not already live (an inner loop's
-/// back edge may keep it live). Returns false past \p corridorOpCap ops.
-static bool priceTailAfter(
-    Operation *start, Value src, uint64_t srcBytes, Value cvtResult,
-    uint64_t dstBytes, const ttg::intel::RegisterPressureAnalysis &analysis,
-    const SourceLiveness &srcLiveness, scf::ForOp forOp, unsigned corridorOpCap,
-    ttg::intel::RegisterPressureAnalysis::QueryCache &queryCache,
-    DenseMap<Operation *, uint64_t> &regionPeakCache, uint64_t &peak) {
+/// Prices each op after \p start in its block as the corridor does, with
+/// \p cvtResult live (it may already be: an inner loop's back edge can keep it
+/// live). Returns false past \p corridorOpCap ops.
+static bool
+priceTailAfter(Operation *start, Value src, Value cvtResult,
+               const ttg::intel::RegisterPressureAnalysis &analysis,
+               const SourceLiveness &srcLiveness, scf::ForOp forOp,
+               unsigned corridorOpCap,
+               ttg::intel::RegisterPressureAnalysis::QueryCache &queryCache,
+               RegionPeakCache &regionPeakCache, uint64_t &peak) {
   peak = 0;
   unsigned walked = 0;
   for (Operation *op = start->getNextNode(); op; op = op->getNextNode()) {
     if (++walked > corridorOpCap)
       return false;
 
-    auto point = analysis.pressureAt(op, src, queryCache);
-    bool resultAlreadyLive = analysis.isLiveAt(op, cvtResult, queryCache);
-    uint64_t priced = point.pressure + (resultAlreadyLive ? 0 : dstBytes);
-    bool credit = srcLiveness.creditable && point.valueLive &&
+    bool credit = srcLiveness.creditable &&
+                  analysis.isLiveAt(op, src, queryCache) &&
                   srcDeadAfterMoveAt(srcLiveness, op, forOp);
-    if (credit)
-      priced -= srcBytes;
-    peak = std::max(peak, priced);
+    Value removed = credit ? src : Value();
+    peak = std::max<uint64_t>(
+        peak, analysis.pressureAtWith(op, cvtResult, removed, queryCache));
 
-    if (op->getNumRegions() > 0) {
-      uint64_t regionPriced =
-          regionPeakThroughOp(op, analysis, queryCache, regionPeakCache) +
-          (resultAlreadyLive ? 0 : dstBytes);
-      if (credit)
-        regionPriced -= srcBytes;
-      peak = std::max(peak, regionPriced);
-    }
+    if (op->getNumRegions() > 0)
+      peak =
+          std::max(peak, regionPeakThroughOp(op, cvtResult, removed, analysis,
+                                             queryCache, regionPeakCache));
   }
   return true;
 }
@@ -578,8 +571,7 @@ static bool priceTailAfter(
 /// Peak over \p op's blocks other than \p excluded, priced as in
 /// `priceTailAfter`: the hoisted result is live through every branch.
 static uint64_t siblingBlocksPeak(
-    Operation *op, Block *excluded, Value src, uint64_t srcBytes,
-    Value cvtResult, uint64_t dstBytes,
+    Operation *op, Block *excluded, Value src, Value cvtResult,
     const ttg::intel::RegisterPressureAnalysis &analysis,
     const SourceLiveness &srcLiveness, scf::ForOp forOp,
     ttg::intel::RegisterPressureAnalysis::QueryCache &queryCache) {
@@ -590,18 +582,15 @@ static uint64_t siblingBlocksPeak(
         continue;
       // Asking at the first op is exact here: no sibling block uses the result
       // (`realLastUse`) and no other in-loop op reads `src` (`creditable`), so
-      // either value's liveness comes only from the ancestor set, which is the
+      // the source's liveness comes only from the ancestor set, which is the
       // same for every op in the block.
       Operation *rep = &block.front();
-      bool resultAlreadyLive = analysis.isLiveAt(rep, cvtResult, queryCache);
-      uint64_t priced = analysis.peakPressure(&block, queryCache) +
-                        (resultAlreadyLive ? 0 : dstBytes);
       bool credit = srcLiveness.creditable &&
                     analysis.isLiveAt(rep, src, queryCache) &&
                     srcDeadAfterMoveAt(srcLiveness, rep, forOp);
-      if (credit)
-        priced -= srcBytes;
-      peak = std::max(peak, priced);
+      peak = std::max<uint64_t>(
+          peak, analysis.peakPressureWith(&block, cvtResult,
+                                          credit ? src : Value(), queryCache));
     }
   }
   return peak;
@@ -619,7 +608,8 @@ struct PeakProjection {
   uint64_t corridorTerm = 0;
   /// The pressure at the conversion's new program point.
   uint64_t newPointTerm = 0;
-  /// False when any term had to be charged conservatively.
+  /// False when any term had to be charged conservatively. The terms are then
+  /// still an upper bound, so the gate accepts a hoist they fit.
   bool exact = true;
   /// Corridor length actually walked, for the debug log.
   unsigned corridorLength = 0;
@@ -643,7 +633,7 @@ static PeakProjection projectedFunctionPeak(
     ArrayRef<Operation *> srcUsers, ArrayRef<Refusal> priorRefusals,
     unsigned corridorOpCap,
     ttg::intel::RegisterPressureAnalysis::QueryCache &queryCache,
-    DenseMap<Operation *, uint64_t> &regionPeakCache) {
+    RegionPeakCache &regionPeakCache) {
   PeakProjection projection;
   projection.prePeak = prePeak;
 
@@ -651,7 +641,8 @@ static PeakProjection projectedFunctionPeak(
   // type: this must bound the figure the analysis *reports*, and it charges
   // nothing for a value nothing reads. Charging from the type would be sound
   // but would veto a hoist that provably cannot move the reported peak.
-  uint64_t dstBytes = analysis.pressureContribution(cvtOp.getResult());
+  Value dst = cvtOp.getResult();
+  uint64_t dstBytes = analysis.pressureContribution(dst);
   Operation *anchor = hoistAnchor(cvtOp, forOp);
 
   // The new program point, named by the operation that will follow it: what is
@@ -661,7 +652,7 @@ static PeakProjection projectedFunctionPeak(
   Operation *below =
       anchor ? anchor->getNextNode() : &forOp->getBlock()->front();
   if (below) {
-    projection.newPointTerm = analysis.pressureBefore(below) + dstBytes;
+    projection.newPointTerm = analysis.pressureBeforeWith(below, dst);
   } else {
     // Nothing follows the anchor in its block, so there is no program point
     // between two operations to measure.
@@ -685,32 +676,30 @@ static PeakProjection projectedFunctionPeak(
   projection.exact &= srcLiveness.exact;
 
   Value src = cvtOp.getSrc();
-  uint64_t srcBytes = analysis.pressureContribution(src);
   for (Operation *op : corridor) {
     // The result is newly live at every corridor op (see `collectCorridor`); a
-    // result yielded out of the loop is a different value.
-    auto point = analysis.pressureAt(op, src, queryCache);
-    uint64_t priced = point.pressure + dstBytes;
-    // Only subtract what the analysis actually counted here, and only where the
-    // move really does retire it.
-    if (srcLiveness.creditable && point.valueLive &&
-        srcDeadAfterMoveAt(srcLiveness, op, forOp))
-      priced -= srcBytes;
-    projection.corridorTerm = std::max(projection.corridorTerm, priced);
+    // result yielded out of the loop is a different value. The source leaves
+    // only where the analysis counted it and the move really does retire it.
+    // The analysis prices the substitution: under its allocation model a
+    // retired source can still be held through a live view.
+    Value removed = srcLiveness.creditable &&
+                            analysis.isLiveAt(op, src, queryCache) &&
+                            srcDeadAfterMoveAt(srcLiveness, op, forOp)
+                        ? src
+                        : Value();
+    projection.corridorTerm = std::max<uint64_t>(
+        projection.corridorTerm,
+        analysis.pressureAtWith(op, dst, removed, queryCache));
 
     // A region-holding entry can peak inside its region. `forOp` is excluded:
-    // its body is priced op by op in this corridor.
-    if (op->getNumRegions() > 0 && op != forOp.getOperation()) {
-      uint64_t regionPriced =
-          regionPeakThroughOp(op, analysis, queryCache, regionPeakCache) +
-          dstBytes;
-      // The same credit holds inside the region: `srcLiveness` already rules
-      // out any reader of `src` at or after `op` other than `cvtOp`.
-      if (srcLiveness.creditable && point.valueLive &&
-          srcDeadAfterMoveAt(srcLiveness, op, forOp))
-        regionPriced -= srcBytes;
-      projection.corridorTerm = std::max(projection.corridorTerm, regionPriced);
-    }
+    // its body is priced op by op in this corridor. The same credit holds
+    // inside the region: `srcLiveness` already rules out any reader of `src`
+    // at or after `op` other than `cvtOp`.
+    if (op->getNumRegions() > 0 && op != forOp.getOperation())
+      projection.corridorTerm =
+          std::max(projection.corridorTerm,
+                   regionPeakThroughOp(op, dst, removed, analysis, queryCache,
+                                       regionPeakCache));
   }
 
   // The corridor skipped a region-holding last use. Price the ops after the
@@ -722,19 +711,21 @@ static PeakProjection projectedFunctionPeak(
     uint64_t tailPeak = 0;
     if (nestedLast && nestedLast->getBlock()->getParentOp() == lastUse &&
         nestedLast->getNumRegions() == 0 &&
-        priceTailAfter(nestedLast, src, srcBytes, cvtOp.getResult(), dstBytes,
-                       analysis, srcLiveness, forOp, corridorOpCap, queryCache,
-                       regionPeakCache, tailPeak)) {
+        priceTailAfter(nestedLast, src, dst, analysis, srcLiveness, forOp,
+                       corridorOpCap, queryCache, regionPeakCache, tailPeak)) {
       projection.corridorTerm = std::max(projection.corridorTerm, tailPeak);
 
       // The mapped op's other blocks, such as an `else` branch.
-      uint64_t siblingPeak = siblingBlocksPeak(
-          lastUse, nestedLast->getBlock(), src, srcBytes, cvtOp.getResult(),
-          dstBytes, analysis, srcLiveness, forOp, queryCache);
+      uint64_t siblingPeak =
+          siblingBlocksPeak(lastUse, nestedLast->getBlock(), src, dst, analysis,
+                            srcLiveness, forOp, queryCache);
       projection.corridorTerm = std::max(projection.corridorTerm, siblingPeak);
     } else {
+      // Adding the result's bytes on top of the peak bounds every way the
+      // analysis can charge it.
       uint64_t regionPriced =
-          regionPeakThroughOp(lastUse, analysis, queryCache, regionPeakCache) +
+          regionPeakThroughOp(lastUse, Value(), Value(), analysis, queryCache,
+                              regionPeakCache) +
           dstBytes;
       projection.corridorTerm = std::max(projection.corridorTerm, regionPriced);
       projection.exact = false;
@@ -744,37 +735,131 @@ static PeakProjection projectedFunctionPeak(
   return projection;
 }
 
-/// What the whole-function peak gate says about one candidate.
+/// What the gate says about one candidate.
 enum class PeakVerdict {
   Accept,
-  /// The projection is exact and really does cross the ceiling.
+  /// The projection is exact and really does cross the budget.
   RejectExact,
-  /// The projection was charged conservatively; the real peak may well fit.
+  /// A conservatively charged projection crosses the budget (the real figure
+  /// may well fit), or no analysis rebuild is left.
   RejectFallback,
 };
 
-/// Owns the whole-function pressure analysis the second veto is measured
-/// against, plus the bookkeeping that keeps it honest while hoists mutate the
-/// IR.
+/// The in-loop loads the gate's count charges only from the use
+/// ReduceVariableLiveness sinks them to: tiles read only by tt.dot ops of
+/// their own block, as A or B, that it will sink by its own condition on the
+/// plain count. Predicted once per function, on the IR this pass receives:
+/// no hoist moves a load, and a prediction redone after a hoist could stop
+/// sinking a load and so raise points that hoist's projection never priced.
+static DenseMap<Value, Operation *> predictInLoopSinks(FunctionOpInterface func,
+                                                       unsigned budget) {
+  SmallVector<triton::DescriptorLoadOp> tiles;
+  func->walk([&](triton::DescriptorLoadOp loadOp) {
+    Value tile = loadOp.getResult();
+    if (!tile.use_empty() && llvm::all_of(tile.getUses(), [&](OpOperand &use) {
+          auto dotOp = dyn_cast<triton::DotOp>(use.getOwner());
+          return dotOp && dotOp->getBlock() == loadOp->getBlock() &&
+                 &use != &dotOp.getCMutable();
+        }))
+      tiles.push_back(loadOp);
+  });
+
+  DenseMap<Value, Operation *> sunkLoads;
+  if (tiles.empty())
+    return sunkLoads;
+  ttg::intel::RegisterPressureAnalysis plain(func);
+  for (triton::DescriptorLoadOp loadOp : tiles)
+    if (Operation *target =
+            ttg::intel::getInLoopSinkTarget(loadOp, plain, budget))
+      sunkLoads.try_emplace(loadOp.getResult(), target);
+  return sunkLoads;
+}
+
+/// True if a view of \p cvtOp's source (a chain of
+/// `RegisterPressureAnalysis::isRegisterView` ops) is read at or after the
+/// first point the hoisted result newly spans, the operation after
+/// `hoistAnchor` (its block's front when there is none). A reader outside that
+/// block counts as such a read. The allocation count charges the source there
+/// through the view, so the plain delta's credit for the source does not hold.
+static bool isSourceHeldByLiveView(ttg::ConvertLayoutOp cvtOp,
+                                   scf::ForOp forOp) {
+  Operation *anchor = hoistAnchor(cvtOp, forOp);
+  Block *block = anchor ? anchor->getBlock() : forOp->getBlock();
+  Operation *first = anchor ? anchor->getNextNode() : &block->front();
+  SmallVector<Value> views;
+  auto addViewsOf = [&](Value value) {
+    for (Operation *user : value.getUsers())
+      if (ttg::intel::RegisterPressureAnalysis::isRegisterView(user))
+        views.push_back(user->getResult(0));
+  };
+  addViewsOf(cvtOp.getSrc());
+  while (!views.empty()) {
+    Value view = views.pop_back_val();
+    for (Operation *user : view.getUsers()) {
+      Operation *ancestor = block->findAncestorOpInBlock(*user);
+      if (!first || !ancestor || !ancestor->isBeforeInBlock(first))
+        return true;
+    }
+    addViewsOf(view);
+  }
+  return false;
+}
+
+/// Decides each hoist against the per-lane GRF budget at the points its result
+/// newly spans, and owns the whole-function pressure analysis those points are
+/// priced with, plus the bookkeeping that keeps it honest while hoists mutate
+/// the IR.
+///
+/// The analysis charges registers as the backend shares them
+/// (`RegisterPressureOptions::modelAllocation`): a delta > 0 hoist asks whether
+/// it fits, which the plain count, one copy per live value, overstates. The
+/// delta (`substitutionDelta`) keeps the plain count, so it shows that no
+/// point rises only for a source this analysis charges in full and no view of
+/// which is live past the landing; a hoist of any other source is decided as
+/// delta > 0.
 ///
 /// The analysis is rebuilt after each accepted hoist rather than corrected by
-/// an accumulated term. Accumulating `dstBytes` is self-defeating: over budget
-/// the ceiling is exactly `prePeak`, so the first accepted hoist would
-/// guarantee the rejection of every later candidate. (`ReduceVariableLiveness`
-/// rebuilds liveness after moving operations for the same reason.)
+/// an accumulated term: a hoist moves the very points a later candidate's
+/// corridor is priced at. (`ReduceVariableLiveness` rebuilds liveness after
+/// moving operations for the same reason.)
 class FunctionPeakGate {
 public:
-  FunctionPeakGate(FunctionOpInterface func, uint64_t threshold,
+  /// \p inLoopSink: whether ReduceVariableLiveness runs and sinks in-loop
+  /// loads; when false, no load is predicted sunk.
+  FunctionPeakGate(FunctionOpInterface func, uint64_t budget, bool inLoopSink,
                    unsigned corridorOpCap, unsigned rebuildCap)
-      : func(func), threshold(threshold), corridorOpCap(corridorOpCap),
-        rebuildCap(rebuildCap) {}
+      : func(func), budget(budget), corridorOpCap(corridorOpCap),
+        rebuildCap(rebuildCap) {
+    countOptions.modelAllocation = true;
+    if (inLoopSink)
+      countOptions.sunkLoads =
+          predictInLoopSinks(func, static_cast<unsigned>(budget));
+  }
 
-  /// Decides whether hoisting \p cvtOp out of \p forOp may raise the function's
-  /// reported peak pressure past `max(prePeak, threshold)`. On `Accept` the
-  /// caller must perform the hoist and then call `noteHoisted`.
-  /// \p priorRefusals only choose between the two rejections.
+  /// Decides whether to hoist \p cvtOp out of \p forOp, \p delta being its
+  /// `substitutionDelta`. On `Accept` the caller must perform the hoist and
+  /// then call `noteHoisted`. \p priorRefusals only choose between the two
+  /// rejections.
   PeakVerdict decide(ttg::ConvertLayoutOp cvtOp, scf::ForOp forOp,
-                     ArrayRef<Refusal> priorRefusals) {
+                     int64_t delta, ArrayRef<Refusal> priorRefusals) {
+    // The budget only vetoes a hoist that spends it. A hoist that raises no
+    // point leaves every point exactly as far over (or under) budget as it
+    // was, so rejecting it buys back no register and only forgoes the
+    // loop-invariant conversion. The landing point is not checked for the same
+    // reason.
+    if (delta <= 0 && ttg::intel::RegisterPressureAnalysis::isChargedInFull(
+                          cvtOp.getSrc(), countOptions)) {
+      // The plain delta credits the source, but the allocation count still
+      // charges it wherever a view of it is live, past the landing included.
+      if (!isSourceHeldByLiveView(cvtOp, forOp)) {
+        LDBG("Hoisting: thisHoist=" << delta << " B/lane raises no point");
+        lastBound = std::numeric_limits<uint64_t>::max();
+        return PeakVerdict::Accept;
+      }
+      LDBG("Pricing hoist: thisHoist="
+           << delta << " B/lane, but a view keeps the source live");
+    }
+
     if (!refreshAnalysis()) {
       LDBG("Skipping hoist: whole-function peak analysis rebuild cap ("
            << rebuildCap << ") reached; a stale analysis bounds nothing");
@@ -784,60 +869,151 @@ public:
     lastProjection = projectedFunctionPeak(
         cvtOp, forOp, *analysis, prePeak, sourceUsers(cvtOp.getSrc()),
         priorRefusals, corridorOpCap, *queryCache, regionPeakCache);
-    uint64_t projected = lastProjection.total();
-    // No ratchet. Over budget the ceiling *is* the current peak, so no sequence
-    // of hoists can raise it; under budget, only as far as the threshold.
-    uint64_t ceiling = std::max(prePeak, threshold);
+    // Only the points the result newly spans: the others do not change, and a
+    // peak elsewhere in the function would hide a rise inside the loop.
+    uint64_t spanned =
+        std::max(lastProjection.corridorTerm, lastProjection.newPointTerm);
 
-    if (projected > ceiling) {
-      LDBG("Skipping hoist: projected function peak "
-           << projected << " B/lane (max of prePeak=" << lastProjection.prePeak
-           << " corridor=" << lastProjection.corridorTerm << " over "
-           << lastProjection.corridorLength
-           << " ops, newPoint=" << lastProjection.newPointTerm
-           << ") exceeds ceiling " << ceiling << " B/lane"
-           << (lastProjection.exact ? "" : " (conservatively charged)"));
+    // An inexact projection only ever overcharges (it withholds a credit or
+    // charges the result on top of a peak), so it fits only if the real figure
+    // does. Exactness only picks the statistic a refusal is counted under.
+    if (spanned > budget) {
+      LDBG("Skipping hoist: thisHoist="
+           << delta << " B/lane, peak over the points it newly spans "
+           << spanned << " B/lane (corridor=" << lastProjection.corridorTerm
+           << " over " << lastProjection.corridorLength
+           << " ops, newPoint=" << lastProjection.newPointTerm << ", "
+           << (lastProjection.exact ? "exact" : "conservatively charged")
+           << ") exceeds budget " << budget << " B/lane");
       return lastProjection.exact ? PeakVerdict::RejectExact
                                   : PeakVerdict::RejectFallback;
     }
 
-    LDBG("Function peak allows hoist: projected "
-         << projected << " B/lane (max of prePeak=" << lastProjection.prePeak
-         << " corridor=" << lastProjection.corridorTerm << " over "
+    LDBG("Hoisting: thisHoist="
+         << delta << " B/lane, peak over the points it newly spans " << spanned
+         << " B/lane (corridor=" << lastProjection.corridorTerm << " over "
          << lastProjection.corridorLength
-         << " ops, newPoint=" << lastProjection.newPointTerm
-         << ") within ceiling " << ceiling << " B/lane");
+         << " ops, newPoint=" << lastProjection.newPointTerm << ", "
+         << (lastProjection.exact ? "exact" : "conservatively charged")
+         << ") within budget " << budget << " B/lane");
+    lastBound = lastProjection.total();
     return PeakVerdict::Accept;
   }
 
-  /// Starts a measured trial (a joint hoist `decide` cannot project): refreshes
-  /// the analysis so the ceiling is the current peak. Returns false, and the
-  /// caller must not apply the trial, when no rebuild is left to measure it.
-  bool beginTrial() {
+  /// Starts a measured trial of moving \p group (a joint hoist `decide` cannot
+  /// project): refreshes the analysis and records, before anything moves, the
+  /// pressure at each operation and which members' results are live there.
+  /// Returns false, and the caller must not apply the trial, when no rebuild
+  /// is left to measure it.
+  bool beginTrial(ArrayRef<ttg::ConvertLayoutOp> group) {
     if (!refreshAnalysis() || rebuilds >= rebuildCap) {
       LDBG("Skipping joint hoist: whole-function peak analysis rebuild cap ("
            << rebuildCap << ") reached");
       return false;
     }
+    // Recorded now: the analysis answers from the current IR's uses and
+    // positions, so once the group has moved it no longer describes the old
+    // program points.
+    trialPressureBefore.clear();
+    trialLiveBefore.clear();
+    func->walk([&](Operation *op) {
+      if (op == func.getOperation())
+        return;
+      trialPressureBefore[op] = analysis->pressureAt(op, *queryCache);
+      for (unsigned idx = 0, e = group.size(); idx != e; ++idx) {
+        ttg::ConvertLayoutOp cvtOp = group[idx];
+        if (analysis->isLiveAt(op, cvtOp.getResult(), *queryCache))
+          trialLiveBefore.insert(std::make_pair(op, idx));
+      }
+    });
     return true;
   }
 
-  /// Measures the IR changed since `beginTrial`. On refusal (always exact) the
-  /// caller must restore the IR exactly; on `Accept` the measured analysis
-  /// becomes current and one rebuild is spent.
-  PeakVerdict endTrial() {
+  /// Measures \p group, moved since `beginTrial`, by the rule `decide` applies:
+  /// accepted if no point its results newly span rises, else if every such
+  /// point and every member's new point fits the budget. On refusal (always
+  /// exact) the caller must restore the IR exactly; on `Accept` the measured
+  /// analysis becomes current. Either way one rebuild is spent.
+  ///
+  /// A member whose identical twin (same source, type and attributes) sits
+  /// earlier in its block once moved is measured as that twin: CSE merges the
+  /// two (`loop_aware_cse`, the first CSE after this pass in compiler.py).
+  /// Measured as two values, a twin as wide as its source makes every point
+  /// between the two loops rise, where the merged value replaces the source
+  /// there and no point rises. Twins with a blocked parent are measured as two
+  /// values (conservative: no kernel shows them merged).
+  PeakVerdict endTrial(ArrayRef<ttg::ConvertLayoutOp> group) {
     ++rebuilds;
-    ttg::intel::RegisterPressureAnalysis trial(func);
-    uint64_t trialPeak = trial.peakPressure(func);
-    uint64_t ceiling = std::max(prePeak, threshold);
-    if (trialPeak > ceiling) {
-      LDBG("Skipping joint hoist: measured function peak "
-           << trialPeak << " B/lane exceeds ceiling " << ceiling << " B/lane");
+    SmallVector<ttg::ConvertLayoutOp> merged(group.begin(), group.end());
+    for (unsigned idx = 0, e = group.size(); idx != e; ++idx) {
+      ttg::ConvertLayoutOp twin = group[idx];
+      for (ttg::ConvertLayoutOp into : group) {
+        if (into->getBlock() == twin->getBlock() &&
+            into->isBeforeInBlock(merged[idx]) &&
+            into.getSrc() == twin.getSrc() &&
+            into.getType() == twin.getType() &&
+            into->getAttrDictionary() == twin->getAttrDictionary() &&
+            twinsCanMerge(twin.getType()))
+          merged[idx] = into;
+      }
+    }
+    ttg::intel::RegisterPressureOptions trialOptions = countOptions;
+    SmallPtrSet<Operation *, 8> mergedAway;
+    for (unsigned idx = 0, e = group.size(); idx != e; ++idx) {
+      ttg::ConvertLayoutOp member = group[idx];
+      if (merged[idx] == member)
+        continue;
+      trialOptions.sameRegisters[member.getResult()] = merged[idx].getResult();
+      mergedAway.insert(member.getOperation());
+    }
+    LDBG("Joint hoist trial: " << mergedAway.size() << " of " << group.size()
+                               << " conversion(s) measured as a twin");
+
+    ttg::intel::RegisterPressureAnalysis trial(func, trialOptions);
+    ttg::intel::RegisterPressureAnalysis::QueryCache trialCache;
+    SmallPtrSet<Operation *, 8> members;
+    for (ttg::ConvertLayoutOp cvtOp : group)
+      if (!mergedAway.contains(cvtOp.getOperation()))
+        members.insert(cvtOp.getOperation());
+    bool rose = false;
+    uint64_t spanned = 0;
+    func->walk([&](Operation *op) {
+      if (op == func.getOperation() || mergedAway.contains(op))
+        return;
+      if (members.contains(op)) {
+        spanned = std::max<uint64_t>(spanned, trial.pressureAt(op, trialCache));
+        return;
+      }
+      auto before = trialPressureBefore.find(op);
+      if (before == trialPressureBefore.end())
+        return;
+      bool newlySpanned = false;
+      for (unsigned idx = 0, e = group.size(); idx != e; ++idx) {
+        // A merged member's value is live wherever either copy is.
+        ttg::ConvertLayoutOp member = group[idx];
+        bool liveNow = trial.isLiveAt(op, member.getResult(), trialCache) ||
+                       trial.isLiveAt(op, merged[idx].getResult(), trialCache);
+        newlySpanned |=
+            !trialLiveBefore.contains(std::make_pair(op, idx)) && liveNow;
+      }
+      if (!newlySpanned)
+        return;
+      uint64_t after = trial.pressureAt(op, trialCache);
+      rose |= after > before->second;
+      spanned = std::max(spanned, after);
+    });
+    if (rose && spanned > budget) {
+      LDBG("Skipping joint hoist: measured peak over the newly spanned points "
+           << spanned << " B/lane exceeds budget " << budget << " B/lane");
       return PeakVerdict::RejectExact;
     }
-    LDBG("Function peak allows joint hoist: measured "
-         << trialPeak << " B/lane within ceiling " << ceiling << " B/lane");
+    LDBG("Joint hoist allowed: measured peak over the newly spanned points "
+         << spanned << " B/lane, "
+         << (rose ? "within budget " : "no point rises; budget ") << budget
+         << " B/lane");
+    uint64_t trialPeak = trial.peakPressure(func, trialCache);
     analysis.emplace(std::move(trial));
+    countOptions = std::move(trialOptions);
     prePeak = trialPeak;
     dirty = false;
     resetPerGenerationCaches();
@@ -848,7 +1024,7 @@ public:
   /// analysis now describes stale IR.
   void noteHoisted() {
     dirty = true;
-    pendingProjection = lastProjection.total();
+    pendingProjection = lastBound;
   }
 
   /// Re-measures the peak once after the function's last candidate, so the
@@ -860,7 +1036,7 @@ public:
 #ifndef NDEBUG
     if (!dirty)
       return;
-    ttg::intel::RegisterPressureAnalysis fresh(func);
+    ttg::intel::RegisterPressureAnalysis fresh(func, countOptions);
     uint64_t freshPeak = fresh.peakPressure(func);
     assert(freshPeak <= pendingProjection &&
            "hoist raised the reported function peak above its projection");
@@ -877,14 +1053,16 @@ private:
   ///
   /// Returns false once the rebuild cap is spent. Reusing the last analysis
   /// would be unsound, not merely loose: after a hoist it describes pre-move
-  /// IR, so its `prePeak` is neither a bound on the current peak nor the
-  /// ceiling to meet.
+  /// IR, so neither its `prePeak` nor the pressure it reports at a corridor
+  /// point bounds the current IR.
   bool refreshAnalysis() {
     if (!analysis) {
       // The first build is not a rebuild and does not spend the cap.
-      analysis.emplace(func);
+      analysis.emplace(func, countOptions);
       resetPerGenerationCaches();
       prePeak = analysis->peakPressure(func, *queryCache);
+      // It describes the current IR, delta <= 0 hoists included.
+      dirty = false;
       return true;
     }
     if (!dirty)
@@ -892,7 +1070,7 @@ private:
     if (rebuilds >= rebuildCap)
       return false;
     ++rebuilds;
-    analysis.emplace(func);
+    analysis.emplace(func, countOptions);
     resetPerGenerationCaches();
     prePeak = analysis->peakPressure(func, *queryCache);
     assert(prePeak <= pendingProjection &&
@@ -923,168 +1101,79 @@ private:
   }
 
   FunctionOpInterface func;
-  uint64_t threshold;
+  uint64_t budget;
   unsigned corridorOpCap;
   unsigned rebuildCap;
+  /// Every analysis the gate builds counts with these; accepted joint hoists
+  /// add their merged twins.
+  ttg::intel::RegisterPressureOptions countOptions;
 
   std::optional<ttg::intel::RegisterPressureAnalysis> analysis;
   uint64_t prePeak = 0;
   PeakProjection lastProjection;
+  /// The bound on the function peak the last accepted hoist leaves behind; the
+  /// maximum when the hoist raises no point and so was not projected.
+  uint64_t lastBound = 0;
   uint64_t pendingProjection = 0;
+  /// Before the trial's moves: the pressure at each operation, and each
+  /// (operation, member index) pair whose result is live there.
+  DenseMap<Operation *, uint64_t> trialPressureBefore;
+  DenseSet<std::pair<Operation *, unsigned>> trialLiveBefore;
   bool dirty = false;
   unsigned rebuilds = 0;
   DenseMap<Value, SmallVector<Operation *>> userCache;
   std::optional<ttg::intel::RegisterPressureAnalysis::QueryCache> queryCache;
-  DenseMap<Operation *, uint64_t> regionPeakCache;
+  RegionPeakCache regionPeakCache;
 };
 
 /// Decision state for one function, shared by `hoistCvtDotOpsOutOfLoop` and
 /// `reconsiderSharedSources`. Refusals are only recorded; `finalizeRefusals`
 /// stamps and counts them once, so each candidate is counted once.
 struct FunctionHoistState {
-  /// Per loop: the loop-level gate's running delta from hoists already taken,
-  /// in per-lane bytes (may be negative).
-  DenseMap<Operation *, int> netBytes;
   /// In the order the refusals were made.
   SmallVector<Refusal> refusals;
-  /// Every one-at-a-time hoist and its loop, for `chargeMergeIntoPriorHoist`.
-  /// A merge needs the same type and, for a block-argument source, the loop.
-  SmallVector<std::pair<ttg::ConvertLayoutOp, scf::ForOp>> hoisted;
+  /// Every one-at-a-time hoist, for `reconsiderSharedSources`.
+  SmallVector<ttg::ConvertLayoutOp> hoisted;
 };
-
-/// Returns the threshold both gates use: 80% of the per-lane GRF budget
-/// \p grfBudget. The 20% headroom accounts for scalars, temporaries, and
-/// loop-internal values not tracked by live-in liveness. Integer arithmetic
-/// (4/5) avoids float-to-unsigned truncation.
-static int liveInThreshold(unsigned grfBudget) {
-  return static_cast<int>(grfBudget * 4 / 5);
-}
-
-/// Charges the loop of each twin in \p twinIdxs, once per loop, the twin's
-/// `hoistDeltaBytes` for merging into the hoist out of \p forOp (see Twin
-/// merges), skipping twins already `mergeCharged`. Without it a fatter merge
-/// leaves the loop's figure below its real live-in.
-static void
-chargeMergedTwins(ArrayRef<unsigned> twinIdxs, scf::ForOp forOp,
-                  const ttg::intel::RegisterPressureAnalysis &analysis,
-                  FunctionHoistState &state) {
-  llvm::SmallPtrSet<Operation *, 4> chargedLoops;
-  for (unsigned idx : twinIdxs) {
-    Refusal &twin = state.refusals[idx];
-    if (twin.mergeCharged)
-      continue;
-    twin.mergeCharged = true;
-    Operation *twinLoop = twin.forOp.getOperation();
-    if (twinLoop == forOp.getOperation() ||
-        !chargedLoops.insert(twinLoop).second)
-      continue;
-    // A twin's loop has been, or is being, decided, so its entry exists.
-    // Looked up rather than indexed: the caller holds a reference into
-    // `netBytes` that an insertion's rehash would invalidate.
-    auto it = state.netBytes.find(twinLoop);
-    assert(it != state.netBytes.end() && "twin's loop never decided");
-    if (it == state.netBytes.end())
-      continue;
-    it->second +=
-        hoistDeltaBytes(twin.cvtOp, twin.forOp, analysis, state.refusals);
-  }
-}
-
-/// Charges the loop of the refusal just recorded if it merges into an earlier
-/// one-at-a-time hoist (the shared-source phase records no refusals).
-static void
-chargeMergeIntoPriorHoist(const ttg::intel::RegisterPressureAnalysis &analysis,
-                          FunctionHoistState &state) {
-  unsigned idx = state.refusals.size() - 1;
-  ttg::ConvertLayoutOp refusedCvt = state.refusals[idx].cvtOp;
-  for (auto [hoistedCvt, hoistedForOp] : state.hoisted) {
-    if (hoistedCvt.getSrc() != refusedCvt.getSrc() ||
-        hoistedCvt.getType() != refusedCvt.getType() ||
-        !mergesIntoHoist(hoistedCvt, refusedCvt.getOperation(), hoistedForOp))
-      continue;
-    chargeMergedTwins(ArrayRef<unsigned>(idx), hoistedForOp, analysis, state);
-    Operation *refusedLoop = state.refusals[idx].forOp.getOperation();
-    if (refusedLoop != hoistedForOp.getOperation())
-      LDBG("Refused conversion merges into an earlier-decided loop's hoist: "
-           "its loop is now at alreadyHoisted="
-           << state.netBytes.lookup(refusedLoop) << " B/lane");
-    return;
-  }
-}
 
 /// Decide, for every hoisting candidate of a single \p forOp, whether to hoist
 /// it out of the loop or to reject it on register pressure grounds.
 ///
-/// The candidates are *not* processed in program order. A hoist can lower the
-/// projected pressure as well as raise it, so the running total is not
-/// monotonic and a rejection is only safely conservative once every
-/// pressure-reducing candidate has been credited. A rejection this phase makes
-/// is final unless `reconsiderSharedSources` overturns it, since it ends up
-/// stamping `tt.no_licm` and the later generic LICM pass never revisits the
-/// conversion. Deciding the smallest (most negative) projected delta first
+/// The candidates are *not* processed in program order. A hoist can lower
+/// pressure as well as raise it, so a rejection is only safely conservative
+/// once every pressure-reducing candidate has moved. A rejection this phase
+/// makes is final unless `reconsiderSharedSources` overturns it, since it ends
+/// up stamping `tt.no_licm` and the later generic LICM pass never revisits the
+/// conversion. Deciding the smallest (most negative) `substitutionDelta` first
 /// makes the outcome depend on measured costs rather than syntactic order. The
 /// delta is re-measured per decision rather than sorted up front, because a
 /// candidate sharing its source with a sibling only retires that source once
 /// the sibling has left.
 ///
-/// A candidate clearing the loop-level gate faces a second, independent veto on
-/// the whole *function's* peak. Hoisting relocates the point where source and
-/// result are simultaneously live from inside the loop into the straight-line
-/// code above it, which the live-in figure cannot see -- issue #7993's gap (b).
-/// The two vetoes stay separate: they bound different quantities, and the
-/// loop-level one keeps its frozen analysis and `netBytes` accounting
-/// unchanged.
+/// `FunctionPeakGate::decide` takes a candidate whose delta raises no point
+/// and no view of whose source is live past the landing;
+/// any other must fit the budget at every point its result newly spans.
+/// Hoisting relocates the point where source and result are simultaneously
+/// live from inside the loop into the straight-line code above it, which a
+/// live-in figure cannot see: issue #7993's gap (b).
 ///
 /// \p candidates are the candidates directly inside \p forOp's body, in program
-/// order; \p grfBudget is per-lane bytes (see
-/// `RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes`). Refusals are
-/// recorded in \p state, not applied; see `FunctionHoistState`.
-static void hoistCvtDotOpsOutOfLoop(
-    scf::ForOp forOp, ArrayRef<ttg::ConvertLayoutOp> candidates,
-    const ttg::intel::RegisterPressureAnalysis &analysis, unsigned grfBudget,
-    FunctionPeakGate &peakGate, FunctionHoistState &state) {
-  // `liveInBytes` comes from an analysis built once at pass entry, so it does
-  // not reflect hoists this pass has already performed. `netBytes` carries
-  // their accumulated effect (which may be negative) forward instead.
-  unsigned liveInBytes = analysis.liveInPressure(forOp.getBody());
-  int &netBytes = state.netBytes[forOp.getOperation()];
-
-  int threshold = liveInThreshold(grfBudget);
-
-  // Whether the merge a twin credit relies on keeps the twin's loop within the
-  // loop-level gate. The twin's delta is asked without this predicate, so this
-  // cannot recurse.
-  auto mergeFits = [&](const Refusal &twin) {
-    scf::ForOp twinForOp = twin.forOp;
-    Operation *twinLoop = twinForOp.getOperation();
-    auto it = state.netBytes.find(twinLoop);
-    if (it == state.netBytes.end())
-      return false;
-    int delta =
-        hoistDeltaBytes(twin.cvtOp, twinForOp, analysis, state.refusals);
-    int projected =
-        static_cast<int>(analysis.liveInPressure(twinForOp.getBody())) +
-        it->second + delta;
-    if (delta <= 0 || projected < threshold)
-      return true;
-    LDBG("No twin credit: merging would leave its loop at liveIn="
-         << analysis.liveInPressure(twinForOp.getBody()) << " + alreadyHoisted="
-         << it->second << " + thisHoist=" << delta << " = " << projected
-         << " B/lane, past 80% of budget=" << grfBudget << " B/lane");
-    return false;
-  };
-
+/// order. Refusals are recorded in \p state, not applied; see
+/// `FunctionHoistState`.
+static void
+hoistCvtDotOpsOutOfLoop(scf::ForOp forOp,
+                        ArrayRef<ttg::ConvertLayoutOp> candidates,
+                        const ttg::intel::RegisterPressureAnalysis &analysis,
+                        FunctionPeakGate &peakGate, FunctionHoistState &state) {
   SmallVector<ttg::ConvertLayoutOp> pending(candidates);
   while (!pending.empty()) {
     // Pick the cheapest remaining candidate, breaking ties in program order.
     // Ties are outcome-neutral: equal deltas project the same values whichever
     // of the two is decided first.
     unsigned bestIdx = 0;
-    int bestDelta =
-        hoistDeltaBytes(pending[0], forOp, analysis, state.refusals, mergeFits);
+    int64_t bestDelta = substitutionDelta(pending[0], forOp, analysis);
     for (unsigned i = 1, e = pending.size(); i != e; ++i) {
-      int delta = hoistDeltaBytes(pending[i], forOp, analysis, state.refusals,
-                                  mergeFits);
+      int64_t delta = substitutionDelta(pending[i], forOp, analysis);
       if (delta < bestDelta) {
         bestDelta = delta;
         bestIdx = i;
@@ -1093,84 +1182,44 @@ static void hoistCvtDotOpsOutOfLoop(
     ttg::ConvertLayoutOp cvtOp = pending[bestIdx];
     pending.erase(pending.begin() + bestIdx);
 
-    // Estimate what the loop body's live-in pressure would be after the hoist
-    // and compare that against the budget. A source is credited at most once
-    // and only for bytes it contributed to `liveInBytes`, so the projection
-    // cannot go negative.
-    int projectedBytes = static_cast<int>(liveInBytes) + netBytes + bestDelta;
-    assert(projectedBytes >= 0 && "over-credited a hoist's retired source");
-
-    // The budget only vetoes a hoist that spends it. A hoist whose net effect
-    // on the loop body's live-in pressure is zero or negative leaves the loop
-    // exactly as far over (or under) budget as it was, so rejecting it buys
-    // back no register and only forgoes the loop-invariant conversion. Gating
-    // such a hoist on a figure it does not move made this pass reject six of
-    // _attn_bwd's eight loop-invariant dot-operand conversions at HEAD_DIM=128,
-    // where all eight are measurably free (see the pass description),
-    // costing 21.7% geomean on flash-attn-bwd.
-    if (bestDelta > 0 && projectedBytes >= threshold) {
-      LDBG("Skipping hoist: liveIn="
-           << liveInBytes << " + alreadyHoisted=" << netBytes
-           << " + thisHoist=" << bestDelta << " = " << projectedBytes
-           << " B/lane exceeds 80% of budget=" << grfBudget << " B/lane");
-      state.refusals.push_back({cvtOp, forOp, RefusalReason::Pressure});
-      chargeMergeIntoPriorHoist(analysis, state);
-      continue;
-    }
-
-    // Second veto: the whole-function peak, which the live-in figure above does
-    // not measure.
-    PeakVerdict verdict = peakGate.decide(cvtOp, forOp, state.refusals);
+    PeakVerdict verdict =
+        peakGate.decide(cvtOp, forOp, bestDelta, state.refusals);
     if (verdict != PeakVerdict::Accept) {
       state.refusals.push_back({cvtOp, forOp,
                                 verdict == PeakVerdict::RejectExact
                                     ? RefusalReason::FunctionPeakExact
                                     : RefusalReason::FunctionPeakFallback});
-      chargeMergeIntoPriorHoist(analysis, state);
       continue;
     }
 
-    LDBG("Hoisting convert_layout out of loop: liveIn="
-         << liveInBytes << " + alreadyHoisted=" << netBytes
-         << " + thisHoist=" << bestDelta << " = " << projectedBytes
-         << " B/lane budget=" << grfBudget << " B/lane");
-    // All refusals that merge into this hoist, not only those the credit used.
-    // Position-independent, so it can run before the move.
-    SmallVector<unsigned> mergingTwins;
-    collectMergingTwins(cvtOp, forOp, state.refusals, mergingTwins);
     // Hoist the conversion out of the loop, to the program point the projection
     // above was measured at.
     moveToHoistAnchor(cvtOp, forOp);
 
     ++NumHoisted;
-    netBytes += bestDelta;
-    state.hoisted.push_back({cvtOp, forOp});
+    state.hoisted.push_back(cvtOp);
     peakGate.noteHoisted();
-    chargeMergedTwins(mergingTwins, forOp, analysis, state);
   }
 }
 
 /// Second phase: retries, as one move, the refusals of each source shared by
 /// two or more refusals or by a refusal and a hoist (priced alone, each sees
-/// the others keep the source live). A group must pass the loop-level gate per
-/// loop and the measured peak gate, or it is restored exactly. A group of only
-/// `mergeCharged` refusals is tried too: its move changes later measurements.
-static void
-reconsiderSharedSources(FunctionHoistState &state,
-                        const ttg::intel::RegisterPressureAnalysis &analysis,
-                        unsigned grfBudget, FunctionPeakGate &peakGate) {
+/// the others keep the source live). A group must pass the measured rule of
+/// `FunctionPeakGate::endTrial`, or it is restored exactly.
+static void reconsiderSharedSources(FunctionHoistState &state,
+                                    FunctionPeakGate &peakGate) {
   llvm::MapVector<Value, SmallVector<Refusal *>> bySource;
   for (Refusal &refusal : state.refusals)
     bySource[refusal.cvtOp.getSrc()].push_back(&refusal);
 
-  int threshold = liveInThreshold(grfBudget);
   for (auto &[src, group] : bySource) {
-    bool srcHoisted = llvm::any_of(state.hoisted, [s = src](auto &hoist) {
-      return hoist.first.getSrc() == s;
-    });
+    bool srcHoisted = llvm::any_of(
+        state.hoisted, [s = src](auto &hoist) { return hoist.getSrc() == s; });
     if (group.size() < 2 && !srcHoisted)
       continue;
-    if (!peakGate.beginTrial())
+    SmallVector<ttg::ConvertLayoutOp> members = llvm::to_vector(llvm::map_range(
+        group, [](Refusal *refusal) { return refusal->cvtOp; }));
+    if (!peakGate.beginTrial(members))
       return;
 
     // Apply the group, remembering where each conversion came from. The body
@@ -1187,48 +1236,7 @@ reconsiderSharedSources(FunctionHoistState &state,
         cvtOp->moveBefore(next);
     };
 
-    // The loop-level gate per loop the group leaves: with the group moved, the
-    // first member stands for its loop, crediting the source once per loop.
-    llvm::MapVector<Operation *, int> deltas;
-    llvm::MapVector<Operation *, Refusal *> firstInLoop;
-    for (Refusal *refusal : group) {
-      // Already charged by the hoist it merges into.
-      if (refusal->mergeCharged)
-        continue;
-      Operation *loop = refusal->forOp.getOperation();
-      deltas[loop] += static_cast<int>(
-          ttg::intel::RegisterPressureAnalysis::getPerThreadSizeInBytes(
-              refusal->cvtOp.getType()));
-      firstInLoop.insert({loop, refusal});
-    }
-    bool fits = true;
-    for (auto &[loop, refusal] : firstInLoop) {
-      scf::ForOp forOp = refusal->forOp;
-      int &delta = deltas[loop];
-      if (hoistRetiresSource(refusal->cvtOp, forOp, state.refusals))
-        delta -=
-            static_cast<int>(analysis.liveInContribution(forOp.getBody(), src));
-      int projectedBytes =
-          static_cast<int>(analysis.liveInPressure(forOp.getBody())) +
-          state.netBytes[forOp.getOperation()] + delta;
-      assert(projectedBytes >= 0 && "over-credited a joint hoist's source");
-      if (delta > 0 && projectedBytes >= threshold) {
-        LDBG("Skipping joint hoist of "
-             << group.size() << " conversion(s): loop liveIn="
-             << analysis.liveInPressure(forOp.getBody())
-             << " + alreadyHoisted=" << state.netBytes[forOp.getOperation()]
-             << " + thisHoist=" << delta << " = " << projectedBytes
-             << " B/lane exceeds 80% of budget=" << grfBudget << " B/lane");
-        fits = false;
-        break;
-      }
-    }
-    if (!fits) {
-      restore();
-      continue;
-    }
-
-    if (peakGate.endTrial() != PeakVerdict::Accept) {
+    if (peakGate.endTrial(members) != PeakVerdict::Accept) {
       restore();
       continue;
     }
@@ -1239,8 +1247,6 @@ reconsiderSharedSources(FunctionHoistState &state,
       refusal->overturned = true;
       ++NumHoisted;
     }
-    for (auto &[loop, delta] : deltas)
-      state.netBytes[loop] += delta;
   }
 }
 
@@ -1252,9 +1258,6 @@ static void finalizeRefusals(FunctionHoistState &state) {
     if (refusal.overturned)
       continue;
     switch (refusal.reason) {
-    case RefusalReason::Pressure:
-      ++NumRejectedPressure;
-      break;
     case RefusalReason::FunctionPeakExact:
       ++NumRejectedFunctionPeakExact;
       break;
@@ -1278,14 +1281,11 @@ class TritonIntelGPUHoistLayoutConversionsPass
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
-    // Hoisting is gated on the budget as a *ceiling* on what may be added,
-    // so an unknown ("default"/"auto") GRF size must assume the smallest the
-    // device supports -- see UnknownGRFSizeAssumption's documentation.
+    // A hoist that raises any point must fit this budget at every point its
+    // result newly spans.
     unsigned grfBudget =
         ttg::intel::RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes(
-            grfMode, mod,
-            ttg::intel::RegisterPressureAnalysis::UnknownGRFSizeAssumption::
-                Smallest);
+            grfMode, mod);
     ttg::intel::RegisterPressureAnalysis analysis(mod);
 
     // Group the candidates by the loop they would leave, so each loop's budget
@@ -1306,7 +1306,6 @@ class TritonIntelGPUHoistLayoutConversionsPass
     // Reaching one function twice would only rebuild its gate, not borrow
     // another function's peak: the slot is re-emplaced whenever the function
     // changes.
-    uint64_t threshold = liveInThreshold(grfBudget);
     std::optional<FunctionPeakGate> peakGate;
     FunctionOpInterface gatedFunc;
     // Scoped to `gatedFunc`, like `peakGate`.
@@ -1314,7 +1313,7 @@ class TritonIntelGPUHoistLayoutConversionsPass
     auto settleFunction = [&]() {
       if (!peakGate)
         return;
-      reconsiderSharedSources(state, analysis, grfBudget, *peakGate);
+      reconsiderSharedSources(state, *peakGate);
       finalizeRefusals(state);
       peakGate->flushInvariantCheck();
     };
@@ -1338,17 +1337,17 @@ class TritonIntelGPUHoistLayoutConversionsPass
       if (func != gatedFunc) {
         settleFunction();
         gatedFunc = func;
-        peakGate.emplace(func, threshold, corridorOpCap, peakRebuildCap);
+        peakGate.emplace(func, grfBudget, inLoopSink, corridorOpCap,
+                         peakRebuildCap);
       }
-      hoistCvtDotOpsOutOfLoop(forOp, loopCandidates, analysis, grfBudget,
-                              *peakGate, state);
+      hoistCvtDotOpsOutOfLoop(forOp, loopCandidates, analysis, *peakGate,
+                              state);
     }
     settleFunction();
 
     if (mlir::triton::tools::getBoolEnv("TRITON_INTEL_HLC_STATS")) {
       llvm::errs() << "[HoistLayoutConversions] considered=" << NumConsidered
                    << " hoisted=" << NumHoisted
-                   << " rejected_pressure=" << NumRejectedPressure
                    << " rejected_function_peak_exact="
                    << NumRejectedFunctionPeakExact
                    << " rejected_function_peak_fallback="

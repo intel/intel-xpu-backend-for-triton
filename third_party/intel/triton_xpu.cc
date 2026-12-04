@@ -119,9 +119,10 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                      gpu::intel::createTritonIntelGPURemoveLayoutConversions);
   ADD_PASS_WRAPPER_0("add_optimize_dot_operands",
                      gpu::intel::createTritonIntelGPUOptimizeDotOperands);
-  ADD_PASS_OPTION_WRAPPER_1(
+  ADD_PASS_OPTION_WRAPPER_2(
       "add_hoist_layout_conversions",
-      gpu::intel::createTritonIntelGPUHoistLayoutConversions, std::string);
+      gpu::intel::createTritonIntelGPUHoistLayoutConversions, std::string,
+      bool);
 
   py::class_<gpu::intel::TritonAnnotateModuleOptions>(m,
                                                       "AnnotateModuleOptions")
@@ -180,7 +181,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
       .def_rw("block_io_base_alignment",
               &gpu::intel::TritonAnnotateModuleOptions::blockIOBaseAlignment)
       .def_rw("max_grf_mode",
-              &gpu::intel::TritonAnnotateModuleOptions::maxGRFMode);
+              &gpu::intel::TritonAnnotateModuleOptions::maxGRFMode)
+      .def_rw("grf_register_size",
+              &gpu::intel::TritonAnnotateModuleOptions::grfRegisterSize);
   ADD_PASS_OPTION_WRAPPER_1("add_triton_annotate_module",
                             gpu::intel::createTritonAnnotateModule,
                             gpu::intel::TritonAnnotateModuleOptions);
