@@ -39,7 +39,7 @@ def sha256(content):
 def copies():
     result = subprocess.run([
         "git", "grep", "--cached", "-l", "-z", "-e", "copied-from:", "-e", "copied-from-sha256:", "--", ".",
-        f":!{SCRIPT}"
+        f":!{SCRIPT}", ":!scripts/test_check_copied_sources.py"
     ], capture_output=True, check=False)
     if result.returncode > 1:  # 1 means no file matches
         sys.exit(result.stderr.decode())
