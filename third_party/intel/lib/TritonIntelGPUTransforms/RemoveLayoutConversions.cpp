@@ -1122,7 +1122,8 @@ bool LayoutPropagation::rewriteDescriptorStoreOp(
 }
 
 // The scatter takes the analysis encoding only if that layout admits sub-group
-// block writes; otherwise the caller converts both operands back.
+// block writes on this target; otherwise the caller converts both operands
+// back.
 bool LayoutPropagation::rewriteDescriptorScatterOp(
     ttgi::DescriptorScatterOp scatterOp) {
   Value src = scatterOp.getSrc();
@@ -1140,7 +1141,9 @@ bool LayoutPropagation::rewriteDescriptorScatterOp(
     return false;
   RankedTensorType newSrcType =
       scatterOp.getSrc().getType().cloneWithEncoding(targetEncoding);
-  if (!ttgi::getScatterBlockWriteRuns(newSrcType))
+  if (!ttg::intel::supportsSubGroupBlockIO(
+          scatterOp->getParentOfType<ModuleOp>()) ||
+      !ttgi::getScatterBlockWriteRuns(newSrcType))
     return false;
 
   scatterOp.getSrcMutable().assign(getValueAs(src, targetEncoding));

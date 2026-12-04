@@ -233,6 +233,22 @@ bool isValidElementTypeForSubGroupTranspose(Type type) {
       .Default(false);
 }
 
+unsigned getGRFRegisterSizeBytes(ModuleOp mod) {
+  constexpr unsigned defaultSizeBytes = 32;
+  if (auto sizeAttr = mod->getAttrOfType<IntegerAttr>(
+          TritonIntelGPUDialect::getGRFRegisterSizeAttrName())) {
+    uint64_t size = sizeAttr.getValue().getLimitedValue();
+    if (size == 32 || size == 64)
+      return size;
+  }
+  return defaultSizeBytes;
+}
+
+bool supportsSubGroupBlockIO(ModuleOp mod) {
+  return TritonGPUDialect::getThreadsPerWarp(mod) < 32 ||
+         getGRFRegisterSizeBytes(mod) == 64;
+}
+
 unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
                                        unsigned bytesPerElement) {
   // One extra element keeps the lanes of a sub-group, which read a column of

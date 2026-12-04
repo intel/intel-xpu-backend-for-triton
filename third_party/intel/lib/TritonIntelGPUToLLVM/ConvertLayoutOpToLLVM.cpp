@@ -1,6 +1,7 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/SPIRV/IR/SPIRVOps.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -360,13 +361,33 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
         b.gep(ptrType, elementType, smemBase, ValueRange{subGroupOffset},
               LLVM::GEPNoWrapFlags::inbounds);
     Value base = subGroupBasePtr;
+    // IGC rejects SIMD32 block writes on 32-byte GRF targets. Lane `l` then
+    // stores element `l` of the row itself, as the block write would, and the
+    // sub-group synchronizes so the per-lane row loads see every lane's stores.
+    bool useBlockWrite = intel::supportsSubGroupBlockIO(mod);
+    auto subGroupBarrier = [&] {
+      spirv::ControlBarrierOp::create(
+          rewriter, loc, spirv::Scope::Subgroup, spirv::Scope::Subgroup,
+          spirv::MemorySemantics::AcquireRelease |
+              spirv::MemorySemantics::WorkgroupMemory);
+    };
     // Store in matrix, transposed
     for (Value val : inVals) {
-      TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
+      if (useBlockWrite) {
+        TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
+      } else {
+        Value lanePtr =
+            b.gep(base.getType(), elementType, base,
+                  ValueRange{subGroupLocalId}, LLVM::GEPNoWrapFlags::inbounds);
+        b.store(val, lanePtr, bytesPerElement);
+      }
       base = b.gep(base.getType(), elementType, base,
                    ArrayRef<LLVM::GEPArg>{rowLength},
                    LLVM::GEPNoWrapFlags::inbounds);
     }
+
+    if (!useBlockWrite)
+      subGroupBarrier();
 
     // Load from matrix, non-trasposed.
 
@@ -415,6 +436,10 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
                 ArrayRef<LLVM::GEPArg>{workItemStride - threadsPerWarp},
                 LLVM::GEPNoWrapFlags::inbounds);
     }
+    // Lanes read rows other lanes wrote; keep a later store from reusing the
+    // buffer before every lane has loaded its rows.
+    if (!useBlockWrite)
+      subGroupBarrier();
     return unwrapFromVectors(loc, transposedVecs, rewriter);
   }
 

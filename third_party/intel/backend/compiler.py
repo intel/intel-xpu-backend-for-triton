@@ -706,6 +706,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
     def gluon_to_ttgir(self, src, metadata, options):
         mod = src
+        intel.set_grf_register_size(mod, options.grf_register_size)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
@@ -741,6 +742,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if options.is_lts:
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
+        intel.set_grf_register_size(mod, options.grf_register_size)
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
