@@ -66,6 +66,13 @@ repos:
       files: ^.github/workflows/integration-tests.yml.*
       pass_filenames: false
 
+    - id: check-copied-sources
+      name: Check that copies of upstream files name an existing original
+      language: python
+      entry: python scripts/check_copied_sources.py --headers-only
+      pass_filenames: false
+      always_run: true
+
     # Tests, tutorials, benchmarks and tools key XPU code paths on what the compiler decides (the backend's
     # properties or the compiled kernel), not on the arch name (#8904). A line that must check the name says why
     # with `# arch-name-ok: <reason>`.

@@ -504,6 +504,10 @@ void init_gluon_ir(py::module_ &m) {
            [](GluonOpBuilder &self, Attribute layout,
               std::vector<int64_t> &shape) -> py::object {
              auto ctx = self.getContext();
+             if (ttg::isPaddedEncoding(layout))
+               throw py::value_error(
+                   "padded shared layouts have no linear layout "
+                   "representation");
              auto linearLayout = ttg::toLinearLayout(shape, layout);
 
              if (isa<ttg::DistributedEncodingTrait>(layout)) {
@@ -1594,9 +1598,11 @@ void init_gluon_ir(py::module_ &m) {
                                            std::to_string(mask));
            })
       .def("create_warp_pipeline_border",
-           [](GluonOpBuilder &self, const std::string &marker, int priority) {
-             ttag::createWarpPipelineBorder(
-                 self.getBuilder(), self.getLastLoc(), marker, priority);
+           [](GluonOpBuilder &self, const std::string &marker, int priority,
+              const std::string &scheduleHint, int delay) {
+             ttag::createWarpPipelineBorder(self.getBuilder(),
+                                            self.getLastLoc(), marker, priority,
+                                            scheduleHint, delay);
            });
 
   m.def("compute_tmem_reg_layout",
@@ -1782,7 +1788,7 @@ void init_gluon_ir(py::module_ &m) {
             throw py::value_error("AutoLayout cannot be visualized");
           if (isa<gluon::CoalescedEncodingAttr>(attr))
             throw py::value_error("CoalescedLayout cannot be visualized");
-          if (isa<ttg::PaddedSharedEncodingAttr>(attr))
+          if (ttg::isPaddedEncoding(attr))
             throw py::value_error("PaddedSharedLayout cannot be visualized: "
                                   "toLinearLayout not implemented");
 
