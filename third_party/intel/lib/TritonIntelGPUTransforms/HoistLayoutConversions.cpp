@@ -753,9 +753,20 @@ enum class PeakVerdict {
 /// sinking a load and so raise points that hoist's projection never priced.
 static DenseMap<Value, Operation *> predictInLoopSinks(FunctionOpInterface func,
                                                        unsigned budget) {
+  // A load whose only user is a tt.trans in its block sinks with it, so the
+  // tt.trans result is the tile.
+  auto getTrans = [](triton::DescriptorLoadOp loadOp) -> triton::TransOp {
+    if (!loadOp->hasOneUse())
+      return {};
+    auto transOp = dyn_cast<triton::TransOp>(*loadOp->getUsers().begin());
+    return transOp && transOp->getBlock() == loadOp->getBlock()
+               ? transOp
+               : triton::TransOp();
+  };
   SmallVector<triton::DescriptorLoadOp> tiles;
   func->walk([&](triton::DescriptorLoadOp loadOp) {
-    Value tile = loadOp.getResult();
+    triton::TransOp transOp = getTrans(loadOp);
+    Value tile = transOp ? transOp.getResult() : loadOp.getResult();
     if (!tile.use_empty() && llvm::all_of(tile.getUses(), [&](OpOperand &use) {
           auto dotOp = dyn_cast<triton::DotOp>(use.getOwner());
           return dotOp && dotOp->getBlock() == loadOp->getBlock() &&
@@ -770,8 +781,11 @@ static DenseMap<Value, Operation *> predictInLoopSinks(FunctionOpInterface func,
   ttg::intel::RegisterPressureAnalysis plain(func);
   for (triton::DescriptorLoadOp loadOp : tiles)
     if (Operation *target =
-            ttg::intel::getInLoopSinkTarget(loadOp, plain, budget))
+            ttg::intel::getInLoopSinkTarget(loadOp, plain, budget)) {
       sunkLoads.try_emplace(loadOp.getResult(), target);
+      if (triton::TransOp transOp = getTrans(loadOp))
+        sunkLoads.try_emplace(transOp.getResult(), target);
+    }
   return sunkLoads;
 }
 

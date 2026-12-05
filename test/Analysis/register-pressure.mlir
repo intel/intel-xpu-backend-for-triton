@@ -491,3 +491,38 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     tt.return %0, %1 : tensor<64xf32, #ttg.slice<{dim = 1, parent = #blockedu}>>, tensor<128xf32, #ttg.slice<{dim = 0, parent = #blockedu}>>
   }
 }
+
+// -----
+
+// A tt.trans moves no registers, so a descriptor load whose only user is a
+// tt.trans counts once with the tt.trans result: 32 bytes. With a second user
+// the load is not replaced by the tt.trans, and both count.
+#blk = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#blkT = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [0, 1]}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: trans_of_descriptor_load
+  // CHECK-NEXT: Register Pressure Analysis (per-thread bytes):
+  // CHECK-NEXT: Peak over all blocks in tt.func: 32 bytes
+  // ALLOC-LABEL: trans_of_descriptor_load
+  // ALLOC-NEXT: Register Pressure Analysis (per-thread bytes):
+  // ALLOC-NEXT: Peak over all blocks in tt.func: 32 bytes
+  tt.func @trans_of_descriptor_load(%desc: !tt.tensordesc<16x16xf16>) -> tensor<16x16xf16, #blkT> {
+    %c0_i32 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf16> -> tensor<16x16xf16, #blk>
+    %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<16x16xf16, #blk> -> tensor<16x16xf16, #blkT>
+    tt.return %1 : tensor<16x16xf16, #blkT>
+  }
+
+  // CHECK-LABEL: trans_of_descriptor_load_other_use
+  // CHECK-NEXT: Register Pressure Analysis (per-thread bytes):
+  // CHECK-NEXT: Peak over all blocks in tt.func: 64 bytes
+  // ALLOC-LABEL: trans_of_descriptor_load_other_use
+  // ALLOC-NEXT: Register Pressure Analysis (per-thread bytes):
+  // ALLOC-NEXT: Peak over all blocks in tt.func: 64 bytes
+  tt.func @trans_of_descriptor_load_other_use(%desc: !tt.tensordesc<16x16xf16>) -> (tensor<16x16xf16, #blkT>, tensor<16x16xf16, #blk>) {
+    %c0_i32 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf16> -> tensor<16x16xf16, #blk>
+    %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<16x16xf16, #blk> -> tensor<16x16xf16, #blkT>
+    tt.return %1, %0 : tensor<16x16xf16, #blkT>, tensor<16x16xf16, #blk>
+  }
+}

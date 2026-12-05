@@ -195,7 +195,6 @@ Layout conversions (`ConvertLayoutOp`) are inserted by these passes in order:
 1. **Coalesce** — Inserts conversions to BlockedEncodingAttr for memory-coalesced access
 2. **AccelerateMatmul** — Inserts conversions to DpasEncodingAttr/DotOperandEncodingAttr around dot operations
 3. **MaterializeBlockPointer** — Sets block I/O attributes (row_major/column_major) on operations
-4. **OptimizeDotOperands** — Propagates DotOperandEncodingAttr closer to loads
 
 ### When Conversions Are Removed
 
@@ -275,10 +274,6 @@ Eliminates redundant register copies by routing through shared memory:
 1. Replace direct ConvertLayoutOp with two-stage: `LocalAlloc` -> `LocalLoad`
 2. Construct `SwizzledSharedEncodingAttr::get(ctx, dstDotOp, shape, sharedOrder, CGALayout, elementType)`
 3. `sharedOrder` reorders dimensions (batch dimension moved to end)
-
-### OptimizeDotOperands — Encoding Propagation
-
-Pushes DotOperandEncodingAttr closer to loads by converting the operand early, reducing register pressure from layout conversions near the dot operation.
 
 ## Layout Conversion Lowering
 
