@@ -3594,7 +3594,8 @@ def get_reduce_input(dtype_str, shape):
 
 @pytest.mark.parametrize("scan", [False, True])
 def test_fp8_selection_reduction(scan, device):
-    check_cuda_or_hip(device)
+    if not is_xpu():
+        check_cuda_or_hip(device)
 
     @triton.jit
     def combine(a, ai, b, bi):
