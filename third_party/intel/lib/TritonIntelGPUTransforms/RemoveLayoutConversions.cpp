@@ -729,6 +729,17 @@ void LayoutPropagation::propagateLayout() {
   }
 }
 
+// Whether rewriteOp can give `op` the result `encoding`.
+static bool canRewriteInPlace(Operation *op, Attribute encoding) {
+  return isa<scf::ForOp, scf::WhileOp, scf::IfOp>(op) ||
+         canUseResultEncoding(op, encoding) ||
+         op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+         op->hasTrait<OpTrait::Elementwise>() ||
+         isa<tt::BroadcastOp, tt::ReduceOp, tt::ExpandDimsOp, tt::ReshapeOp,
+             tt::TransOp, tt::JoinOp, tt::SplitOp, tt::GatherOp,
+             ttg::ConvertLayoutOp>(op);
+}
+
 void LayoutPropagation::resolveConflicts() {
   for (auto &it : layouts) {
     Operation *op = it.first.getDefiningOp();
@@ -751,6 +762,16 @@ void LayoutPropagation::resolveConflicts() {
     info.encodings.clear();
     info.encodings.insert(encoding);
   }
+
+  // A value whose producer cannot take the chosen encoding keeps its layout and
+  // its users get a convert, as for an anchor that lost the conflict.
+  layouts.remove_if([](auto &entry) {
+    auto &[value, info] = entry;
+    Operation *op = value.getDefiningOp();
+    Attribute current = cast<RankedTensorType>(value.getType()).getEncoding();
+    Attribute chosen = info.encodings[0];
+    return op && current != chosen && !canRewriteInPlace(op, chosen);
+  });
 }
 
 void LayoutPropagation::dump() {
@@ -1122,11 +1143,7 @@ void LayoutPropagation::rewriteOp(Operation *op) {
     Attribute encoding = *layouts[op->getResult(0)].encodings.begin();
     if (canUseResultEncoding(op, encoding)) {
       setEncodingInPlace(op->getResult(0), encoding);
-    } else if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-               op->hasTrait<OpTrait::Elementwise>() ||
-               isa<tt::BroadcastOp, tt::ReduceOp, tt::ExpandDimsOp,
-                   tt::ReshapeOp, tt::TransOp, tt::JoinOp, tt::SplitOp,
-                   tt::GatherOp, ttg::ConvertLayoutOp>(op)) {
+    } else if (canRewriteInPlace(op, encoding)) {
       rewriteGenericOpInPlace(op, encoding);
     } else {
       llvm::report_fatal_error("unexpected op in rewrite");
