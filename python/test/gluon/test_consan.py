@@ -5274,6 +5274,32 @@ def test_bulk_async_load_synchronization(failure, device, run_wrapper, monkeypat
 
 @pytest.mark.xfail(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer",
                    run=False)
+def test_cluster_reduction_reuses_bulk_load_storage(device):
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def kernel(src, out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1]])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=[[1]])
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [256], shared)
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        mbarrier.expect(bar, smem.nbytes_per_cta)
+        hopper.bulk.async_load(smem, src, 256, bar)
+        mbarrier.wait(bar, phase=0)
+        values = smem.load(layout)
+        # The reduction reuses smem and synchronizes before reading peer scratch.
+        ttgl.store(out, ttgl.sum(values, 0))
+        mbarrier.invalidate(bar)
+
+    src = torch.arange(256, device=device, dtype=torch.int32)
+    out = torch.empty((), device=device, dtype=torch.int32)
+    kernel[(1, )](src, out, num_ctas=2)
+    torch.testing.assert_close(out, src.sum(dtype=src.dtype))
+
+
+@pytest.mark.xfail(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer",
+                   run=False)
 @pytest.mark.parametrize("op", ["bulk", "tma"])
 @pytest.mark.parametrize("race", ["first-read", "second-read", "reuse-after-read", "reuse-after-write", None])
 def test_multicast_load_reuse(op, race, device, run_wrapper):
