@@ -1447,3 +1447,51 @@ index 86aecfd074..37a7c3b039 100644
      repeats = c_out * ft * fs * fs // c_in
      src = _video(src_layout, (1, c_in, t, h, w), dtype)
      t_out = t * ft - (ft - 1 if drop else 0)
+diff --git a/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py b/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
+index 1dafa72..5f42c73 100644
+--- a/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
++++ b/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
+@@ -290,10 +290,6 @@ def chunk_gated_delta_rule_fwd_h(
+     track_chunk_idx: Optional[torch.Tensor] = None,
+     chunk_offsets: Optional[torch.Tensor] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+-    if not inplace_update:
+-        raise NotImplementedError(
+-            "GDN multi-item scoring is not supported by the XPU chunk kernel"
+-        )
+     assert not (use_exp2 and g is not None), (
+         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
+     )
+@@ -323,6 +319,17 @@ def chunk_gated_delta_rule_fwd_h(
+             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
+     assert K <= 256, "current kernel does not support head dimension larger than 256."
+ 
++    if not inplace_update and initial_state is not None:
++        # The kernel keeps the running state in its pool slot, so run on a private
++        # copy per sequence: shared (duplicate) indices stay read-only and race-free.
++        keep = initial_state_indices >= 0
++        initial_state = initial_state[initial_state_indices.clamp(min=0).long()]
++        initial_state_indices = torch.where(
++            keep,
++            torch.arange(N, dtype=initial_state_indices.dtype, device=k.device),
++            -1,
++        )
++
+     h = k.new_empty(B, NT, H, V, K)
+ 
+     v_new = torch.empty_like(u) if save_new_value else None
+diff --git a/test/registered/attention/test_chunk_gated_delta_rule.py b/test/registered/attention/test_chunk_gated_delta_rule.py
+index d47665d..adcfa47 100644
+--- a/test/registered/attention/test_chunk_gated_delta_rule.py
++++ b/test/registered/attention/test_chunk_gated_delta_rule.py
+@@ -161,10 +161,6 @@ class TestChunkGatedDeltaRule(unittest.TestCase):
+     def test_batch_32(self):
+         self._check_shape(B=32, T_per_seq=32, H=16, K=128, V=128, pool_size=256)
+ 
+-    @unittest.skipUnless(
+-        torch.cuda.is_available(),
+-        "The read-only initial-state path is not implemented by the XPU chunk kernel",
+-    )
+     def test_read_only_initial_state_supports_duplicate_indices(self):
+         """MIS item branches may share one query-end state without updating it."""
+         device = get_device()
