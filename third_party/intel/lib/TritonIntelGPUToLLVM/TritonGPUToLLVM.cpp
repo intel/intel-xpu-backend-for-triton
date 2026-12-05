@@ -37,6 +37,83 @@ using namespace mlir;
 
 namespace {
 
+// Returns the value `assumeOp` proves non-negative (`x >= 0`, `x > -1`,
+// `0 <= x` or `-1 < x`), or a null Value for any other kind of assumption.
+static Value getNonNegativeValue(LLVM::AssumeOp assumeOp) {
+  auto cmp = assumeOp.getCond().getDefiningOp<LLVM::ICmpOp>();
+  if (!cmp)
+    return {};
+  auto isConst = [](Value v, int64_t c) {
+    APInt val;
+    return matchPattern(v, m_ConstantInt(&val)) && val.getSExtValue() == c;
+  };
+  Value lhs = cmp.getLhs(), rhs = cmp.getRhs();
+  switch (cmp.getPredicate()) {
+  case LLVM::ICmpPredicate::sge:
+    return isConst(rhs, 0) ? lhs : Value();
+  case LLVM::ICmpPredicate::sgt:
+    return isConst(rhs, -1) ? lhs : Value();
+  case LLVM::ICmpPredicate::sle:
+    return isConst(lhs, 0) ? rhs : Value();
+  case LLVM::ICmpPredicate::slt:
+    return isConst(lhs, -1) ? rhs : Value();
+  default:
+    return {};
+  }
+}
+
+// Returns true if `v` reaches an `urem`/`srem`, following block arguments.
+static bool feedsRemainder(Value v) {
+  SmallVector<Value> work{v};
+  // Deduplicate values, not operations: a branch can forward several values
+  // derived from `v`, and each of them has to be followed.
+  DenseSet<Value> visited{v};
+  auto push = [&](Value next) {
+    if (visited.insert(next).second)
+      work.push_back(next);
+  };
+  // Bound the walk: this is a heuristic, not an analysis.
+  while (!work.empty() && visited.size() < 256) {
+    Value cur = work.pop_back_val();
+    for (OpOperand &use : cur.getUses()) {
+      Operation *user = use.getOwner();
+      if (isa<LLVM::URemOp, LLVM::SRemOp>(user))
+        return true;
+      if (isa<LLVM::AssumeOp>(user))
+        continue;
+      if (auto br = dyn_cast<BranchOpInterface>(user)) {
+        for (unsigned i = 0; i < user->getNumSuccessors(); ++i) {
+          SuccessorOperands succOps = br.getSuccessorOperands(i);
+          for (unsigned j = 0; j < succOps.size(); ++j)
+            if (succOps[j] == cur)
+              push(user->getSuccessor(i)->getArgument(
+                  succOps.getProducedOperandCount() + j));
+        }
+        continue;
+      }
+      for (Value res : user->getResults())
+        push(res);
+    }
+  }
+  return false;
+}
+
+// `tl.assume` facts are consumed by the Triton passes and the lowering. Once
+// they reach LLVM, a non-negativity fact on an index that feeds a remainder
+// lets O3 turn `srem` into `urem` and fold `urem(pid * N + i, N)` to `i`. That
+// collapses the kernel into a single basic block, which IGC on Xe2 schedules
+// incorrectly (issue #9084). Drop exactly those assumes and keep the rest.
+//
+// FIXME: workaround for an IGC (Xe2 SWSB) scheduling bug, see #9084. Remove
+// once IGC is fixed.
+static void dropNonNegativeAssumesFeedingRemainders(ModuleOp mod) {
+  mod.walk([](LLVM::AssumeOp assumeOp) {
+    Value v = getNonNegativeValue(assumeOp);
+    if (v && feedsRemainder(v))
+      assumeOp.erase();
+  });
+}
+
 /// Returns true if the module allocates shared memory with a partitioned
 /// layout, i.e. one base pointer per physical shared memory partition.
 bool hasPartitionedSharedMemory(ModuleOp mod) {
@@ -196,6 +273,8 @@ struct ConvertTritonGPUToLLVM
       return signalPassFailure();
 
     fixUpLoopAnnotation(mod);
+
+    dropNonNegativeAssumesFeedingRemainders(mod);
 
     mod.walk([&](LLVM::LLVMFuncOp funcOp) {
       for (unsigned i = 0; i < funcOp.getNumArguments(); ++i) {
