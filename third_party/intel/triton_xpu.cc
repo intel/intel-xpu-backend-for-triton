@@ -513,6 +513,10 @@ void init_triton_intel(py::module_ &m) {
   // reassociated with the instructions around them.
   static constexpr llvm::StringRef keepFPMathName =
       mlir::triton::TritonGEN::TritonGENDialect::getKeepFPMathAttrName();
+  // Fast math leaves out `ninf`: kernels use -inf on purpose (an online
+  // softmax starts its running max at -inf and masks scores with -inf), and
+  // under `ninf` an instruction with an infinite operand is poison, so LLVM
+  // deletes the masking selects and the first softmax update.
   m.def("set_fast_math",
         [](llvm::Module *mod, bool enableFpFusion, bool fastMath) {
           using namespace llvm;
@@ -526,12 +530,17 @@ void init_triton_intel(py::module_ &m) {
                 FastMathFlags FMF;
                 if (fastMath && !keep) {
                   FMF.setFast(true);
+                  FMF.setNoInfs(false);
                 } else if (enableFpFusion) {
                   if (op->getOpcode() == Instruction::FAdd ||
                       op->getOpcode() == Instruction::FMul)
                     FMF.setAllowContract(true);
                 }
                 inst.setFastMathFlags(FMF);
+                // setFastMathFlags only adds flags: also clear a `ninf` set by
+                // a lowering (the fast sin/cos intrinsics are emitted `fast`).
+                if (fastMath && !keep)
+                  inst.setHasNoInfs(false);
               }
             }
           }
