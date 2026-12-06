@@ -859,7 +859,8 @@ def _write_maps(path: pathlib.Path, files: list[str]):
         f"7f{i:010x}-7f{i + 1:010x} r-xp 00000000 08:01 {42 + i}                       {file}\n"
         for i, file in enumerate(files, start=1)
     ]
-    path.write_text("".join(lines))
+    # The kernel writes file names as the bytes they are, which `os.fsencode` gives back.
+    path.write_bytes(os.fsencode("".join(lines)))
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
@@ -901,6 +902,22 @@ def test_loaded_sycl_runtime_ignores_deleted_and_unreadable(tmp_path: pathlib.Pa
 
     assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) is None
     assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(tmp_path / "missing")) is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_loaded_sycl_runtime_reads_file_names_in_any_encoding(tmp_path: pathlib.Path):
+    """A mapped file whose name is not UTF-8, e.g. a Latin-1 one, does not stop the lookup.
+
+    File names are bytes. The runtime is found, as a path that opens, even under such a directory.
+    """
+    latin1 = os.fsdecode(os.fsencode(tmp_path) + b"/caf\xe9")
+    loaded = pathlib.Path(latin1) / "lib" / "libsycl.so.9"
+    loaded.parent.mkdir(parents=True)
+    _write_shared_library(loaded, "libsycl.so.9")
+    maps = tmp_path / "maps"
+    _write_maps(maps, [os.path.join(latin1, "data.bin"), str(loaded)])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) == os.path.realpath(loaded)
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")

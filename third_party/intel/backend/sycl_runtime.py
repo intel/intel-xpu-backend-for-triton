@@ -273,11 +273,12 @@ def _loaded_sycl_runtime(runtime: str, maps: str = "/proc/self/maps") -> str | N
     if _WINDOWS:
         return _windows_module_path(runtime)
     try:
-        with open(maps) as mappings:
+        # Read as bytes: a file name is any bytes, e.g. Latin-1, and `os.fsdecode` keeps it one that opens.
+        with open(maps, "rb") as mappings:
             # address perms offset dev inode path, the path padded and possibly holding spaces
             paths = {
-                fields[5]
-                for fields in (line.rstrip("\n").split(None, 5) for line in mappings)
+                os.fsdecode(fields[5])
+                for fields in (line.rstrip(b"\n").split(None, 5) for line in mappings)
                 if len(fields) == 6
             }
     except OSError:
