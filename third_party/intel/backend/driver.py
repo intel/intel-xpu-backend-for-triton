@@ -227,9 +227,11 @@ def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str], bool]:
     # The helpers are handed PyTorch's `sycl::queue`, so they must use the SYCL runtime PyTorch
     # links: another one, with another ABI, crashes on the first call on the queue. Build against an
     # installation whose `libsycl.so` has that soname: the one whose copy the process loaded, as only
-    # its headers describe the runtime the helpers run on. PyTorch is imported before any helper is
-    # built, and it loads its runtime then. If that copy is in no installation with headers, or none
-    # is loaded, take the oldest headers of the soname, which any of its runtimes can run.
+    # its headers describe the runtime the helpers run on. `XPUDriver` imports PyTorch, which loads
+    # it, before it builds a helper. If no copy is loaded (e.g. in the SPIR-V probe worker, which
+    # does not import PyTorch) or the loaded one is in no installation with headers, take the oldest
+    # headers of the soname: a runtime runs code built against older headers of its soname, never
+    # newer ones, so these are the likeliest to fit whichever copy runs the helpers.
     # A SYCL compiler adds its own SYCL to the build, so it may only build against its own.
     # See https://github.com/intel/intel-xpu-backend-for-triton/issues/8200.
     chosen = candidates[0]

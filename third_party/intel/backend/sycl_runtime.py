@@ -1,7 +1,8 @@
 """
 Which SYCL runtime a library links, read from the library file itself: the ELF and PE readers, and
-the lookup of the runtime PyTorch's XPU libraries link. `driver.find_sycl` uses them to build the
-helpers against PyTorch's runtime. See https://github.com/intel/intel-xpu-backend-for-triton/issues/8200.
+the lookup of the runtime PyTorch's XPU libraries link. Which copy of a runtime this process has
+loaded, asked of the process. `driver.find_sycl` uses them to build the helpers against PyTorch's
+runtime. See https://github.com/intel/intel-xpu-backend-for-triton/issues/8200.
 """
 
 import ctypes
@@ -275,7 +276,8 @@ def _loaded_sycl_runtime(runtime: str, maps: str = "/proc/self/maps") -> str | N
     environment, e.g. `LD_LIBRARY_PATH` from oneAPI's `setvars.sh` before PyTorch's own RUNPATH. Only
     the loaded copy's headers describe the runtime the helpers run on; the oldest headers of the
     soname are the fallback when this cannot tell. On Linux the copy is the mapped file with that
-    soname. None if none is loaded, several are, or the process's mappings cannot be read.
+    soname: None if none is loaded, several are, or the process's mappings cannot be read. On
+    Windows it is the loaded DLL of that name: None if there is none, and of several, any one.
     """
     if _WINDOWS:
         return _windows_module_path(runtime)
