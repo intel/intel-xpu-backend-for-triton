@@ -580,25 +580,29 @@ def test_find_sycl_prefers_oldest_headers_of_same_runtime(monkeypatch, recwarn, 
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
-@pytest.mark.parametrize("loaded, torch_headers, builds_against", [
-    pytest.param("oneapi", True, "oneapi", id="setvars_loads_oneapi"),
-    pytest.param("wheel", True, "wheel", id="pytorch_loads_wheel"),
-    pytest.param(None, True, "wheel", id="nothing_loaded"),
-    pytest.param("other", True, "wheel", id="loaded_from_elsewhere"),
-    pytest.param("wheel", False, "oneapi", id="loaded_copy_has_no_headers"),
+@pytest.mark.parametrize("loaded, torch_headers, newer, builds_against", [
+    pytest.param("oneapi", True, "oneapi", "oneapi", id="setvars_loads_oneapi"),
+    pytest.param("wheel", True, "wheel", "wheel", id="pytorch_loads_wheel"),
+    pytest.param(None, True, "oneapi", "wheel", id="nothing_loaded"),
+    pytest.param("other", True, "oneapi", "wheel", id="loaded_from_elsewhere"),
+    pytest.param("wheel", False, "oneapi", "oneapi", id="loaded_copy_has_no_headers"),
 ])
 def test_find_sycl_builds_against_loaded_runtime(monkeypatch, recwarn, tmp_path: pathlib.Path, loaded, torch_headers,
-                                                 builds_against):
+                                                 newer, builds_against):
     """The helpers are built against the installation whose copy of PyTorch's runtime the process loaded.
 
-    Only that copy's headers describe the runtime the helpers run on. With `icpx` 2026.2 on `PATH`
-    and PyTorch's `intel-sycl-rt` 2026.0 wheel (both `libsycl.so.9`), oneAPI's `setvars.sh` puts its
-    runtime on `LD_LIBRARY_PATH`, which the loader searches before PyTorch's RUNPATH, and the 2026.0
-    headers do not name CRI. When the loaded copy is in no installation with headers, the oldest
-    headers of the soname are used.
+    Only that copy's headers describe the runtime the helpers run on, older or newer than the
+    others. With `icpx` 2026.2 on `PATH` and PyTorch's `intel-sycl-rt` 2026.0 wheel (both
+    `libsycl.so.9`), oneAPI's `setvars.sh` puts its runtime on `LD_LIBRARY_PATH`, which the loader
+    searches before PyTorch's RUNPATH, and the 2026.0 headers do not name CRI. It also sets
+    `ONEAPI_ROOT`, so `icpx` and `ONEAPI_ROOT` hold the same copy, and `icpx` builds against it.
+    When the loaded copy is in no installation with headers, the oldest headers of the soname are used.
     """
+    versions = (20260930, 20260331) if newer == "oneapi" else (20260331, 20260930)
     oneapi, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9", torch_headers,
-                                             icpx_soname="libsycl.so.9", icpx_version=20260930, wheel_version=20260331)
+                                             icpx_soname="libsycl.so.9", icpx_version=versions[0],
+                                             wheel_version=versions[1])
+    monkeypatch.setenv("ONEAPI_ROOT", str(oneapi.parent.parent))
     copies = {
         "oneapi": oneapi.resolve() / "lib" / "libsycl.so.9",  # the file the process maps, not `latest`
         "wheel": wheel_root / "lib" / "libsycl.so.9",
