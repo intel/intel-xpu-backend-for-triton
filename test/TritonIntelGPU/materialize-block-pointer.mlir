@@ -1126,10 +1126,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     tt.return
   }
 
-  // COM: Only a load that becomes a 2D block load drops tt.flatten. A volatile or .cv load is tagged but never
-  // COM: becomes one, and a 2D block store takes only a constant pitch.
-  // CHECK-LABEL: tt.func @only_block_loads_drop_flatten
-  tt.func @only_block_loads_drop_flatten(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %ldap: !tt.ptr<i32>, %n: i32, %v: tensor<64x32xf16, #dot0>) {
+  // COM: These keep tt.flatten because they can't use a runtime pitch: a volatile or .cv load (never a 2D block
+  // COM: load), a row narrower than 64 bytes, and a store (a 2D block store takes only a constant pitch). The last
+  // COM: loop, a .cg load, can, so it drops tt.flatten.
+  // CHECK-LABEL: tt.func @no_runtime_pitch_keeps_flatten
+  tt.func @no_runtime_pitch_keeps_flatten(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %ldap: !tt.ptr<i32>, %n: i32, %v: tensor<64x32xf16, #dot0>) {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
     %mr = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
@@ -1162,6 +1163,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
       %p = tt.addptr %base, %off {tt.divisibility = dense<16> : tensor<2xi32>} : tensor<64x32x!tt.ptr<f16>, #dot0>, tensor<64x32xi32, #dot0>
       scf.for %k = %c0 to %n step %c1 : i32 {
         tt.store %p, %v : tensor<64x32x!tt.ptr<f16>, #dot0>
+      }
+    } {tt.flatten}
+    // COM: A 64x16 f16 row is 32 bytes, unmasked, under an all-true mask or under a splat mask.
+    // CHECK-COUNT-3: ttig.block_io = "row_major"} : tensor<64x16x!tt.ptr<f16>
+    // CHECK: } {tt.flatten}
+    %mn = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #ttg.slice<{dim = 0, parent = #dot0}>>
+    %mn1 = tt.expand_dims %mn {axis = 0 : i32} : tensor<16xi32, #ttg.slice<{dim = 0, parent = #dot0}>> -> tensor<1x16xi32, #dot0>
+    %ncols = tt.broadcast %mn1 : tensor<1x16xi32, #dot0> -> tensor<64x16xi32, #dot0>
+    %nrows = tt.broadcast %mr1 : tensor<64x1xi32, #dot0> -> tensor<64x16xi32, #dot0>
+    %nbase = tt.splat %arg0 : !tt.ptr<f16> -> tensor<64x16x!tt.ptr<f16>, #dot0>
+    scf.for %t = %c0 to %n step %c1 : i32 {
+      %lda = tt.load %ldap : !tt.ptr<i32>
+      %s = tt.splat %lda : i32 -> tensor<64x16xi32, #dot0>
+      %rl = arith.muli %nrows, %s : tensor<64x16xi32, #dot0>
+      %off = arith.addi %rl, %ncols : tensor<64x16xi32, #dot0>
+      %p = tt.addptr %nbase, %off {tt.divisibility = dense<16> : tensor<2xi32>} : tensor<64x16x!tt.ptr<f16>, #dot0>, tensor<64x16xi32, #dot0>
+      scf.for %k = %c0 to %n step %c1 : i32 {
+        %a = tt.load %p : tensor<64x16x!tt.ptr<f16>, #dot0>
+        %cond = arith.cmpi slt, %k, %n : i32
+        %m = tt.splat %cond : i1 -> tensor<64x16xi1, #dot0>
+        %b = tt.load %p, %m : tensor<64x16x!tt.ptr<f16>, #dot0>
+        %t1 = arith.constant dense<true> : tensor<64x16xi1, #dot0>
+        %c = tt.load %p, %t1 : tensor<64x16x!tt.ptr<f16>, #dot0>
       }
     } {tt.flatten}
     // CHECK: cache_modifier = cg{{.*}}ttig.block_io = "row_major"
