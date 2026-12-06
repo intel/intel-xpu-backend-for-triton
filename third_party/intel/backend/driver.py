@@ -24,8 +24,8 @@ from triton.backends.driver import DriverBase, TensorDescABI, decompose_descript
 from triton.backends.driver import expand_signature, get_kernel_argument_layout, wrap_handle_tensordesc_impl
 from . import native
 from .errors import IntelGPUError
-from .sycl_runtime import (_has_sycl_headers, _links_runtime, _runtime_in, _soname, _sycl_header_version,
-                           _torch_sycl_runtime)
+from .sycl_runtime import (_has_sycl_headers, _holds_runtime_file, _links_runtime, _loaded_sycl_runtime, _runtime_in,
+                           _soname, _sycl_header_version, _torch_sycl_runtime)
 
 # A hard-coded cache version that can be updated when we know that the cached file is invalid and
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
@@ -225,9 +225,11 @@ def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str], bool]:
                              "or instal `dpclang` compiler (experimental)")
 
     # The helpers are handed PyTorch's `sycl::queue`, so they must use the SYCL runtime PyTorch
-    # links: another one, with another ABI, crashes on the first call on the queue. Build against the
-    # installation whose `libsycl.so` has that soname. Of several, take the one with the oldest
-    # headers: a runtime runs code built against older headers of the same soname, never newer ones.
+    # links: another one, with another ABI, crashes on the first call on the queue. Build against an
+    # installation whose `libsycl.so` has that soname: the one whose copy the process loaded, as only
+    # its headers describe the runtime the helpers run on. PyTorch is imported before any helper is
+    # built, and it loads its runtime then. If that copy is in no installation with headers, or none
+    # is loaded, take the oldest headers of the soname, which any of its runtimes can run.
     # A SYCL compiler adds its own SYCL to the build, so it may only build against its own.
     # See https://github.com/intel/intel-xpu-backend-for-triton/issues/8200.
     chosen = candidates[0]
@@ -238,7 +240,11 @@ def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str], bool]:
             if _links_runtime(candidate[2], runtime) and _has_sycl_headers(candidate[1])
         ]
         if matching:
-            chosen = min(
+            loaded = _loaded_sycl_runtime(runtime)
+            holding = [
+                candidate for candidate in matching if loaded and _holds_runtime_file(candidate[2], runtime, loaded)
+            ]
+            chosen = holding[0] if holding else min(
                 matching, key=lambda candidate:
                 (_sycl_header_version(candidate[1]) is None, _sycl_header_version(candidate[1]) or 0))
             if csycl and candidates[0][3] and not chosen[3]:
