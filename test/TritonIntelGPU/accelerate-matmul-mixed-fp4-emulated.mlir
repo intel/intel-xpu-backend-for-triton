@@ -152,3 +152,50 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
     tt.return %result : tensor<128x128xf32, #blocked>
   }
 }
+
+// -----
+
+// COM: Chained dots, 8 warps. A 64x128x128 bf16 x mxfp4 dot chained along A gets 8x1 warps and fits (per warp, A and
+// COM: the accumulator take 96 registers, the accumulator 64); chained along B it gets 1x8 warps and does not (320).
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 8], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // COM: The result feeds A of a bf16 x mxfp8 dot, which is transposed to have its scale on A, after which it feeds B
+  // COM: of that dot. The fit is decided after that transpose, so the dot is transposed and decomposed too.
+  // CHECK-LABEL: tt.func @chained_bf16_fp4_into_bf16_fp8(
+  // CHECK-SAME: [[A:%[^:]+]]: tensor<64x128xbf16, #blocked>, [[B:%[^:]+]]: tensor<64x128xi8, #blocked>
+  // CHECK: tt.trans [[A]] {order = array<i32: 1, 0>}
+  // CHECK: [[BT:%.+]] = tt.trans [[B]] {order = array<i32: 1, 0>}
+  // CHECK: ttg.fp4_to_fp [[BT]] {axis = 1 : i32}
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @chained_bf16_fp4_into_bf16_fp8(
+  // FN-NOT: ttig.emulated_mixed_fp4
+  // FN-NOT: tt.dot_scaled
+  // FN: tt.return
+  tt.func @chained_bf16_fp4_into_bf16_fp8(%a: tensor<64x128xbf16, #blocked>, %b: tensor<64x128xi8, #blocked>, %scale_b: tensor<128x4xi8, #blocked1>, %w: tensor<128x128xf8E4M3FN, #blocked>, %scale_w: tensor<128x4xi8, #blocked1>) -> tensor<64x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x128xf32, #blocked>
+    %s = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<64x128xf32, #blocked>
+    %p = arith.truncf %s : tensor<64x128xf32, #blocked> to tensor<64x128xbf16, #blocked>
+    %o = tt.dot_scaled %p, %w scale %scale_w, %cst lhs = bf16 rhs = e4m3 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<128x128xf8E4M3FN, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<64x128xf32, #blocked>
+    tt.return %o : tensor<64x128xf32, #blocked>
+  }
+
+  // COM: The result feeds A of another bf16 x mxfp4 dot: both stay chained along A, fit and are emulated.
+  // CHECK-LABEL: tt.func @chained_bf16_fp4_into_bf16_fp4(
+  // CHECK: tt.dot_scaled {{%.*}}, {{%.*}} scale {{%.*}}, {{%.*}} lhs = bf16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<64x128xf32, #mma{{[0-9]*}}>
+  // CHECK: tt.dot_scaled {{%.*}}, {{%.*}} scale {{%.*}}, {{%.*}} lhs = bf16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<64x128xf32, #mma{{[0-9]*}}>
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @chained_bf16_fp4_into_bf16_fp4(
+  // FN-NOT: ttig.emulated_mixed_fp4
+  // FN-NOT: ttg.fp4_to_fp
+  // FN-NOT: tt.trans
+  // FN: tt.return
+  tt.func @chained_bf16_fp4_into_bf16_fp4(%a: tensor<64x128xbf16, #blocked>, %b: tensor<64x128xi8, #blocked>, %scale_b: tensor<128x4xi8, #blocked1>, %w: tensor<64x128xi8, #blocked>, %scale_w: tensor<128x4xi8, #blocked1>) -> tensor<64x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x128xf32, #blocked>
+    %s = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<64x128xf32, #blocked>
+    %p = arith.truncf %s : tensor<64x128xf32, #blocked> to tensor<64x128xbf16, #blocked>
+    %o = tt.dot_scaled %p, %w scale %scale_w, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<64x128xf32, #blocked>
+    tt.return %o : tensor<64x128xf32, #blocked>
+  }
+}
