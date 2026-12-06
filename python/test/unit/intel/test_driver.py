@@ -881,6 +881,84 @@ def test_torch_sycl_runtime_of_installed_pytorch():
     assert runtime is not None and re.fullmatch(r"libsycl\.so(\.\d+)*|sycl\d*\.dll", runtime, re.IGNORECASE), runtime
 
 
+def _write_maps(path: pathlib.Path, files: list[str]):
+    """Writes a `/proc/self/maps` that maps each of `files`, after an anonymous mapping."""
+    lines = ["7f0000000000-7f0000001000 rw-p 00000000 00:00 0\n"]
+    lines += [
+        f"7f{i:010x}-7f{i + 1:010x} r-xp 00000000 08:01 {42 + i}                       {file}\n"
+        for i, file in enumerate(files, start=1)
+    ]
+    path.write_text("".join(lines))
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_loaded_sycl_runtime_reads_process_maps(tmp_path: pathlib.Path):
+    """The loaded runtime is the mapped file whose soname is PyTorch's, whatever the file is called."""
+    loaded = tmp_path / "a" / "lib" / "libsycl.so.9.0.0"
+    older = tmp_path / "b" / "lib" / "libsycl.so.8"
+    libc = tmp_path / "c" / "libc.so.6"
+    for library, soname in ((loaded, "libsycl.so.9"), (older, "libsycl.so.8"), (libc, "libc.so.6")):
+        library.parent.mkdir(parents=True)
+        _write_shared_library(library, soname)
+    maps = tmp_path / "maps"
+    # A library is mapped once per segment.
+    _write_maps(maps, [str(libc), str(loaded), str(loaded), str(older), str(loaded)])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) == os.path.realpath(loaded)
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.8", str(maps)) == os.path.realpath(older)
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.7", str(maps)) is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_loaded_sycl_runtime_is_unknown_with_two_copies(tmp_path: pathlib.Path):
+    """Two mapped files with PyTorch's soname do not tell which one PyTorch uses."""
+    copies = [tmp_path / name / "libsycl.so.9" for name in ("a", "b")]
+    for copy in copies:
+        copy.parent.mkdir()
+        _write_shared_library(copy, "libsycl.so.9")
+    maps = tmp_path / "maps"
+    _write_maps(maps, [str(copy) for copy in copies])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows has no /proc/self/maps")
+def test_loaded_sycl_runtime_ignores_deleted_and_unreadable(tmp_path: pathlib.Path):
+    """A runtime replaced on disk after it was loaded, or maps that cannot be read, tell nothing."""
+    maps = tmp_path / "maps"
+    _write_maps(maps, [str(tmp_path / "x" / "libsycl.so.9") + " (deleted)"])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) is None
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(tmp_path / "missing")) is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_holds_runtime_file(tmp_path: pathlib.Path):
+    """An installation holds the loaded runtime if its library directory has that very file under the soname."""
+    library = _make_sycl_install(tmp_path / "2025.3", "libsycl.so.9")
+    (tmp_path / "latest").symlink_to("2025.3")  # as oneAPI's `latest`
+    other = _make_sycl_install(tmp_path / "other", "libsycl.so.9")
+
+    assert sycl_runtime._holds_runtime_file([str(tmp_path / "latest" / "lib")], "libsycl.so.9", str(library))
+    assert not sycl_runtime._holds_runtime_file([str(other.parent)], "libsycl.so.9", str(library))
+    assert not sycl_runtime._holds_runtime_file([str(tmp_path / "nope")], "libsycl.so.9", str(library))
+
+
+def test_loaded_sycl_runtime_of_installed_pytorch():
+    """Once PyTorch is imported, its runtime is found among the files the process has loaded."""
+    if not sycl_runtime._torch_xpu_libraries() or not getattr(torch, "xpu", None) or not torch.xpu.is_available():
+        pytest.skip("the installed PyTorch has no XPU support")
+
+    runtime = sycl_runtime._torch_sycl_runtime()
+    loaded = sycl_runtime._loaded_sycl_runtime(runtime)
+
+    assert loaded and os.path.isfile(loaded), loaded
+    if sys.platform.startswith("win"):
+        assert os.path.basename(loaded).lower() == runtime.lower()
+    else:
+        assert sycl_runtime._soname(loaded) == runtime
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
 @pytest.mark.parametrize("torch_runtime, runs_icpx", [("libsycl.so.9", False), ("libsycl.so.8", True)])
 def test_helpers_built_without_icpx_for_pytorch_runtime(monkeypatch, request, tmp_path: pathlib.Path, torch_runtime,

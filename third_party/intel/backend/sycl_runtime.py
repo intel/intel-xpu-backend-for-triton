@@ -4,6 +4,7 @@ the lookup of the runtime PyTorch's XPU libraries link. `driver.find_sycl` uses 
 helpers against PyTorch's runtime. See https://github.com/intel/intel-xpu-backend-for-triton/issues/8200.
 """
 
+import ctypes
 import importlib.metadata
 import importlib.util
 import mmap
@@ -241,6 +242,70 @@ def _runtime_in(sycl_dirs: list[str]) -> str | None:
             if soname is not None:
                 return soname
     return None
+
+
+def _windows_module_path(name: str) -> str | None:
+    """Returns the path of the DLL named `name` this process has loaded; None if none, or not on Windows."""
+    if os.name != "nt":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel32.GetModuleHandleW.restype = ctypes.c_void_p
+    kernel32.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel32.GetModuleFileNameW.restype = ctypes.c_uint32
+    module = kernel32.GetModuleHandleW(name)
+    if not module:
+        return None
+    path = ctypes.create_unicode_buffer(32768)  # the longest path Windows allows
+    length = kernel32.GetModuleFileNameW(module, path, len(path))
+    return path.value if 0 < length < len(path) else None
+
+
+def _loaded_sycl_runtime(runtime: str, maps: str = "/proc/self/maps") -> str | None:
+    """Returns the file of the SYCL runtime named `runtime` (e.g. `libsycl.so.9`) this process has loaded.
+
+    Several installations can provide one soname, and which copy the loader takes depends on the
+    environment, e.g. `LD_LIBRARY_PATH` from oneAPI's `setvars.sh` before PyTorch's own RUNPATH. Only
+    the loaded copy's headers describe the runtime the helpers run on; the oldest headers of the
+    soname are the fallback when this cannot tell. On Linux the copy is the mapped file with that
+    soname. None if none is loaded, several are, or the process's mappings cannot be read.
+    """
+    if _WINDOWS:
+        return _windows_module_path(runtime)
+    try:
+        with open(maps) as mappings:
+            # address perms offset dev inode path, the path padded and possibly holding spaces
+            paths = {
+                fields[5]
+                for fields in (line.rstrip("\n").split(None, 5) for line in mappings)
+                if len(fields) == 6
+            }
+    except OSError:
+        return None
+    found = {
+        os.path.realpath(path)
+        for path in paths
+        if _LINUX_SYCL_RUNTIME.fullmatch(os.path.basename(path)) and _soname(path) == runtime
+    }
+    return found.pop() if len(found) == 1 else None
+
+
+def _holds_runtime_file(sycl_dirs: list[str], runtime: str, path: str) -> bool:
+    """Whether the installation with library directories `sycl_dirs` provides `path` as its runtime `runtime`.
+
+    True if one of them has that very file under the runtime's name; on Windows the DLL may also be
+    in the sibling `bin`, as `_windows_runtime_in` looks.
+    """
+    directories = list(sycl_dirs)
+    if _WINDOWS:
+        directories += [os.path.join(os.path.dirname(os.path.normpath(d)), "bin") for d in sycl_dirs]
+    for directory in directories:
+        try:
+            if os.path.samefile(os.path.join(directory, runtime), path):
+                return True
+        except OSError:  # no such file
+            continue
+    return False
 
 
 def _has_sycl_headers(include_dir: list[str]) -> bool:
