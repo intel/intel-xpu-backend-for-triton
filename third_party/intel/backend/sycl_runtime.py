@@ -204,16 +204,23 @@ def _torch_sycl_runtime() -> str | None:
     return next(iter(runtimes.values()))
 
 
+def _windows_dll_directories(sycl_dir: str) -> tuple[str, str]:
+    """Where the `syclN.dll` of the Windows SYCL installation whose library directory is `sycl_dir` is.
+
+    Beside the import library, or in the sibling `bin`: that is where oneAPI and the `intel-sycl-rt`
+    wheel keep it, with only `sycl.lib` in `lib`. The wheel's finder returns both directories,
+    `icpx`'s and `ONEAPI_ROOT`'s `lib` alone.
+    """
+    sycl_dir = os.path.normpath(sycl_dir)
+    return sycl_dir, os.path.join(os.path.dirname(sycl_dir), "bin")
+
+
 def _windows_runtime_in(sycl_dir: str) -> str | None:
     """Returns the `syclN.dll` of the Windows SYCL installation whose library directory is `sycl_dir`.
 
-    The DLL is beside the import library, or in the sibling `bin`: that is where oneAPI and the
-    `intel-sycl-rt` wheel keep it, with only `sycl.lib` in `lib`. The wheel's finder returns both
-    directories, `icpx`'s and `ONEAPI_ROOT`'s `lib` alone. None if there is no DLL, or several:
-    the names do not tell which one `sycl.lib` links.
+    None if there is no DLL, or several: the names do not tell which one `sycl.lib` links.
     """
-    sycl_dir = os.path.normpath(sycl_dir)
-    for directory in (sycl_dir, os.path.join(os.path.dirname(sycl_dir), "bin")):
+    for directory in _windows_dll_directories(sycl_dir):
         try:
             dlls = [name for name in os.listdir(directory) if _WINDOWS_SYCL_RUNTIME.fullmatch(name)]
         except OSError:
@@ -295,11 +302,12 @@ def _holds_runtime_file(sycl_dirs: list[str], runtime: str, path: str) -> bool:
     """Whether the installation with library directories `sycl_dirs` provides `path` as its runtime `runtime`.
 
     True if one of them has that very file under the runtime's name; on Windows the DLL may also be
-    in the sibling `bin`, as `_windows_runtime_in` looks.
+    in the sibling `bin`.
     """
-    directories = list(sycl_dirs)
     if _WINDOWS:
-        directories += [os.path.join(os.path.dirname(os.path.normpath(d)), "bin") for d in sycl_dirs]
+        directories = [directory for sycl_dir in sycl_dirs for directory in _windows_dll_directories(sycl_dir)]
+    else:
+        directories = sycl_dirs
     for directory in directories:
         try:
             if os.path.samefile(os.path.join(directory, runtime), path):
