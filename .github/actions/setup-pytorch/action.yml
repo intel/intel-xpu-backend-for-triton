@@ -128,12 +128,15 @@ runs:
           ONEAPI_LINK=""
           ONEAPI_KEY="$ONEAPI_VERSION"
           KEY_PREFIX=pytorch-windows
+          # Hash the committed blobs: runners differ in core.autocrlf, so the checked-out bytes differ
+          PATCH_HASH=$(git ls-tree -r HEAD -- scripts/patch-pytorch.sh scripts/patch | sha256sum - | cut -d\  -f1)
         else
           ONEAPI_LINK=$(readlink /opt/intel/oneapi || true)
           ONEAPI_KEY=$(sha256sum /opt/intel/installed.txt 2> /dev/null | cut -d\  -f1 || true)
           KEY_PREFIX=pytorch
+          PATCH_HASH="${{ hashFiles('scripts/patch-pytorch.sh', 'scripts/patch/**') }}"
         fi
-        PYTORCH_CACHE_KEY=$(echo $PYTHON_VERSION $PYTORCH_COMMIT_ID ${{ hashFiles('scripts/patch-pytorch.sh', 'scripts/patch/**') }} ${{ inputs.mode }}${ONEAPI_KEY}${ONEAPI_LINK} ${{ inputs.lts }} | sha256sum - | cut -d\  -f1)
+        PYTORCH_CACHE_KEY=$(echo $PYTHON_VERSION $PYTORCH_COMMIT_ID $PATCH_HASH ${{ inputs.mode }}${ONEAPI_KEY}${ONEAPI_LINK} ${{ inputs.lts }} | sha256sum - | cut -d\  -f1)
         echo "PYTORCH_CACHE_KEY=$PYTORCH_CACHE_KEY" | tee -a "$GITHUB_ENV"
         echo "pytorch_cache_key=$KEY_PREFIX-$PYTORCH_CACHE_KEY-$CACHE_NUMBER" >> "$GITHUB_OUTPUT"
 
