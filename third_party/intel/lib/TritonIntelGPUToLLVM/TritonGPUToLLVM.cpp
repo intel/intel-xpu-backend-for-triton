@@ -197,10 +197,19 @@ struct ConvertTritonGPUToLLVM
 
     fixUpLoopAnnotation(mod);
 
-    // `tl.assume` facts are consumed by the Triton passes and the lowering
-    // above. Handing them on to LLVM lets O3 turn `srem` into `urem` and fold
-    // `urem(pid * N + i, N)` to `i`, which collapses the kernel into a single
-    // basic block that IGC on Xe2 schedules incorrectly (issue #9084).
+    // `tl.assume` facts are consumed by the Triton passes, e.g. TTIR
+    // `SimplifySignedArithmetic` uses `tl.assume(pid_n >= 0)` to turn a signed
+    // remainder into an unsigned one. They are of no further use here, and once
+    // they reach LLVM they let O3 fold the epilogue mask `idx_n < N` of the
+    // Inductor bmm template into `icmp eq i32 %pid_n, 0`. That collapses the
+    // kernel into a single basic block, which IGC on Xe2 schedules incorrectly
+    // (the kernel hangs, issue #9084).
+    //
+    // This runs for every target: keeping the assumes in LLVM has no known
+    // performance benefit, and their use in the Triton passes is not affected.
+    //
+    // FIXME: workaround for an IGC (Xe2 SWSB) scheduling bug, see #9084. Remove
+    // once IGC is fixed.
     mod.walk([](LLVM::AssumeOp assumeOp) { assumeOp.erase(); });
 
     mod.walk([&](LLVM::LLVMFuncOp funcOp) {
