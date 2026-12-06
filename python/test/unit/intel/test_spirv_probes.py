@@ -51,7 +51,9 @@ def isolated_probe_caches(monkeypatch, tmp_path):
 
 
 def _make_target(driver_version, **tgt_prop):
-    props = {"driver_version": driver_version, "__intel_already_queried_extensions__": True}
+    props = {
+        "driver_version": driver_version, "sub_group_sizes": [16, 32], "__intel_already_queried_extensions__": True
+    }
     props.update(tgt_prop)
     return GPUTarget("xpu", props, warp_size=32)
 
