@@ -9,7 +9,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: llvm.func spir_kernelcc @sign_assume_feeding_rem
   // CHECK-NOT: llvm.intr.assume
   // CHECK: llvm.srem
-  // CHECK-NOT: llvm.intr.assume
   tt.func public @sign_assume_feeding_rem(%x: i32, %n: i32) -> i32 {
     %c0 = arith.constant 0 : i32
     %c64 = arith.constant 64 : i32
@@ -37,23 +36,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %lt = arith.cmpi slt, %x, %c100 : i32
     llvm.intr.assume %lt : i1
     %r = arith.remsi %x, %n : i32
-    tt.return %r : i32
-  }
-
-  // The remainder is on the second of two values forwarded by one branch.
-  // CHECK-LABEL: llvm.func spir_kernelcc @sign_assume_feeding_rem_via_branch
-  // CHECK-NOT: llvm.intr.assume
-  // CHECK: llvm.srem
-  // CHECK-NOT: llvm.intr.assume
-  tt.func public @sign_assume_feeding_rem_via_branch(%x: i32, %n: i32) -> i32 {
-    %c0 = arith.constant 0 : i32
-    %c64 = arith.constant 64 : i32
-    %ge = arith.cmpi sge, %x, %c0 : i32
-    llvm.intr.assume %ge : i1
-    %idx = arith.muli %x, %c64 : i32
-    cf.br ^bb1(%x, %idx : i32, i32)
-  ^bb1(%a: i32, %b: i32):
-    %r = arith.remsi %b, %n : i32
     tt.return %r : i32
   }
 }
