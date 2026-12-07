@@ -293,7 +293,7 @@ From `conftest.py`:
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `TRITON_TEST_SKIPLIST_DIR` | `scripts/skiplist/default` | Skip and xfail list directory |
-| `TEST_UNSKIP` | `false` | Ignore skip/xfail decorators and the skip and xfail lists |
+| `TEST_UNSKIP` | `false` | Set by `test-triton.sh --unskip`. Drops the skip and xfail lists, no-ops runtime `pytest.skip()` under `python/test/` (not `skipif` markers), forces ignore-errors |
 | `TRITON_INTERPRET` | — | Run in interpreter mode (no GPU) |
 | `PYTEST_MAX_PROCESSES` | 8 | Parallel worker count |
 
