@@ -66,6 +66,10 @@ def get_matmul_autotune_configs() -> List[triton.Config]:
             num_stages=2, num_warps=4),
     ]
 
+    configs.append(
+        triton.Config(
+            {'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 1, 'grf_mode': '256'},
+            num_stages=2, num_warps=32))
     return configs
 
 
@@ -326,6 +330,8 @@ X_VALS = [  #
     [1, 8192, 1024, 16384],
     [1, 8192, 4096, 4096],
     [1, 8192, 4096, 16384],
+    [1, 8192, 6144, 12288],
+    [1, 8192, 6144, 24576],
     [1, 8192, 8192, 8192],
     [1, 16384, 1024, 8192],
     [1, 16384, 4096, 8192],
