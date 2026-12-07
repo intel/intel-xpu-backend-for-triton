@@ -998,6 +998,17 @@ bool isMemoryRowMajor(Operation *op) {
   return !mode || *mode == BlockIOMode::RowMajor;
 }
 
+bool isInnerDimsTranspose(ArrayRef<int32_t> order) {
+  unsigned rank = order.size();
+  if (rank < 2)
+    return false;
+  for (unsigned i = 0; i + 2 < rank; ++i)
+    if (order[i] != static_cast<int32_t>(i))
+      return false;
+  return order[rank - 2] == static_cast<int32_t>(rank - 1) &&
+         order[rank - 1] == static_cast<int32_t>(rank - 2);
+}
+
 bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
   if (!loadOp->hasAttr(TritonIntelGPUDialect::getBlockIOAttrName()))
     return false;
@@ -1018,7 +1029,7 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
-    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
   if (!isBlockIOEligible(op, tensorTy))
     return false;
 
@@ -1043,13 +1054,11 @@ bool isDescriptorLoadLowerableTo2DBlock(
   unsigned descRank = descType.getBlockType().getRank();
   assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
-  bool memoryRowMajor = isMemoryRowMajor(op);
-
   // Validate that tile computation will succeed during LLVM lowering.
   bool oneMatrixPerLoadForBT =
       op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
 
-  unsigned contiguousDim = memoryRowMajor ? rank - 1 : rank - 2;
+  unsigned contiguousDim = transposed ? rank - 2 : rank - 1;
   auto encoding = dyn_cast_if_present<triton::gpu::DistributedEncodingTrait>(
       tensorTy.getEncoding());
   if (!encoding) {

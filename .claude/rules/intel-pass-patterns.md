@@ -94,7 +94,7 @@ struct CoalescePass
 
 For independent, local rewrites where operations can be transformed individually.
 
-**Examples**: AccelerateMatmul, OptimizeDotOperands, ReduceDataDuplication
+**Examples**: AccelerateMatmul, ReduceDataDuplication
 
 ```cpp
 #define GEN_PASS_DEF_TRITONINTELGPUACCELERATEMATMUL
