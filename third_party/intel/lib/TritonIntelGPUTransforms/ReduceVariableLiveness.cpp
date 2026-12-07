@@ -7,9 +7,9 @@
 
 #include "Dialect/TritonIntelGPU/IR/Attributes.h"
 #include "Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Analysis/AliasAnalysis.h"
 #include "intel/include/Analysis/DPAS.h"
 #include "intel/include/Analysis/RegisterPressure.h"
-#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
@@ -27,6 +27,7 @@ using namespace mlir;
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 namespace ttgi = mlir::triton::gpu::intel;
+namespace tti = mlir::triton::intel;
 
 using TensorValue = TypedValue<RankedTensorType>;
 
@@ -114,43 +115,23 @@ bool isLoadCandidate(tt::DescriptorLoadOp loadOp, Type expectedElementType,
   return true;
 }
 
-/// Return true if any operation strictly between \p start and \p end may write
-/// memory that a global load reads. \p start and \p end must be in the same
-/// block, with \p start before \p end. Shared-memory writes (e.g. the SLM
-/// round trip of a `tt.trans`) cannot change what a global load reads, so they
-/// are skipped.
-bool crossesAliasingWrite(Operation *start, Operation *end) {
-  assert(start->getBlock() == end->getBlock() && "expecting the same block");
-  for (Operation *op = start->getNextNode(); op && op != end;
+/// Return true if any operation strictly between \p loadOp and \p end may
+/// clobber what \p loadOp reads (`AliasAnalysis::mayClobber` for the load's
+/// descriptor). \p loadOp and \p end must be in the same block, with \p loadOp
+/// before \p end.
+bool crossesAliasingWrite(tt::DescriptorLoadOp loadOp, Operation *end) {
+  assert(loadOp->getBlock() == end->getBlock() && "expecting the same block");
+  for (Operation *op = loadOp->getNextNode(); op && op != end;
        op = op->getNextNode())
-    if (ttgi::mayWriteMemory(op, /*ignoreSharedMemory=*/true))
+    if (tti::AliasAnalysis::mayClobber(op, loadOp.getDesc()))
       return true;
-  return false;
-}
-
-/// As `ttgi::mayWriteMemory` (shared memory ignored), but a barrier counts only
-/// if it orders global writes (`ttg.barrier all`, from `tl.debug_barrier`);
-/// split barriers, which the pipeliner adds for performance, never count.
-bool mayWriteGlobalMemory(Operation *op) {
-  if (isa<tt::TritonGEN::SplitBarrierArriveOp,
-          tt::TritonGEN::SplitBarrierWaitOp>(op))
-    return false;
-  if (auto barrier = dyn_cast<ttg::BarrierOp>(op))
-    return barrier.hasGlobalWrite();
-  if (!op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
-      isa<MemoryEffectOpInterface>(op))
-    return ttgi::mayWriteMemory(op, /*ignoreSharedMemory=*/true);
-  for (Region &region : op->getRegions())
-    for (Operation &nestedOp : region.getOps())
-      if (mayWriteGlobalMemory(&nestedOp))
-        return true;
   return false;
 }
 
 /// Return true if a write between \p loadOp and a copy of it in or right after
 /// \p forOp may change what the copy reads. The op of the load's block holding
 /// \p forOp is checked whole: an enclosing loop runs its later ops in between.
-/// No alias analysis: any op `mayWriteGlobalMemory` reports counts.
+/// Any op `AliasAnalysis::mayClobber` reports for the load's descriptor counts.
 bool movedLoadCrossesAliasingWrite(tt::DescriptorLoadOp loadOp,
                                    scf::ForOp forOp) {
   Operation *loopAncestor =
@@ -160,7 +141,9 @@ bool movedLoadCrossesAliasingWrite(tt::DescriptorLoadOp loadOp,
   return llvm::any_of(
       llvm::make_range(std::next(Block::iterator(loadOp)),
                        std::next(Block::iterator(loopAncestor))),
-      [](Operation &op) { return mayWriteGlobalMemory(&op); });
+      [&](Operation &op) {
+        return tti::AliasAnalysis::mayClobber(&op, loadOp.getDesc());
+      });
 }
 
 /// The first use in its loop body that \p loadOp is sunk to, or null when it

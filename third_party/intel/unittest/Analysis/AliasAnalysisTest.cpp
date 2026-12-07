@@ -1,4 +1,5 @@
 #include "intel/include/Analysis/AliasAnalysis.h"
+#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -6,6 +7,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/Parser/Parser.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include <gmock/gmock.h>
@@ -24,7 +26,12 @@ public:
     ctx.getOrLoadDialect<triton::TritonDialect>();
     ctx.getOrLoadDialect<triton::gpu::TritonGPUDialect>();
     ctx.getOrLoadDialect<triton::gpu::intel::TritonIntelGPUDialect>();
+    ctx.getOrLoadDialect<triton::TritonGEN::TritonGENDialect>();
     builder = std::make_unique<OpBuilder>(&ctx);
+  }
+
+  OwningOpRef<ModuleOp> parse(StringRef ir) {
+    return parseSourceString<ModuleOp>(ir, &ctx);
   }
 
   // Returns an owning handle to the module so the caller controls its
@@ -109,7 +116,8 @@ TEST_F(AliasAnalysisTest, TwoLoadsSameArgDifferentOffsets) {
 }
 
 // Distinct pointer arguments may alias: the caller can pass one buffer for
-// both, so every pair of args below is MayAlias (GH#8987).
+// both, so every pair of args below is MayAlias (GH#8987). The cache-hint
+// heuristic assumes they do not overlap.
 TEST_F(AliasAnalysisTest, TwoLoadsDistinctArgs) {
   OwningOpRef<ModuleOp> module = createModule();
   auto ptrType = getPtrType(builder->getF16Type());
@@ -127,6 +135,12 @@ TEST_F(AliasAnalysisTest, TwoLoadsDistinctArgs) {
               ::testing::ElementsAre(load2.getOperation()));
   EXPECT_THAT(analysis.getAliasingMemOps(load2),
               ::testing::ElementsAre(load1.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load1.getOperation()),
+      ::testing::IsEmpty());
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load2.getOperation()),
+      ::testing::IsEmpty());
 }
 
 TEST_F(AliasAnalysisTest, LoadAndStoreSameArg) {
@@ -152,6 +166,10 @@ TEST_F(AliasAnalysisTest, LoadAndStoreSameArg) {
   mlir::triton::intel::AliasAnalysis analysis(funcOp);
   EXPECT_THAT(analysis.getAliasingMemOps(load),
               ::testing::Contains(storeOp.getOperation()));
+  // The cache-hint heuristic keeps ops on the same argument as peers.
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load.getOperation()),
+      ::testing::ElementsAre(storeOp.getOperation()));
 }
 
 TEST_F(AliasAnalysisTest, LoadAndStoreDistinctArgs) {
@@ -172,6 +190,9 @@ TEST_F(AliasAnalysisTest, LoadAndStoreDistinctArgs) {
   mlir::triton::intel::AliasAnalysis analysis(funcOp);
   EXPECT_THAT(analysis.getAliasingMemOps(load),
               ::testing::ElementsAre(storeOp.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load.getOperation()),
+      ::testing::IsEmpty());
 }
 
 TEST_F(AliasAnalysisTest, SCFForIterCarriedPointer_JoinsWithInit) {
@@ -248,6 +269,9 @@ TEST_F(AliasAnalysisTest, OpaqueLoadAliasesOpaqueAtomic) {
   mlir::triton::intel::AliasAnalysis analysis(funcOp);
   EXPECT_THAT(analysis.getAliasingMemOps(loadOp),
               ::testing::Contains(atomicOp.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(loadOp.getOperation()),
+      ::testing::Contains(atomicOp.getOperation()));
 }
 
 TEST_F(AliasAnalysisTest, AtomicOnDistinctArgAliasesLoad) {
@@ -276,6 +300,9 @@ TEST_F(AliasAnalysisTest, AtomicOnDistinctArgAliasesLoad) {
   mlir::triton::intel::AliasAnalysis analysis(funcOp);
   EXPECT_THAT(analysis.getAliasingMemOps(load),
               ::testing::ElementsAre(atomicOp.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load.getOperation()),
+      ::testing::IsEmpty());
 }
 
 TEST_F(AliasAnalysisTest, OpaquePointerAliasesResolvedPointer) {
@@ -320,6 +347,22 @@ TEST_F(AliasAnalysisTest, OpaquePointerAliasesResolvedPointer) {
   // Resolved-vs-resolved distinct args MayAlias too.
   EXPECT_THAT(analysis.getAliasingMemOps(resolvedLoadA),
               ::testing::Contains(resolvedLoadB.getOperation()));
+
+  // The heuristic keeps the opaque load as a peer of both resolved loads, but
+  // assumes the two distinct arguments do not overlap.
+  auto heuristic = [&](Operation *op) {
+    return analysis.getCacheHintPeersAssumingDistinctArgs(op);
+  };
+  EXPECT_THAT(heuristic(opaqueLoad),
+              ::testing::Contains(resolvedLoadA.getOperation()));
+  EXPECT_THAT(heuristic(opaqueLoad),
+              ::testing::Contains(resolvedLoadB.getOperation()));
+  EXPECT_THAT(heuristic(resolvedLoadA),
+              ::testing::Contains(opaqueLoad.getOperation()));
+  EXPECT_THAT(heuristic(resolvedLoadB),
+              ::testing::Contains(opaqueLoad.getOperation()));
+  EXPECT_THAT(heuristic(resolvedLoadA), ::testing::Not(::testing::Contains(
+                                            resolvedLoadB.getOperation())));
 }
 
 TEST_F(AliasAnalysisTest, ConvertLayoutPointerPassThrough) {
@@ -429,6 +472,9 @@ TEST_F(AliasAnalysisTest, DescriptorLoadAndDescriptorStoreSameBase) {
   mlir::triton::intel::AliasAnalysis analysis(funcOp);
   EXPECT_THAT(analysis.getAliasingMemOps(dload),
               ::testing::Contains(storeOp.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(dload.getOperation()),
+      ::testing::ElementsAre(storeOp.getOperation()));
 }
 
 TEST_F(AliasAnalysisTest, DescriptorLoadAndRawLoadSameBase) {
@@ -519,6 +565,11 @@ TEST_F(AliasAnalysisTest, DescriptorLoadAndStoresDistinctBases) {
   EXPECT_THAT(
       analysis.getAliasingMemOps(dload),
       ::testing::ElementsAre(dstore.getOperation(), rawStore.getOperation()));
+  // tt.make_tensor_descriptor is Pure, so the heuristic sees only the stores,
+  // both rooted in baseB.
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(dload.getOperation()),
+      ::testing::IsEmpty());
 }
 
 TEST_F(AliasAnalysisTest, DescriptorLoadThroughSCFForIterArg) {
@@ -585,6 +636,9 @@ TEST_F(AliasAnalysisTest, DescriptorLoadThroughSCFForIterArg) {
               ::testing::Contains(rawload.getOperation()));
   EXPECT_THAT(analysis.getAliasingMemOps(rawload),
               ::testing::Contains(dload.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(dload.getOperation()),
+      ::testing::ElementsAre(rawload.getOperation()));
 }
 
 // ===----------------------------------------------------------------------===//
@@ -661,28 +715,49 @@ TEST_F(AliasAnalysisTest, DescriptorThroughSCFIfMismatch) {
 
 TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithNoPointerIsPeer) {
   // Verify that ops implementing MemoryEffectOpInterface with Read/Write
-  // effects (but not in the 9 modeled types) are tracked as universal peers.
+  // effects (but not in the modeled types) are tracked as universal peers.
   // `tt.print` has MemWrite<GlobalMemory> and takes no pointer operands
   // (only a string prefix + optional variadic scalar args), so it becomes
   // a tracked op with a null pointer slot — a universal MayAlias peer.
   OwningOpRef<ModuleOp> module = createModule();
   auto ptrType = getPtrType(builder->getF32Type());
-  auto funcOp = createFunctionWithReturn(*module, "test_func", {ptrType});
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
   auto loc = builder->getUnknownLoc();
   auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
 
   auto loadA = makeLoad(argA);
   auto printOp =
       triton::PrintOp::create(*builder, loc, builder->getStringAttr("dbg"),
                               /*hex=*/builder->getBoolAttr(false), ValueRange{},
                               builder->getDenseI32ArrayAttr({}));
+  auto loadB = makeLoad(argB);
 
   mlir::triton::intel::AliasAnalysis analysis(funcOp);
-  // The print op and the load are each other's only peer.
-  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
-              ::testing::ElementsAre(printOp.getOperation()));
-  EXPECT_THAT(analysis.getAliasingMemOps(printOp.getOperation()),
-              ::testing::ElementsAre(loadA.getOperation()));
+  EXPECT_THAT(
+      analysis.getAliasingMemOps(loadA),
+      ::testing::ElementsAre(printOp.getOperation(), loadB.getOperation()));
+  EXPECT_THAT(
+      analysis.getAliasingMemOps(printOp.getOperation()),
+      ::testing::ElementsAre(loadA.getOperation(), loadB.getOperation()));
+  EXPECT_THAT(
+      analysis.getAliasingMemOps(loadB),
+      ::testing::ElementsAre(loadA.getOperation(), printOp.getOperation()));
+
+  auto heuristic = [&](Operation *op) {
+    return analysis.getCacheHintPeersAssumingDistinctArgs(op);
+  };
+  // The heuristic assumes the distinct-arg loads do not overlap.
+  EXPECT_THAT(heuristic(loadA),
+              ::testing::Not(::testing::Contains(loadB.getOperation())));
+  EXPECT_THAT(heuristic(loadB),
+              ::testing::Not(::testing::Contains(loadA.getOperation())));
+  // The print op is a universal peer of both loads, and symmetrically.
+  EXPECT_THAT(heuristic(loadA), ::testing::Contains(printOp.getOperation()));
+  EXPECT_THAT(heuristic(loadB), ::testing::Contains(printOp.getOperation()));
+  EXPECT_THAT(heuristic(printOp), ::testing::Contains(loadA.getOperation()));
+  EXPECT_THAT(heuristic(printOp), ::testing::Contains(loadB.getOperation()));
 }
 
 TEST_F(AliasAnalysisTest, NonMemoryOpsDoNotPessimize) {
@@ -714,6 +789,12 @@ TEST_F(AliasAnalysisTest, NonMemoryOpsDoNotPessimize) {
               ::testing::ElementsAre(load2.getOperation()));
   EXPECT_THAT(analysis.getAliasingMemOps(load2),
               ::testing::ElementsAre(load1.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load1.getOperation()),
+      ::testing::IsEmpty());
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load2.getOperation()),
+      ::testing::IsEmpty());
 }
 
 TEST_F(AliasAnalysisTest, OpaqueDescriptorPropagatesUnknown) {
@@ -772,6 +853,230 @@ TEST_F(AliasAnalysisTest, OpaqueDescriptorPropagatesUnknown) {
   // The opaque descriptor should MayAlias loadA (and symmetrically loadB).
   EXPECT_THAT(analysis.getAliasingMemOps(dload),
               ::testing::Contains(loadA.getOperation()));
+}
+
+TEST_F(AliasAnalysisTest, HeuristicUnboundEffectIsUniversalPeer) {
+  // Impure inline asm declares a global write that names no operand, so the
+  // heuristic lists it as a peer of a load through another argument, whatever
+  // pointer operand it takes. A volatile tt.load declares such a write too, but
+  // writes nothing: it is not a peer of the load through the other argument.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getI16Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto arg0 = funcOp.getArgument(0);
+  auto arg1 = funcOp.getArgument(1);
+
+  auto asmOp = triton::ElementwiseInlineAsmOp::create(
+      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
+      /*constraints=*/"=r,r", /*pure=*/false, /*packed_element=*/1,
+      ValueRange{arg1});
+  auto volatileLoad =
+      triton::LoadOp::create(*builder, loc, arg1, /*isVolatile=*/true);
+  auto load = makeLoad(arg0);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  auto heuristic = [&](Operation *op) {
+    return analysis.getCacheHintPeersAssumingDistinctArgs(op);
+  };
+  EXPECT_THAT(heuristic(load), ::testing::ElementsAre(asmOp.getOperation()));
+  EXPECT_THAT(heuristic(asmOp), ::testing::Contains(load.getOperation()));
+  EXPECT_THAT(heuristic(volatileLoad),
+              ::testing::Not(::testing::Contains(load.getOperation())));
+}
+
+TEST_F(AliasAnalysisTest, TtigDescriptorScatterResolvedToBase) {
+  // ttig.descriptor_scatter resolves to its descriptor's base pointer, as
+  // tt.descriptor_scatter does: the heuristic separates it from a load through
+  // another argument; the sound query still lists it.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto baseB = funcOp.getArgument(1);
+
+  auto i32Type = builder->getI32Type();
+  auto i64Type = builder->getI64Type();
+  auto c128 = arith::ConstantOp::create(*builder, loc, i32Type,
+                                        builder->getI32IntegerAttr(128));
+  auto c64 = arith::ConstantOp::create(*builder, loc, i32Type,
+                                       builder->getI32IntegerAttr(64));
+  auto c64_i64 = arith::ConstantOp::create(*builder, loc, i64Type,
+                                           builder->getI64IntegerAttr(64));
+  auto c1 = arith::ConstantOp::create(*builder, loc, i64Type,
+                                      builder->getI64IntegerAttr(1));
+  auto idx0 = arith::ConstantOp::create(*builder, loc, i32Type,
+                                        builder->getI32IntegerAttr(0));
+
+  auto descType =
+      triton::TensorDescType::get({1, 64}, builder->getF32Type(), Attribute{});
+  auto descB = triton::MakeTensorDescOp::create(*builder, loc, descType, baseB,
+                                                ValueRange{c128, c64},
+                                                ValueRange{c64_i64, c1});
+  auto offsetsType = RankedTensorType::get({8}, i32Type);
+  auto xOffsets = arith::ConstantOp::create(
+      *builder, loc, offsetsType,
+      DenseElementsAttr::get(offsetsType, builder->getI32IntegerAttr(0)));
+  auto srcType = RankedTensorType::get({8, 64}, builder->getF32Type());
+  auto src = arith::ConstantOp::create(
+      *builder, loc, srcType,
+      DenseElementsAttr::get(srcType, builder->getF32FloatAttr(1.0)));
+  auto scatter = triton::gpu::intel::DescriptorScatterOp::create(
+      *builder, loc, descB, xOffsets, idx0, src);
+  auto load = makeLoad(argA);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(load),
+              ::testing::ElementsAre(scatter.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load.getOperation()),
+      ::testing::IsEmpty());
+}
+
+TEST_F(AliasAnalysisTest, TtigDescriptorGatherResolvedToBase) {
+  // ttig.descriptor_gather resolves to its descriptor's base pointer: the
+  // heuristic keeps a store to that base as a peer and separates a store to
+  // another argument; the sound query lists both.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto baseB = funcOp.getArgument(1);
+
+  auto i32Type = builder->getI32Type();
+  auto i64Type = builder->getI64Type();
+  auto c128 = arith::ConstantOp::create(*builder, loc, i32Type,
+                                        builder->getI32IntegerAttr(128));
+  auto c64 = arith::ConstantOp::create(*builder, loc, i32Type,
+                                       builder->getI32IntegerAttr(64));
+  auto c64_i64 = arith::ConstantOp::create(*builder, loc, i64Type,
+                                           builder->getI64IntegerAttr(64));
+  auto c1 = arith::ConstantOp::create(*builder, loc, i64Type,
+                                      builder->getI64IntegerAttr(1));
+  auto idx0 = arith::ConstantOp::create(*builder, loc, i32Type,
+                                        builder->getI32IntegerAttr(0));
+
+  auto descType =
+      triton::TensorDescType::get({1, 64}, builder->getF32Type(), Attribute{});
+  auto descB = triton::MakeTensorDescOp::create(*builder, loc, descType, baseB,
+                                                ValueRange{c128, c64},
+                                                ValueRange{c64_i64, c1});
+  auto offsetsType = RankedTensorType::get({8}, i32Type);
+  auto xOffsets = arith::ConstantOp::create(
+      *builder, loc, offsetsType,
+      DenseElementsAttr::get(offsetsType, builder->getI32IntegerAttr(0)));
+  auto resultType = RankedTensorType::get({8, 64}, builder->getF32Type());
+  auto gather = triton::gpu::intel::DescriptorGatherOp::create(
+      *builder, loc, resultType, descB, xOffsets, idx0);
+  auto value = arith::ConstantOp::create(*builder, loc, builder->getF32Type(),
+                                         builder->getF32FloatAttr(1.0));
+  auto storeB = triton::StoreOp::create(*builder, loc, baseB, value);
+  auto storeA = triton::StoreOp::create(*builder, loc, argA, value);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(
+      analysis.getAliasingMemOps(gather.getOperation()),
+      ::testing::ElementsAre(storeB.getOperation(), storeA.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(gather.getOperation()),
+      ::testing::ElementsAre(storeB.getOperation()));
+}
+
+TEST_F(AliasAnalysisTest, CallIsUniversalPeer) {
+  // A tt.call has no effect interface; a noinline callee may touch any memory,
+  // so the call is a peer of every op in both queries, whatever it is passed.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto arg0 = funcOp.getArgument(0);
+  auto arg1 = funcOp.getArgument(1);
+
+  auto call = triton::CallOp::create(*builder, loc, StringRef("callee"),
+                                     TypeRange{}, ValueRange{arg1});
+  auto load = makeLoad(arg0);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(load),
+              ::testing::ElementsAre(call.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(call.getOperation()),
+              ::testing::ElementsAre(load.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load.getOperation()),
+      ::testing::ElementsAre(call.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(call.getOperation()),
+      ::testing::ElementsAre(load.getOperation()));
+}
+
+TEST_F(AliasAnalysisTest, QueryCreatedAfterConstructionGetsEveryTrackedOp) {
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF16Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto arg0 = funcOp.getArgument(0);
+  auto arg1 = funcOp.getArgument(1);
+
+  auto value = arith::ConstantOp::create(*builder, loc, builder->getF16Type(),
+                                         builder->getF16FloatAttr(1.0));
+  auto storeOp = triton::StoreOp::create(*builder, loc, arg1, value);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  auto load = makeLoad(arg0);
+  EXPECT_THAT(analysis.getAliasingMemOps(load),
+              ::testing::Contains(storeOp.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(load.getOperation()),
+      ::testing::Contains(storeOp.getOperation()));
+}
+
+TEST_F(AliasAnalysisTest, NoInterfaceQueryGetsEveryTrackedOp) {
+  // ttg.barrier has no effect interface, so it is not collected; it may still
+  // touch memory, so it gets every tracked op.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF16Type());
+  auto funcOp = createFunctionWithReturn(*module, "test_func", {ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto arg0 = funcOp.getArgument(0);
+
+  auto load = makeLoad(arg0);
+  auto barrier = triton::gpu::BarrierOp::create(*builder, loc,
+                                                triton::gpu::AddrSpace::Local);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(barrier.getOperation()),
+              ::testing::ElementsAre(load.getOperation()));
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(barrier.getOperation()),
+      ::testing::ElementsAre(load.getOperation()));
+}
+
+TEST_F(AliasAnalysisTest, PureQueryGetsNoPeer) {
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF16Type());
+  auto funcOp = createFunctionWithReturn(*module, "test_func", {ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto arg0 = funcOp.getArgument(0);
+
+  makeLoad(arg0);
+  auto i32Type = builder->getI32Type();
+  auto c0 = arith::ConstantOp::create(*builder, loc, i32Type,
+                                      builder->getI32IntegerAttr(0));
+  auto sum = arith::AddIOp::create(*builder, loc, c0, c0);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(sum.getOperation()),
+              ::testing::IsEmpty());
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(sum.getOperation()),
+      ::testing::IsEmpty());
 }
 
 // ===----------------------------------------------------------------------===//
@@ -890,6 +1195,225 @@ TEST_F(AliasAnalysisTest, PointerRootsKnownThroughScfForIterArg) {
   auto result = analysis.getPointerRoots(iter);
   EXPECT_EQ(result.kind, AliasAnalysis::PointerRootKind::Known);
   EXPECT_THAT(result.roots, ::testing::ElementsAre(arg0));
+}
+
+// ===----------------------------------------------------------------------===//
+// Test mayClobber (static: no AliasAnalysis is constructed)
+// ===----------------------------------------------------------------------===//
+
+/// The ops of type `OpT` in `module`, in walk (post) order.
+template <typename OpT> SmallVector<Operation *> opsOfType(ModuleOp module) {
+  SmallVector<Operation *> ops;
+  module.walk([&](OpT op) { ops.push_back(op.getOperation()); });
+  return ops;
+}
+
+/// The pointer of the first tt.load in `module`.
+Value firstLoadPtr(ModuleOp module) {
+  return cast<triton::LoadOp>(opsOfType<triton::LoadOp>(module).front())
+      .getPtr();
+}
+
+TEST_F(AliasAnalysisTest, MayClobberStoreOnOtherArg) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %one = arith.constant 1.000000e+00 : f32
+      tt.store %b, %one : !tt.ptr<f32>
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *store = opsOfType<triton::StoreOp>(*module).front();
+  EXPECT_TRUE(AliasAnalysis::mayClobber(store, firstLoadPtr(*module)));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberLoadDoesNot) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %y = tt.load %b : !tt.ptr<f32>
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *otherLoad = opsOfType<triton::LoadOp>(*module)[1];
+  EXPECT_FALSE(AliasAnalysis::mayClobber(otherLoad, firstLoadPtr(*module)));
+}
+
+// A volatile tt.load declares a write: no read moves across it.
+TEST_F(AliasAnalysisTest, MayClobberVolatileLoad) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %y = tt.load %b {isVolatile = true} : !tt.ptr<f32>
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *volatileLoad = opsOfType<triton::LoadOp>(*module)[1];
+  EXPECT_TRUE(AliasAnalysis::mayClobber(volatileLoad, firstLoadPtr(*module)));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberCall) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func private @callee(%p: !tt.ptr<f32>) attributes {noinline = true} {
+      tt.return
+    }
+    tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      tt.call @callee(%b) : (!tt.ptr<f32>) -> ()
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *call = opsOfType<triton::CallOp>(*module).front();
+  EXPECT_TRUE(AliasAnalysis::mayClobber(call, firstLoadPtr(*module)));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberAtomicRelaxedAndAcqRel) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %one = arith.constant 1.000000e+00 : f32
+      %r0 = tt.atomic_rmw fadd, relaxed, gpu, %b, %one : (!tt.ptr<f32>, f32) -> f32
+      %r1 = tt.atomic_rmw fadd, acq_rel, gpu, %b, %one : (!tt.ptr<f32>, f32) -> f32
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Value ptr = firstLoadPtr(*module);
+  SmallVector<Operation *> atomics = opsOfType<triton::AtomicRMWOp>(*module);
+  ASSERT_EQ(atomics.size(), 2u);
+  EXPECT_TRUE(AliasAnalysis::mayClobber(atomics[0], ptr));
+  EXPECT_TRUE(AliasAnalysis::mayClobber(atomics[1], ptr));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberBarrierAddrSpaces) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      ttg.barrier none
+      ttg.barrier local
+      ttg.barrier local|global_read|global_write
+      ttg.barrier global_write
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Value ptr = firstLoadPtr(*module);
+  SmallVector<Operation *> barriers =
+      opsOfType<triton::gpu::BarrierOp>(*module);
+  ASSERT_EQ(barriers.size(), 4u);
+  EXPECT_FALSE(AliasAnalysis::mayClobber(barriers[0], ptr));
+  EXPECT_FALSE(AliasAnalysis::mayClobber(barriers[1], ptr));
+  EXPECT_TRUE(AliasAnalysis::mayClobber(barriers[2], ptr));
+  EXPECT_TRUE(AliasAnalysis::mayClobber(barriers[3], ptr));
+}
+
+// global_read makes the reads before the barrier complete before other threads
+// pass it, so it orders them before those threads' later writes.
+TEST_F(AliasAnalysisTest, MayClobberGlobalReadBarrier) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      ttg.barrier local|global_read
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *barrier = opsOfType<triton::gpu::BarrierOp>(*module).front();
+  EXPECT_TRUE(AliasAnalysis::mayClobber(barrier, firstLoadPtr(*module)));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberSplitBarriers) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %bar = triton_gen.split_barrier_arrive
+      triton_gen.split_barrier_wait %bar
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Value ptr = firstLoadPtr(*module);
+  Operation *arrive =
+      opsOfType<triton::TritonGEN::SplitBarrierArriveOp>(*module).front();
+  Operation *wait =
+      opsOfType<triton::TritonGEN::SplitBarrierWaitOp>(*module).front();
+  EXPECT_FALSE(AliasAnalysis::mayClobber(arrive, ptr));
+  EXPECT_FALSE(AliasAnalysis::mayClobber(wait, ptr));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberPrefetch) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %t: tensor<2x32x!tt.ptr<f32>>, %d: !tt.tensordesc<16x32xf16>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %c0 = arith.constant 0 : i32
+      ttig.prefetch %t {cache = 1 : i32, evict = 1 : i32, isVolatile = false} : tensor<2x32x!tt.ptr<f32>>
+      ttig.descriptor_prefetch %d[%c0, %c0] : !tt.tensordesc<16x32xf16>
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Value ptr = firstLoadPtr(*module);
+  Operation *prefetch =
+      opsOfType<triton::gpu::intel::PrefetchOp>(*module).front();
+  Operation *descPrefetch =
+      opsOfType<triton::gpu::intel::DescriptorPrefetchOp>(*module).front();
+  EXPECT_FALSE(AliasAnalysis::mayClobber(prefetch, ptr));
+  EXPECT_FALSE(AliasAnalysis::mayClobber(descPrefetch, ptr));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberSharedMemoryWrite) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+    #smem = #ttg.shared_memory
+    tt.func @f(%a: !tt.ptr<f32>, %m: !ttg.memdesc<1xi32, #shared, #smem, mutable>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %cst = arith.constant dense<1> : tensor<1xi32>
+      ttg.local_store %cst, %m : tensor<1xi32> -> !ttg.memdesc<1xi32, #shared, #smem, mutable>
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *localStore = opsOfType<triton::gpu::LocalStoreOp>(*module).front();
+  EXPECT_FALSE(AliasAnalysis::mayClobber(localStore, firstLoadPtr(*module)));
+}
+
+TEST_F(AliasAnalysisTest, MayClobberStoreInScfIf) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>, %c: i1) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %one = arith.constant 1.000000e+00 : f32
+      scf.if %c {
+        tt.store %b, %one : !tt.ptr<f32>
+      }
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *ifOp = opsOfType<scf::IfOp>(*module).front();
+  EXPECT_TRUE(AliasAnalysis::mayClobber(ifOp, firstLoadPtr(*module)));
+}
+
+// scf.if has no effect interface of its own: its nested ops are answered
+// with the same policy.
+TEST_F(AliasAnalysisTest, MayClobberLocalBarrierInScfIf) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %c: i1) {
+      %x = tt.load %a : !tt.ptr<f32>
+      scf.if %c {
+        ttg.barrier local
+      }
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *ifOp = opsOfType<scf::IfOp>(*module).front();
+  EXPECT_FALSE(AliasAnalysis::mayClobber(ifOp, firstLoadPtr(*module)));
+}
+
+// Constructing an AliasAnalysis asserts on an interface-tracked op with two
+// pointer operands; mayClobber builds no analysis and must not abort.
+TEST_F(AliasAnalysisTest, MayClobberImpureInlineAsm) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %w = tt.elementwise_inline_asm "" {constraints = "=r,l,l", packed_element = 1 : i32, pure = false} %a, %b : !tt.ptr<f32>, !tt.ptr<f32> -> i32
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  Operation *asmOp = opsOfType<triton::ElementwiseInlineAsmOp>(*module).front();
+  EXPECT_TRUE(AliasAnalysis::mayClobber(asmOp, firstLoadPtr(*module)));
 }
 
 } // namespace

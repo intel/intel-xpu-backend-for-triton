@@ -297,6 +297,9 @@ def TritonIntelGPUPipeline : Pass<"tritonintelgpu-pipeline", "mlir::ModuleOp"> {
     prefetch of one dot operand is dropped when the model predicts that demand-loading
     it is faster. The XPU backend passes those facts only when the `prefetch_cost_model`
     option (default `TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL`, off) is set.
+    A load whose address needs a load the loop may clobber, or an op with side effects,
+    gets no prefetch; a loop whose schedule would move a load ahead of an op that may
+    clobber it, or would move another op with side effects, is not pipelined.
     With `tile-barrier`, a pipelined loop nested in a work-group-uniform `scf.for` puts a
     `ttg.barrier none` at the top of that loop's body, so the warps of a persistent kernel
     re-align at every tile instead of drifting apart.

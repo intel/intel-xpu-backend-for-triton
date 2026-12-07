@@ -997,8 +997,9 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // COM: Each case below loads a dot operand before the loop. A global write in the
 // COM: loop, or between the load and the loop, may change that tile, so the load
-// COM: stays: no prefetch, no copy. Controls where the sink fires:
-// COM: @split_barriers_in_loop, @barriers_without_global_write_in_loop and
+// COM: stays: no prefetch, no copy. So does a barrier that orders global memory
+// COM: (@global_read_barrier_in_loop). Controls where the sink fires:
+// COM: @split_barriers_in_loop, @barriers_without_global_effect_in_loop and
 // COM: @store_after_loop_use_after; @store_between_operand_loads sinks only B.
 
 // COM: In-place store to the A tile inside the loop, after the dot.
@@ -1364,18 +1365,18 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
 
 // -----
 
-// COM: Control: barriers that do not order global writes do not count as writes.
+// COM: Control: barriers that order only shared memory do not count.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dotA = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
 #dotB = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth=2}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @barriers_without_global_write_in_loop(%a: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %b: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %c: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    // CHECK-LABEL: tt.func @barriers_without_global_write_in_loop(
+  tt.func @barriers_without_global_effect_in_loop(%a: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %b: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %c: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+    // CHECK-LABEL: tt.func @barriers_without_global_effect_in_loop(
     // CHECK:         ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<256x128xf16>
     // CHECK-NOT:     tt.descriptor_load {{.*}} : !tt.tensordesc<256x128xf16>
     // CHECK:         scf.for
     // CHECK:         ttg.barrier none
-    // CHECK:         ttg.barrier local|global_read
+    // CHECK:         ttg.barrier local{{$}}
     // CHECK:         tt.descriptor_load {{.*}} : !tt.tensordesc<256x128xf16>
     // CHECK:         tt.dot
     %acc0 = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #dpas>
@@ -1391,6 +1392,46 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
     %ta = tt.descriptor_load %da[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<256x128xf16> -> tensor<256x128xf16, #dotA>
     %r:2 = scf.for %iv = %c0_i32 to %c256_i32 step %c128_i32 iter_args(%acc = %acc0, %k = %c0_i32) -> (tensor<256x256xf32, #dpas>, i32)  : i32 {
       ttg.barrier none
+      ttg.barrier local
+      %tb = tt.descriptor_load %db[%k, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<128x256xf16> -> tensor<128x256xf16, #dotB>
+      %d = tt.dot %ta, %tb, %acc, inputPrecision = tf32 : tensor<256x128xf16, #dotA> * tensor<128x256xf16, #dotB> -> tensor<256x256xf32, #dpas>
+      %kn = arith.addi %k, %c128_i32 : i32
+      scf.yield %d, %kn : tensor<256x256xf32, #dpas>, i32
+    }
+    tt.descriptor_store %dc[%c0_i32, %c0_i32], %r#0 : !tt.tensordesc<256x256xf32>, tensor<256x256xf32, #dpas>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: A barrier with global_read makes the reads before it complete before other
+// COM: threads pass it, so it orders them before those threads' later writes: the
+// COM: A load stays before the loop.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dotA = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
+#dotB = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth=2}>
+module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func @global_read_barrier_in_loop(%a: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %b: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %c: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+    // CHECK-LABEL: tt.func @global_read_barrier_in_loop(
+    // CHECK-NOT:     ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<256x128xf16>
+    // CHECK:         tt.descriptor_load {{.*}} : !tt.tensordesc<256x128xf16>
+    // CHECK:         scf.for
+    // CHECK:         ttg.barrier local|global_read
+    // CHECK-NOT:     tt.descriptor_load {{.*}} : !tt.tensordesc<256x128xf16>
+    // CHECK:         tt.dot
+    %acc0 = arith.constant dense<0.000000e+00> : tensor<256x256xf32, #dpas>
+    %c128_i32 = arith.constant 128 : i32
+    %c256_i32 = arith.constant 256 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %c128_i64 = arith.constant 128 : i64
+    %c256_i64 = arith.constant 256 : i64
+    %da = tt.make_tensor_descriptor %a, [%c256_i32, %c128_i32], [%c128_i64, %c1_i64] : <f16>, <256x128xf16>
+    %db = tt.make_tensor_descriptor %b, [%c256_i32, %c256_i32], [%c256_i64, %c1_i64] : <f16>, <128x256xf16>
+    %dc = tt.make_tensor_descriptor %c, [%c256_i32, %c256_i32], [%c256_i64, %c1_i64] : <f32>, <256x256xf32>
+    %ta = tt.descriptor_load %da[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<256x128xf16> -> tensor<256x128xf16, #dotA>
+    %r:2 = scf.for %iv = %c0_i32 to %c256_i32 step %c128_i32 iter_args(%acc = %acc0, %k = %c0_i32) -> (tensor<256x256xf32, #dpas>, i32)  : i32 {
       ttg.barrier local|global_read
       %tb = tt.descriptor_load %db[%k, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<128x256xf16> -> tensor<128x256xf16, #dotB>
       %d = tt.dot %ta, %tb, %acc, inputPrecision = tf32 : tensor<256x128xf16, #dotA> * tensor<128x256xf16, #dotB> -> tensor<256x256xf32, #dpas>

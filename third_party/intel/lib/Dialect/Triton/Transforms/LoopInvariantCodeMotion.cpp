@@ -1,8 +1,11 @@
-// Core's triton-licm, except that ops marked tt.no_licm stay in their loop.
+// Core's triton-licm, except that ops marked tt.no_licm stay in their loop and
+// a tt.load leaves its loop unless an op in the loop may clobber it
+// (AliasAnalysis::mayClobber).
 // clang-format off
 // copied-from: lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp
 // copied-from-sha256: c4cbd027766c8787f7cd827afd2c7ebeebbdb7147062c0931249997fd61e3757
 // clang-format on
+#include "intel/include/Analysis/AliasAnalysis.h"
 #include "intel/include/Dialect/Triton/Transforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
@@ -24,8 +27,6 @@ namespace mlir::triton::intel {
 class LoopInvariantCodeMotionPass
     : public impl::TritonIntelLoopInvariantCodeMotionBase<
           LoopInvariantCodeMotionPass> {
-
-  DenseMap<LoopLikeOpInterface, bool> isLoopMemoryEffectFreeOrOnlyRead;
 
   bool isLICMDisabled(LoopLikeOpInterface loopLike) {
     auto loopMD = loopLike->getAttrOfType<LLVM::LoopAnnotationAttr>(
@@ -69,13 +70,18 @@ class LoopInvariantCodeMotionPass
           [&](Operation *op, Region *region) {
             if (op->hasAttr("tt.no_licm"))
               return false;
-            if (!isa<LoadOp>(op))
+            auto loadOp = dyn_cast<LoadOp>(op);
+            if (!loadOp)
               return isSpeculatable(op) && isMemoryEffectFree(op);
-            if (!isLoopMemoryEffectFreeOrOnlyRead.contains(loopLike))
-              isLoopMemoryEffectFreeOrOnlyRead[loopLike] =
-                  isMemoryEffectFreeOrOnlyRead(loopLike);
+            // Only a load the loop does not feed is hoisted; testing that
+            // first keeps the loop walk in mayClobber to those loads.
+            if (!llvm::all_of(op->getOperands(), [&](Value v) {
+                  return loopLike.isDefinedOutsideOfLoop(v);
+                }))
+              return false;
             return isMemoryEffectFreeOrOnlyRead(op) &&
-                   isLoopMemoryEffectFreeOrOnlyRead[loopLike];
+                   !AliasAnalysis::mayClobber(loopLike.getOperation(),
+                                              loadOp.getPtr());
           },
           // moveOutOfRegion
           [&](Operation *op, Region *) {

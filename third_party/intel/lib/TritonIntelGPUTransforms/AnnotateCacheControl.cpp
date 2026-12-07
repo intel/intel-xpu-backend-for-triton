@@ -154,8 +154,9 @@ static bool isPointerArgRooted(Value ptr, const tti::AliasAnalysis &alias) {
 
 /// Returns true iff `op` is a write-effect memory op with respect to the
 /// cache-control policy: any `tt.store`, `tt.atomic_*`, their descriptor
-/// counterparts, or any op implementing `MemoryEffectOpInterface` with a
-/// `MemoryEffects::Write` effect.
+/// counterparts, a `tt.call` (a noinline callee may write any memory), or any
+/// op implementing `MemoryEffectOpInterface` with a `MemoryEffects::Write`
+/// effect. Other ops without an effect interface are not counted.
 ///
 /// Cache-fill prefetches (`ttig.prefetch`, `ttig.descriptor_prefetch`) are
 /// excluded: they declare `MemWrite<L2Cache>` to keep the optimizer from
@@ -165,7 +166,7 @@ static bool isPointerArgRooted(Value ptr, const tti::AliasAnalysis &alias) {
 /// prefetch + load on the same iter-arg).
 static bool hasWriteEffect(Operation *op) {
   if (isa<tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp, tt::DescriptorStoreOp,
-          tt::DescriptorScatterOp, tt::DescriptorReduceOp>(op))
+          tt::DescriptorScatterOp, tt::DescriptorReduceOp, tt::CallOp>(op))
     return true;
   if (isa<ttg::intel::PrefetchOp, ttg::intel::DescriptorPrefetchOp>(op))
     return false;
@@ -183,12 +184,14 @@ static bool hasWriteEffect(Operation *op) {
 /// Read-only peers (e.g. a second `tt.load` of the same arg) are not a reason
 /// to suppress `.cg`: see AliasAnalysisTest.cpp TwoLoadsSameArgDifferentOffsets
 /// — read-only loads from the same arg alias each other and `.cg` is still
-/// correct for both. Constrained to the load op types that
-/// `AliasAnalysis::getAliasingMemOps` accepts.
+/// correct for both.
+/// The hint is a heuristic, not a proof: it assumes distinct kernel arguments
+/// do not overlap (AliasAnalysis::getCacheHintPeersAssumingDistinctArgs).
 template <typename OpTy, typename = std::enable_if_t<llvm::is_one_of<
                              OpTy, tt::LoadOp, tt::DescriptorLoadOp>::value>>
 static bool aliasesWritingPeer(OpTy load, const tti::AliasAnalysis &alias) {
-  for (Operation *peer : alias.getAliasingMemOps(load))
+  for (Operation *peer :
+       alias.getCacheHintPeersAssumingDistinctArgs(load.getOperation()))
     if (hasWriteEffect(peer))
       return true;
   return false;
@@ -557,6 +560,12 @@ private:
     // lanes often re-read: measured as slow as L1IAR_L3C (#8109).
     if (cachePolicy.evictionPolicy != tt::EvictionPolicy::NORMAL)
       return false;
+
+    // The lowering ignores the cache hint of a volatile load: it always takes
+    // the plain path with L1UC_L3C, so an IR hint would misstate the access.
+    if constexpr (std::is_same_v<OpTy, tt::LoadOp>)
+      if (load.getIsVolatile())
+        return false;
 
     // Gate 2: scalar loads don't get encoding-based annotation.
     auto loadTy = dyn_cast<RankedTensorType>(load.getType());
