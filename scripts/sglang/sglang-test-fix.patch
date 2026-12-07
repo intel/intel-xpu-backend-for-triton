@@ -526,7 +526,7 @@ index d4adf872b1..da0a1c7a70 100644
                      output = adapter.run_forward(
                          graph_fixture, capture_batch, capture_inputs
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 7133bb7f27..560f1f79e8 100644
+index 7133bb7f27..d93d393299 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -282,14 +282,18 @@ elif is_cpu():
@@ -555,6 +555,15 @@ index 7133bb7f27..560f1f79e8 100644
  
  
  def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
+@@ -974,7 +978,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+         metadata = self.forward_metadata
+         metadata.conv_block_table = None
+         if (
+-            not is_cuda()
++            not (is_cuda() or is_xpu())
+             or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+             or self.mis_metadata is not None
+             or forward_batch.tbo_parent_token_range is not None
 diff --git a/test/registered/attention/unittests/dense/test_triton.py b/test/registered/attention/unittests/dense/test_triton.py
 index b293d6933e..3187472936 100644
 --- a/test/registered/attention/unittests/dense/test_triton.py
@@ -935,6 +944,54 @@ index 2d3eaebf10..33aa192c29 100644
          )
          batch_size = len(prefixes)
          if decode:
+diff --git a/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py b/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
+index 8ab4989527..82e24b52aa 100644
+--- a/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
++++ b/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
+@@ -290,10 +290,6 @@ def chunk_gated_delta_rule_fwd_h(
+     track_chunk_idx: Optional[torch.Tensor] = None,
+     chunk_offsets: Optional[torch.Tensor] = None,
+ ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+-    if not inplace_update:
+-        raise NotImplementedError(
+-            "GDN multi-item scoring is not supported by the XPU chunk kernel"
+-        )
+     assert not (use_exp2 and g is not None), (
+         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
+     )
+@@ -325,6 +321,19 @@ def chunk_gated_delta_rule_fwd_h(
+ 
+     h = k.new_empty(B, NT, H, V, K)
+ 
++    if not inplace_update and initial_state is not None:
++        # The kernel keeps h in the state slot between chunks, so give each
++        # sequence a private copy of its slot; -1 rows stay padding.
++        valid = initial_state_indices >= 0
++        initial_state = initial_state[initial_state_indices.clamp(min=0)]
++        initial_state_indices = torch.where(
++            valid,
++            torch.arange(
++                valid.numel(), device=valid.device, dtype=initial_state_indices.dtype
++            ),
++            -1,
++        )
++
+     v_new = torch.empty_like(u) if save_new_value else None
+ 
+     def grid(meta):
+diff --git a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+index 8a17d2035a..b6edcab41f 100644
+--- a/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
++++ b/python/sglang/srt/layers/attention/linear/kernels/gdn_triton.py
+@@ -244,7 +244,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
+         if (out is None) != (output_indices is None):
+             raise ValueError("out and output_indices must be supplied together")
+         if out is not None:
+-            if is_cpu() or is_npu() or is_xpu():
++            if is_cpu() or is_npu():
+                 raise NotImplementedError(
+                     "mapped GDN MIS output requires the Triton chunk kernel"
+                 )
 diff --git a/test/registered/attention/test_gdn_fused_split_head_ratios.py b/test/registered/attention/test_gdn_fused_split_head_ratios.py
 index eaa6a54349..04fb278063 100644
 --- a/test/registered/attention/test_gdn_fused_split_head_ratios.py
@@ -981,16 +1038,16 @@ index eaa6a54349..04fb278063 100644
  
          got_qkv, got_z, got_b, got_a = fused_qkvzba_split_reshape_cat_contiguous(
 diff --git a/test/registered/attention/test_gdn_prefill_layout.py b/test/registered/attention/test_gdn_prefill_layout.py
-index e779b9c406..8ca0da3f46 100644
+index e779b9c406..ef9c75a0d7 100644
 --- a/test/registered/attention/test_gdn_prefill_layout.py
 +++ b/test/registered/attention/test_gdn_prefill_layout.py
-@@ -19,14 +19,21 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOC
+@@ -19,21 +19,30 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOC
  from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
  from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
  from sglang.srt.model_executor.forward_mode import ForwardMode
 -from sglang.srt.utils import is_cuda
 -from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-+from sglang.srt.utils import get_device, get_device_module, is_cuda
++from sglang.srt.utils import get_device, get_device_module, is_cuda, is_xpu
 +from sglang.test.ci.ci_register import (
 +    register_amd_ci,
 +    register_cuda_ci,
@@ -1009,7 +1066,17 @@ index e779b9c406..8ca0da3f46 100644
  class TestGdnPrefillLayout(unittest.TestCase):
      TOKENS = 33
      NUM_QK_HEADS = 2
-@@ -41,37 +48,37 @@ class TestGdnPrefillLayout(unittest.TestCase):
+     NUM_V_HEADS = 4
+     HEAD_DIM = 128
+ 
+-    @unittest.skipIf(not is_cuda(), "conv_block_table is CUDA-only")
++    @unittest.skipIf(
++        not (is_cuda() or is_xpu()), "conv_block_table is CUDA- and XPU-only"
++    )
+     def test_compact_prefill_conv_matches_rectangular_output_and_cache(self):
+         torch.manual_seed(0)
+         long_len = 8 * CAUSAL_CONV1D_FWD_BLOCK_M + 1
+@@ -41,37 +50,37 @@ class TestGdnPrefillLayout(unittest.TestCase):
              with self.subTest(batch_size=len(seq_lens)):
                  dim, width = 768, 4
                  batch_size = len(seq_lens)
@@ -1055,7 +1122,7 @@ index e779b9c406..8ca0da3f46 100644
                  backend.mis_metadata = None
                  backend.forward_metadata = ForwardMetadata(
                      query_start_loc=starts, mamba_cache_indices=cache_indices
-@@ -99,13 +106,13 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -99,13 +108,13 @@ class TestGdnPrefillLayout(unittest.TestCase):
              self.TOKENS,
              qkv_dim + self.NUM_V_HEADS * self.HEAD_DIM,
              dtype=dtype,
@@ -1071,7 +1138,7 @@ index e779b9c406..8ca0da3f46 100644
          )
          return (qkvz, ba), qwen3_5_gdn_prefill_projection_views(
              qkvz,
-@@ -187,9 +194,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -187,9 +196,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
                          self.TOKENS * self.NUM_V_HEADS,
                          self.HEAD_DIM,
                          dtype=dtype,
@@ -1083,7 +1150,7 @@ index e779b9c406..8ca0da3f46 100644
                      expected = rms_norm_gated(
                          x=x,
                          weight=weight,
-@@ -211,7 +218,7 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -211,7 +220,7 @@ class TestGdnPrefillLayout(unittest.TestCase):
                      norm = RMSNorm(
                          self.HEAD_DIM,
                          dtype=dtype,
@@ -1093,7 +1160,7 @@ index e779b9c406..8ca0da3f46 100644
                      )
                      norm.weight.data.copy_(weight)
 diff --git a/test/registered/kernels/ops/attention/test_gdn_mis_output.py b/test/registered/kernels/ops/attention/test_gdn_mis_output.py
-index 1750c3bd5c..f161eee5ae 100644
+index 1750c3bd5c..6432119c23 100644
 --- a/test/registered/kernels/ops/attention/test_gdn_mis_output.py
 +++ b/test/registered/kernels/ops/attention/test_gdn_mis_output.py
 @@ -17,13 +17,17 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
@@ -1101,7 +1168,7 @@ index 1750c3bd5c..f161eee5ae 100644
  from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
  from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 -from sglang.test.ci.ci_register import register_cuda_ci
-+from sglang.srt.utils import get_device, get_device_module
++from sglang.srt.utils import get_device, get_device_module, is_xpu
 +from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
  from sglang.test.test_utils import CustomTestCase
  
@@ -1211,7 +1278,18 @@ index 1750c3bd5c..f161eee5ae 100644
          actual, _, actual_h = TritonGDNKernel().extend(
              **args,
              ssm_states=actual_state,
-@@ -230,20 +234,20 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -213,7 +217,9 @@ class TestGDNMISOutput(CustomTestCase):
+ 
+     @torch.inference_mode()
+     def test_fused_split_qk_norm_matches_existing_rounding(self):
+-        self._assert_fused_split_norm(num_tokens=19)
++        # On XPU the fused split and l2norm_fwd sum the squares in different
++        # orders, so one fp16 near-tie rounds the other way.
++        self._assert_fused_split_norm(num_tokens=19, allow_norm_ulp=is_xpu())
+ 
+     @torch.inference_mode()
+     def test_fused_split_qk_norm_within_one_ulp_across_chunk_boundary(self):
+@@ -230,20 +236,20 @@ class TestGDNMISOutput(CustomTestCase):
                  torch.manual_seed(55)
                  tokens, source_tokens, heads, dim = 19, 29, 5, 64
                  packed = torch.randn(
@@ -1238,7 +1316,7 @@ index 1750c3bd5c..f161eee5ae 100644
                      .to(index_dtype)
                      .contiguous()
                  )
-@@ -276,18 +280,18 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -276,18 +282,18 @@ class TestGDNMISOutput(CustomTestCase):
          """Mapped reads preserve valid gate offsets beyond signed int32."""
          heads, row_stride = 2, 1 << 30
          storage = torch.empty(
@@ -1263,7 +1341,7 @@ index 1750c3bd5c..f161eee5ae 100644
                      expected = fused_gdn_gating(A_log, a[indices], b[indices], dt_bias)
                      actual = fused_qkv_gating_gdn_prefill(
                          packed,
-@@ -310,17 +314,17 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -310,17 +316,17 @@ class TestGDNMISOutput(CustomTestCase):
      def test_mapped_prepare_preserves_large_qkv_offsets(self):
          """Compact token reads preserve valid QKV offsets beyond signed int32."""
          row_stride = 1 << 30
@@ -1286,7 +1364,7 @@ index 1750c3bd5c..f161eee5ae 100644
          )
          actual = fused_qkv_gating_gdn_prefill(packed, 2, 2, 2, 64, 64, 64, **parameters)
          expected = fused_qkv_gating_gdn_prefill(
-@@ -333,18 +337,18 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -333,18 +339,18 @@ class TestGDNMISOutput(CustomTestCase):
      def test_mapped_prepare_preserves_large_head_offsets(self):
          """Strided gate heads and parameters preserve large element offsets."""
          heads, stride = 3, 1 << 30
@@ -1312,7 +1390,7 @@ index 1750c3bd5c..f161eee5ae 100644
                  )
                  values[field] = strided.unsqueeze(0) if field in ("a", "b") else strided
                  expected = fused_gdn_gating(
-@@ -372,17 +376,17 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -372,17 +378,17 @@ class TestGDNMISOutput(CustomTestCase):
          """Strided QKV columns preserve offsets beyond signed int32."""
          column_stride = 1 << 23
          storage = torch.empty(
@@ -1335,7 +1413,7 @@ index 1750c3bd5c..f161eee5ae 100644
          )
          for prepare in (
              lambda tensor: fused_qkv_gating_gdn_prefill(
-@@ -425,7 +429,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -425,7 +431,7 @@ class TestGDNMISOutput(CustomTestCase):
                          torch.manual_seed(53)
                          channels = sum(head * dim for head, dim in zip(heads, dims))
                          storage = torch.randn(
@@ -1344,7 +1422,7 @@ index 1750c3bd5c..f161eee5ae 100644
                          )
                          packed = (
                              storage[:, ::2]
-@@ -506,7 +510,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -506,7 +512,7 @@ class TestGDNMISOutput(CustomTestCase):
                      torch.manual_seed(46)
                      tokens, heads, key_heads, dim = 198, 4, 2, 128
                      channels = (key_heads * 2 + heads) * dim
@@ -1353,7 +1431,7 @@ index 1750c3bd5c..f161eee5ae 100644
                      backend = object.__new__(gdn_backend.GDNAttnBackend)
                      backend.mis_metadata = gdn_backend.build_gdn_mis_metadata(
                          SimpleNamespace(
-@@ -517,7 +521,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -517,7 +523,7 @@ class TestGDNMISOutput(CustomTestCase):
                                  torch.tensor([query_len, 68, 132, 197])
                              ],
                              input_ids=torch.zeros(
@@ -1362,7 +1440,7 @@ index 1750c3bd5c..f161eee5ae 100644
                              ),
                          ),
                          cache_indices=slots,
-@@ -547,27 +551,27 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -547,27 +553,27 @@ class TestGDNMISOutput(CustomTestCase):
                          k_dim=key_heads * dim,
                          v_dim=heads * dim,
                          conv_weights=torch.randn(
@@ -1398,7 +1476,7 @@ index 1750c3bd5c..f161eee5ae 100644
                      expected_conv, expected_ssm = conv.clone(), ssm.clone()
                      args = dict(
                          layer=layer,
-@@ -617,7 +621,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -617,7 +623,7 @@ class TestGDNMISOutput(CustomTestCase):
                  tokens, dimension = 3, 128
                  channels = heads * dimension * 3
                  packed = torch.randn(
@@ -1407,7 +1485,7 @@ index 1750c3bd5c..f161eee5ae 100644
                  )
                  backend = object.__new__(gdn_backend.GDNAttnBackend)
                  backend.kernel_dispatcher = SimpleNamespace(
-@@ -636,12 +640,12 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -636,12 +642,12 @@ class TestGDNMISOutput(CustomTestCase):
                      conv_weights=None,
                      bias=None,
                      activation="silu",
@@ -1425,7 +1503,7 @@ index 1750c3bd5c..f161eee5ae 100644
                  b = torch.randn_like(a)
                  with (
                      patch.object(
-@@ -658,18 +662,18 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -658,18 +664,18 @@ class TestGDNMISOutput(CustomTestCase):
                          a=a,
                          b=b,
                          conv_states=torch.empty(
@@ -1448,7 +1526,7 @@ index 1750c3bd5c..f161eee5ae 100644
                          ),
                          ssm_cache_indices=index,
                          inplace_update=True,
-@@ -701,16 +705,16 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -701,16 +707,16 @@ class TestGDNMISOutput(CustomTestCase):
  
      @torch.inference_mode()
      def test_invalid_mapped_output_rejected_before_launch(self):
