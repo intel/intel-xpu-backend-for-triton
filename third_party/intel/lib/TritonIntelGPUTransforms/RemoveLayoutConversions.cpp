@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp
+// copied-from-sha256: 634dbc73b14b06f40af681b7e3893442e0dfbe162510b97e3e05b5a78d6c360b
+// clang-format on
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"

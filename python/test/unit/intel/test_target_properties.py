@@ -58,7 +58,7 @@ def _round_trip(target):
 
 def _targets():
     """Target dicts by entry point, all for the current device."""
-    from triton.tools.compile import parse_target as parse_aot_target
+    from triton.backends.intel.tools.compile import parse_target as parse_aot_target
     driver_target = _driver().get_current_target()
     torch_target = GPUTarget("xpu", _torch_cap(), 32)
     targets = {

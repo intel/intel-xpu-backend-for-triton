@@ -66,7 +66,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
       // CHECK:      tt.descriptor_load {{.*}} : !tt.tensordesc<256x128xf16>
       %7 = arith.addi %arg5, %c128_i32 : i32
       ttig.descriptor_prefetch %1[%7, %c0_i32] : !tt.tensordesc<128x256xf16>
-      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<128x256xf16> -> tensor<128x256xf16, #dot1>
+      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<128x256xf16> -> tensor<128x256xf16, #dot1>
       %9 = tt.dot %2, %8, %arg4, inputPrecision = tf32 : tensor<256x128xf16, #dot0> * tensor<128x256xf16, #dot1> -> tensor<256x256xf32, #dpas>
       scf.yield %9, %7 : tensor<256x256xf32, #dpas>, i32
     }
@@ -105,7 +105,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
       // KEEP2-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
       %7 = arith.addi %arg5, %c128_i32 : i32
       ttig.descriptor_prefetch %1[%7, %c0_i32] : !tt.tensordesc<64x128xf16>
-      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_1>
+      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_1>
       %9 = tt.dot %2, %8, %arg4, inputPrecision = tf32 : tensor<128x64xf16, #dot0_1> * tensor<64x128xf16, #dot1_1> -> tensor<128x128xf32, #dpas1>
       scf.yield %9, %7 : tensor<128x128xf32, #dpas1>, i32
     }
@@ -145,7 +145,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
       // KEEP3-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<64x64xf16>
       %7 = arith.addi %arg5, %c128_i32 : i32
       ttig.descriptor_prefetch %1[%7, %c0_i32] : !tt.tensordesc<64x128xf16>
-      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_2>
+      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_2>
       %9 = tt.dot %2, %8, %arg4, inputPrecision = tf32 : tensor<64x64xf16, #dot0_2> * tensor<64x128xf16, #dot1_2> -> tensor<64x128xf32, #dpas2>
       scf.yield %9, %7 : tensor<64x128xf32, #dpas2>, i32
     }
@@ -187,7 +187,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 4 : i32, "ttg.thr
     %3 = scf.for %arg2 = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%arg3 = %cst) -> (tensor<8x16xf32, #dpas3>) : i32 {
       // CHECK:      scf.for
       ttig.descriptor_prefetch %1[%c0_i32, %c0_i32] : !tt.tensordesc<64x16xf16>
-      %4 = tt.descriptor_load %1[%c0_i32, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<64x16xf16> -> tensor<64x16xf16, #dot1_3>
+      %4 = tt.descriptor_load %1[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x16xf16> -> tensor<64x16xf16, #dot1_3>
       // SINK4:      tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
       // KEEP4-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
       %5 = tt.dot %2, %4, %arg3, inputPrecision = tf32 : tensor<8x64xf16, #dot0_3> * tensor<64x16xf16, #dot1_3> -> tensor<8x16xf32, #dpas3>
@@ -232,7 +232,7 @@ module attributes {ttig.support_2d_block_io, ttig.max_grf_mode = "512", "ttg.num
       // KEEP5-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
       %7 = arith.addi %arg5, %c128_i32 : i32
       ttig.descriptor_prefetch %1[%7, %c0_i32] : !tt.tensordesc<64x128xf16>
-      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_4>
+      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_4>
       %9 = tt.dot %2, %8, %arg4, inputPrecision = tf32 : tensor<128x64xf16, #dot0_4> * tensor<64x128xf16, #dot1_4> -> tensor<128x128xf32, #dpas4>
       scf.yield %9, %7 : tensor<128x128xf32, #dpas4>, i32
     }

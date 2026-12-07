@@ -161,7 +161,7 @@ annotate_module
 convert_to_ttgpuir →
 coalesce → remove_layout_conversions →
 accelerate_matmul → materialize_block_pointer → remove_layout_conversions →
-optimize_dot_operands(intel) → pipeline(num_stages, use_barrier) →
+pipeline(num_stages, use_barrier) →
 [reduce_variable_liveness] → fuse_nested_loops →
 canonicializer → triton_licm → canonicalizer →
 combine_tensor_select_and_if → optimize_thread_locality →
