@@ -23,7 +23,7 @@ gemm_benchmark's configs. Split-K and Stream-K reduce partial sums in an FP32 bu
 they add the bias and cast in one more pass, which their timings include.
 
 The Inductor modes print whether Inductor picked its Triton template or an ATen kernel
-for each case.
+for each case. Set ENABLE_PERSISTENT_TMA_MATMUL=1 to include descriptor MM candidates.
 """
 
 from __future__ import annotations
@@ -133,6 +133,48 @@ GEMM_CASES = (
     GemmCase("addmm", ((256, 256), (256, 2512), (2512, 256)), ((0, 1), (2512, 1), (256, 1))),
     GemmCase("addmm", ((256, 256), (256, 512), (512, 256)), ((0, 1), (512, 1), (256, 1))),
     GemmCase("addmm", ((256, 264), (256, 4544), (4544, 264)), ((0, 1), (4544, 1), (264, 1))),
+    GemmCase("addmm", ((20480, 256), (20480, 128), (128, 256)), ((0, 1), (128, 1), (256, 1))),
+    GemmCase("addmm", ((16384, 256), (16384, 128), (128, 256)), ((0, 1), (128, 1), (256, 1))),
+    GemmCase("addmm", ((8192, 256), (8192, 128), (128, 256)), ((0, 1), (128, 1), (256, 1))),
+    GemmCase("mm", ((176128, 32), (32, 64)), ((33, 1), (64, 1))),
+    GemmCase("addmm", ((256, 640), (256, 490), (490, 640)), ((0, 1), (490, 1), (640, 1))),
+    GemmCase("addmm", ((256, 64), (256, 204), (204, 64)), ((0, 1), (204, 1), (64, 1))),
+    GemmCase("addmm", ((16384, 256), (16384, 256), (256, 256)), ((0, 1), (256, 1), (256, 1))),
+    GemmCase("addmm", ((256, 1), (256, 16), (16, 1)), ((1, 1), (16, 1), (1, 1))),
+    GemmCase("addmm", ((256, 1024), (256, 512), (512, 1024)), ((0, 1), (512, 1), (1024, 1))),
+    GemmCase("addmm", ((256, 64), (256, 178), (178, 64)), ((0, 1), (178, 1), (64, 1))),
+    GemmCase("bmm", ((80, 256, 1280), (80, 1280, 640)), ((327680, 1280, 1), (819200, 640, 1))),
+    GemmCase("bmm", ((32, 256, 1280), (32, 1280, 640)), ((327680, 1280, 1), (819200, 640, 1))),
+    GemmCase("bmm", ((80, 381, 960), (80, 960, 1280)), ((365760, 960, 1), (1228800, 1280, 1))),
+    GemmCase("bmm", ((80, 381, 640), (80, 640, 1280)), ((243840, 640, 1), (819200, 1280, 1))),
+    GemmCase("bmm", ((80, 381, 640), (80, 640, 960)), ((640, 51200, 1), (614400, 960, 1))),
+    GemmCase("bmm", ((80, 381, 80), (80, 80, 640)), ((30528, 80, 1), (51200, 640, 1))),
+    GemmCase("bmm", ((32, 381, 200), (32, 200, 1600)), ((76224, 200, 1), (320000, 1600, 1))),
+    GemmCase("bmm", ((32, 381, 960), (32, 960, 1280)), ((365760, 960, 1), (1228800, 1280, 1))),
+    GemmCase("bmm", ((32, 381, 1600), (32, 1600, 1280)), ((609600, 1600, 1), (2048000, 1280, 1))),
+    GemmCase("bmm", ((32, 381, 1600), (32, 1600, 960)), ((1600, 51200, 1), (1536000, 960, 1))),
+    GemmCase("bmm", ((16, 381, 160), (16, 160, 1280)), ((60992, 160, 1), (204800, 1280, 1))),
+    GemmCase("bmm", ((16, 381, 1280), (16, 1280, 960)), ((1280, 20480, 1), (1228800, 960, 1))),
+    GemmCase("addmm", ((381, 2560), (381, 7076), (7076, 2560)), ((0, 1), (7088, 1), (2560, 1))),
+    GemmCase("addmm", ((381, 256), (381, 7347), (7347, 256)), ((0, 1), (7360, 1), (256, 1))),
+    GemmCase("addmm", ((381, 256), (381, 7343), (7343, 256)), ((0, 1), (7360, 1), (256, 1))),
+    GemmCase("addmm", ((381, 128), (381, 976), (976, 128)), ((0, 1), (976, 1), (128, 1))),
+    GemmCase("addmm", ((381, 128), (381, 992), (992, 128)), ((0, 1), (992, 1), (128, 1))),
+    GemmCase("addmm", ((381, 1024), (381, 512), (512, 1024)), ((0, 1), (512, 1), (1024, 1))),
+    GemmCase("addmm", ((384, 4096), (384, 512), (512, 4096)), ((0, 1), (512, 1), (4096, 1))),
+    GemmCase("addmm", ((381, 2048), (381, 512), (512, 2048)), ((0, 1), (512, 1), (2048, 1))),
+    GemmCase("addmm", ((381, 128), (381, 744), (744, 128)), ((0, 1), (744, 1), (128, 1))),
+    GemmCase("bmm", ((80, 381, 1280), (80, 1280, 640)), ((487680, 1280, 1), (819200, 640, 1))),
+    GemmCase("bmm", ((32, 381, 1280), (32, 1280, 640)), ((487680, 1280, 1), (819200, 640, 1))),
+    GemmCase("bmm", ((16, 381, 1280), (16, 1280, 1280)), ((487680, 1280, 1), (1638400, 1280, 1))),
+    GemmCase("bmm", ((16, 384, 1280), (16, 1280, 640)), ((491520, 1280, 1), (819200, 640, 1))),
+    GemmCase("addmm", ((4602, 512), (4602, 512), (512, 512)), ((0, 1), (512, 1), (512, 1))),
+    GemmCase("addmm", ((4602, 512), (4602, 1024), (1024, 512)), ((0, 1), (1024, 1), (512, 1))),
+    GemmCase("addmm", ((381, 257), (381, 4544), (4544, 257)), ((0, 1), (4544, 1), (257, 1))),
+    GemmCase("addmm", ((381, 1), (381, 32), (32, 1)), ((1, 1), (32, 1), (1, 1))),
+    GemmCase("bmm", ((16, 256, 1280), (16, 1280, 1280)), ((327680, 1280, 1), (1638400, 1280, 1))),
+    GemmCase("mm", ((256, 704), (704, 704)), ((704, 1), (704, 1))),
+    GemmCase("addmm", ((256, 2048), (256, 512), (512, 2048)), ((0, 1), (512, 1), (2048, 1))),
 )
 
 # Benchmark mode -> report label.
@@ -204,6 +246,27 @@ CRI_ADDMM_CONFIGS = {
     ((4602, 1024), (1024, 512), (1024, 1), (512, 1)): (128, 128, 128, 2, 8, 8, "default"),
     ((256, 2572), (2572, 256), (2572, 1), (256, 1)): (32, 64, 128, 3, 4, 8, "256"),
     ((381, 32), (32, 1), (32, 1), (1, 1)): (64, 16, 32, 3, 4, 1, "256"),
+    ((256, 16), (16, 1), (16, 1), (1, 1)): (16, 16, 16, 3, 4, 8, "default"),
+}
+
+CRI_BMM_SWEEP_CONFIGS = {
+    (80, 256, 640, 80, (20480, 80, 1)): (128, 64, 32, 3, 8, 1, "default"),
+    (80, 381, 1280, 960, (365760, 960, 1)): (128, 256, 64, 2, 16, 1, "default"),
+    (80, 381, 1280, 640, (243840, 640, 1)): (128, 256, 64, 3, 32, 1, "default"),
+    (16, 381, 960, 1280, (1280, 20480, 1)): (128, 256, 64, 2, 32, 1, "256"),
+    (16, 381, 1280, 1280, (487680, 1280, 1)): (128, 256, 64, 2, 32, 1, "256"),
+}
+
+CRI_DESCRIPTOR_ADDMM_CONFIGS = {
+    ((256, 2572), (2572, 256), (2572, 1), (256, 1)): (32, 64, 128, 5, 4, 8, "256"),
+    ((256, 2512), (2512, 256), (2512, 1), (256, 1)): (32, 64, 128, 5, 4, 8, "256"),
+    ((256, 744), (744, 128), (744, 1), (128, 1)): (32, 32, 128, 5, 4, 8, "default"),
+    ((256, 640), (640, 256), (640, 1), (256, 1)): (32, 32, 64, 5, 4, 8, "default"),
+    ((256, 2540), (2540, 256), (2540, 1), (256, 1)): (32, 32, 128, 5, 4, 8, "default"),
+    ((256, 688), (688, 256), (688, 1), (256, 1)): (32, 64, 128, 3, 4, 8, "default"),
+    ((256, 704), (704, 128), (704, 1), (128, 1)): (32, 32, 128, 5, 4, 8, "default"),
+    ((381, 512), (512, 2048), (512, 1), (2048, 1)): (64, 128, 32, 3, 8, 1, "default"),
+    ((381, 744), (744, 128), (744, 1), (128, 1)): (64, 64, 128, 3, 8, 8, "default"),
 }
 
 
@@ -224,6 +287,18 @@ def get_cri_gemm_config(a_shape, b_shape, a_strides, b_strides, op_name):
 class CRIGemmConfigMixin:
     """Append CRI candidates without changing existing template eligibility."""
 
+    def _get_cri_gemm_configs(self, a, b, op_name):
+        selected = get_cri_gemm_config(a.get_size(), b.get_size(), a.get_stride(), b.get_stride(), op_name)
+        candidates = [selected] if selected is not None else []
+        if op_name in ("bmm", "baddbmm") and len(a.get_size()) == len(b.get_size()) == 3:
+            batch, m, k = a.get_size()
+            n = b.get_size()[-1]
+            if tuple(b.get_size()) == (batch, k, n) and tuple(b.get_stride()) == (k * n, n, 1):
+                selected = CRI_BMM_SWEEP_CONFIGS.get((batch, m, n, k, tuple(a.get_stride())))
+                if selected is not None:
+                    candidates.append(selected)
+        return candidates
+
     def _get_template_configs_impl(self, kernel_inputs, op_name, **kwargs):
         configs = list(super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs))
         yield from configs
@@ -233,37 +308,45 @@ class CRIGemmConfigMixin:
         if kernel_inputs.dtype() != torch.float16:
             return
         a, b = kernel_inputs.mat1mat2()
-        selected = get_cri_gemm_config(a.get_size(), b.get_size(), a.get_stride(), b.get_stride(), op_name)
-        if selected is None or triton.runtime.driver.active.get_current_target().arch.get("arch") != "cri":
+        selected_configs = self._get_cri_gemm_configs(a, b, op_name)
+        if not selected_configs:
             return
-        bm, bn, bk, stages, warps, group, grf = selected
+        arch = triton.runtime.driver.active.get_current_target().arch.get("arch")  # arch-name-ok: CRI-tuned candidates
+        if arch != "cri":
+            return
         from torch._inductor.virtualized import V
 
-        candidate = {
-            **configs[0],
-            "BLOCK_M": bm,
-            "BLOCK_N": bn,
-            "BLOCK_K": bk,
-            "num_stages": stages,
-            "num_warps": warps,
-            "GROUP_M": group,
-            "EVEN_K": V.graph.sizevars.statically_known_multiple_of(a.get_size()[-1], bk),
-        }
-        if grf != "default":
-            meta = dict(candidate.get("triton_meta") or {})
-            meta["backend_options"] = {**meta.get("backend_options", {}), "grf_mode": grf}
-            candidate["triton_meta"] = meta
-        if candidate not in configs:
-            yield candidate
+        for bm, bn, bk, stages, warps, group, grf in selected_configs:
+            candidate = {
+                **configs[0],
+                "BLOCK_M": bm,
+                "BLOCK_N": bn,
+                "BLOCK_K": bk,
+                "num_stages": stages,
+                "num_warps": warps,
+                "GROUP_M": group,
+                "EVEN_K": V.graph.sizevars.statically_known_multiple_of(a.get_size()[-1], bk),
+            }
+            if grf != "default":
+                meta = dict(candidate.get("triton_meta") or {})
+                meta["backend_options"] = {**meta.get("backend_options", {}), "grf_mode": grf}
+                candidate["triton_meta"] = meta
+            if candidate not in configs:
+                configs.append(candidate)
+                yield candidate
 
 
 def _register_custom_xpu_mm_heuristic() -> None:
     """Add custom GEMM configs to Inductor's XPU mm/bmm/addmm template search space."""
     from torch._inductor.heuristics.template.registry import _HEURISTIC_CACHE, register_template_heuristic
-    from torch._inductor.heuristics.template.triton import GemmConfig, XPUMMTemplateConfigHeuristic
+    from torch._inductor.heuristics.template.triton import (
+        GemmConfig,
+        XPUDescriptorMMTemplateConfigHeuristic,
+        XPUMMTemplateConfigHeuristic,
+    )
     from torch._inductor.heuristics.template.triton_addmm import AddMMConfigMixin
     from torch._inductor.kernel.bmm import bmm_template
-    from torch._inductor.kernel.mm import mm_template
+    from torch._inductor.kernel.mm import mm_template, xpu_descriptor_mm_template
 
     custom_mm_configs = [
         GemmConfig(128, 128, 128, 2, 8, group_m=8),
@@ -298,6 +381,15 @@ def _register_custom_xpu_mm_heuristic() -> None:
     @register_template_heuristic(mm_template.uid, "xpu", op_name="addmm")
     class MyXPUAddmmTemplateConfigHeuristic(AddMMConfigMixin, MyXPUMMTemplateConfigHeuristic):  # pylint: disable=unused-variable
         pass
+
+    @register_template_heuristic(xpu_descriptor_mm_template.uid, "xpu", op_name="addmm")
+    class MyXPUDescriptorAddmmTemplateConfigHeuristic(AddMMConfigMixin, CRIGemmConfigMixin,  # pylint: disable=unused-variable
+                                                      XPUDescriptorMMTemplateConfigHeuristic):
+
+        def _get_cri_gemm_configs(self, a, b, op_name):
+            key = (tuple(a.get_size()), tuple(b.get_size()), tuple(a.get_stride()), tuple(b.get_stride()))
+            selected = CRI_DESCRIPTOR_ADDMM_CONFIGS.get(key) if op_name == "addmm" else None
+            return [selected] if selected is not None else []
 
     _HEURISTIC_CACHE.clear()
 
