@@ -16,6 +16,7 @@ import json
 import argparse
 import datetime
 import os
+import subprocess
 import time
 from pathlib import Path
 import warnings
@@ -50,10 +51,45 @@ DEVICE_TOTAL_MEMORY = DEVICE_MODULE.get_device_properties().total_memory
 DEVICE_PROFILER_ACTIVITY = getattr(ProfilerActivity, DEVICE.upper())
 DEVICE_PROFILER_TIME_KEY = f"{DEVICE}_time"
 
+# SYCL-TLA documents IGC >= 2.27.10 for Max series. With older IGC (e.g. the LTS driver's 2.11.43) the inline-asm
+# `lsc_store_block2d` that its GEMM epilogue uses is silently dropped: the kernel runs but never writes its output.
+SYCL_TLA_MIN_IGC = (2, 27, 10)
+
+
+def get_installed_igc_version() -> tuple[int, int, int] | None:
+    """Return the version of the installed IGC package (libigc2/libigc1), or None if it cannot be determined."""
+    for package in ("libigc2", "libigc1"):
+        try:
+            version = subprocess.run(["dpkg-query", "--show", "--showformat=${Version}", package], capture_output=True,
+                                     text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+        if match:
+            return tuple(int(x) for x in match.groups())
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def is_sycl_tla_supported() -> bool:
+    """False only when the installed IGC is known to be older than what SYCL-TLA needs."""
+    igc = get_installed_igc_version()
+    if igc is not None and igc < SYCL_TLA_MIN_IGC:
+        warnings.warn(
+            f"Skipping SYCL-TLA: IGC {'.'.join(map(str, igc))} is older than {'.'.join(map(str, SYCL_TLA_MIN_IGC))}, "
+            "its kernels do not write their output with this IGC.")
+        return False
+    return True
+
 
 def get_xpu_extension(name: str):
-    """Import an XPU-only extension module of `triton_kernels_benchmark`, or return None on CUDA."""
-    return importlib.import_module(f"triton_kernels_benchmark.{name}") if DEVICE == "xpu" else None
+    """Import an XPU-only extension module of `triton_kernels_benchmark`, or return None on CUDA.
+
+    Returns None for `sycl_tla_kernel` as well when the installed IGC is too old to run it correctly.
+    """
+    if DEVICE != "xpu" or (name == "sycl_tla_kernel" and not is_sycl_tla_supported()):
+        return None
+    return importlib.import_module(f"triton_kernels_benchmark.{name}")
 
 
 # On CUDA: strip the XPU-only kernel config keys that the CUDA backend rejects, so that the XPU-tuned
