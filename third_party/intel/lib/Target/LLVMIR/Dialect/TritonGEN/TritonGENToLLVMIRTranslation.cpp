@@ -46,18 +46,28 @@ public:
       return success();
     }
 
-    if (instructions.size() != 1)
-      return op->emitOpError("Expecting a single instruction");
-
     if (attrName ==
         triton::TritonGEN::TritonGENDialect::getFPRoundingModeAttrName()) {
       auto roundingModeAttr = dyn_cast<IntegerAttr>(attribute.getValue());
       if (!roundingModeAttr)
         return op->emitOpError(
             "Expecting integer attribute for FPRoundingMode");
-      return handleFPRoundingMode(instructions.front(),
-                                  roundingModeAttr.getInt());
+
+      int64_t roundingMode = roundingModeAttr.getInt();
+      if (instructions.empty()) {
+        // The IRBuilder constant-folded the op (e.g. an fdiv of two constants).
+        // No instruction to decorate.
+        if (roundingMode == 0)
+          return success();
+        return op->emitOpError("cannot apply a non-RTE FPRoundingMode to a "
+                               "constant-folded operation");
+      }
+
+      return handleFPRoundingMode(instructions.front(), roundingMode);
     }
+
+    if (instructions.size() != 1)
+      return op->emitOpError("Expecting a single instruction");
 
     assert(
         attrName ==
