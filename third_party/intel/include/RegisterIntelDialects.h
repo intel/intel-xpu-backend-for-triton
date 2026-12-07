@@ -52,7 +52,6 @@ inline void registerIntelDialectsAndPasses(mlir::DialectRegistry &registry) {
   mlir::triton::gpu::intel::registerTritonIntelGPUPasses();
   mlir::triton::gpu::intel::registerTritonIntelGPUToLLVMPasses();
   mlir::triton::registerConvertGPUToTritonGEN();
-  mlir::triton::registerConvertTritonGENToLLVM();
   mlir::triton::registerTritonGENToLLVMPasses();
   mlir::triton::registerTritonGENToSPIRVPasses();
 

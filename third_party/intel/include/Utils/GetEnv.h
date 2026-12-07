@@ -72,7 +72,7 @@ inline void assertIsRecognized(const std::string &env) {
   assert((is_invalidating || is_neutral) && errmsg.c_str());
 }
 
-static std::mutex getenv_mutex;
+inline std::mutex getenv_mutex;
 
 inline std::optional<std::string> getRawEnv(const std::string &env) {
   std::lock_guard<std::mutex> lock(getenv_mutex);
@@ -85,7 +85,6 @@ inline std::string getStrEnv(const std::string &env) {
   return getRawEnv(env).value_or(std::string());
 }
 
-// The value of a cache-invalidating boolean environment variable.
 inline bool getBoolEnv(const std::string &env) {
   std::string str = getStrEnv(env);
   std::transform(str.begin(), str.end(), str.begin(),

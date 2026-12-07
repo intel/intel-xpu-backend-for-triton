@@ -37,7 +37,7 @@ import triton.language as tl
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton._internal_testing import is_xpu
-from triton.backends.intel.compiler import XPUOptions
+from triton.backends.intel.compiler import XPUBackend, XPUOptions
 from triton.backends.intel.native import intel
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.runtime import driver
@@ -161,6 +161,15 @@ def test_target_properties_are_hashed():
     assert str(backend.properties) in backend.hash()
 
 
+@pytest.mark.skipif(not is_xpu(), reason="needs an XPU target to build a backend")
+def test_backend_hash_follows_env(monkeypatch):
+    # JITFunction.device_caches keeps one backend per device, so hash() must not be cached.
+    backend = make_backend(driver.active.get_current_target())
+    before = backend.hash()
+    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    assert backend.hash() != before
+
+
 @pytest.mark.skipif(not is_xpu(), reason="needs an XPU target to build a cache key")
 def test_knob_changes_the_compile_cache_key(monkeypatch):
     """End-to-end check that a knob in `INVALIDATING_KNOBS` moves the key.
@@ -179,13 +188,14 @@ def test_backend_env_vars_preserve_raw_value_and_empty(monkeypatch):
     monkeypatch.setenv("TRITON_INTEL_ANNOTATE_LATENCIES", "1")
     assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_ANNOTATE_LATENCIES"] == "1"
 
+    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "")
+    assert XPUBackend.get_cache_invalidating_env_vars()["TRITON_INTEL_FAST_MATH"] == ""
     if os.name != "nt":
         # On Windows CRT _wputenv_s deletes the variable when set to "", so getenv cannot see it.
-        monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "")
         assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_FAST_MATH"] == ""
 
     monkeypatch.delenv("TRITON_INTEL_FAST_MATH", raising=False)
-    assert "TRITON_INTEL_FAST_MATH" not in intel.get_cache_invalidating_env_vars()
+    assert "TRITON_INTEL_FAST_MATH" not in XPUBackend.get_cache_invalidating_env_vars()
 
 
 def test_backend_env_vars_empty_when_native_missing(monkeypatch):

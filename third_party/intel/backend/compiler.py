@@ -989,10 +989,16 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
     @staticmethod
     def get_cache_invalidating_env_vars():
-        return {} if intel is None else intel.get_cache_invalidating_env_vars()
+        if intel is None:
+            return {}
+        env_vars = intel.get_cache_invalidating_env_vars()
+        # knobs.intel.fast_math reads os.environ, which on Windows keeps a "" value the CRT drops.
+        if (fast_math := os.environ.get("TRITON_INTEL_FAST_MATH")) is not None:
+            env_vars["TRITON_INTEL_FAST_MATH"] = fast_math
+        return env_vars
 
     def hash(self):
         # The backend's environment variables (intel/include/Utils/GetEnv.h) are not in core's
         # CACHE_INVALIDATING_ENV_VARS: their values enter the compile and autotuning cache keys here.
-        env_vars = sorted(intel.get_cache_invalidating_env_vars().items())
+        env_vars = sorted(self.get_cache_invalidating_env_vars().items())
         return f'SPIR-V 1.5-{self.properties}-{env_vars}{native.code_key()}'

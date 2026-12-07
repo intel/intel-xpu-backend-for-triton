@@ -30,7 +30,7 @@ def code_key() -> str:
     else:
         root = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
     h = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
         dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
         for name in sorted(filenames):
             if name.endswith((".py", ".c", ".cpp", ".h", ".so", ".pyd", ".dll", ".bc")):
