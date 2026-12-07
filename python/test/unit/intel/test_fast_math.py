@@ -262,3 +262,24 @@ def test_fp16_e4m3_dot_scaled_fast_math(scale_exp, device, monkeypatch):
     fp16_e4m3_dot_scaled_kernel[(1, )](a.to(device), b.to(device), b_scale.to(device), c, M, N, K)
     ref = a.double() @ (b.double() * 2.0**scale_exp)
     torch.testing.assert_close(c.cpu(), ref.float(), rtol=0, atol=0)
+
+
+@triton.jit
+def mul_add_sub_kernel(x_ptr, y_ptr, z_ptr, out_ptr, SUB: tl.constexpr):
+    a, b, c = tl.load(x_ptr), tl.load(y_ptr), tl.load(z_ptr)
+    tl.store(out_ptr, c - a * b if SUB else c + a * b)
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
+@pytest.mark.parametrize("sub", [False, True])
+def test_fp_fusion_contracts_fsub_fadd(sub, device, fresh_knobs):
+    # Check that fmul and fadd/fsub both carry the `contract` flag when fp fusion is enabled.
+    fresh_knobs.language.allow_fp_fusion = True
+    x = torch.tensor([1 + 2**-23], device=device, dtype=torch.float32)
+    y = torch.tensor([1 - 2**-23], device=device, dtype=torch.float32)
+    z = torch.tensor([1.0 if sub else -1.0], device=device, dtype=torch.float32)
+    out = torch.empty_like(x)
+    h = mul_add_sub_kernel[(1, )](x, y, z, out, sub, enable_fp_fusion=True)
+    llir = h.asm["llir"]
+    assert ("fmul contract") in llir
+    assert ("fsub contract" if sub else "fadd contract") in llir
