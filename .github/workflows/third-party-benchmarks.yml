@@ -61,7 +61,7 @@ jobs:
     runs-on:
       - linux
       - gpu
-      - ${{ inputs.runner_label || 'b580' }}
+      - ${{ inputs.runner_label || 'b60' }}
     timeout-minutes: 720
     defaults:
       run:
