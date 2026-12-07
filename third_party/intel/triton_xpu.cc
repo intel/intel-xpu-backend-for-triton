@@ -117,8 +117,6 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                      gpu::intel::createIntelAllocateSharedMemory);
   ADD_PASS_WRAPPER_0("add_remove_layout_conversions",
                      gpu::intel::createTritonIntelGPURemoveLayoutConversions);
-  ADD_PASS_WRAPPER_0("add_optimize_dot_operands",
-                     gpu::intel::createTritonIntelGPUOptimizeDotOperands);
   ADD_PASS_OPTION_WRAPPER_2(
       "add_hoist_layout_conversions",
       gpu::intel::createTritonIntelGPUHoistLayoutConversions, std::string,

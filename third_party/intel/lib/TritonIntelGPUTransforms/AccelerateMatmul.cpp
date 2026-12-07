@@ -1238,11 +1238,11 @@ static void transposeDotScaledOp(ModuleOp m) {
 // used outside it. It ends at leaves that are cheap to transpose: splats and
 // splat constants, expand_dims of a rank-1 value (the axis swaps), tt.trans
 // (it cancels), descriptor loads (when RemoveLayoutConversions later gives each
-// use its own load, OptimizeDotOperands makes trans(load) a column-major load;
-// otherwise the transpose stays), select conditions (one tt.trans of the mask)
-// and values defined outside the block (transposed once there). Every new value
-// takes the type tt.trans infers for the old one, so the types seen by the
-// users of the transposes do not change.
+// use its own load, LowerTo2DBlockLoad folds trans(load) into a transposed 2D
+// block load; otherwise the transpose stays), select conditions (one tt.trans
+// of the mask) and values defined outside the block (transposed once there).
+// Every new value takes the type tt.trans infers for the old one, so the types
+// seen by the users of the transposes do not change.
 namespace {
 
 constexpr std::array<int32_t, 2> transposeOrder = {1, 0};

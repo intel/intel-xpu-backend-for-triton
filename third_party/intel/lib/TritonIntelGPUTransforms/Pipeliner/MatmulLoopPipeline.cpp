@@ -191,16 +191,18 @@ static bool isLoopInvariant(scf::ForOp forOp, Value v, unsigned depth = 0) {
 
 /// 16-bit DPAS-equivalent work of one iteration over the dots in \p forOp, or
 /// nullopt unless every dot is a DPAS dot fed by \p candidates through layout
-/// conversions in the body, and every candidate feeds one: the model prices dot
-/// operands only. Candidates that feed a B operand are added to \p feedsB.
+/// conversions and tt.trans in the body, and every candidate feeds one: the
+/// model prices dot operands only. Candidates that feed a B operand are added
+/// to \p feedsB.
 static std::optional<double>
 getDotFlopsPerIter(scf::ForOp forOp, ArrayRef<PrefetchCandidate> candidates,
                    SmallPtrSetImpl<Operation *> &feedsB) {
   auto traceToCandidate = [&](Value v) -> Operation * {
-    while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>()) {
-      if (cvt->getBlock() != forOp.getBody())
+    while (Operation *op = v.getDefiningOp()) {
+      if (!isa<ttg::ConvertLayoutOp, tt::TransOp>(op) ||
+          op->getBlock() != forOp.getBody())
         break;
-      v = cvt.getSrc();
+      v = op->getOperand(0);
     }
     Operation *def = v.getDefiningOp();
     return llvm::any_of(candidates,
