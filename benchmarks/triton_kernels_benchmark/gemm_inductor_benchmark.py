@@ -24,6 +24,9 @@ they add the bias and cast in one more pass, which their timings include.
 
 The Inductor modes print whether Inductor picked its Triton template or an ATen kernel
 for each case. Set ENABLE_PERSISTENT_TMA_MATMUL=1 to include descriptor MM candidates.
+The benchmark adds custom MM/BMM/addmm candidates on all XPUs, including the
+128x128x128, 2-stage, 8-warp, GROUP_M=8 candidate. Additional shape- and stride-specific
+FP16 candidates are restricted to CRI and are autotuned alongside existing candidates.
 """
 
 from __future__ import annotations
