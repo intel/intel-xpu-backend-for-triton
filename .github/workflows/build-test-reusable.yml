@@ -52,6 +52,14 @@ on:
         description: Ignore pytest.skip
         type: boolean
         default: false
+      select_from_file:
+        description: Run only the tests in this file (path from the repo root, skip-list format); no skip or xfail list is loaded
+        type: string
+        default: ""
+      suites:
+        description: Space-separated subset of the integration test jobs to run, empty for all
+        type: string
+        default: ""
       runner_version:
         description: Runner label for version
         type: string
@@ -158,6 +166,9 @@ jobs:
 
       - name: Set test-triton command line
         id: test-triton
+        env:
+          SELECT_FROM_FILE: ${{ inputs.select_from_file }}
+          SUITES: ${{ inputs.suites }}
         run: |
           skiplist="$GITHUB_WORKSPACE/scripts/skiplist/default"
 
@@ -173,9 +184,36 @@ jobs:
             skiplist="--skip-list $GITHUB_WORKSPACE/scripts/skiplist/default"
           fi
 
-          TRITON_TEST_CMD="bash -x scripts/test-triton.sh --skip-pip-install --warning-reports --skip-pytorch-install --reports-dir $GITHUB_WORKSPACE/reports ${{ inputs.ignore_errors && '--ignore-errors' || '' }} ${{ inputs.enable_unskip && '--unskip' || '' }} $skiplist"
+          # Run only the listed tests; test-triton.sh then loads no skip or xfail list.
+          select=''
+          if [[ -n "$SELECT_FROM_FILE" ]]; then
+            if [[ ! -f "$GITHUB_WORKSPACE/$SELECT_FROM_FILE" ]]; then
+              echo "::error::select_from_file: $SELECT_FROM_FILE not found in the repository"
+              exit 1
+            fi
+            select="--select-from-file $GITHUB_WORKSPACE/$SELECT_FROM_FILE"
+          fi
+
+          TRITON_TEST_CMD="bash -x scripts/test-triton.sh --skip-pip-install --warning-reports --skip-pytorch-install --reports-dir $GITHUB_WORKSPACE/reports ${{ inputs.ignore_errors && '--ignore-errors' || '' }} ${{ inputs.enable_unskip && '--unskip' || '' }} $select $skiplist"
           echo "command=$TRITON_TEST_CMD" | tee -a $GITHUB_OUTPUT
           echo "TRITON_TEST_CMD=$TRITON_TEST_CMD" | tee -a $GITHUB_ENV
+
+          # Restrict the integration test jobs to the requested suites.
+          if [[ -n "$SUITES" ]]; then
+            for s in $SUITES; do
+              if [[ " $PARALLEL_SUITES $SEQUENTIAL_SUITES " != *" $s "* ]]; then
+                echo "::error::suites: unknown suite '$s', expected some of: $PARALLEL_SUITES $SEQUENTIAL_SUITES"
+                exit 1
+              fi
+            done
+            keep() {
+              for s in $1; do
+                if [[ " $SUITES " == *" $s "* ]]; then echo -n "$s "; fi
+              done
+            }
+            PARALLEL_SUITES="$(keep "$PARALLEL_SUITES")"
+            SEQUENTIAL_SUITES="$(keep "$SEQUENTIAL_SUITES")"
+          fi
 
           matrix=''
           if [ ! -z "$PARALLEL_SUITES" ] && [ "$NUM_SHARDS" -gt 0 ]; then

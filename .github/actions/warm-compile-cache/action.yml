@@ -32,7 +32,13 @@ runs:
         skiplist_dir="${TRITON_TEST_CMD#*--skip-list }"
         skiplist_dir="${skiplist_dir%% *}"
         skip_args=()
-        if [[ "$TEST_UNSKIP" != true ]]; then
+        select_file=''
+        if [[ "$TRITON_TEST_CMD" == *"--select-from-file "* ]]; then
+          # The real run runs only the tests in this file and loads no skip or xfail list.
+          select_file="${TRITON_TEST_CMD#*--select-from-file }"
+          select_file="${select_file%% *}"
+          skip_args+=(--select-from-file="$select_file")
+        elif [[ "$TEST_UNSKIP" != true ]]; then
           if [[ -f "$skiplist_dir/${{ inputs.skiplist-name }}.txt" ]]; then
             skip_args+=(--skip-from-file="$skiplist_dir/${{ inputs.skiplist-name }}.txt")
           fi
@@ -52,7 +58,9 @@ runs:
           export TRITON_CACHE_DIR="$RUNNER_TEMP/warmup-cache/${{ inputs.skiplist-name }}"
         fi
 
+        # Exit code 5 (no tests) is fine with a select file: it may list no test of this suite.
         pytest -p triton._compile_warmup -s --tb=line --warmup-only \
           --warmup-workers "$(( $(nproc) * 60 / 100 ))" \
           --device xpu "${skip_args[@]}" ${{ inputs.pytest-targets }} \
+          || [[ $? -eq 5 && -n "$select_file" ]] \
           || [[ "${{ inputs.ignore-errors }}" == true ]]
