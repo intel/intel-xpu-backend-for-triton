@@ -24,6 +24,7 @@
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 #dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [0, 16], [0, 32], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
   tt.func @sink_late_used_operand(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     // CHECK-LABEL: tt.func @sink_late_used_operand
@@ -49,7 +50,8 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
     %r:2 = scf.for %iv = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%acc0 = %cst, %acc1 = %cst) -> (tensor<64x64xf32, #dpas>, tensor<64x64xf32, #dpas>) : i32 {
       %late = tt.descriptor_load %desc_a[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1>
       %a = tt.descriptor_load %desc_b[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot0>
-      %b = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "column_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1>
+      %bt1 = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+      %b = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #dot1>
       %d0 = tt.dot %a, %b, %acc0, inputPrecision = tf32 : tensor<64x64xbf16, #dot0> * tensor<64x64xbf16, #dot1> -> tensor<64x64xf32, #dpas>
       %d1 = tt.dot %a, %late, %acc1, inputPrecision = tf32 : tensor<64x64xbf16, #dot0> * tensor<64x64xbf16, #dot1> -> tensor<64x64xf32, #dpas>
       scf.yield %d0, %d1 : tensor<64x64xf32, #dpas>, tensor<64x64xf32, #dpas>
@@ -72,6 +74,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
 #dpas1 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
 #dot0_1 = #ttg.dot_op<{opIdx = 0, parent = #dpas1, kWidth = 1}>
 #dot1_1 = #ttg.dot_op<{opIdx = 1, parent = #dpas1, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [0, 16], [0, 32], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
   tt.func @keep_operand_outside_pressure_peak(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     // CHECK-LABEL: tt.func @keep_operand_outside_pressure_peak
@@ -94,8 +97,10 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK:     tt.dot
     %r:2 = scf.for %iv = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%acc0 = %cst, %acc1 = %cst) -> (tensor<64x64xf32, #dpas1>, tensor<64x64xf32, #dpas1>) : i32 {
       %a = tt.descriptor_load %desc_b[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot0_1>
-      %b = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "column_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_1>
-      %b2 = tt.descriptor_load %desc_b[%iv, %iv] {ttig.block_io = "column_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_1>
+      %bt2 = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+      %b = tt.trans %bt2 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #dot1_1>
+      %bt3 = tt.descriptor_load %desc_b[%iv, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+      %b2 = tt.trans %bt3 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #dot1_1>
       %d0 = tt.dot %a, %b, %acc0, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_1> * tensor<64x64xbf16, #dot1_1> -> tensor<64x64xf32, #dpas1>
       %dead = tt.dot %a, %b2, %acc0, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_1> * tensor<64x64xbf16, #dot1_1> -> tensor<64x64xf32, #dpas1>
       %late = tt.descriptor_load %desc_a[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_1>
@@ -121,6 +126,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
 #dot1_2 = #ttg.dot_op<{opIdx = 1, parent = #dpas2, kWidth = 2}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [0, 16], [0, 32], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
   tt.func @sink_past_shared_memory_write(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     // CHECK-LABEL: tt.func @sink_past_shared_memory_write
@@ -144,7 +150,8 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK:     tt.dot
     %r = scf.for %iv = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%acc = %cst) -> (tensor<64x64xf32, #dpas2>) : i32 {
       %late = tt.descriptor_load %desc_a[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_2>
-      %b = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "column_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_2>
+      %bt4 = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+      %b = tt.trans %bt4 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #dot1_2>
       %alloc = ttg.local_alloc %b : (tensor<64x64xbf16, #dot1_2>) -> !ttg.memdesc<64x64xbf16, #shared, #smem>
       %a = ttg.local_load %alloc : !ttg.memdesc<64x64xbf16, #shared, #smem> -> tensor<64x64xbf16, #dot0_2>
       %d = tt.dot %a, %late, %acc, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_2> * tensor<64x64xbf16, #dot1_2> -> tensor<64x64xf32, #dpas2>
@@ -164,6 +171,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
 #dpas3 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
 #dot0_3 = #ttg.dot_op<{opIdx = 0, parent = #dpas3, kWidth = 1}>
 #dot1_3 = #ttg.dot_op<{opIdx = 1, parent = #dpas3, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [0, 16], [0, 32], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
   tt.func @keep_operand_across_global_write(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     // CHECK-LABEL: tt.func @keep_operand_across_global_write
@@ -183,12 +191,59 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
     %r = scf.for %iv = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%acc = %cst) -> (tensor<64x64xf32, #dpas3>) : i32 {
       %late = tt.descriptor_load %desc_a[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_3>
       %a = tt.descriptor_load %desc_b[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot0_3>
-      %b = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "column_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_3>
+      %bt5 = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+      %b = tt.trans %bt5 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #dot1_3>
       %d0 = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_3> * tensor<64x64xbf16, #dot1_3> -> tensor<64x64xf32, #dpas3>
       tt.descriptor_store %desc_c[%iv, %c0_i32], %d0 : !tt.tensordesc<64x64xf32>, tensor<64x64xf32, #dpas3>
       %d1 = tt.dot %a, %late, %d0, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_3> * tensor<64x64xbf16, #dot1_3> -> tensor<64x64xf32, #dpas3>
       scf.yield %d1 : tensor<64x64xf32, #dpas3>
     }
+    tt.return
+  }
+}
+
+// -----
+
+// COM: As @sink_late_used_operand, with the late B operand transposed after its load:
+// COM: the load sinks together with its tt.trans.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [0, 16], [0, 32], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
+module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func @sink_late_used_transposed_operand(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+    // CHECK-LABEL: tt.func @sink_late_used_transposed_operand
+    // NOSINK-LABEL: tt.func @sink_late_used_transposed_operand
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #dpas>
+    %c64_i32 = arith.constant 64 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %c0_i64 = arith.constant 0 : i64
+    // CHECK: %[[DESC_A:.*]] = tt.make_tensor_descriptor %arg0
+    // NOSINK: %[[DESC_A:.*]] = tt.make_tensor_descriptor %arg0
+    %desc_a = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <bf16>, <64x64xbf16>
+    %desc_b = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <bf16>, <64x64xbf16>
+    %desc_c = tt.make_tensor_descriptor %arg2, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f32>, <64x64xf32>
+    // NOSINK:      scf.for
+    // NOSINK-NEXT: %[[LATE:.*]] = tt.descriptor_load %[[DESC_A]]
+    // NOSINK-NEXT: tt.trans %[[LATE]]
+    // CHECK: scf.for
+    // CHECK-NOT: tt.descriptor_load %[[DESC_A]]
+    // CHECK:     tt.dot
+    // CHECK:     %[[LATE:.*]] = tt.descriptor_load %[[DESC_A]]
+    // CHECK-NEXT: %[[LATE_T:.*]] = tt.trans %[[LATE]]
+    // CHECK-NEXT: tt.dot %{{.*}}, %[[LATE_T]]
+    %r:2 = scf.for %iv = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%acc0 = %cst, %acc1 = %cst) -> (tensor<64x64xf32, #dpas>, tensor<64x64xf32, #dpas>) : i32 {
+      %late_l = tt.descriptor_load %desc_a[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+      %late = tt.trans %late_l {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #dot1>
+      %a = tt.descriptor_load %desc_b[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot0>
+      %bt1 = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+      %b = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #dot1>
+      %d0 = tt.dot %a, %b, %acc0, inputPrecision = tf32 : tensor<64x64xbf16, #dot0> * tensor<64x64xbf16, #dot1> -> tensor<64x64xf32, #dpas>
+      %d1 = tt.dot %a, %late, %acc1, inputPrecision = tf32 : tensor<64x64xbf16, #dot0> * tensor<64x64xbf16, #dot1> -> tensor<64x64xf32, #dpas>
+      scf.yield %d0, %d1 : tensor<64x64xf32, #dpas>, tensor<64x64xf32, #dpas>
+    }
+    tt.descriptor_store %desc_c[%c0_i32, %c0_i32], %r#0 : !tt.tensordesc<64x64xf32>, tensor<64x64xf32, #dpas>
+    tt.descriptor_store %desc_c[%c64_i32, %c0_i32], %r#1 : !tt.tensordesc<64x64xf32>, tensor<64x64xf32, #dpas>
     tt.return
   }
 }

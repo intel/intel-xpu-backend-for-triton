@@ -354,11 +354,27 @@ Liveness::ValueSetT RegisterPressureAnalysis::computeLiveValues(
   return liveValues;
 }
 
+/// True if \p value is a descriptor load whose only user is the tt.trans
+/// \p point, in its block. A tt.trans moves no registers, so the load result
+/// and the tt.trans result are one tile.
+static bool isFoldedIntoTrans(Value value, Operation *point) {
+  auto transOp = dyn_cast<triton::TransOp>(point);
+  return transOp && transOp.getSrc() == value && value.hasOneUse() &&
+         value.getDefiningOp<triton::DescriptorLoadOp>() &&
+         value.getParentBlock() == transOp->getBlock();
+}
+
 unsigned RegisterPressureAnalysis::chargeAt(Operation *op,
                                             const Liveness::ValueSetT &live,
                                             QueryCache &cache) const {
-  if (!options.modelAllocation)
-    return chargeValues(live, op);
+  if (!options.modelAllocation) {
+    unsigned pressure = chargeValues(live, op);
+    if (auto transOp = dyn_cast<triton::TransOp>(op);
+        transOp && isFoldedIntoTrans(transOp.getSrc(), op) &&
+        live.contains(transOp.getSrc()))
+      pressure -= pressureContribution(transOp.getSrc());
+    return pressure;
+  }
 
   // Live just below `op`: at the next operation, or for the last one of a
   // block, through its parent (empty at the root's top level).
