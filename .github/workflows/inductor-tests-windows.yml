@@ -30,7 +30,7 @@ permissions: read-all
 env:
   PYTHONIOENCODING: utf-8
   PYTHON_VERSION: "${{ inputs.python_version || '3.11' }}"
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}
+  NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   build:
@@ -59,7 +59,9 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
-          rm -rf /c/gh*
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
+          rm -rf /c/gh* || echo "::warning::Could not remove all old workspaces in C:\\gh*: files are still in use"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -68,7 +70,7 @@ jobs:
 
       - name: Create venv
         run:
-          python -m venv .venv
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Identify PyTorch commit id
         if: (inputs.pytorch_ref || '') != ''
@@ -86,18 +88,18 @@ jobs:
 
       - name: Install PyTorch (source)
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           # Required to build on Windows
           $env:CMAKE_SHARED_LINKER_FLAGS = "/FORCE:MULTIPLE"
           $env:CMAKE_MODULE_LINKER_FLAGS = "/FORCE:MULTIPLE"
           $env:CMAKE_EXE_LINKER_FLAGS = "/FORCE:MULTIPLE"
           $env:TORCH_XPU_ARCH_LIST = "bmg"
-          bash -c "PYTORCH_PROJ=/c/gh${{ github.run_id }}/pytorch ./scripts/install-pytorch.sh --source"
+          bash -c "PYTORCH_PROJ=/c/gh${{ github.run_id }}-${{ github.run_attempt }}/pytorch ./scripts/install-pytorch.sh --source"
 
       - name: PyTorch version
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           python -c 'import torch;print(torch.__version__)'
 
@@ -111,7 +113,7 @@ jobs:
       # runner.
       - name: Setup Triton
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           pip install -U pybind11 cmake
@@ -120,19 +122,19 @@ jobs:
 
       - name: Triton version
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           python -c 'import triton; print(triton.__version__)'
 
       - name: Install test dependencies
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           pip install 'pandas<3.0' scipy tqdm
 
       - name: Run inductor tests
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
 
