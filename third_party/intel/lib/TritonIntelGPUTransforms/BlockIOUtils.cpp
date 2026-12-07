@@ -1567,8 +1567,9 @@ std::optional<RowLimitMaskInfo> matchRowLimitMask(Value mask, Value other,
 /// Whether \p v is a multiple of \p divisor: a constant by its value, a null
 /// one being a bare `arange`'s zero base. A scalar needs both checks, as in
 /// `isDescriptorIndexAligned`: the dataflow analysis trusts `tt.divisibility`
-/// hints, and `isDivisible` refuses some induction variables the analysis
-/// admits, so the conjunction only refuses more than either alone.
+/// hints, and `isDivisible` refuses some forms the analysis admits (an
+/// `arith.shli`, for one), so the conjunction only refuses more than either
+/// alone.
 static bool
 isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
                      triton::intel::ModuleAxisInfoAnalysis &axisInfo) {

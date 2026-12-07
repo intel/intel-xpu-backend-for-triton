@@ -216,6 +216,57 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     }
     tt.return %r : tensor<64x32xf16, #blocked>
   }
+// COM: So does the index of a loop nested in one stepping by the block size and
+// COM: started at its induction variable (issue #8993).
+  // CHECK-LABEL: tt.func @nested_loop_iv_uniform(
+  // CHECK: scf.for
+  // CHECK: scf.for
+  // CHECK-NOT: arith.cmpi {{.*}} : tensor<
+  // CHECK: %[[PRED:.*]] = tt.splat {{.*}} : i1 -> tensor<64x32xi1
+  // CHECK: tt.load {{.*}}, %[[PRED]],
+  tt.func @nested_loop_iv_uniform(%base: !tt.ptr<f16>, %stride: i64, %ub: i32) -> tensor<64x32xf16, #blocked> {
+    %c0_i32 = arith.constant 0 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %zero = arith.constant dense<0.0> : tensor<64x32xf16, #blocked>
+    %desc = tt.make_tensor_descriptor %base, [%c128_i32, %c128_i32], [%stride, %c1_i64] : <f16>, <64x32xf16>
+    %o = scf.for %i = %c0_i32 to %ub step %c64_i32 iter_args(%oacc = %zero) -> (tensor<64x32xf16, #blocked>) : i32 {
+      %r = scf.for %iv = %i to %ub step %c64_i32 iter_args(%acc = %oacc) -> (tensor<64x32xf16, #blocked>) : i32 {
+        %v = tt.descriptor_load %desc[%iv, %c0_i32] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #blocked>
+        %s = arith.addf %acc, %v : tensor<64x32xf16, #blocked>
+        scf.yield %s : tensor<64x32xf16, #blocked>
+      }
+      scf.yield %r : tensor<64x32xf16, #blocked>
+    }
+    tt.return %o : tensor<64x32xf16, #blocked>
+  }
+// COM: An outer step of 3 starts the inner index off the block grid on every other
+// COM: outer iteration, so the tile can straddle the bound: it is checked per element.
+  // CHECK-LABEL: tt.func @nested_loop_iv_outer_step_indivisible(
+  // CHECK: scf.for
+  // CHECK: scf.for
+  // CHECK: arith.cmpi sge, {{.*}} : tensor<64x1xi32
+  // CHECK: arith.cmpi slt, {{.*}} : tensor<64x1xi32
+  // CHECK: tt.load
+  tt.func @nested_loop_iv_outer_step_indivisible(%base: !tt.ptr<f16>, %stride: i64, %ub: i32) -> tensor<64x32xf16, #blocked> {
+    %c0_i32 = arith.constant 0 : i32
+    %c3_i32 = arith.constant 3 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %zero = arith.constant dense<0.0> : tensor<64x32xf16, #blocked>
+    %desc = tt.make_tensor_descriptor %base, [%c128_i32, %c128_i32], [%stride, %c1_i64] : <f16>, <64x32xf16>
+    %o = scf.for %i = %c0_i32 to %ub step %c3_i32 iter_args(%oacc = %zero) -> (tensor<64x32xf16, #blocked>) : i32 {
+      %r = scf.for %iv = %i to %ub step %c64_i32 iter_args(%acc = %oacc) -> (tensor<64x32xf16, #blocked>) : i32 {
+        %v = tt.descriptor_load %desc[%iv, %c0_i32] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #blocked>
+        %s = arith.addf %acc, %v : tensor<64x32xf16, #blocked>
+        scf.yield %s : tensor<64x32xf16, #blocked>
+      }
+      scf.yield %r : tensor<64x32xf16, #blocked>
+    }
+    tt.return %o : tensor<64x32xf16, #blocked>
+  }
 // COM: Definitions that disagree on an operand ([%a, %b, %b] here) do not share
 // COM: it, even when the last two agree: the base is read from the descriptor.
   // CHECK-LABEL: tt.func @three_defs_one_differs(
