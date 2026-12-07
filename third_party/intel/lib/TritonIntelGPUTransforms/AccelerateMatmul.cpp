@@ -1372,12 +1372,15 @@ static void transposeDotScaledOp(ModuleOp m, StringRef grfMode) {
     emulated.clear();
     ChainedDotKindMap chainedDotKinds;
     m.walk([&](tt::DotScaledOp dotOp) {
-      if (!hasScaleOnBOnly(dotOp) || !isEmulatedMixedFp4ScaledDot(dotOp, m))
+      if (dotOp.getType().getRank() != 2 ||
+          !isEmulatedMixedFp4ScaledDot(dotOp, m))
         return;
       if (emulatedMixedFp4Fits(dotOp, m, grfMode, chainedDotKinds))
         emulated.push_back(dotOp);
-      else
+      else if (hasScaleOnBOnly(dotOp))
         toTranspose.push_back(dotOp);
+      // A candidate without scales that does not fit is decomposed as it is,
+      // as without the emulation.
     });
     if (toTranspose.empty())
       break;

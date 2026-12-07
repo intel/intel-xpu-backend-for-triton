@@ -36,6 +36,23 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
   }
 
   // COM: mxfp4 x bf16 is not emulated: it keeps the decomposition, and is not transposed (its scale is on A).
+  // COM: Without a scale on B the dot is emulated too.
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4_no_scale(
+  // CHECK: tt.dot_scaled {{%.*}}, {{%.*}}, {{%.*}} lhs = bf16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<128x128xf32, #mma{{[0-9]*}}>
+  // NOEMU-LABEL: tt.func @dot_scaled_bf16_fp4_no_scale(
+  // NOEMU-NOT: tt.dot_scaled
+  // NOEMU: tt.return
+  // FN-LABEL: tt.func @dot_scaled_bf16_fp4_no_scale(
+  // FN-NOT: ttig.emulated_mixed_fp4
+  // FN-NOT: ttg.fp4_to_fp
+  // FN-NOT: tt.trans
+  // FN: tt.return
+  tt.func @dot_scaled_bf16_fp4_no_scale(%a: tensor<128x64xbf16, #blocked2>, %b: tensor<32x128xi8, #blocked>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x64xbf16, #blocked2> * tensor<32x128xi8, #blocked> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
   // CHECK-LABEL: tt.func @dot_scaled_fp4_bf16(
   // CHECK: ttg.fp4_to_fp
   // CHECK: tt.dot %
