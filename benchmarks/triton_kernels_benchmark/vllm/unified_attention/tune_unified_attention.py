@@ -2,7 +2,7 @@
 r"""Tune XPU attention with graph replay and export device-specific JSON configs.
 
 Generate attention workloads from model configuration and requested batches.
-Measure candidates over three rounds using graph replay. Replay counts adapt
+Measure candidates over shuffled rounds using graph replay. Replay counts adapt
 to measured latency, with fewer calls captured per graph for slow candidates.
 
 Select one config for workloads sharing a selection key. Minimize the largest
@@ -20,7 +20,8 @@ synthetic attention tensors. Use ``--batch-size``, ``--query-len`` and
 ``--kv-len`` for workload ranges. Model inputs default to QKV-sliced queries
 and interleaved KV; use ``--q-layout contiguous --kv-layout contiguous`` for
 separate contiguous tensors. Omit ``--tune`` to benchmark existing configs
-from ``--save-dir``.
+from ``--save-dir``. Control timing with ``--num-rounds``, ``--warmup-ms`` and
+``--rep-ms`` (defaults: 3 rounds, 10 ms graph warmup and 50 ms measurement).
 
 For variable-length batches, pass ``--workloads workloads.json`` with a JSON list::
 
@@ -307,7 +308,7 @@ def allocate_case(case, device, seed):
     return kwargs
 
 
-def benchmark_callable(fn, device):
+def benchmark_callable(fn, device, warmup_ms=WARMUP_MS, rep_ms=REP_MS):
     """Return the callable's average latency in milliseconds using graph replay."""
     backend = torch.xpu
     started = time.perf_counter_ns()
@@ -316,14 +317,14 @@ def benchmark_callable(fn, device):
     eager_ms = max((time.perf_counter_ns() - started) / 1e6, 1e-6)
     slow = eager_ms >= 25
     if slow:
-        calls = max(1, min(10, int(REP_MS / eager_ms)))
-        warmup_replays = max(1, min(10000, math.ceil(WARMUP_MS / (calls * eager_ms))))
+        calls = max(1, min(10, int(rep_ms / eager_ms)))
     else:
         for _ in range(4):
             fn()
         backend.synchronize(device)
         eager_ms = max((time.perf_counter_ns() - started) / 5e6, 1e-6)
-        calls, warmup_replays = 10, 5
+        calls = 10
+    warmup_replays = min(10000, math.ceil(warmup_ms / (calls * eager_ms)))
     graph = backend.XPUGraph()
     try:
         with backend.graph(graph):
@@ -346,19 +347,19 @@ def benchmark_callable(fn, device):
                 raise RuntimeError(f"Invalid graph latency {event_ms}")
             return event_ms
 
-        probe = 1 if slow else max(1, min(20, math.ceil(REP_MS / (calls * eager_ms))))
+        probe = 1 if slow else max(1, min(20, math.ceil(rep_ms / (calls * eager_ms))))
         estimate = batch(probe) / probe
-        repeats = max(1, min(10000, math.ceil(REP_MS / estimate)))
+        repeats = max(1, min(10000, math.ceil(rep_ms / estimate)))
 
         return batch(repeats) / (repeats * calls)
     finally:
         graph.reset()
 
 
-def time_options(options, inputs, device, seed):
+def time_options(options, inputs, device, seed, num_rounds=NUM_ROUNDS, warmup_ms=WARMUP_MS, rep_ms=REP_MS):
     """Benchmark candidates in shuffled rounds, storing timings and resource failures."""
     generator = random.Random(seed)
-    for _ in range(NUM_ROUNDS):
+    for _ in range(num_rounds):
         order = [option for option in options if option["status"] in ("pending", "ok")]
         generator.shuffle(order)
         for option in order:
@@ -369,7 +370,7 @@ def time_options(options, inputs, device, seed):
                         unified_attention(**inputs)
                         torch.xpu.synchronize(device)
                         option["status"] = "ok"
-                    value = benchmark_callable(lambda: unified_attention(**inputs), device)
+                    value = benchmark_callable(lambda: unified_attention(**inputs), device, warmup_ms, rep_ms)
                 option["samples_ms"].append(value)
             except triton.runtime.autotuner.OutOfResources as error:
                 option.update(status="resource_error", error=f"{type(error).__name__}: {error}")
@@ -396,6 +397,9 @@ def tune(args, workloads, device):
             inputs,
             device,
             args.seed + index,
+            num_rounds=args.num_rounds,
+            warmup_ms=args.warmup_ms,
+            rep_ms=args.rep_ms,
         )
         print(f"Measured {index + 1}/{len(workloads)}: {case['id']}", flush=True)
         del inputs
@@ -413,7 +417,8 @@ def benchmark(args, workloads, device):
     for index, case in enumerate(workloads):
         inputs = allocate_case(case, device, args.seed + index)
         samples = [
-            benchmark_callable(lambda inputs=inputs: unified_attention(**inputs), device) for _ in range(NUM_ROUNDS)
+            benchmark_callable(lambda inputs=inputs: unified_attention(**inputs), device, args.warmup_ms, args.rep_ms)
+            for _ in range(args.num_rounds)
         ]
         print(f"{case['id']}: {statistics.median(samples) * 1000:.3f} us", flush=True)
         del inputs
@@ -444,6 +449,11 @@ def parse_args(argv=None):
                         help="Profile output folder, or profile input folder when benchmarking")
     parser.add_argument("--device", default="xpu:0")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--num-rounds", type=int, default=NUM_ROUNDS,
+                        help="Measurement rounds per candidate or saved config (default: 3)")
+    parser.add_argument("--warmup-ms", type=float, default=WARMUP_MS,
+                        help="Graph warmup target in ms; 0 skips warmup replays (default: 10)")
+    parser.add_argument("--rep-ms", type=float, default=REP_MS, help="Measurement target per round in ms (default: 50)")
     parser.add_argument("--model", type=str, default="mistralai/Mixtral-8x7B-Instruct-v0.1",
                         help="Hugging Face model ID or local config directory; weights are not loaded")
     parser.add_argument("--tp-size", "-tp", "--tensor-parallel-size", type=int, default=2)
@@ -465,6 +475,12 @@ def parse_args(argv=None):
     parser.add_argument("--q-layout", choices=("contiguous", "qkv"), default="qkv")
     parser.add_argument("--kv-layout", choices=("contiguous", "interleaved"), default="interleaved")
     args = parser.parse_args(argv)
+    if args.num_rounds <= 0:
+        parser.error("--num-rounds must be positive")
+    if not math.isfinite(args.warmup_ms) or args.warmup_ms < 0:
+        parser.error("--warmup-ms must be finite and nonnegative")
+    if not math.isfinite(args.rep_ms) or args.rep_ms <= 0:
+        parser.error("--rep-ms must be finite and positive")
     args.sequence_batches = None
     if args.workloads is not None and any(value is not None
                                           for value in (args.batch_size, args.query_len, args.kv_len)):
