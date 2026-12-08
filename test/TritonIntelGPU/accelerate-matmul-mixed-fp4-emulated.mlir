@@ -234,8 +234,11 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
   // CHECK: tt.return
   // FOLD-LABEL: tt.func @fold_changes_chain(
   // FOLD-SAME: [[A:%[^:]+]]: tensor<64x512xbf16, #{{[^>]+}}>, [[B:%[^:]+]]: tensor<256x128xi8, #{{[^>]+}}>
+  // FOLD-NOT: tt.dot_scaled
   // FOLD: tt.trans [[A]] {order = array<i32: 1, 0>}
+  // FOLD-NOT: tt.dot_scaled
   // FOLD: [[BT:%.+]] = tt.trans [[B]] {order = array<i32: 1, 0>}
+  // FOLD-NOT: tt.dot_scaled
   // FOLD: ttg.fp4_to_fp [[BT]] {axis = 1 : i32}
   // FOLD-NOT: tt.dot_scaled
   // FOLD: tt.return
