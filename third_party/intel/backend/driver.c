@@ -264,7 +264,7 @@ extern "C" EXPORT_FUNC PyObject *get_device_properties(int device_id) {
 
   // create a struct to hold device properties
   ze_device_properties_t device_properties = {};
-  device_properties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+  device_properties.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2;
   TRITON_ZE_CHECK(zeDeviceGetProperties(phDevice, &device_properties));
 
   int multiprocessor_count =
