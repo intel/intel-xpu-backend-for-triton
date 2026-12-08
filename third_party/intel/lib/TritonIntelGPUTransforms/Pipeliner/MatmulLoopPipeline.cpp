@@ -191,16 +191,18 @@ static bool isLoopInvariant(scf::ForOp forOp, Value v, unsigned depth = 0) {
 
 /// 16-bit DPAS-equivalent work of one iteration over the dots in \p forOp, or
 /// nullopt unless every dot is a DPAS dot fed by \p candidates through layout
-/// conversions in the body, and every candidate feeds one: the model prices dot
-/// operands only. Candidates that feed a B operand are added to \p feedsB.
+/// conversions and tt.trans in the body, and every candidate feeds one: the
+/// model prices dot operands only. Candidates that feed a B operand are added
+/// to \p feedsB.
 static std::optional<double>
 getDotFlopsPerIter(scf::ForOp forOp, ArrayRef<PrefetchCandidate> candidates,
                    SmallPtrSetImpl<Operation *> &feedsB) {
   auto traceToCandidate = [&](Value v) -> Operation * {
-    while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>()) {
-      if (cvt->getBlock() != forOp.getBody())
+    while (Operation *op = v.getDefiningOp()) {
+      if (!isa<ttg::ConvertLayoutOp, tt::TransOp>(op) ||
+          op->getBlock() != forOp.getBody())
         break;
-      v = cvt.getSrc();
+      v = op->getOperand(0);
     }
     Operation *def = v.getDefiningOp();
     return llvm::any_of(candidates,
@@ -391,9 +393,8 @@ collectPrefetchCandidates(scf::ForOp forOp, int numStages,
 ///      operands -- see collectPrefetchCandidates.
 static bool annotationsAreUsable(scf::ForOp forOp,
                                  ArrayRef<PrefetchCandidate> candidates) {
-  // (1) Env-var gate. Read with std::getenv to match compiler.py's
-  // `os.environ.get(...) == "1"` semantics and avoid the assertIsRecognized
-  // allowlist in mlir::triton::tools::getBoolEnv.
+  // (1) Env-var gate. Exactly "1", as compiler.py's
+  // `os.environ.get(...) == "1"`.
   const char *envVal = std::getenv("TRITON_INTEL_ANNOTATE_LATENCIES");
   if (!envVal || std::strcmp(envVal, "1") != 0) {
     LDBG(

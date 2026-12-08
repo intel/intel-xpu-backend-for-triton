@@ -504,6 +504,10 @@ void init_gluon_ir(py::module_ &m) {
            [](GluonOpBuilder &self, Attribute layout,
               std::vector<int64_t> &shape) -> py::object {
              auto ctx = self.getContext();
+             if (ttg::isPaddedEncoding(layout))
+               throw py::value_error(
+                   "padded shared layouts have no linear layout "
+                   "representation");
              auto linearLayout = ttg::toLinearLayout(shape, layout);
 
              if (isa<ttg::DistributedEncodingTrait>(layout)) {
@@ -596,17 +600,6 @@ void init_gluon_ir(py::module_ &m) {
              auto cgaLayout = buildCgaLayoutAttr(ctx, cgaBases, rank);
              return ttg::AMDWmmaEncodingAttr::get(
                  ctx, version, ctaLayout, transposed, cgaLayout, instrShape);
-           })
-      .def("get_intel_dpas_layout",
-           [](GluonOpBuilder &self, unsigned repeatCount,
-              unsigned systolicDepth, unsigned executionSize,
-              unsigned opsPerChannel, std::vector<unsigned> &warpsPerCTA,
-              std::vector<unsigned> &repCluster,
-              unsigned threadsPerWarp) -> Attribute {
-             auto ctx = self.getContext();
-             return ttg::intel::DpasEncodingAttr::get(
-                 ctx, repeatCount, systolicDepth, executionSize, opsPerChannel,
-                 warpsPerCTA, repCluster, threadsPerWarp);
            })
       .def("get_padded_shared_layout",
            [](GluonOpBuilder &self, std::vector<unsigned> &intervals,
@@ -1278,6 +1271,10 @@ void init_gluon_ir(py::module_ &m) {
           },
           py::arg("descPtr"), py::arg("xOffsets"), py::arg("yOffset"),
           py::arg("src"), py::arg("cachePolicy") = Attribute())
+      .def("create_fence_async_global",
+           [](GluonOpBuilder &self) -> OpState {
+             return self.create<ttng::FenceAsyncGlobalOp>();
+           })
       .def("create_fence_async_shared",
            [](GluonOpBuilder &self, bool bCluster) -> OpState {
              return self.create<ttng::FenceAsyncSharedOp>(bCluster);
@@ -1400,10 +1397,18 @@ void init_gluon_ir(py::module_ &m) {
       .def("create_buffer_atomic_rmw",
            [](GluonOpBuilder &self, tt::RMWOp op, Value ptr, Value offsets,
               Value value, tt::MemSemantic sem, tt::MemSyncScope scope,
-              Value mask) -> Value {
+              Value mask, Value soffset) -> Value {
              return self.create<ttag::BufferAtomicRMWOp>(
                  value.getType(), op, ptr, offsets, value, Value() /*stride*/,
-                 sem, scope, mask, /*soffset=*/Value());
+                 sem, scope, mask, soffset);
+           })
+      .def("create_buffer_atomic_cas",
+           [](GluonOpBuilder &self, Value ptr, Value offsets, Value cmp,
+              Value val, tt::MemSemantic sem, tt::MemSyncScope scope,
+              Value soffset) -> Value {
+             return self.create<ttag::BufferAtomicCASOp>(
+                 val.getType(), ptr, offsets, cmp, val, Value() /*stride*/, sem,
+                 scope, soffset);
            })
       .def(
           "create_buffer_desc_load_to_local",
@@ -1605,9 +1610,11 @@ void init_gluon_ir(py::module_ &m) {
                                            std::to_string(mask));
            })
       .def("create_warp_pipeline_border",
-           [](GluonOpBuilder &self, const std::string &marker, int priority) {
-             ttag::createWarpPipelineBorder(
-                 self.getBuilder(), self.getLastLoc(), marker, priority);
+           [](GluonOpBuilder &self, const std::string &marker, int priority,
+              const std::string &scheduleHint, int delay) {
+             ttag::createWarpPipelineBorder(self.getBuilder(),
+                                            self.getLastLoc(), marker, priority,
+                                            scheduleHint, delay);
            });
 
   m.def("compute_tmem_reg_layout",
@@ -1793,7 +1800,7 @@ void init_gluon_ir(py::module_ &m) {
             throw py::value_error("AutoLayout cannot be visualized");
           if (isa<gluon::CoalescedEncodingAttr>(attr))
             throw py::value_error("CoalescedLayout cannot be visualized");
-          if (isa<ttg::PaddedSharedEncodingAttr>(attr))
+          if (ttg::isPaddedEncoding(attr))
             throw py::value_error("PaddedSharedLayout cannot be visualized: "
                                   "toLinearLayout not implemented");
 

@@ -1,5 +1,6 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
+from . import native
 from .native import intel
 from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
 from .track import track
@@ -651,7 +652,6 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttgpuir.add_materialize_block_pointer(pm, knobs.intel.descriptor_block_io_relayout)
         intel.passes.ttgpuir.add_remove_layout_conversions(pm)
         intel.passes.ttgpuir.add_fold_fp_to_fp(pm)
-        intel.passes.ttgpuir.add_optimize_dot_operands(pm)
         intel.passes.ttgpuir.add_hoist_layout_conversions(pm, opt.grf_mode, opt.sinks_in_loop_loads())
         if os.environ.get("TRITON_INTEL_ANNOTATE_LATENCIES", "0") == "1":
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
@@ -987,6 +987,18 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
-    @functools.lru_cache()
+    @staticmethod
+    def get_cache_invalidating_env_vars():
+        if intel is None:
+            return {}
+        env_vars = intel.get_cache_invalidating_env_vars()
+        # knobs.intel.fast_math reads os.environ, which on Windows keeps a "" value the CRT drops.
+        if (fast_math := os.environ.get("TRITON_INTEL_FAST_MATH")) is not None:
+            env_vars["TRITON_INTEL_FAST_MATH"] = fast_math
+        return env_vars
+
     def hash(self):
-        return f'SPIR-V 1.5-{self.properties}'
+        # The backend's environment variables (intel/include/Utils/GetEnv.h) are not in core's
+        # CACHE_INVALIDATING_ENV_VARS: their values enter the compile and autotuning cache keys here.
+        env_vars = sorted(self.get_cache_invalidating_env_vars().items())
+        return f'SPIR-V 1.5-{self.properties}-{env_vars}{native.code_key()}'

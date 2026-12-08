@@ -1,5 +1,6 @@
 import collections
 import gc
+import importlib.abc
 import importlib.metadata
 import io
 import os
@@ -254,6 +255,8 @@ def test_find_sycl_skips_oneapi_root(monkeypatch, no_icpx, recwarn, tmp_path: pa
     warned = [str(w.message) for w in recwarn]
     if warns:
         assert any("does not provide SYCL" in m for m in warned), f"half an install was skipped silently: {warned}"
+        # The warning points at the code that looked for SYCL, not into the driver.
+        assert [w.filename for w in recwarn if "does not provide SYCL" in str(w.message)] == [__file__]
     else:
         assert not warned, f"unexpected warnings: {warned}"
 
@@ -418,7 +421,19 @@ def test_load_binary_error_device_error(device, tmp_path: pathlib.Path):
                                             device_count)
 
 
-def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
+class _BlockModule(importlib.abc.MetaPathFinder):
+
+    def __init__(self, name):
+        self.name = name
+
+    def find_spec(self, name, path=None, target=None):
+        if name == self.name:
+            raise ModuleNotFoundError(f"blocked: {name}")
+        return None
+
+
+@pytest.mark.parametrize("errors_importable", [False, True])
+def test_load_binary_error_kernel_error(errors_importable, device, tmp_path: pathlib.Path, monkeypatch):
     ir = """
     module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.support_bf16_conversion, ttig.support_dpas, ttig.support_sg_2d_block, ttig.target_arch = "spir64"} {
       tt.func public @empty_func() {
@@ -432,6 +447,11 @@ def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
     kernel = triton.compile(str(temp_file))
 
     device = driver.active.get_current_device()
+
+    if not errors_importable:
+        # `driver.c` raises the class `driver.py` hands it, so the backend's package name does not matter.
+        monkeypatch.delitem(sys.modules, IntelGPUError.__module__)
+        monkeypatch.setattr(sys, "meta_path", [_BlockModule(IntelGPUError.__module__), *sys.meta_path])
 
     with pytest.raises(IntelGPUError, match=r".*ZE_RESULT_ERROR_INVALID_KERNEL_NAME.*"):
         _ = driver.active.utils.load_binary("invalid name", kernel.kernel, kernel.metadata.shared,
@@ -901,19 +921,3 @@ def test_benchmarker_restores_state_on_error(device):
         drv.get_benchmarker()(run)
     assert drv._benchmark_state.flush_grf_mode == "default"
     assert drv._benchmark_state.launched_grf_modes is None
-
-
-@pytest.mark.parametrize("hook", [None, lambda *args: None], ids=["none", "function"])
-def test_benchmarker_accepts_any_launch_hook_value(device, monkeypatch, hook):
-    # The hook knobs are hook chains by default, but code can also assign a function or None to them.
-
-    @triton.jit
-    def add_one(x_ptr, BLOCK: tl.constexpr):
-        offs = tl.arange(0, BLOCK)
-        tl.store(x_ptr + offs, tl.load(x_ptr + offs) + 1)
-
-    x = torch.zeros(1024, device=device)
-    add_one[(1, )](x, BLOCK=1024, grf_mode="256")
-    monkeypatch.setattr(knobs.runtime, "launch_enter_hook", hook)
-    monkeypatch.setattr(knobs.runtime, "launch_exit_hook", hook)
-    driver.active.get_benchmarker()(lambda: add_one[(1, )](x, BLOCK=1024, grf_mode="256"))

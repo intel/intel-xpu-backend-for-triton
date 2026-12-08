@@ -40,3 +40,7 @@ echo "Applying PyTorch patches in $REPO_ROOT"
 # `import torch` finds the oneAPI DLLs on PATH. Drop once upstream fixes it.
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/9177
 apply_patch patch/202206.patch
+
+# The dill-based by-value pickling fallback hits a thread-local, so upstream skips this subprocess test on cpu/cuda but not xpu.
+# Drop once xpu is added to the skip in test_compile_subprocess.py.
+apply_patch patch/skip-regional-fallback-xpu.patch
