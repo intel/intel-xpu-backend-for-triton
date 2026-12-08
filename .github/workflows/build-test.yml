@@ -63,7 +63,7 @@ permissions: read-all
 jobs:
   pre-commit:
     name: Pre-commit checks
-    runs-on: rss-ubuntu-2404
+    runs-on: intel-ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -92,6 +92,7 @@ jobs:
       - name: Run unit tests for scripts
         run: |
           pip install pytest pytest-xdist ./scripts/triton_utils
+          pytest -v scripts/test_check_copied_sources.py
           cd scripts/triton_utils
           pytest -v -n 4 test/
 

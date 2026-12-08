@@ -34,8 +34,8 @@ import triton
 import triton.language as tl
 
 import triton.backends.intel.compiler as intel_compiler
-from triton.backends.intel.driver import is_lts
-from triton.runtime.errors import IntelGPUError
+from triton._internal_testing import xpu_properties
+from triton.backends.intel.errors import IntelGPUError
 
 pytestmark = pytest.mark.skipif(
     not (hasattr(torch, "xpu") and torch.xpu.is_available()),
@@ -185,9 +185,7 @@ def _large_grf_flag() -> str:
     and this file's own `pytestmark` skip is only checked at collection,
     which is too late to save an import-time exception.
     """
-    arch = triton.runtime.driver.active.get_current_target().arch
-    max_grf_mode = arch.get("max_grf_mode", intel_compiler.get_max_grf_mode(arch))
-    return f"-cl-intel-{max_grf_mode}-GRF-per-thread"
+    return f"-cl-intel-{xpu_properties()['max_grf_mode']}-GRF-per-thread"
 
 
 def _large_grf_retries(calls) -> int:
@@ -206,7 +204,7 @@ def test_spill_gate_rebuilds_at_1024_bytes_per_thread(monkeypatch, fresh_triton_
     spill. The gate compares bytes, so `WARP_SIZE` does not enter into it.
     """
     # On LTS any positive spill rebuilds (issue #8106), so 960 B would retry too.
-    if is_lts(torch.xpu.get_device_capability(torch.xpu.current_device()).get("driver_version")):
+    if xpu_properties()['is_lts']:
         pytest.skip("rolling-only: the LTS gate rebuilds on any spill")
 
     monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")

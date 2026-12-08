@@ -83,6 +83,7 @@ jobs:
           pip install -r python\requirements.txt
           # `build` can't determine that Ninja is already installed.
           # similar issue: https://github.com/pypa/build/issues/506
+          $env:MAX_JOBS = $env:NUMBER_OF_PROCESSORS
           python -m build --wheel --no-isolation --skip-dependency-check
 
       # Uploaded before the unit tests so that the test job can run even if unit tests fail.
@@ -308,9 +309,9 @@ jobs:
           pip install ./scripts/triton_utils
           bash -c "\
             source ./scripts/capture-hw-details.sh; \
-            triton-utils pass_rate --reports reports --save-to-json pass_rate.json --merge-test-results --tests-with-multiple-testsuites; \
-            triton-utils pass_rate --reports reports --merge-test-results --tests-with-multiple-testsuites --suite tutorials --level testsuite --save-to-json pass_rate_tutorials.json; \
-            triton-utils tests_stats --reports reports --level testsuite --pretty-print --merge-test-results --tests-with-multiple-testsuites; \
+            triton-utils pass_rate --reports reports --save-to-json pass_rate.json --merge-test-results --tests-with-multiple-testsuites --allow-multiple-outcome-tags; \
+            triton-utils pass_rate --reports reports --merge-test-results --tests-with-multiple-testsuites --allow-multiple-outcome-tags --suite tutorials --level testsuite --save-to-json pass_rate_tutorials.json; \
+            triton-utils tests_stats --reports reports --level testsuite --pretty-print --merge-test-results --tests-with-multiple-testsuites --allow-multiple-outcome-tags; \
           "
 
       - name: Upload pass rate report

@@ -4,10 +4,12 @@
  * requiring a PyTorch sycl queue.
  */
 
+#include <algorithm>
 #include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <sycl/sycl.hpp>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -17,6 +19,8 @@
 #endif
 
 #include <Python.h>
+
+#include "sycl_functions.h"
 
 // Cached device lists separated by platform/backend and their Intel device IDs
 // OpenCL devices
@@ -29,6 +33,13 @@ static std::vector<int> g_levelzero_device_ids;
 
 static bool g_devices_initialized = false;
 static bool has_opencl = false;
+
+// Index of `device_id` in `device_ids`, or -1 if absent.
+static int findDeviceIndex(const std::vector<int> &device_ids, int device_id) {
+  auto it = std::find(device_ids.begin(), device_ids.end(), device_id);
+  return it == device_ids.end() ? -1
+                                : static_cast<int>(it - device_ids.begin());
+}
 
 bool has_ocloc_in_path() {
   const char *path_env = std::getenv("PATH");
@@ -69,12 +80,6 @@ static void initializeDevicesIfNeeded() {
     }
   }
 
-  if (!has_opencl && !has_ocloc_in_path()) {
-    throw std::runtime_error(
-        "OpenCL backend not found and ocloc is not in PATH. At least one of "
-        "these is required for extension checking.");
-  }
-
   // Get all GPU devices and organize them by platform/backend
   // Only consider OpenCL and Level Zero (ext_oneapi) platforms
   for (const auto &platform : sycl::platform::get_platforms()) {
@@ -86,6 +91,10 @@ static void initializeDevicesIfNeeded() {
     }
     auto devices = platform.get_devices(sycl::info::device_type::gpu);
     for (const auto &device : devices) {
+      // Reading `device_id` throws on a GPU without it (e.g. a non-Intel
+      // OpenCL device); skip it so the other GPUs stay queryable.
+      if (!device.has(sycl::aspect::ext_intel_device_id))
+        continue;
       int device_id =
           device.get_info<sycl::ext::intel::info::device::device_id>();
       // Organize devices by backend
@@ -103,40 +112,30 @@ static void initializeDevicesIfNeeded() {
   g_devices_initialized = true;
 }
 
+// The device/device_id lists to query, matching whichever backend
+// `initializeDevicesIfNeeded()` found (OpenCL preferred, else Level Zero).
+static std::pair<const std::vector<sycl::device> *, const std::vector<int> *>
+activeDeviceLists() {
+  if (has_opencl)
+    return {&g_opencl_devices, &g_opencl_device_ids};
+  return {&g_levelzero_devices, &g_levelzero_device_ids};
+}
+
 extern "C" EXPORT_FUNC PyObject *check_extension(int device_id,
                                                  const char *extension) {
   try {
     initializeDevicesIfNeeded();
 
-    // Choose the appropriate device list based on backend availability
-    const std::vector<sycl::device> *devices = nullptr;
-    const std::vector<int> *device_ids = nullptr;
-
-    if (has_opencl) {
-      // Use OpenCL devices if available
-      devices = &g_opencl_devices;
-      device_ids = &g_opencl_device_ids;
-    } else {
-      // Fall back to Level Zero devices
-      devices = &g_levelzero_devices;
-      device_ids = &g_levelzero_device_ids;
-    }
-
-    if (devices->empty()) {
-      Py_RETURN_NONE;
-    }
-
-    // Find the device matching the provided device_id
-    int device_idx = -1;
-    for (size_t i = 0; i < devices->size(); ++i) {
-      if ((*device_ids)[i] == device_id) {
-        device_idx = i;
-        break;
-      }
-    }
-
+    auto [devices, device_ids] = activeDeviceLists();
+    int device_idx = findDeviceIndex(*device_ids, device_id);
     if (device_idx == -1) {
       Py_RETURN_NONE;
+    }
+
+    // Without OpenCL the Level Zero query below needs `ocloc` in PATH; with
+    // neither, report the extension as unsupported.
+    if (!has_opencl && !has_ocloc_in_path()) {
+      Py_RETURN_FALSE;
     }
 
     const sycl::device target_device = (*devices)[device_idx];
@@ -161,21 +160,35 @@ extern "C" EXPORT_FUNC PyObject *check_extension(int device_id,
   }
 }
 
+// Max clock frequency in MHz of the GPU with `device_id`: from its Level Zero
+// device (the source of driver.c's `sm_clock_rate`), else its OpenCL device.
+// None if no visible GPU has `device_id` or the query throws.
+extern "C" EXPORT_FUNC PyObject *get_max_clock_frequency(int device_id) {
+  try {
+    initializeDevicesIfNeeded();
+
+    const std::pair<const std::vector<sycl::device> *, const std::vector<int> *>
+        lists[] = {{&g_levelzero_devices, &g_levelzero_device_ids},
+                   {&g_opencl_devices, &g_opencl_device_ids}};
+    for (const auto &[devices, device_ids] : lists) {
+      int device_idx = findDeviceIndex(*device_ids, device_id);
+      if (device_idx != -1)
+        return PyLong_FromUnsignedLong(
+            (*devices)[device_idx]
+                .get_info<sycl::info::device::max_clock_frequency>());
+    }
+    Py_RETURN_NONE;
+  } catch (const std::exception &e) {
+    Py_RETURN_NONE;
+  }
+}
+
 extern "C" EXPORT_FUNC PyObject *get_device_id(int device_idx) {
   try {
     initializeDevicesIfNeeded();
 
-    // Choose the appropriate device list based on backend availability
-    const std::vector<int> *device_ids = nullptr;
-    size_t device_count = 0;
-
-    if (has_opencl) {
-      device_ids = &g_opencl_device_ids;
-      device_count = g_opencl_devices.size();
-    } else {
-      device_ids = &g_levelzero_device_ids;
-      device_count = g_levelzero_devices.size();
-    }
+    const std::vector<int> *device_ids = activeDeviceLists().second;
+    size_t device_count = device_ids->size();
 
     if (device_count == 0) {
       PyErr_SetString(PyExc_RuntimeError, "No GPU devices available");

@@ -3,7 +3,8 @@
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "amd/include/hipblas_instance.h"
 #include "amd/include/hipblas_types.h"
-#include "amd/lib/Target/MFMASchedule/MFMASchedule.h"
+#include "amd/lib/Target/MFMASchedule/MFMAMemSchedule.h"
+#include "amd/lib/Target/MFMASchedule/MFMAVALUSchedule.h"
 #include "dylib_utils.h"
 #include "lib/TritonAMDGPUToLLVM/TargetInfo.h"
 #include "lld/Common/Driver.h"
@@ -49,11 +50,6 @@ namespace py = nanobind;
 
 namespace {
 llvm::Triple getAMDTargetTriple(const std::string &arch) {
-  // Core LLVM has no gfx1250-strict processor. Returning the triple string
-  // does not build a target machine; callers that do must pass a base triple.
-  if (arch == "gfx1250-strict")
-    return llvm::Triple("amdgpu12.50s-amd-amdhsa");
-
   llvm::AMDGPU::GPUKind gpuKind = llvm::AMDGPU::parseArchAMDGCN(arch);
   llvm::Triple::SubArchType subArch = llvm::AMDGPU::getSubArch(gpuKind);
   if (subArch == llvm::Triple::NoSubArch)
@@ -65,10 +61,10 @@ llvm::Triple getAMDTargetTriple(const std::string &arch) {
 
 void init_triton_amd_passes_ttgpuir(py::module_ &m) {
   using namespace mlir::triton;
-  m.def("add_to_llvmir",
-        [](mlir::PassManager &pm, const std::string &arch, bool ftz) {
-          pm.addPass(createConvertTritonAMDGPUToLLVMPass(arch, ftz));
-        });
+  m.def("add_to_llvmir", [](mlir::PassManager &pm, const std::string &arch,
+                            bool ftz, bool cuMode) {
+    pm.addPass(createConvertTritonAMDGPUToLLVMPass(arch, ftz, cuMode));
+  });
   ADD_PASS_OPTION_WRAPPER_1("add_membar", createTritonAMDGPUMembar,
                             const std::string &);
   m.def("add_builtin_func_to_llvmir",
@@ -113,10 +109,6 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
   m.def("add_canonicalize_pointers", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonAMDGPUCanonicalizePointers());
-  });
-  m.def("add_move_up_prologue_loads", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUMoveUpPrologueLoads());
   });
   ADD_PASS_OPTION_WRAPPER_3("add_convert_to_buffer_ops",
                             mlir::createTritonAMDGPUConvertToBufferOps,
@@ -393,12 +385,6 @@ void init_triton_amd(py::module_ &m) {
           module->setTargetTriple(getAMDTargetTriple(arch));
         });
 
-  // Set a triple string without core LLVM
-  m.def("set_target_triple",
-        [](llvm::Module *module, const std::string &triple) {
-          module->setTargetTriple(llvm::Triple(triple));
-        });
-
   // Set target architecture ISA version
   m.def("set_isa_version", [](llvm::Module *module, const std::string &arch) {
     llvm::AMDGPU::IsaVersion version = llvm::AMDGPU::getIsaVersion(arch);
@@ -463,13 +449,11 @@ void init_triton_amd(py::module_ &m) {
   });
 
   m.def("assemble_amdgcn", [](const std::string &assembly,
-                              const std::string &tripleStr,
                               const std::string &arch,
                               const std::string &features) {
     std::string error;
 
-    // tripleStr must be one this LLVM can assemble. amdgpu12.50s is not.
-    llvm::Triple triple(tripleStr);
+    llvm::Triple triple = getAMDTargetTriple(arch);
     const llvm::Target *target =
         llvm::TargetRegistry::lookupTarget(triple, error);
     if (!target)
@@ -523,21 +507,17 @@ void init_triton_amd(py::module_ &m) {
     return py::bytes(result.data(), result.size());
   });
 
-  m.def("has_architected_sgprs",
-        [](const std::string &tripleStr, const std::string &arch) {
-          std::string error;
-          // tripleStr must be one this LLVM can build a subtarget for. The
-          // strict triple is amdgpu12.50s, which aborts here; pass the base
-          // triple instead.
-          llvm::Triple triple(tripleStr);
-          const llvm::Target *target =
-              llvm::TargetRegistry::lookupTarget(triple, error);
-          if (!target)
-            throw std::runtime_error("target lookup error: " + error);
-          std::unique_ptr<llvm::MCSubtargetInfo> sti(
-              target->createMCSubtargetInfo(triple, arch, ""));
-          return sti->checkFeatures("+architected-sgprs");
-        });
+  m.def("has_architected_sgprs", [](const std::string &arch) {
+    std::string error;
+    llvm::Triple triple = getAMDTargetTriple(arch);
+    const llvm::Target *target =
+        llvm::TargetRegistry::lookupTarget(triple, error);
+    if (!target)
+      throw std::runtime_error("target lookup error: " + error);
+    std::unique_ptr<llvm::MCSubtargetInfo> sti(
+        target->createMCSubtargetInfo(triple, arch, ""));
+    return sti->checkFeatures("+architected-sgprs");
+  });
 
   m.def("supports_multi_cta_launch", [](const std::string &arch) {
     return mlir::triton::AMD::TargetInfo(arch).supportsMultiCTALaunch();
@@ -591,10 +571,13 @@ void init_triton_amd(py::module_ &m) {
       // hold the GIL meanwhile.
       py::call_guard<py::gil_scoped_release>());
 
-  m.def("add_mfma_schedule_pass",
+  m.def("add_mfma_mem_schedule_pass",
         [](llvm::Function *fn, const std::string &arch) -> bool {
-          return mlir::triton::AMD::runMFMASchedulePass(*fn, arch);
+          return mlir::triton::AMD::runMFMAMemSchedulePass(*fn, arch);
         });
+  m.def("add_mfma_valu_schedule_pass", [](llvm::Function *fn) -> bool {
+    return mlir::triton::AMD::runMFMAVALUSchedulePass(*fn);
+  });
 
   auto hipBlas = m.def_submodule("hipblas");
   py::class_<HipblasLtInstance>(hipBlas, "HipblasLt")

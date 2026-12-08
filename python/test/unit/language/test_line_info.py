@@ -202,7 +202,8 @@ func_types = ["single", "call", "call_noinline", "autotune", "dot_combine", "cdi
 
 
 @pytest.mark.parametrize("func", func_types)
-def test_line_info(func: str):
+def test_line_info(func: str, fresh_knobs):
+    fresh_knobs.intel.gen_native_code = False
     try:
         obj_kind, command, anchor, separator = get_disassembler_command_and_debug_line_format()
     except BaseException:
@@ -280,7 +281,8 @@ def test_line_info_interpreter(func: str):
 
 
 @pytest.mark.parametrize("status", ["0", "1"])
-def test_line_info_env(monkeypatch, status: str):
+def test_line_info_env(monkeypatch, status: str, fresh_knobs):
+    fresh_knobs.intel.gen_native_code = False
     try:
         obj_kind, command, anchor, separator = get_disassembler_command_and_debug_line_format()
     except BaseException:
@@ -404,7 +406,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
 
     check_template = substitute_source_line_numbers(inspect.getsource(kernel_basic.fn), kernel_basic,
                                                     DEF_LINE="def kernel_basic")
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
     if is_hopper_or_newer():
         # CUDA backend creates aggregate tensor descriptor parameters
@@ -424,7 +426,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
                                       constexprs={}))
 
         check_template = inspect.getsource(kernel_tensordesc_param.fn)
-        run_filecheck("placeholder", h.asm["ttir"], check_template)
+        run_filecheck(h.asm["ttir"], check_template)
 
     from typing import NamedTuple
 
@@ -443,7 +445,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
     h = triton.compile(triton.compiler.ASTSource(fn=kernel_tuple_param, signature={"foo": foo_tuple}, constexprs={}))
 
     check_template = inspect.getsource(kernel_tuple_param.fn)
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
     @triton.jit
     def kernel_basic_for_loop(N):
@@ -456,7 +458,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
     h = triton.compile(triton.compiler.ASTSource(fn=kernel_basic_for_loop, signature={"N": "i32"}, constexprs={}))
 
     check_template = inspect.getsource(kernel_basic_for_loop.fn)
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
     @triton.jit
     def kernel_basic_for_loop_with_block_args(N):
@@ -476,7 +478,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
         triton.compiler.ASTSource(fn=kernel_basic_for_loop_with_block_args, signature={"N": "i32"}, constexprs={}))
 
     check_template = inspect.getsource(kernel_basic_for_loop_with_block_args.fn)
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
     @triton.jit
     def kernel_basic_if(N):
@@ -502,7 +504,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
     h = triton.compile(triton.compiler.ASTSource(fn=kernel_basic_if, signature={"N": "i32"}, constexprs={}))
 
     check_template = inspect.getsource(kernel_basic_if.fn)
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
     @triton.jit
     def kernel_basic_if_top_level(N):
@@ -526,7 +528,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
     h = triton.compile(triton.compiler.ASTSource(fn=kernel_basic_if_top_level, signature={"N": "i32"}, constexprs={}))
 
     check_template = inspect.getsource(kernel_basic_if_top_level.fn)
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
     @triton.jit
     def kernel_basic_while(N):
@@ -553,7 +555,7 @@ def test_use_name_loc_as_prefix(fresh_triton_cache):
 
     h = triton.compile(triton.compiler.ASTSource(fn=kernel_basic_while, signature={"N": "i32"}, constexprs={}))
     check_template = inspect.getsource(kernel_basic_while.fn)
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
 
 def test_map_elementwise_has_lineinfo():
@@ -574,7 +576,7 @@ def test_map_elementwise_has_lineinfo():
 
     kernel_info = kernel.warmup(torch.float32, torch.float32, grid=(1, ))
     check_template = inspect.getsource(kernel.fn)
-    run_filecheck("test", kernel_info.asm["ttir"], check_template)
+    run_filecheck(kernel_info.asm["ttir"], check_template)
 
 
 def test_line_and_column_numbers(fresh_triton_cache):
@@ -644,7 +646,7 @@ def test_line_and_column_numbers(fresh_triton_cache):
         MASK_LINE="mask = offsets",
         STORE_LINE="tl.store",
     )
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
 
 def test_while_block_arg_carries_init_handle_loc(fresh_triton_cache):
@@ -665,7 +667,7 @@ def test_while_block_arg_carries_init_handle_loc(fresh_triton_cache):
 
     h = triton.compile(triton.compiler.ASTSource(fn=kernel_while_block_arg_loc, signature={"N": "i32"}, constexprs={}))
     check_template = inspect.getsource(kernel_while_block_arg_loc.fn)
-    run_filecheck("placeholder", h.asm["ttir"], check_template)
+    run_filecheck(h.asm["ttir"], check_template)
 
 
 @pytest.fixture(autouse=True)

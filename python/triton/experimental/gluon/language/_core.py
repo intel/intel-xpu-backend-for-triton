@@ -33,6 +33,8 @@ from triton.language.core import (
     uint16,
     uint32,
     uint64,
+    float4e2m1x2,
+    float8e8m0fnu,
     float8e5,
     float8e5b16,
     float8e4nv,
@@ -44,6 +46,7 @@ from triton.language.core import (
     float64,
     _unwrap_if_constexpr,
     _unwrap_shape,
+    _shape_check_impl,
     static_range,
     tensor,
     tuple,
@@ -67,6 +70,8 @@ __all__ = [
     "uint16",
     "uint32",
     "uint64",
+    "float4e2m1x2",
+    "float8e8m0fnu",
     "float8e5",
     "float8e5b16",
     "float8e4nv",
@@ -818,7 +823,7 @@ def bank_conflicts(distr_ty, shared_ty, _semantic=None) -> int:
 @builtin
 def to_linear_layout(layout, shape, _semantic=None):
     layout = _unwrap_if_constexpr(layout)
-    shape = _unwrap_shape(shape)
+    shape = _shape_check_impl(shape)
     return _semantic.to_linear_layout(layout, shape)
 
 

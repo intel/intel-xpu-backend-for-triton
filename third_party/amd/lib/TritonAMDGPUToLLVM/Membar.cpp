@@ -1,12 +1,16 @@
 #include "TritonAMDGPUToLLVM/Passes.h"
 
 #include "AsyncUtility.h"
+#include "ScheduleMembar.h"
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "third_party/amd/include/Analysis/AMDGPUAllocation.h"
+#include "third_party/amd/include/Analysis/Membar.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
-#include "triton/Analysis/Membar.h"
+#include "triton/Analysis/BufferRegion.h"
+#include "triton/Analysis/Membar/Pass.h"
+#include "triton/Analysis/Utility.h"
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_TRITONAMDGPUMEMBAR
@@ -38,8 +42,24 @@ struct TritonAMDGPUMembar
     if (targetInfo.requiresAliasInfoForAsyncOps())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
 
-    ModuleMembarAnalysis membarPass(allocation, AMD::membarFilter);
-    membarPass.run();
+    auto solver = createDataFlowSolver();
+    auto *regions = solver->load<BufferRegionAnalysis>(
+        BufferRegionAnalysis::Mode::AllMemory, &allocation);
+    if (failed(solver->initializeAndRun(mod)))
+      llvm::report_fatal_error("failed to analyze allocated buffer regions");
+
+    // Phase-shifted waves rendezvous at different static pipeline stages.
+    if (mod.walk([](amdgpu::CondBarrierOp) { return WalkResult::interrupt(); })
+            .wasInterrupted()) {
+      AMD::ModuleMembarAnalysis(allocation, AMD::membarFilter).run(*regions);
+    } else if (failed(membar::placeBarriers(allocation, *regions,
+                                            AMD::membarFilter,
+                                            membar::PlacementMode::Shared))) {
+      return signalPassFailure();
+    }
+    // Reschedule local rendezvous while waits and memory effects are explicit,
+    // before ConSan and LLVM lowering.
+    AMD::scheduleMembarBarriers(mod);
   }
 };
 

@@ -45,8 +45,9 @@ def cold_graph_timer(fn, device, warmup_ms, rep_ms):
 
         _, estimate = batch(3)
         per_call_ms = estimate / 3
-        warmups = max(1, min(256, math.ceil(warmup_ms / per_call_ms)))
-        batch(warmups)
+        warmups = min(256, math.ceil(warmup_ms / per_call_ms))
+        if warmups:
+            batch(warmups)
         repeats = max(1, min(256, math.ceil(rep_ms / per_call_ms)))
 
         return batch(repeats)[0]

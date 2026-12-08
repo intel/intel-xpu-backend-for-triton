@@ -18,10 +18,6 @@ def entries_by_key(profile):
     return entries
 
 
-def same_config(first, second):
-    return {"heads_per_program": "MAX", **first} == {"heads_per_program": "MAX", **second}
-
-
 def merge_profile(previous, incoming):
     """Update tuned workload configs while retaining results for workloads that were not retuned."""
     if any(previous[name] != incoming[name] for name in ("device_name", "static_key")):
@@ -29,7 +25,7 @@ def merge_profile(previous, incoming):
     merged = entries_by_key(previous)
     changed = 0
     for key, entry in entries_by_key(incoming).items():
-        if key not in merged or not same_config(merged[key]["config"], entry["config"]):
+        if key not in merged or merged[key]["config"] != entry["config"]:
             merged[key] = entry
             changed += 1
     return {**previous, **incoming, "entries": [merged[key] for key in sorted(merged)]}, changed

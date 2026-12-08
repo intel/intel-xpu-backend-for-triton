@@ -31,34 +31,36 @@
 
 #include <Python.h>
 
+// NOTE: `proton_utils.cpp`'s `getDeviceKey` independently builds the same
+// device-ordinal scheme (index into `queue->get_context().get_devices()`)
+// for Proton's instrumentation profiler. It cannot reuse this list directly
+// -- it builds into a separate shared library, dlopen'd independently of
+// this one -- so if the indexing scheme here changes, update it there too.
 static std::vector<std::pair<sycl::device, ze_device_handle_t>>
     g_sycl_l0_device_list;
 
-// Cache for IntelGPUError exception class
+// IntelGPUError, set by `set_intel_gpu_error_class`: the backend's package
+// name differs between builds, so it is not imported here by name.
 static PyObject *g_intel_gpu_error_class = nullptr;
 // Cache for OutOfResources exception class (autotune-friendly)
 static PyObject *g_out_of_resources_class = nullptr;
 
+extern "C" EXPORT_FUNC PyObject *set_intel_gpu_error_class(PyObject *cls) {
+  if (cls == nullptr || !PyExceptionClass_Check(cls)) {
+    PyErr_SetString(PyExc_TypeError, "expected an exception class");
+    return NULL;
+  }
+  Py_INCREF(cls);
+  PyObject *prev = g_intel_gpu_error_class;
+  g_intel_gpu_error_class = cls;
+  Py_XDECREF(prev);
+  Py_RETURN_NONE;
+}
+
 static PyObject *getIntelGPUErrorClass() {
-  if (g_intel_gpu_error_class != nullptr) {
-    return g_intel_gpu_error_class;
-  }
-
-  PyObject *module = PyImport_ImportModule("triton.runtime.errors");
-  if (module == nullptr) {
-    PyErr_SetString(PyExc_ImportError, "cannot import triton.runtime.errors");
-    return NULL;
-  }
-
-  g_intel_gpu_error_class = PyObject_GetAttrString(module, "IntelGPUError");
-  Py_DECREF(module);
-
-  if (g_intel_gpu_error_class == nullptr) {
-    PyErr_SetString(PyExc_AttributeError,
-                    "cannot find IntelGPUError in triton.runtime.errors");
-    return NULL;
-  }
-
+  if (g_intel_gpu_error_class == nullptr)
+    PyErr_SetString(PyExc_RuntimeError,
+                    "set_intel_gpu_error_class was not called");
   return g_intel_gpu_error_class;
 }
 
@@ -328,17 +330,21 @@ struct KernelInfo {
   uint32_t kernel_num_args;
 };
 
-void freeKernel(PyObject *p) {
-  KernelInfo *info =
-      reinterpret_cast<KernelInfo *>(PyCapsule_GetPointer(p, "kernel"));
-  delete info->kernel;
-  delete info;
-}
+// `CompiledKernel.module` owns the bundle and the kernel.
+// `CompiledKernel.function` is the kernel as an integer (KernelInfo*), like a
+// CUfunction, and is valid only while its module is alive.
+struct ModuleInfo {
+  sycl::kernel_bundle<sycl::bundle_state::executable> *bundle;
+  KernelInfo *kernel;
+};
 
-void freeKernelBundle(PyObject *p) {
-  delete reinterpret_cast<
-      sycl::kernel_bundle<sycl::bundle_state::executable> *>(
-      PyCapsule_GetPointer(p, "kernel_bundle"));
+void freeModule(PyObject *p) {
+  ModuleInfo *m = reinterpret_cast<ModuleInfo *>(
+      PyCapsule_GetPointer(p, "triton_xpu_module"));
+  delete m->kernel->kernel;
+  delete m->kernel;
+  delete m->bundle;
+  delete m;
 }
 
 // Scratch/spill accounting for one compiled kernel.
@@ -404,6 +410,26 @@ static int spillsToPyInt(int64_t slots) {
   constexpr int64_t maxPyInt = std::numeric_limits<int>::max();
   return slots > maxPyInt ? std::numeric_limits<int>::max()
                           : static_cast<int>(slots);
+}
+
+// GRF count IGC actually compiled the kernel with. The build flags cannot tell
+// under `-cl-intel-enable-auto-large-GRF-mode`, where IGC picks the size
+// itself. Mirrors `zex_kernel_register_file_size_exp_t` from compute-runtime's
+// `driver_experimental/zex_module.h`, which the Level Zero SDK does not ship. A
+// driver without the extension leaves the size 0, and `fallback` is returned.
+static int32_t compiledGRFCount(ze_kernel_handle_t kernel, int32_t fallback) {
+  struct {
+    ze_structure_type_t stype;
+    const void *pNext;
+    uint32_t registerFileSize;
+  } grf{static_cast<ze_structure_type_t>(0x00030012), nullptr, 0};
+  ze_kernel_properties_t props{};
+  props.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+  props.pNext = &grf;
+  if (zeKernelGetProperties(kernel, &props) != ZE_RESULT_SUCCESS ||
+      grf.registerFileSize == 0)
+    return fallback;
+  return static_cast<int32_t>(grf.registerFileSize);
 }
 
 template <typename L0_DEVICE, typename L0_CONTEXT>
@@ -506,7 +532,7 @@ struct BuildFlags {
 
   // Appends the `-cl-intel-<n>-GRF-per-thread` flag for GRF mode `mode`
   // ("128", "256" or "512"). The mode is decided by the Python compiler
-  // backend (see `get_max_grf_mode` in compiler.py); an unrecognised value
+  // backend (see `GRF_MODES` in compiler.py); an unrecognised value
   // falls back to 256, the mode every currently-supported target other than
   // "cri" auto-escalates to.
   void addGRFSizeFlag(const char *mode) {
@@ -519,32 +545,55 @@ struct BuildFlags {
   }
 };
 
-sycl::context get_default_context(const sycl::device &sycl_device) {
-  const auto &platform = sycl_device.get_platform();
-#if defined(_WIN32)
-  sycl::context ctx;
-  try {
-#if __SYCL_COMPILER_VERSION >= 20250604
-    ctx = platform.khr_get_default_context();
-#else
-    ctx = platform.ext_oneapi_get_default_context();
-#endif
-  } catch (const std::runtime_error &ex) {
-    // This exception is thrown on Windows because
-    // khr_get_default_context is not implemented. But it can be safely
-    // ignored it seems.
-#if _DEBUG
-    std::cout << "ERROR: " << ex.what() << std::endl;
-#endif
+// GRF mode a SPIR-V module fixes on its own, independently of `BuildFlags`:
+// off LTS, compiler.py requests an explicit `grf_mode` through the kernel's
+// SPV_INTEL_maximum_registers execution mode instead of an IGC build flag. This
+// has to be known before the build, to decide whether a large-GRF retry is
+// still ours to make; what IGC settled on afterwards comes from
+// `compiledGRFCount`.
+struct BinaryGRFMode {
+  bool isFixed = false; // The binary chooses its GRF mode; do not retry.
+  int32_t nRegs = 0;    // Register count, 0 when not known (e.g. AutoINTEL).
+};
+
+// Scans the SPIR-V module for a MaximumRegistersINTEL (6461),
+// MaximumRegistersIdINTEL (6462) or NamedMaximumRegistersINTEL (6463)
+// execution mode.
+static BinaryGRFMode getSpirvGRFMode(const uint8_t *binary, size_t size) {
+  constexpr uint32_t spirvMagic = 0x07230203;
+  constexpr uint32_t opExecutionMode = 16, opFunction = 54,
+                     opExecutionModeId = 331;
+  constexpr uint32_t maxRegisters = 6461, maxRegistersId = 6462,
+                     namedMaxRegisters = 6463;
+  constexpr size_t headerWords = 5;
+
+  const size_t numWords = size / sizeof(uint32_t);
+  auto word = [&](size_t i) {
+    uint32_t w;
+    std::memcpy(&w, binary + i * sizeof(uint32_t), sizeof(w));
+    return w;
+  };
+  if (numWords < headerWords || word(0) != spirvMagic)
+    return {};
+
+  for (size_t i = headerWords; i < numWords;) {
+    const uint32_t opcode = word(i) & 0xffff, wordCount = word(i) >> 16;
+    if (wordCount == 0 || i + wordCount > numWords)
+      break;
+    // Execution modes all precede the first function definition.
+    if (opcode == opFunction)
+      break;
+    if ((opcode == opExecutionMode || opcode == opExecutionModeId) &&
+        wordCount >= 3) {
+      const uint32_t mode = word(i + 2);
+      if (mode == maxRegisters && wordCount >= 4)
+        return {true, static_cast<int32_t>(word(i + 3))};
+      if (mode == maxRegistersId || mode == namedMaxRegisters)
+        return {true, 0};
+    }
+    i += wordCount;
   }
-  return ctx;
-#else
-#if __SYCL_COMPILER_VERSION >= 20250604
-  return platform.khr_get_default_context();
-#else
-  return platform.ext_oneapi_get_default_context();
-#endif
-#endif
+  return {};
 }
 
 static BuildFlags last_build_flag("");
@@ -567,14 +616,12 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   }
 
   // Largest GRF mode this target auto-escalates to, decided in Python
-  // (`get_max_grf_mode` in compiler.py, carried via `metadata["max_grf_mode"]`)
+  // (`GRF_MODES` in compiler.py, carried via `metadata["max_grf_mode"]`)
   // and handed over rather than re-derived here: this retry runs per-kernel at
   // JIT time and has no access to the module attributes the compile-time
   // consumers read. Default "256" preserves this call's own pre-existing
   // behaviour on a missing argument (it previously resolved to "unknown",
-  // which already selected 256) -- the same absence-preserves-status-quo
-  // principle as `RegisterPressure.cpp`'s divergent 512 default; see that
-  // file's comment if either fallback's rationale ever changes.
+  // which already selected 256).
   const char *resolvedMaxGRFMode =
       (maxGRFMode != nullptr && maxGRFMode[0] != '\0') ? maxGRFMode : "256";
 
@@ -608,7 +655,12 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       compileLevelZeroObjects(binary_ptr, binary_size, kernel_name, l0_device,
                               l0_context, build_flags(), is_spv);
   bool firstBuildFailed = PyErr_Occurred();
-  const bool canRetryWithLargeGRF = is_spv && !build_flags.hasGRFSizeFlag();
+  // A zebin needs no equivalent probe: its GRF mode is already baked in, and
+  // `compiledGRFCount` reads it back below.
+  const BinaryGRFMode binaryGRFMode =
+      is_spv ? getSpirvGRFMode(binary_ptr, binary_size) : BinaryGRFMode{};
+  const bool canRetryWithLargeGRF =
+      is_spv && !build_flags.hasGRFSizeFlag() && !binaryGRFMode.isFixed;
   if (firstBuildFailed && !canRetryWithLargeGRF) {
     return NULL;
   }
@@ -669,7 +721,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
 
       if (PyErr_Occurred()) {
         if (firstBuildFailed) {
-          // Retry also failed — propagate the original error.
+          // Retry also failed - propagate the original error.
           PyErr_Restore(orig_type, orig_value, orig_tb);
           return NULL;
         } else {
@@ -684,7 +736,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
         }
       } else {
         if (firstBuildFailed) {
-          // Retry succeeded — discard the saved original error.
+          // Retry succeeded - discard the saved original error.
           Py_XDECREF(orig_type);
           Py_XDECREF(orig_value);
           Py_XDECREF(orig_tb);
@@ -724,7 +776,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       }
     } catch (const std::exception &e) {
       if (firstBuildFailed) {
-        // Retry also failed — propagate the original error.
+        // Retry also failed - propagate the original error.
         PyErr_Restore(orig_type, orig_value, orig_tb);
         return NULL;
       }
@@ -751,7 +803,14 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
               << kernel_name << "\"" << std::endl;
   }
 
-  auto n_regs = build_flags.n_regs();
+  // What IGC compiled with, else what the SPIR-V asked for, else the build
+  // flags. The middle step only covers a driver that leaves
+  // `compiledGRFCount`'s query unanswered: off LTS the GRF mode rides in the
+  // SPIR-V, so `build_flags.n_regs()` would report its no-flag default of 128
+  // for a kernel that really is 256- or 512-GRF.
+  auto n_regs = compiledGRFCount(l0_kernel, binaryGRFMode.nRegs > 0
+                                                ? binaryGRFMode.nRegs
+                                                : build_flags.n_regs());
 
   auto mod = new sycl::kernel_bundle<sycl::bundle_state::executable>(
       sycl::make_kernel_bundle<sycl::backend::ext_oneapi_level_zero,
@@ -767,12 +826,12 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       fun->get_info<sycl::info::kernel::num_args>();
   KernelInfo *kernel_info = new KernelInfo{fun, kernel_num_args};
 
-  auto kernel_py = PyCapsule_New(reinterpret_cast<void *>(kernel_info),
-                                 "kernel", freeKernel);
-  auto kernel_bundle_py = PyCapsule_New(reinterpret_cast<void *>(mod),
-                                        "kernel_bundle", freeKernelBundle);
+  auto kernel_py = PyLong_FromVoidPtr(reinterpret_cast<void *>(kernel_info));
+  auto module_py =
+      PyCapsule_New(reinterpret_cast<void *>(new ModuleInfo{mod, kernel_info}),
+                    "triton_xpu_module", freeModule);
   last_build_flag = build_flags;
-  return Py_BuildValue("(OOiii)", kernel_bundle_py, kernel_py, n_regs,
+  return Py_BuildValue("(NNiii)", module_py, kernel_py, n_regs,
                        spillsToPyInt(n_spills.slotsPerLane()), n_max_threads);
 }
 
@@ -1494,6 +1553,16 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
     return NULL;
   }
 
+  // Before the enter hook, so that a bad handle runs no hook.
+  KernelInfo *kernel_info =
+      reinterpret_cast<KernelInfo *>(PyLong_AsVoidPtr(py_kernel));
+  if (kernel_info == nullptr) {
+    if (!PyErr_Occurred())
+      PyErr_SetString(PyExc_ValueError, "null kernel handle");
+    PyBuffer_Release(&signature);
+    return NULL;
+  }
+
   // extract kernel metadata
   PyObject *num_warps_attr = PyObject_GetAttr(kernel_metadata, num_warps_str);
   int num_warps = PyLong_AsLong(num_warps_attr);
@@ -1599,10 +1668,6 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
     PyBuffer_Release(&signature);
     return NULL;
   }
-  KernelInfo *kernel_info =
-      reinterpret_cast<KernelInfo *>(PyCapsule_GetPointer(py_kernel, "kernel"));
-  if (kernel_info == nullptr)
-    return NULL;
 
   // A rejected submit throws `sycl::exception` on this thread. It must not
   // unwind out of the ctypes entry point, where it would reach
@@ -1623,6 +1688,8 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
 
   if (launchFailed) {
     PyObject *exc_class = getIntelGPUErrorClass();
+    if (!exc_class)
+      PyErr_Clear();
     PyErr_Format(exc_class ? exc_class : PyExc_RuntimeError,
                  "Error during Intel kernel launch: %s", launchError.c_str());
     PyBuffer_Release(&signature);

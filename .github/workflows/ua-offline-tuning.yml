@@ -15,6 +15,18 @@ on:
         description: PyTorch XPU device on the selected runner
         type: string
         default: xpu:0
+      num_rounds:
+        description: Measurement rounds per candidate
+        type: number
+        default: 3
+      warmup_ms:
+        description: Graph warmup target in milliseconds (0 skips additional warmup)
+        type: number
+        default: 10
+      rep_ms:
+        description: Measurement target per round in milliseconds
+        type: number
+        default: 50
       part:
         description: Tuning part to run (all runs four parts sequentially)
         type: choice
@@ -37,6 +49,9 @@ env:
   GH_TOKEN: ${{ github.token }}
   TRITON_CACHE_DIR: ${{ github.workspace }}/.ua-tuning-cache-${{ github.run_id }}
   UA_TUNING_DEVICE: ${{ inputs.device || 'xpu:0' }}
+  UA_TUNING_ROUNDS: ${{ github.event_name == 'schedule' && 3 || inputs.num_rounds }}
+  UA_TUNING_WARMUP_MS: ${{ github.event_name == 'schedule' && 10 || inputs.warmup_ms }}
+  UA_TUNING_REP_MS: ${{ github.event_name == 'schedule' && 50 || inputs.rep_ms }}
 
 jobs:
   tune:
@@ -58,6 +73,8 @@ jobs:
       - uses: ./.github/actions/setup-pyenv-python
         with:
           python-version: '3.12'
+      - name: Check CI tuner patch
+        run: python scripts/vllm/ua_tuning/tune_ci.py --check-patch
       - name: Install build dependencies
         run: pip install cmake
       - uses: ./.github/actions/setup-pytorch
@@ -85,6 +102,7 @@ jobs:
           export PYTHONPATH="$PWD/vllm${PYTHONPATH:+:$PYTHONPATH}"
           python scripts/vllm/ua_tuning/tune_ci.py --tune --clear-cache \
             --device "$UA_TUNING_DEVICE" \
+            --num-rounds "$UA_TUNING_ROUNDS" --warmup-ms "$UA_TUNING_WARMUP_MS" --rep-ms "$UA_TUNING_REP_MS" \
             --manifest reports/manifests/bfloat16.json \
             --save-dir reports/configs 2>&1 | tee reports/bf16-tuning.log
       - name: Save BF16 configs and logs
@@ -99,6 +117,7 @@ jobs:
           export PYTHONPATH="$PWD/vllm${PYTHONPATH:+:$PYTHONPATH}"
           python scripts/vllm/ua_tuning/tune_ci.py --tune --clear-cache \
             --device "$UA_TUNING_DEVICE" \
+            --num-rounds "$UA_TUNING_ROUNDS" --warmup-ms "$UA_TUNING_WARMUP_MS" --rep-ms "$UA_TUNING_REP_MS" \
             --manifest reports/manifests/float8_e4m3fn.json \
             --save-dir reports/configs 2>&1 | tee reports/fp8-tuning.log
       - name: Upload configs and logs

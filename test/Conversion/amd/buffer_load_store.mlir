@@ -303,6 +303,49 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
+    // Swaps exchange an integer of the same width: the backend has no f64 buffer swap pattern.
+    // CHECK-LABEL: buffer_atomic_rmw_xchg_f64
+    // CHECK: %[[BITS:.*]] = llvm.bitcast %{{.*}} : vector<1xf64> to i64
+    // CHECK: %[[OLD:.*]] = llvm.call_intrinsic "llvm.amdgcn.raw.ptr.buffer.atomic.swap"(%[[BITS]], {{.*}}) : (i64, !llvm.ptr<8>, i32, i32, i32) -> i64
+    // CHECK: llvm.bitcast %[[OLD]] : i64 to vector<1xf64>
+    tt.func public @buffer_atomic_rmw_xchg_f64(%arg0: !tt.ptr<f64> {tt.divisibility = 16 : i32}, %offsets : tensor<256xi32, #blocked0>{tt.divisibility=16:i32}, %values : tensor<256xf64, #blocked0>) -> tensor<256xf64, #blocked0> {
+        %ret = amdg.buffer_atomic_rmw exch, acq_rel, gpu, %values, %arg0[%offsets] : !tt.ptr<f64> -> tensor<256xf64, #blocked0>
+        tt.return %ret : tensor<256xf64, #blocked0>
+    }
+}
+
+// -----
+
+#blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
+    // CHECK-LABEL: buffer_atomic_rmw_xchg_f32
+    // CHECK: llvm.call_intrinsic "llvm.amdgcn.raw.ptr.buffer.atomic.swap"({{.*}}) : (i32, !llvm.ptr<8>, i32, i32, i32) -> i32
+    tt.func public @buffer_atomic_rmw_xchg_f32(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %offsets : tensor<256xi32, #blocked0>{tt.divisibility=16:i32}, %values : tensor<256xf32, #blocked0>) -> tensor<256xf32, #blocked0> {
+        %ret = amdg.buffer_atomic_rmw exch, acq_rel, gpu, %values, %arg0[%offsets] : !tt.ptr<f32> -> tensor<256xf32, #blocked0>
+        tt.return %ret : tensor<256xf32, #blocked0>
+    }
+}
+
+// -----
+
+#blocked0 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
+    // Packed 16-bit swaps exchange a single i32: the backend has no v2i16/v2f16 buffer swap pattern.
+    // CHECK-LABEL: buffer_atomic_rmw_xchg_f16
+    // CHECK: %[[BITS:.*]] = llvm.bitcast %{{.*}} : vector<2xf16> to i32
+    // CHECK: %[[OLD:.*]] = llvm.call_intrinsic "llvm.amdgcn.raw.ptr.buffer.atomic.swap"(%[[BITS]], {{.*}}) : (i32, !llvm.ptr<8>, i32, i32, i32) -> i32
+    // CHECK: llvm.bitcast %[[OLD]] : i32 to vector<2xf16>
+    tt.func public @buffer_atomic_rmw_xchg_f16(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %values : tensor<512xf16, #blocked0>) -> tensor<512xf16, #blocked0> {
+        %offsets = tt.make_range {end = 512 : i32, start = 0 : i32} : tensor<512xi32, #blocked0>
+        %ret = amdg.buffer_atomic_rmw exch, acq_rel, gpu, %values, %arg0[%offsets] : !tt.ptr<f16> -> tensor<512xf16, #blocked0>
+        tt.return %ret : tensor<512xf16, #blocked0>
+    }
+}
+
+// -----
+
+#blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
     // CHECK-LABEL: buffer_atomic_rmw_fmax_f32
     // CHECK: llvm.call_intrinsic "llvm.amdgcn.raw.ptr.buffer.atomic.fmax"({{.*}}) : (f32, !llvm.ptr<8>, i32, i32, i32) -> f32
     tt.func public @buffer_atomic_rmw_fmax_f32(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %offsets : tensor<256xi32, #blocked0>{tt.divisibility=16:i32}, %values : tensor<256xf32, #blocked0>) {
@@ -405,6 +448,53 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-COUNT-4: rocdl.raw.ptr.buffer.store {{.*}}, {{.*}}, {{.*}}, {{.*}}, {{.*}} : f32
     // CHECK-NOT: rocdl.raw.ptr.buffer.store
     amdg.buffer_store %2, %arg1[%1] : !tt.ptr<f32> -> tensor<1024xf32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// Explicit descriptors keep their bounds. Masked-off lanes use the size-aligned
+// out-of-bounds offset, which ends past any 32-bit num_records.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: buffer_descriptor_rmw
+  tt.func @buffer_descriptor_rmw(%base: !tt.ptr<i32>, %offset: tensor<64xi32, #blocked>, %value: tensor<64xi32, #blocked>, %mask: tensor<64xi1, #blocked>, %soffset: i32) {
+    %bound = arith.constant -1 : i32
+    // CHECK: %[[DESC:.*]] = rocdl.make.buffer.rsrc
+    %desc = amdg.make_buffer_desc %base, %bound : !tt.ptr<i32> -> !amdg.buffer_desc<i32>
+    // CHECK: llvm.mul
+    // CHECK: llvm.select
+    // CHECK-NOT: rocdl.make.buffer.rsrc
+    // CHECK: llvm.call_intrinsic "llvm.amdgcn.raw.ptr.buffer.atomic.add"({{.*}}%[[DESC]]
+    %old = amdg.buffer_atomic_rmw add, relaxed, gpu, %value, %desc[%offset], %mask soffset = %soffset : i32 : !amdg.buffer_desc<i32> -> tensor<64xi32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: buffer_pointer_mask
+  tt.func @buffer_pointer_mask(%base: !tt.ptr<f32>, %offsets: tensor<64xi32, #blocked>, %mask: tensor<64xi1, #blocked>) {
+    // CHECK: %[[LOAD_OOB:.*]] = llvm.mlir.constant(-2147483648 : i32) : i32
+    // CHECK: %[[LOAD_OFF:.*]] = llvm.select %{{.*}}, %{{.*}}, %[[LOAD_OOB]] : i1, i32
+    // CHECK: rocdl.raw.ptr.buffer.load %{{.*}}, %[[LOAD_OFF]], %{{.*}}, 0 : f32
+    %x = amdg.buffer_load %base[%offsets], %mask : !tt.ptr<f32> -> tensor<64xf32, #blocked>
+    // CHECK: %[[STORE_OOB:.*]] = llvm.mlir.constant(-2147483648 : i32) : i32
+    // CHECK: %[[STORE_OFF:.*]] = llvm.select %{{.*}}, %{{.*}}, %[[STORE_OOB]] : i1, i32
+    // CHECK: rocdl.raw.ptr.buffer.store %{{.*}}, %{{.*}}, %[[STORE_OFF]], %{{.*}}, 0 : f32
+    amdg.buffer_store %x, %base[%offsets], %mask : !tt.ptr<f32> -> tensor<64xf32, #blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: buffer_descriptor_mask
+  tt.func @buffer_descriptor_mask(%desc: !amdg.buffer_desc<f32>, %offsets: tensor<64xi32, #blocked>, %mask: tensor<64xi1, #blocked>) {
+    // CHECK: %[[OOB:.*]] = llvm.mlir.constant(-1 : i32) : i32
+    // CHECK: %[[OFF:.*]] = llvm.select %{{.*}}, %{{.*}}, %[[OOB]] : i1, i32
+    // CHECK: rocdl.raw.ptr.buffer.load %{{.*}}, %[[OFF]], %{{.*}}, 0 : f32
+    %x = amdg.buffer_load %desc[%offsets], %mask : !amdg.buffer_desc<f32> -> tensor<64xf32, #blocked>
     tt.return
   }
 }

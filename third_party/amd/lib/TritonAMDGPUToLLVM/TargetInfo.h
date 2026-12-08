@@ -6,12 +6,18 @@
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include <optional>
 
+namespace mlir {
+class DialectRegistry;
+} // namespace mlir
+
 namespace mlir::triton::AMD {
 void registerTargetInfo();
+void registerROCDLDialect(DialectRegistry &registry);
 
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
-  explicit TargetInfo(std::optional<StringRef> arch) : targetFeatures(arch) {}
+  explicit TargetInfo(std::optional<StringRef> arch, bool cuMode = false)
+      : targetFeatures(arch), cuMode(cuMode) {}
 
   StringRef getArch() const { return targetFeatures.getArch(); }
   StringRef getBaseArch() const { return targetFeatures.getBaseArch(); }
@@ -19,7 +25,11 @@ public:
     return targetFeatures.getISAFamily();
   }
 
-  llvm::AMDGPU::GPUKind getGPUKind() const;
+  bool isCuMode() const { return cuMode; }
+
+  llvm::AMDGPU::GPUKind getGPUKind() const {
+    return targetFeatures.getGPUKind();
+  }
 
   int getWarpSize() const { return targetFeatures.getWarpSize(); }
 
@@ -27,7 +37,9 @@ public:
     return targetFeatures.getSharedMemorySize();
   }
 
-  int getSharedMemoryBanks() const override;
+  int getSharedMemoryBanks() const override {
+    return targetFeatures.getSharedMemoryBanks();
+  }
 
   size_t getSharedMemoryPartitionSize() const override {
     return targetFeatures.getSharedMemoryPartitionSize();
@@ -61,6 +73,8 @@ public:
 
   void barrier(Location loc, RewriterBase &rewriter,
                triton::gpu::AddrSpace targets) const override;
+  void releaseBeforeAtomicBarrier(Location loc, RewriterBase &rewriter,
+                                  MemSyncScope scope) const override;
   void clusterBarrier(Location loc, RewriterBase &rewriter,
                       Operation *sourceOp) const override;
 
@@ -82,8 +96,10 @@ public:
 
   Value shuffleXor(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
-  Value shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                  int i) const override;
+  std::pair<Value, Value> shuffleUp(RewriterBase &rewriter, Location loc,
+                                    Value val, int delta) const override;
+  std::pair<Value, Value> shuffleDown(RewriterBase &rewriter, Location loc,
+                                      Value val, int delta) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
@@ -182,13 +198,16 @@ public:
   //   - CDNA3 (gfx942): no BUFFER_ATOMIC_PK_ADD_BF16
   //   - RDNA3: BUFFER_ATOMIC_ADD_F32 only
   //   - RDNA4: no BUFFER_ATOMIC_ADD_F64
-  //   - CDNA4, GFX1250: all float types supported (GFX1250 adds PK_ADD_BF16)
+  //   - CDNA4, CDNA5: all float types supported (CDNA5 adds PK_ADD_BF16)
   bool supportsBufferAtomicFadd(mlir::Type elementType) const {
     return targetFeatures.supportsBufferAtomicFadd(elementType);
   }
+  bool supportsBufferAtomicFMinMax(mlir::Type elementType) const {
+    return targetFeatures.supportsBufferAtomicFMinMax(elementType);
+  }
   // Returns the cache policy (cpol) immediate for buffer atomic instructions.
   // When hasUsers is true, sets SC0/TH_ATOMIC_RETURN to return pre-op value.
-  // On gfx1250, also sets SCOPE_DEV for device-wide visibility.
+  // On CDNA5, also sets SCOPE_DEV for device-wide visibility.
   int32_t getBufferAtomicCachePolicy(bool hasUsers) const {
     return targetFeatures.getBufferAtomicCachePolicy(hasUsers);
   }
@@ -225,6 +244,7 @@ private:
                   bool useStdErr) const;
 
   amdgpu::TargetFeatures targetFeatures;
+  bool cuMode;
 };
 } // namespace mlir::triton::AMD
 

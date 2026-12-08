@@ -52,8 +52,8 @@ SmallVector<int> computeScaleRegisters(OpT op, int64_t numOutputValues) {
   LinearLayout scaleLL =
       triton::gpu::toLinearLayout(scaleTy).removeZeroBasesAlongDim(kReg);
 
-  auto outputToScaleLL =
-      OpT::computeScaleLayout(outputLL, axis, elementsPerScale);
+  auto outputToScaleLL = OpT::computeScaleLayout(
+      outputLL.removeZeroBasesAlongDim(kReg), axis, elementsPerScale);
   assert(outputToScaleLL && "expected valid scale layout after verifier");
   LinearLayout outputRegToScaleReg = outputToScaleLL->invertAndCompose(scaleLL);
 
@@ -126,7 +126,7 @@ struct ScaledDowncastFp4OpPattern
         int groupSize = std::min<int>(4, numOutputBytes - i);
         if (failed(verifyGroupUsesSingleScale(
                 rewriter, downcastOp, scaleRegisters, i, groupSize,
-                "each gfx1250 pk8 conversion group must share one scale")))
+                "each CDNA5 pk8 conversion group must share one scale")))
           return failure();
         int scaleReg = scaleRegisters[i];
 
@@ -158,7 +158,7 @@ struct ScaledDowncastFp4OpPattern
       // one byte of an i32 result. `byteSel` selects the byte to store into.
       for (int i = 0; i < numOutputBytes; i += 4) {
         int groupSize = std::min<int>(4, numOutputBytes - i);
-        Value packed = b.i32_val(0);
+        Value packed = b.undef(i32_ty);
         for (int byteSel = 0; byteSel < groupSize; ++byteSel) {
           int idx = i + byteSel;
           Value low = inputVals[2 * idx];
@@ -236,7 +236,7 @@ struct ScaledDowncastFp8OpPattern
         int groupSize = std::min<int>(8, numOutputBytes - i);
         if (failed(verifyGroupUsesSingleScale(
                 rewriter, downcastOp, scaleRegisters, i, groupSize,
-                "each gfx1250 pk8 conversion group must share one scale")))
+                "each CDNA5 pk8 conversion group must share one scale")))
           return failure();
         int scaleReg = scaleRegisters[i];
         // Gather the group's 8 values, zero-padding an incomplete tail.

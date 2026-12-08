@@ -1,6 +1,7 @@
 #ifndef PROTON_RUNTIME_XPU_RUNTIME_H_
 #define PROTON_RUNTIME_XPU_RUNTIME_H_
 
+#include "Driver/GPU/XpuApi.h"
 #include "Runtime.h"
 #include "Utility/Singleton.h"
 
@@ -8,10 +9,18 @@ namespace proton {
 
 class XpuRuntime : public Singleton<XpuRuntime>, public Runtime {
 public:
-  XpuRuntime() : Runtime(DeviceType::XPU) {}
+  XpuRuntime() : Runtime(xpu::kDeviceType) {}
   ~XpuRuntime() = default;
 
-  // Set by Session::makeProfiler for the xpupti backend.
+  // Set at each XPU session start (libproton: Session::makeProfiler; out of
+  // tree: the registered factory). One queue process-wide, not per device --
+  // so XPU instrumentation only supports a single GPU today. `getDevice()`
+  // still reports a distinct ordinal per visible device (see
+  // `proton_utils.cpp`'s `getDeviceKey`), but every call that resolves a
+  // stream or allocates a buffer (`getPriorityStream`,
+  // `allocateDeviceBuffer`, `allocateHostBuffer`, ...) goes through this one
+  // queue regardless of which device ordinal asked, so multi-GPU callers
+  // would silently get device 0's resources for every device.
   void setSyclQueue(void *syclQueue) { syclQueue_ = syclQueue; }
   void *getSyclQueue() const { return syclQueue_; }
 

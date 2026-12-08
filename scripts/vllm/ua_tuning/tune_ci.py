@@ -6,12 +6,12 @@
 import argparse
 import importlib.util
 import json
+import math
 import shutil
 import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
-from functools import partial
 from pathlib import Path
 
 BENCHMARK_DIR = Path(__file__).resolve().parents[3] / "benchmarks/triton_kernels_benchmark/vllm/unified_attention"
@@ -23,6 +23,7 @@ def prepared_tuner():
     with tempfile.TemporaryDirectory(prefix="ua-ci-tuner-") as folder:
         target = Path(folder) / "tune_unified_attention.py"
         shutil.copyfile(BENCHMARK_DIR / target.name, target)
+        subprocess.run(["git", "apply", "--check", str(PATCH)], cwd=folder, check=True)
         subprocess.run(["git", "apply", str(PATCH)], cwd=folder, check=True)
         yield target
 
@@ -105,7 +106,11 @@ def main(argv=None):
     parser.add_argument("--tune", action="store_true", help="Search candidates and export winners")
     parser.add_argument("--save-dir", default=str(BENCHMARK_DIR / "configs"))
     parser.add_argument("--device", default="xpu:0")
-    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--num-rounds", "--rounds", type=int, default=3,
+                        help="Measurement rounds per candidate or saved config (default: 3)")
+    parser.add_argument("--warmup-ms", type=float, default=10,
+                        help="Graph warmup target in ms; 0 skips additional warmup (default: 10)")
+    parser.add_argument("--rep-ms", type=float, default=50, help="Measurement target per round in ms (default: 50)")
     parser.add_argument("--seed", type=int, default=1729)
     parser.add_argument("--clear-cache", action="store_true",
                         help="Evict 256 MB before each graph replay, excluding eviction from timing")
@@ -116,8 +121,12 @@ def main(argv=None):
         with prepared_tuner():
             print("UA CI tuner patch applies cleanly")
         return
-    if args.rounds <= 0:
-        parser.error("--rounds must be positive")
+    if args.num_rounds <= 0:
+        parser.error("--num-rounds must be positive")
+    if not math.isfinite(args.warmup_ms) or args.warmup_ms < 0:
+        parser.error("--warmup-ms must be finite and nonnegative")
+    if not math.isfinite(args.rep_ms) or args.rep_ms <= 0:
+        parser.error("--rep-ms must be finite and positive")
     workloads = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     if workloads == []:
         print("No inputs for this part; skipping tuning or benchmarking")
@@ -128,7 +137,7 @@ def main(argv=None):
     if args.clear_cache:
         from timing import cold_graph_timer
 
-        timer = partial(cold_graph_timer, warmup_ms=tuner.WARMUP_MS, rep_ms=tuner.REP_MS)
+        timer = cold_graph_timer
     tuner.main(args, workloads, allocate=allocate_ci, timer=timer)
 
 

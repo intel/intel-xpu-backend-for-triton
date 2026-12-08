@@ -1,8 +1,10 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Matchers.h"
+#include "triton/Analysis/Signedness.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -400,32 +402,47 @@ public:
   }
 };
 
-class BitcastOpAxisInfoVisitor final
-    : public AxisInfoVisitorImpl<triton::BitcastOp> {
+template <typename OpTy>
+class CastOpAxisInfoVisitor final : public AxisInfoVisitorImpl<OpTy> {
 public:
-  using AxisInfoVisitorImpl<triton::BitcastOp>::AxisInfoVisitorImpl;
+  using AxisInfoVisitorImpl<OpTy>::AxisInfoVisitorImpl;
 
   AxisInfo
-  getAxisInfo(triton::BitcastOp op,
+  getAxisInfo(OpTy op,
               ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
-    AxisInfo info = operands[0]->getValue();
-    if (!isa<PointerType>(getElementTypeOrSelf(op.getSrc().getType())))
-      return info;
-
+    const AxisInfo &info = operands[0]->getValue();
+    Type srcType = getElementTypeOrSelf(op.getSrc().getType());
+    Type dstType = getElementTypeOrSelf(op.getType());
+    // - Non-pointer: Return info.
+    // - int -> ptr: Conservatively preserve divisibility for one-byte pointees.
+    // - ptr -> int / ptr -> ptr: Previously contiguous tensors may become
+    //   noncontiguous due to a change in stride.
+    //   For example, [16, 20, 24, 28] : !ptr<i32> has a contiguity of 4 and a
+    //   divisibility of 16 bytes. [16, 20, 24, 28] : i32 has a contiguity of 1
+    //   and a divisibility of 4 bytes.  We therefore treat each former element
+    //   as a group base to compute divisibility for each dimension.
     int64_t srcBytes =
-        std::max<int64_t>(1, getPointeeBitWidth(op.getSrc().getType()) / 8);
+        isa<PointerType>(srcType) ? getPointeeByteWidth(srcType) : 1;
     int64_t dstBytes =
-        std::max<int64_t>(1, getPointeeBitWidth(op.getType()) / 8);
+        isa<PointerType>(dstType) ? getPointeeByteWidth(dstType) : 1;
     if (srcBytes == dstBytes)
       return info;
+    return getAxisInfoAfterPointerStrideChange(info, srcBytes);
+  }
 
+private:
+  static int64_t getPointeeByteWidth(Type type) {
+    return std::max<int64_t>(1, getPointeeBitWidth(type) / 8);
+  }
+
+  static AxisInfo getAxisInfoAfterPointerStrideChange(const AxisInfo &info,
+                                                      int64_t srcBytes) {
     AxisInfo::DimVectorT divisibility = info.getDivisibility();
-    // Every former element becomes a group base after the bitcast.
     for (unsigned dim = 0; dim < divisibility.size(); ++dim)
       if (info.getContiguity(dim) > 1)
         divisibility[dim] = gcd(divisibility[dim], srcBytes);
     return AxisInfo(AxisInfo::DimVectorT(info.getRank(), 1), divisibility,
-                    info.getConstancy(), info.getConstantValue());
+                    info.getConstancy());
   }
 };
 
@@ -479,12 +496,8 @@ public:
   getAxisInfo(ub::PoisonOp op,
               ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
     unsigned rank = 1;
-    if (auto shape = dyn_cast<RankedTensorType>(op.getType())) {
+    if (auto shape = dyn_cast<RankedTensorType>(op.getType()))
       rank = shape.getRank();
-    } else if (auto ptrTy = dyn_cast<PointerType>(op.getType())) {
-      if (auto tensorType = dyn_cast<RankedTensorType>(ptrTy.getPointeeType()))
-        rank = tensorType.getRank();
-    }
 
     // Poison values are never accessed, thus assume optimistic values.
     return AxisInfo(AxisInfo::DimVectorT(rank, kMaxDivisor),
@@ -664,8 +677,13 @@ private:
     // the minimal constancy is gcd(d_lhs, d_rhs).
     // Since gcd(d_lhs, d_rhs) maybe > len(lhs),
     // we need to use another gcd to get the actual constancy.
+    //
+    // NOTE: For signed division (DivSIOp), truncation toward zero breaks the
+    // constancy pattern for negative inputs, so the deduction is taken only
+    // where the dividend is provably non-negative.
     if (AxisInfoVisitor::isContiguousDim(lhs, shape, dim) &&
-        AxisInfoVisitor::isConstantDim(rhs, shape, dim)) {
+        AxisInfoVisitor::isConstantDim(rhs, shape, dim) &&
+        triton::dividendIsNonNegative(op)) {
       constancy = std::max(constancy,
                            gcd(lhs.getContiguity(dim), lhs.getDivisibility(dim),
                                rhs.getDivisibility(dim)));
@@ -719,8 +737,13 @@ private:
     // The minimal contiguity is gcd(d_lhs, d_rhs).
     // Since gcd(d_lhs, d_rhs) maybe > len(lhs),
     // we need to use another gcd to get the actual contiguity.
+    //
+    // NOTE: For signed remainder (RemSIOp), srem produces negative results for
+    // negative dividends, breaking the contiguity pattern, so the deduction is
+    // taken only where the dividend is provably non-negative.
     if (AxisInfoVisitor::isContiguousDim(lhs, shape, dim) &&
-        AxisInfoVisitor::isConstantDim(rhs, shape, dim)) {
+        AxisInfoVisitor::isConstantDim(rhs, shape, dim) &&
+        triton::dividendIsNonNegative(op)) {
       contiguity = gcd(lhs.getContiguity(dim), lhs.getDivisibility(dim),
                        rhs.getDivisibility(dim));
     }
@@ -1223,8 +1246,12 @@ AxisInfoAnalysis::AxisInfoAnalysis(DataFlowSolver &solver)
   visitors.append<IntegerCastOpAxisInfoVisitor<arith::ExtSIOp>,
                   IntegerCastOpAxisInfoVisitor<arith::ExtUIOp>,
                   IntegerCastOpAxisInfoVisitor<arith::TruncIOp>,
+                  IdentityOpAxisInfoVisitor<triton::AnnotateOp>,
                   IdentityOpAxisInfoVisitor<triton::gpu::ConvertLayoutOp>,
-                  BitcastOpAxisInfoVisitor,
+                  IdentityOpAxisInfoVisitor<triton::gpu::ThreadHandoffOp>,
+                  CastOpAxisInfoVisitor<triton::BitcastOp>,
+                  CastOpAxisInfoVisitor<triton::IntToPtrOp>,
+                  CastOpAxisInfoVisitor<triton::PtrToIntOp>,
                   IdentityOpAxisInfoVisitor<triton::gluon::SetAutoLayoutOp>>();
   visitors.append<MakeRangeOpAxisInfoVisitor>();
   visitors.append<PoisonOpAxisInfoVisitor>();
@@ -1460,7 +1487,7 @@ unsigned ModuleAxisInfoAnalysis::getContiguity(Value value) {
   if (auto ptrTy = dyn_cast<PointerType>(elemTy)) {
     elemTy = ptrTy.getPointeeType();
   }
-  return getContiguity(value, elemTy.getIntOrFloatBitWidth());
+  return getContiguity(value, getIntOrFloatOrPtrBitWidth(elemTy));
 }
 
 unsigned ModuleAxisInfoAnalysis::getContiguity(Value offsetsValue,
@@ -1492,7 +1519,7 @@ unsigned ModuleAxisInfoAnalysis::getAlignment(Value value) {
   if (auto ptrTy = dyn_cast<PointerType>(elemTy)) {
     elemTy = ptrTy.getPointeeType();
   }
-  return getAlignment(value, elemTy.getIntOrFloatBitWidth());
+  return getAlignment(value, getIntOrFloatOrPtrBitWidth(elemTy));
 }
 
 unsigned ModuleAxisInfoAnalysis::getAlignment(Value offsetsValue,

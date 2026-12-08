@@ -2,7 +2,7 @@
 r"""Tune XPU attention with graph replay and export device-specific JSON configs.
 
 Generate attention workloads from model configuration and requested batches.
-Measure candidates over three rounds using graph replay. Replay counts adapt
+Measure candidates over shuffled rounds using graph replay. Replay counts adapt
 to measured latency, with fewer calls captured per graph for slow candidates.
 
 Select one config for workloads sharing a selection key. Minimize the largest
@@ -12,15 +12,19 @@ lowest geometric-mean latency ratio among candidates within the tolerance.
 Run from this script's directory::
 
     python tune_unified_attention.py --model mistralai/Mixtral-8x7B-Instruct-v0.1 \
-      --tp-size 2 --batch-size 1 8 32 --query-len 1 --kv-len 1024 \
-      --tune --save-dir configs
+      --tp-size 2 --tune --save-dir configs
 
 The script reads model configuration without loading weights and generates
-synthetic attention tensors. Use ``--batch-size``, ``--query-len`` and
-``--kv-len`` for workload ranges. Model inputs default to QKV-sliced queries
+synthetic attention tensors. Without explicit batch/length options or a workload
+file, it uses ten batches: decode at batch sizes 1/8/32 and KV lengths 1024/8192,
+single-sequence prefills of 2048/8192 tokens, one mixed decode/prefill batch, and
+an eight-sequence verification batch with four query tokens and KV length 8192.
+Each model window is tuned separately. Use ``--batch-size``, ``--query-len`` and
+``--kv-len`` for uniform workload ranges. Model inputs default to QKV-sliced queries
 and interleaved KV; use ``--q-layout contiguous --kv-layout contiguous`` for
 separate contiguous tensors. Omit ``--tune`` to benchmark existing configs
-from ``--save-dir``.
+from ``--save-dir``. Control timing with ``--num-rounds``, ``--warmup-ms`` and
+``--rep-ms`` (defaults: 3 rounds, 10 ms graph warmup and 50 ms measurement).
 
 For variable-length batches, pass ``--workloads workloads.json`` with a JSON list::
 
@@ -56,7 +60,10 @@ from vllm.transformers_utils.config import get_config, get_hf_text_config
 from vllm.triton_utils import triton
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.attention.ops import triton_unified_attention_config as runtime
-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+from vllm.v1.attention.ops.triton_unified_attention import (
+    MAX_3D_QUERY_LEN,
+    unified_attention,
+)
 
 NUM_ROUNDS = 3
 WARMUP_MS = 10
@@ -64,22 +71,22 @@ REP_MS = 50
 SELECTION_TOLERANCE = 0.01
 
 
-def canonical(value):
+def config_id(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def candidate_configs(_key):
-    """Generate candidate configs before legality pruning."""
+def candidate_configs(static, is_3d):
+    """Generate candidates with BMG's accumulator and 3D GRF limits."""
+    target = triton.runtime.driver.active.get_current_target()
+    is_bmg = (target.backend == "xpu"
+              and target.arch.get("arch") == "bmg")  # arch-name-ok: tuning policy validated only on BMG
+    grf_modes = ("256", ) if is_bmg and is_3d else ("default", "256")
+    padded_head_size = triton.next_power_of_2(static.head_size)
     return [{"block_m": m, "tile_size": t, "num_warps": w, "num_stages": s, "grf_mode": g}
             for m in (16, 32, 64, 128)
             for t in (16, 32, 64, 128)
             for w in (2, 4, 8, 16)
-            for s in (1, 2, 3)
-            for g in ("default", "256")]
-
-
-def config_id(config):
-    return canonical(config)
+            if not is_bmg or m * padded_head_size * 4 // w <= 8192 for s in (1, 2, 3) for g in grf_modes]
 
 
 def model_windows(config, override):
@@ -172,7 +179,7 @@ def model_workloads(args):
             "softmax_scale": softmax_scale,
             "q_layout": args.q_layout,
             "kv_layout": args.kv_layout,
-            "seq_threshold_3d": 32,
+            "seq_threshold_3d": args.seq_threshold_3d if args.seq_threshold_3d is not None else 128 // kv_heads,
             "num_segments": 16,
         })
     if not cases:
@@ -180,24 +187,19 @@ def model_workloads(args):
     return cases
 
 
-def successful(option):
-    return option.get("status") == "ok" and bool(option.get("samples_ms"))
-
-
-def key_statistics(cases):
-    """Score configs measured successfully for every workload sharing a key."""
-    # Map config IDs to successful measurements for each workload.
-    rows = [{option["id"]: option for option in case["options"] if successful(option)} for case in cases]
-    if not rows or any(not row for row in rows):
-        return []
-    # Keep config IDs measured successfully for every workload.
-    common = set.intersection(*(set(row) for row in rows))
+def choose_key(cases):
+    """Minimize worst slowdown, then geometric mean within the tolerance."""
+    rows = [{option["id"]: option
+             for option in case["options"]
+             if option["status"] == "ok" and option["samples_ms"]}
+            for case in cases]
+    common = set.intersection(*(set(row) for row in rows)) if rows else set()
+    if not common:
+        raise ValueError(f"No successful config shared by workloads {[case['id'] for case in cases]}")
     best = [min(statistics.median(option["samples_ms"]) for option in row.values()) for row in rows]
     results = []
-    # Score each shared config using the median timings across rounds.
     for identifier in sorted(common):
         times = [statistics.median(row[identifier]["samples_ms"]) for row in rows]
-        # Divide each latency by that workload's best measured median.
         ratios = [latency / minimum for latency, minimum in zip(times, best)]
         results.append({
             "id": identifier,
@@ -205,39 +207,57 @@ def key_statistics(cases):
             "max_regret": max(ratios) - 1,
             "geomean_ratio": math.exp(statistics.mean(map(math.log, ratios))),
         })
-    return results
-
-
-def choose_key(cases):
-    """Minimize worst slowdown, then the geometric mean ratio within the tolerance."""
-    stats = key_statistics(cases)
-    if not stats:
-        raise ValueError(f"No successful config shared by workloads {[case['id'] for case in cases]}")
-    optimum = min(item["max_regret"] for item in stats)
-    tied = [item for item in stats if item["max_regret"] <= optimum + SELECTION_TOLERANCE]
+    optimum = min(item["max_regret"] for item in results)
+    tied = [item for item in results if item["max_regret"] <= optimum + SELECTION_TOLERANCE]
     return min(tied, key=lambda item: (item["geomean_ratio"], item["id"]))
 
 
-def grouped_cases(cases):
-    """Group workload results with a recorded key by AttentionKey."""
-    grouped = defaultdict(list)
-    for case in cases:
-        if case.get("key") is not None:
-            grouped[runtime.AttentionKey(**case["key"])].append(case)
-    return grouped
+def attention_key(inputs):
+    """Read the workload key from an untimed runtime call."""
+    with runtime.override_config() as state:
+        try:
+            unified_attention(**inputs)
+        except triton.runtime.autotuner.OutOfResources:
+            if state["key"] is None:
+                raise
+        torch.xpu.synchronize(inputs["q"].device)
+    if state["key"] is None:
+        raise ValueError("Attention did not provide a config key")
+    return state["key"]
+
+
+def get_profile_identity(device):
+    device = torch.device(device)
+    if device.type != "xpu":
+        raise ValueError("Offline attention profiles currently target XPU")
+    return {"device_name": torch.xpu.get_device_name(device), "triton_version": triton.__version__}
+
+
+def write_profile(path, identity: dict, entries, *, static_key: runtime.AttentionStaticKey):
+    data = dict(identity, static_key=asdict(static_key))
+    data["entries"] = [{
+        "key": asdict(dynamic),
+        "config": asdict(config) if config is not None else None,
+    } for dynamic, config in entries]
+    runtime.parse_profile(data, identity["device_name"], static_key)
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
 
 
 def save_configs(winners, identity, output):
     """Write winning configs to one JSON file per device and static key."""
     partitions = defaultdict(list)
-    for key, winner in winners.items():
+    for (static, workload), winner in winners.items():
         config = runtime.AttentionConfig(**winner)
-        partitions[key.static_key()].append((key.dynamic_key(), config))
+        partitions[static].append((workload, config))
     profiles = {}
     for static, entries in partitions.items():
-        name = runtime.profile_filename(identity, static)
+        name = runtime.profile_filename(identity["device_name"], static)
         destination = Path(output) / name
-        runtime.write_profile(destination, identity, entries, static_key=static)
+        write_profile(destination, identity, entries, static_key=static)
         profiles[name] = str(destination)
     return {"profiles": profiles, "accepted_keys": sum(map(len, partitions.values()))}
 
@@ -257,12 +277,7 @@ def allocate_case(case, device, seed):
     num_blocks = case.get("num_blocks", sum(counts))
     if num_blocks <= 0:
         raise ValueError("num_blocks must be positive")
-    pages = torch.randint(num_blocks, (sum(counts), ), device=device, dtype=torch.int64)
-    table = torch.zeros((case["batch"], max(counts)), device=device, dtype=torch.int32)
-    offset = 0
-    for sequence, count in enumerate(counts):
-        table[sequence, :count] = pages[offset:offset + count]
-        offset += count
+    table = torch.randint(num_blocks, (case["batch"], max(counts)), device=device, dtype=torch.int32)
     storage_heads = q_heads + 2 * kv_heads if case["q_layout"] == "qkv" else q_heads
     q_storage = random_tensor((sum(q_lens), storage_heads, dim))
     q = q_storage[:, :q_heads, :]
@@ -278,8 +293,8 @@ def allocate_case(case, device, seed):
         cumulative.append(cumulative[-1] + length)
     segments = case["num_segments"]
     buffers = {}
-    # Allocate scratch buffers so decode batches can use the 3D path.
-    if max(q_lens) == 1:
+    # Allocate scratch for decode and short speculative verification batches.
+    if max(q_lens) <= MAX_3D_QUERY_LEN:
         padded = triton.next_power_of_2(dim)
         buffers = {
             "softmax_segm_output": torch.empty((sum(q_lens), q_heads, segments, padded), device=device,
@@ -298,40 +313,23 @@ def allocate_case(case, device, seed):
     return kwargs
 
 
-def synchronize(device):
-    getattr(torch, device.type).synchronize(device)
-
-
-def prepare_option(option, inputs, device):
-    """Run a candidate once to trigger compilation and record resource limit failures."""
-    config = runtime.AttentionConfig(**option["config"])
-    try:
-        with runtime.override_config(config):
-            unified_attention(**inputs)
-            synchronize(device)
-        option["status"] = "ok"
-    except triton.runtime.autotuner.OutOfResources as error:
-        option.update(status="resource_error", error=f"{type(error).__name__}: {error}")
-        synchronize(device)
-
-
-def benchmark_callable(fn, device):
+def benchmark_callable(fn, device, warmup_ms=WARMUP_MS, rep_ms=REP_MS):
     """Return the callable's average latency in milliseconds using graph replay."""
-    backend = getattr(torch, device.type)
+    backend = torch.xpu
     started = time.perf_counter_ns()
     fn()
     backend.synchronize(device)
     eager_ms = max((time.perf_counter_ns() - started) / 1e6, 1e-6)
     slow = eager_ms >= 25
     if slow:
-        calls = max(1, min(10, int(REP_MS / eager_ms)))
-        warmup_replays = max(1, min(10000, math.ceil(WARMUP_MS / (calls * eager_ms))))
+        calls = max(1, min(10, int(rep_ms / eager_ms)))
     else:
         for _ in range(4):
             fn()
         backend.synchronize(device)
         eager_ms = max((time.perf_counter_ns() - started) / 5e6, 1e-6)
-        calls, warmup_replays = 10, 5
+        calls = 10
+    warmup_replays = min(10000, math.ceil(warmup_ms / (calls * eager_ms)))
     graph = backend.XPUGraph()
     try:
         with backend.graph(graph):
@@ -354,65 +352,63 @@ def benchmark_callable(fn, device):
                 raise RuntimeError(f"Invalid graph latency {event_ms}")
             return event_ms
 
-        probe = 1 if slow else max(1, min(20, math.ceil(REP_MS / (calls * eager_ms))))
+        probe = 1 if slow else max(1, min(20, math.ceil(rep_ms / (calls * eager_ms))))
         estimate = batch(probe) / probe
-        repeats = max(1, min(10000, math.ceil(REP_MS / estimate)))
+        repeats = max(1, min(10000, math.ceil(rep_ms / estimate)))
 
         return batch(repeats) / (repeats * calls)
     finally:
         graph.reset()
 
 
-def time_options(options, inputs, device, seed):
+def time_options(options, inputs, device, seed, num_rounds=NUM_ROUNDS, warmup_ms=WARMUP_MS, rep_ms=REP_MS):
     """Benchmark candidates in shuffled rounds, storing timings and resource failures."""
     generator = random.Random(seed)
-    for _ in range(NUM_ROUNDS):
+    for _ in range(num_rounds):
         order = [option for option in options if option["status"] in ("pending", "ok")]
         generator.shuffle(order)
         for option in order:
-            if option["status"] == "pending":
-                prepare_option(option, inputs, device)
-                if option["status"] != "ok":
-                    continue
             config = runtime.AttentionConfig(**option["config"])
             try:
                 with runtime.override_config(config):
-                    value = benchmark_callable(lambda: unified_attention(**inputs), device)
+                    if option["status"] == "pending":
+                        unified_attention(**inputs)
+                        torch.xpu.synchronize(device)
+                        option["status"] = "ok"
+                    value = benchmark_callable(lambda: unified_attention(**inputs), device, warmup_ms, rep_ms)
                 option["samples_ms"].append(value)
             except triton.runtime.autotuner.OutOfResources as error:
                 option.update(status="resource_error", error=f"{type(error).__name__}: {error}")
-                synchronize(device)
+                torch.xpu.synchronize(device)
 
 
 @torch.inference_mode()
 def tune(args, workloads, device):
     """Measure candidate configs and export one winner per workload key."""
-    identity = runtime.get_profile_identity(device)
-    rows, winners = [], {}
-    # Measure candidates separately for each workload.
+    identity = get_profile_identity(device)
+    grouped, winners = defaultdict(list), {}
     for index, case in enumerate(workloads):
-        # Allocate attention inputs for this workload.
         inputs = allocate_case(case, device, args.seed + index)
-        key = runtime.make_attention_key(**inputs)
-        row = {"id": case["id"], "key": asdict(key), "options": []}
-        rows.append(row)
-        # Prune invalid configs for this key.
-        configs = (config for config in candidate_configs(key)
-                   if runtime.validate_config(runtime.AttentionConfig(**config), key, device.type))
+        key = attention_key(inputs)
+        row = {"id": case["id"], "options": []}
+        grouped[key].append(row)
+        configs = (config for config in candidate_configs(key[0], key[1].is_3d)
+                   if runtime.validate_config(runtime.AttentionConfig(**config), key[0]))
         for config in configs:
             option = {"id": config_id(config), "config": config, "status": "pending", "samples_ms": []}
             row["options"].append(option)
-        # Time the remaining candidates, resource-limit failures are skipped.
         time_options(
             row["options"],
             inputs,
             device,
             args.seed + index,
+            num_rounds=args.num_rounds,
+            warmup_ms=args.warmup_ms,
+            rep_ms=args.rep_ms,
         )
         print(f"Measured {index + 1}/{len(workloads)}: {case['id']}", flush=True)
         del inputs
-    # Select one config for all workloads sharing a key.
-    for key, cases in grouped_cases(rows).items():
+    for key, cases in grouped.items():
         winners[key] = choose_key(cases)["config"]
         print(f"Selected winner for {[case['id'] for case in cases]}: {config_id(winners[key])}", flush=True)
     return save_configs(winners, identity, args.save_dir)
@@ -424,10 +420,10 @@ def benchmark(args, workloads, device):
     os.environ["VLLM_TUNED_CONFIG_FOLDER"] = str(Path(args.save_dir).resolve())
     runtime.clear_profile_cache()
     for index, case in enumerate(workloads):
-        # Allocate attention inputs for this workload.
         inputs = allocate_case(case, device, args.seed + index)
         samples = [
-            benchmark_callable(lambda inputs=inputs: unified_attention(**inputs), device) for _ in range(NUM_ROUNDS)
+            benchmark_callable(lambda inputs=inputs: unified_attention(**inputs), device, args.warmup_ms, args.rep_ms)
+            for _ in range(args.num_rounds)
         ]
         print(f"{case['id']}: {statistics.median(samples) * 1000:.3f} us", flush=True)
         del inputs
@@ -458,6 +454,11 @@ def parse_args(argv=None):
                         help="Profile output folder, or profile input folder when benchmarking")
     parser.add_argument("--device", default="xpu:0")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--num-rounds", type=int, default=NUM_ROUNDS,
+                        help="Measurement rounds per candidate or saved config (default: 3)")
+    parser.add_argument("--warmup-ms", type=float, default=WARMUP_MS,
+                        help="Graph warmup target in ms; 0 skips warmup replays (default: 10)")
+    parser.add_argument("--rep-ms", type=float, default=REP_MS, help="Measurement target per round in ms (default: 50)")
     parser.add_argument("--model", type=str, default="mistralai/Mixtral-8x7B-Instruct-v0.1",
                         help="Hugging Face model ID or local config directory; weights are not loaded")
     parser.add_argument("--tp-size", "-tp", "--tensor-parallel-size", type=int, default=2)
@@ -466,19 +467,29 @@ def parse_args(argv=None):
     parser.add_argument("--model-prefix", help="Select a nested model configuration before extracting its text config")
     parser.add_argument("--dtype", choices=("auto", "bfloat16", "float16", "fp8"), default="auto",
                         help="Query/K/V dtype")
-    parser.add_argument("--batch-size", type=int, nargs="+", help="Sequence counts (default: 1 8 32)")
+    parser.add_argument("--batch-size", type=int, nargs="+",
+                        help="Sequence counts for uniform ranges (range default: 1 8 32)")
     parser.add_argument("--query-len", type=int, nargs="+",
-                        help="Query tokens per sequence; 1 selects decode (default: 1)")
+                        help="Query tokens per sequence; 1 selects decode (range default: 1)")
     parser.add_argument("--kv-len", type=int, nargs="+",
-                        help="KV tokens per sequence, including query tokens (default: 1024)")
+                        help="KV tokens per sequence, including query tokens (range default: 1024)")
     parser.add_argument("--workloads", type=Path,
                         help="Optional JSON batches of [Q, KV] pairs; replaces batch/Q/KV range options")
+    parser.add_argument(
+        "--seq-threshold-3d", type=int, help="Serving 3D dispatch threshold (default: 128 // per-GPU KV heads); "
+        "override to match graph-capture settings")
     parser.add_argument("--block-size", type=int, default=32)
     parser.add_argument("--sliding-window", type=int, nargs="+",
                         help="Override model windows; 0 selects full attention")
     parser.add_argument("--q-layout", choices=("contiguous", "qkv"), default="qkv")
     parser.add_argument("--kv-layout", choices=("contiguous", "interleaved"), default="interleaved")
     args = parser.parse_args(argv)
+    if args.num_rounds <= 0:
+        parser.error("--num-rounds must be positive")
+    if not math.isfinite(args.warmup_ms) or args.warmup_ms < 0:
+        parser.error("--warmup-ms must be finite and nonnegative")
+    if not math.isfinite(args.rep_ms) or args.rep_ms <= 0:
+        parser.error("--rep-ms must be finite and positive")
     args.sequence_batches = None
     if args.workloads is not None and any(value is not None
                                           for value in (args.batch_size, args.query_len, args.kv_len)):
@@ -489,10 +500,19 @@ def parse_args(argv=None):
             args.sequence_batches = load_sequence_batches(args.workloads)
         except (OSError, ValueError) as error:
             parser.error(f"{args.workloads}: {error}")
+    elif all(value is None for value in (args.batch_size, args.query_len, args.kv_len)):
+        args.sequence_batches = [[[1, kv]] * batch for batch, kv in product((1, 8, 32), (1024, 8192))] + [
+            [[2048, 2048]],
+            [[8192, 8192]],
+            [[1, 8192], [256, 4096]],
+            [[4, 8192]] * 8,
+        ]
     args.query_len = args.query_len if args.query_len is not None else [1]
     args.kv_len = args.kv_len if args.kv_len is not None else [1024]
     if min((args.batch_size or []) + args.query_len + args.kv_len + [args.tp_size, args.block_size]) <= 0:
         parser.error("Batch sizes, lengths, tensor parallel size and block size must be positive")
+    if args.seq_threshold_3d is not None and args.seq_threshold_3d < 0:
+        parser.error("--seq-threshold-3d must be nonnegative")
     if args.sliding_window is not None and min(args.sliding_window) < 0:
         parser.error("Sliding windows must be nonnegative")
     return args
@@ -500,11 +520,11 @@ def parse_args(argv=None):
 
 def main(args: argparse.Namespace):
     print(args)
-    workloads = model_workloads(args)
     device = torch.device(args.device)
     if device.type != "xpu":
         raise ValueError("XPU is currently the only supported device")
     torch.xpu.set_device(device)
+    workloads = model_workloads(args)
     print(f"{'Tuning' if args.tune else 'Benchmarking'} {len(workloads)} workloads")
     started = time.perf_counter()
     if args.tune:
