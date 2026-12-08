@@ -14,7 +14,7 @@ test_cmd="python test/run_test.py --keep-going --include "
 if [[ "${1:-all}" = "all" ]]; then
     # Use run_test.py's own test discovery: listing test/inductor also picks up
     # non-test entries and blocklisted files, which --include rejects.
-    for test in $(python -c 'from tools.testing.discover_tests import TESTS; print(" ".join(t for t in TESTS if t.startswith("inductor/")))'); do
+    for test in $(python -c 'from tools.testing.discover_tests import TESTS; print(" ".join(t for t in TESTS if t.startswith("inductor/")), end="")'); do
         test_cmd="${test_cmd} $test"
     done
 else
