@@ -20,8 +20,8 @@ import threading
 import warnings
 
 # How long one probe subprocess may run before it's assumed hung: a JIT helper run (all of its modules) or one
-# `ocloc` build.
-_PROBE_TIMEOUT_SECONDS = 60
+# `ocloc` build. About 10x the slowest helper run measured (8 processes probing at once on a B580).
+_PROBE_TIMEOUT_SECONDS = 10
 
 # Markers the worker prints to stdout so the parent can distinguish setup
 # failures (before `PROBE_READY_MARKER`) from per-probe results even if an
