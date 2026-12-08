@@ -1,18 +1,22 @@
-python/test/unit/language/test_core.py::test_dot3d[r".*-int8-.*$"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r".*-32-32-float16-float16"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r".*-32-32-float32-float32"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r".*-float16-float32"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r"1-.*-float64-float64"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r"2-.*-float64-float64"]@regexp
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/2607
+# No DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
+python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[8-1-64-64-64-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[8-2-64-64-64-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-1-64-64-64-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-2-64-64-64-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-float32-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-float32-float32]
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9213
+# The FMA path accumulates in fp16: results miss the test's tolerance (8-1-64-64-64 also exceeds PTSS)
+python/test/unit/language/test_core.py::test_dot3d[r".*-64-64-64-32-32-float16-float16"]@regexp
+python/test/unit/language/test_core.py::test_dot3d[r"8-.*-32-32-32-(32-32|8-16)-float16-float16"]@regexp
 python/test/unit/language/test_core.py::test_dot3d[4-4-128-128-64-64-64-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[8-2-32-32-32-8-16-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[8-4-32-32-32-8-16-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-8-16-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[4-1-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-2-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-4-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-8-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-16-32-32-32-32-32-float64-float64]
+
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/983
 # test_dot
 python/test/unit/language/test_core.py::test_dot[r".*-float64-1-None"]@regexp
