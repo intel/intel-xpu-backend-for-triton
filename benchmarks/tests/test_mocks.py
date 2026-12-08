@@ -2,12 +2,14 @@ from typing import List, Optional
 
 import re
 import io
+import json
 
 import pytest
 
 import pandas as pd
 
 from triton_kernels_benchmark.benchmark_utils import BenchmarkCategory, BenchmarkConfigs
+from triton_kernels_benchmark.benchmark_testing import Benchmark, BenchmarkConfigRunResult, Mark
 
 ALL_CATEGORIES = {cat.value for cat in BenchmarkCategory}
 
@@ -82,3 +84,41 @@ def test_benchmark_run_monkeypatched(
     # Check if the prettified result table have CV column, example - "metric     GB/s   GB/s TFlops TFlops     CV    CV"
     if show_details and not json_output:
         assert not show_details or re.search(r"^metric.* CV", captured_output, flags=re.MULTILINE)
+    if json_output or provider:
+        assert "Configs (" not in captured_output
+    else:
+        assert captured_output.count("Configs (Triton / oneDNN): 7 matched; 0 Triton-only; 0 oneDNN-only") == n_runs
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize("show_details", [False, True])
+def test_benchmark_comparison_coverage(capsys, json_output, show_details):
+    benchmark = Benchmark(x_names=["N"], x_vals=[1, 2, 3, 4, 5, 6], line_arg="provider",
+                          line_vals=["triton", "pytorch", "sycl-tla"], line_names=["Triton", "PyTorch", "SYCL-TLA"],
+                          styles=[], ylabel=["TFlops"], plot_name="coverage", args={})
+    config = BenchmarkConfigRunResult(key="coverage", get_benchmark=lambda: Mark(None, benchmark),
+                                      categories={BenchmarkCategory.OPTIONAL}, shape_pattern=None)
+    results = pd.DataFrame({
+        "N": [1, 2, 3, 4, 5, 6],
+        "Triton-TFlops": [2, 4, float("nan"), float("nan"), 10, float("nan")],
+        "PyTorch-TFlops": [1, float("nan"), 3, float("nan"), 5, float("nan")],
+        "SYCL-TLA-TFlops": [3, 6, 9, float("nan"), float("nan"), 18],
+        "datetime": "2026-12-08 00:00:00",
+        "run_counter": 1,
+    })
+    original = results.copy(deep=True)
+    config.res_df_list = [results]
+
+    BenchmarkConfigs(configs=[config], json_output=json_output, detailed_output=show_details).run()
+
+    output_lines = capsys.readouterr().out.splitlines()
+    coverage_lines = [line for line in output_lines if line.startswith("Configs (")]
+    if json_output:
+        assert coverage_lines == []
+        assert len([json.loads(line) for line in output_lines if line.strip()]) == 7
+    else:
+        assert coverage_lines == [
+            "Configs (Triton / PyTorch): 2 matched; 1 Triton-only; 1 PyTorch-only",
+            "Configs (SYCL-TLA / PyTorch): 2 matched; 2 SYCL-TLA-only; 1 PyTorch-only",
+        ]
+    pd.testing.assert_frame_equal(results, original)

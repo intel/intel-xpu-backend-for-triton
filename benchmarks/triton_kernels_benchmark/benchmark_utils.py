@@ -25,6 +25,25 @@ from triton_kernels_benchmark.configs.benchmark_config_templates import CONFIGS
 from triton_benchmarks_validate import validate_cpp_extensions
 
 
+def _print_comparison_coverage(run_result: BenchmarkConfigRunResult, summary_df: pd.DataFrame) -> None:
+    reference_key = run_result.reference_provider
+    if not reference_key:
+        return
+    providers = run_result.selected_providers
+    reference = providers[reference_key]
+    metric = run_result.primary_metric
+    measurements = summary_df.drop(index="GeoMean")
+    reference_measured = measurements[(reference, metric)].notna()
+    for provider_key, provider in providers.items():
+        if provider_key == reference_key:
+            continue
+        provider_measured = measurements[(provider, metric)].notna()
+        print(f"Configs ({provider} / {reference}): "
+              f"{(provider_measured & reference_measured).sum()} matched; "
+              f"{(provider_measured & ~reference_measured).sum()} {provider}-only; "
+              f"{(~provider_measured & reference_measured).sum()} {reference}-only")
+
+
 @dataclass
 class BenchmarkConfigs(MarkArgs):
     # Workaround for the default / non-default arguments. In Python 3.10 can be replaced by @dataclass(kw_only=True)
@@ -97,6 +116,8 @@ class BenchmarkConfigs(MarkArgs):
             for idx, summary_df in enumerate(run_summaries_df_list):
                 _json_print(f"Run: {idx}")
                 _json_print(summary_df)
+                if not self.json_output:
+                    _print_comparison_coverage(run_result, summary_df)
             _json_print(f"Run time: {round(run_result.run_time, 3)} seconds.")
             run_results.append(run_result)
             if self.reports:
