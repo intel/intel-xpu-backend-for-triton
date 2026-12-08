@@ -925,10 +925,12 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                 # metadata["build_flags"] on LTS.
                 retry_grf_mode_list = [""]
 
-            base_build_flags = metadata["build_flags"]
+            # `build_flags` keeps the requested flags, as on SPIR-V, whose GRF retry happens in `load_binary`; the
+            # retry's flags are joined as `load_binary` joins them, so both kinds report the same string.
+            build_flags = metadata["build_flags"]
             for grf_flag in retry_grf_mode_list:
-                metadata["build_flags"] = f"{base_build_flags} {grf_flag}".strip()
-                ocloc_cmd[-1] = metadata["build_flags"] + shader_dump_opt
+                metadata["zebin_build_flags"] = " ".join(flags for flags in (build_flags, grf_flag) if flags)
+                ocloc_cmd[-1] = metadata["zebin_build_flags"] + shader_dump_opt
                 try:
                     subprocess.check_output(ocloc_cmd, stderr=subprocess.STDOUT, text=True)
                     if options.grf_mode == "default":

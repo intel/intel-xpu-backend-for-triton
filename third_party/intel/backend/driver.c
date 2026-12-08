@@ -328,6 +328,8 @@ extern "C" EXPORT_FUNC PyObject *get_device_properties(int device_id) {
 struct KernelInfo {
   sycl::kernel *kernel;
   uint32_t kernel_num_args;
+  // The flags of the build `load_binary` kept, after any auto-GRF retry.
+  std::string build_flags;
 };
 
 // `CompiledKernel.module` owns the bundle and the kernel.
@@ -541,7 +543,10 @@ struct BuildFlags {
       flag = XLARGE_GRF_FLAG;
     else if (std::strcmp(mode, "128") == 0)
       flag = SMALL_GRF_FLAG;
-    build_flags_str = build_flags_str.append(" ").append(flag);
+    // No leading space: the same retry yields `make_zebin`'s flags.
+    if (!build_flags_str.empty())
+      build_flags_str += ' ';
+    build_flags_str += flag;
   }
 };
 
@@ -818,17 +823,26 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
 
   const uint32_t kernel_num_args =
       fun->get_info<sycl::info::kernel::num_args>();
-  KernelInfo *kernel_info = new KernelInfo{fun, kernel_num_args};
+  KernelInfo *kernel_info = new KernelInfo{fun, kernel_num_args, build_flags()};
 
   auto kernel_py = PyLong_FromVoidPtr(reinterpret_cast<void *>(kernel_info));
   auto module_py =
       PyCapsule_New(reinterpret_cast<void *>(new ModuleInfo{mod, kernel_info}),
                     "triton_xpu_module", freeModule);
-  // The last element is the flags of the build that was kept, so that the
-  // caller learns about an auto-GRF retry.
-  return Py_BuildValue("(NNiiis)", module_py, kernel_py, n_regs,
-                       spillsToPyInt(n_spills.slotsPerLane()), n_max_threads,
-                       build_flags().c_str());
+  return Py_BuildValue("(NNiii)", module_py, kernel_py, n_regs,
+                       spillsToPyInt(n_spills.slotsPerLane()), n_max_threads);
+}
+
+// Like `launch`, valid only while the kernel's module is alive.
+extern "C" EXPORT_FUNC PyObject *get_build_flags(PyObject *py_kernel) {
+  KernelInfo *kernel_info =
+      reinterpret_cast<KernelInfo *>(PyLong_AsVoidPtr(py_kernel));
+  if (kernel_info == nullptr) {
+    if (!PyErr_Occurred())
+      PyErr_SetString(PyExc_ValueError, "null kernel handle");
+    return NULL;
+  }
+  return PyUnicode_FromString(kernel_info->build_flags.c_str());
 }
 
 extern "C" EXPORT_FUNC PyObject *init_devices(PyObject *cap) {

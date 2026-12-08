@@ -569,7 +569,8 @@ def test_load_binary_completes_core_call(device, monkeypatch, generate_native_co
     monkeypatch.setattr(loader, "load_binary", recording_load_binary)
     _, _, n_regs, n_spills, n_max_threads = driver.active.utils.load_binary(kernel.name, kernel.kernel, shared, device)
 
-    full = (kernel.name, kernel.kernel, shared, metadata.build_flags, not metadata.generate_native_code, device,
+    build_flags = metadata.zebin_build_flags if generate_native_code else metadata.build_flags
+    full = (kernel.name, kernel.kernel, shared, build_flags, not metadata.generate_native_code, device,
             metadata.max_grf_mode)
     assert received == [full]
     assert kernel.name not in _backend_driver_module()._launcher_metadata.pending
@@ -611,8 +612,8 @@ def test_load_binary_core_call_uses_this_threads_launcher(device):
 
 
 def test_concurrent_loads_record_their_own_build_flags(device, fresh_knobs):
-    """Each load hands its own launcher the flags it settled on, also while other threads load: a spilling kernel's
-    launchers get the auto-GRF retry's flag, a non-spilling kernel's keep their compile flags."""
+    """Each loaded kernel keeps the flags its load settled on, also while other threads load: a spilling kernel gets
+    the auto-GRF retry's flag, a non-spilling kernel keeps its compile flags."""
     fresh_knobs.intel.gen_native_code = False
     max_grf_mode = xpu_properties()["max_grf_mode"]
     BLOCK = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
@@ -630,16 +631,97 @@ def test_concurrent_loads_record_their_own_build_flags(device, fresh_knobs):
     assert large_grf_flag not in spilling.metadata.build_flags
 
     def load(kernel):
-        launcher = driver.active.launcher_cls(kernel.src, kernel.metadata)
-        driver.active.utils.load_binary(kernel.name, kernel.kernel, kernel.metadata.shared,
-                                        driver.active.get_current_device())
-        return launcher.build_flags
+        driver.active.launcher_cls(kernel.src, kernel.metadata)
+        module, function, *_ = driver.active.utils.load_binary(kernel.name, kernel.kernel, kernel.metadata.shared,
+                                                               driver.active.get_current_device())
+        # `function` is valid while `module` is alive.
+        return driver.active.utils.get_build_flags(function)
 
-    kernels = [spilling, plain] * 4
+    kernels = [spilling, plain] * 8
     with ThreadPoolExecutor(max_workers=len(kernels)) as pool:
         flags = list(pool.map(load, kernels))
     assert all(large_grf_flag in f for f in flags[::2]), flags
-    assert flags[1::2] == [plain.metadata.build_flags] * 4
+    assert flags[1::2] == [plain.metadata.build_flags] * 8
+
+
+def _spilling_kernel(device):
+    """A new kernel, so that its first launch loads it, whose default-GRF build spills enough to be rebuilt."""
+
+    @triton.jit
+    def _spilling_sum(z, BLOCK: tl.constexpr):
+        off = tl.arange(0, BLOCK)
+        a = tl.load(z + off)
+        tl.store(z + off, a + tl.sum(a, axis=0, keep_dims=True))
+
+    max_grf_mode = xpu_properties()["max_grf_mode"]
+    block = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
+    z = torch.zeros(block, dtype=torch.int32, device=device)
+    return _spilling_sum, z, block, f"-cl-intel-{max_grf_mode}-GRF-per-thread"
+
+
+@pytest.fixture
+def launched_grf_modes():
+    state = driver.active._benchmark_state
+    state.launched_grf_modes = []
+    yield state.launched_grf_modes
+    state.launched_grf_modes = None
+
+
+@pytest.mark.parametrize("disable_igc_opt", [False, True])
+def test_build_flags_agree_across_binary_kinds(device, monkeypatch, tmp_path, launched_grf_modes, disable_igc_opt,
+                                               fresh_knobs):
+    """A spilling kernel is rebuilt with more GRFs by `make_zebin` (zebin) or by `load_binary` (SPIR-V). Either way
+    `metadata.build_flags` keeps the requested flags, and the loaded kernel, the kernel-argument dump and the GRF mode
+    the benchmarker flushes L2 in see the same rebuilt flags."""
+    fresh_knobs.intel.gen_native_code = False
+    # Through the environment, which the compile cache key covers.
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_IGC_OPT", "1" if disable_igc_opt else "0")
+    monkeypatch.setenv("TRITON_XPU_ENABLE_DUMP_KERNEL_ARGS", "1")
+    _spilling_sum, z, block, large_grf_flag = _spilling_kernel(device)
+    kernels, settled = {}, set()
+    for native in (False, True):
+        monkeypatch.setenv("TRITON_XPU_DUMP_KERNEL_ARGS_DIR", str(tmp_path / str(native)))
+        kernels[native] = _spilling_sum[(1, )](z, BLOCK=block, num_warps=2, generate_native_code=native)
+        [dump] = (tmp_path / str(native)).glob("*/args_data.json")
+        settled.add(json.loads(dump.read_text())["build_flags"])
+        settled.add(driver.active.utils.get_build_flags(kernels[native].function))
+    spv, zebin = kernels[False], kernels[True]
+    assert settled == {zebin.metadata.zebin_build_flags}
+    assert spv.metadata.build_flags == zebin.metadata.build_flags
+    assert large_grf_flag not in spv.metadata.build_flags
+    assert large_grf_flag in zebin.metadata.zebin_build_flags
+    assert launched_grf_modes == [xpu_properties()["max_grf_mode"]] * 2
+
+
+def test_load_hook_retry_keeps_settled_build_flags(device, launched_grf_modes, fresh_knobs):
+    """When the load end hook fails, core retries it with a new launcher and without loading again: the launches still
+    see the flags of the build that was loaded, and the record that launcher leaves does not reach the next load."""
+    fresh_knobs.intel.gen_native_code = False
+    _spilling_sum, z, block, large_grf_flag = _spilling_kernel(device)
+    calls = []
+
+    def fail_once(*args):
+        calls.append(args[0])
+        if len(calls) == 1:
+            raise ValueError("load hook failed")
+
+    hooks = triton.knobs.runtime.kernel_load_end_hook
+    hooks.add(fail_once)
+    try:
+        with pytest.raises(ValueError, match="load hook failed"):
+            _spilling_sum[(1, )](z, BLOCK=block, num_warps=2)
+        kernel = _spilling_sum[(1, )](z, BLOCK=block, num_warps=2)
+    finally:
+        hooks.remove(fail_once)
+    assert calls == [kernel.module] * 2
+    assert large_grf_flag in driver.active.utils.get_build_flags(kernel.function)
+    assert launched_grf_modes == [xpu_properties()["max_grf_mode"]]
+
+    # A kernel with the same name replaces the record and loads with its own flags.
+    small = _spilling_sum[(1, )](z, BLOCK=16, num_warps=2)
+    assert small.name == kernel.name
+    assert driver.active.utils.get_build_flags(small.function) == small.metadata.build_flags
+    assert kernel.name not in _backend_driver_module()._launcher_metadata.pending
 
 
 def test_wait_on_sycl_queue_error(device):
