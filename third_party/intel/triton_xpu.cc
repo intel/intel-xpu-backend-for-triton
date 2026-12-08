@@ -531,6 +531,7 @@ void init_triton_intel(py::module_ &m) {
                   FMF.setNoInfs(false);
                 } else if (enableFpFusion) {
                   if (op->getOpcode() == Instruction::FAdd ||
+                      op->getOpcode() == Instruction::FSub ||
                       op->getOpcode() == Instruction::FMul)
                     FMF.setAllowContract(true);
                 }
