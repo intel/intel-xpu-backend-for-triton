@@ -1,6 +1,7 @@
 // RUN: triton-opt %s -split-input-file --tritonintelgpu-accelerate-matmul | FileCheck %s
 // RUN: env TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS=1 triton-opt %s -split-input-file --tritonintelgpu-accelerate-matmul | FileCheck %s --check-prefix=NOEMU
 // RUN: triton-opt %s -split-input-file --tritonintelgpu-accelerate-matmul | FileCheck %s --check-prefix=FN
+// RUN: triton-opt %s -split-input-file --tritonintelgpu-accelerate-matmul="fold-trans=true" | FileCheck %s --check-prefix=FOLD
 
 // COM: bf16 x mxfp4 tt.dot_scaled on a target without block-scaled DPAS: A takes the bf16 DPAS operand layout, the
 // COM: packed B the layout of the bf16 B operand with each pair of K values merged into a byte, and its scales that
@@ -214,5 +215,46 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
     %p = arith.truncf %s : tensor<64x128xf32, #blocked> to tensor<64x128xbf16, #blocked>
     %o = tt.dot_scaled %p, %w scale %scale_w, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<64x128xf32, #blocked>
     tt.return %o : tensor<64x128xf32, #blocked>
+  }
+}
+
+// -----
+
+// COM: s = bf16 x mxfp4 (64x128, K = 512, 8 warps), p = dot(s^T, w), q = dot(p^T, v). Folding p^T computes p
+// COM: transposed, p^T = dot(w^T, s): s then feeds B of a dot instead of A, which changes its warps. Without
+// COM: the fold s fits and is emulated; with it, s no longer fits and is transposed and decomposed.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 8], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 4], order = [1, 0]}>
+#bt = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [8, 1], order = [0, 1]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_2d_block_io, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // CHECK-LABEL: tt.func @fold_changes_chain(
+  // CHECK: tt.dot_scaled {{%.*}}, {{%.*}} scale {{%.*}}, {{%.*}} lhs = bf16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<64x128xf32, #mma{{[0-9]*}}>
+  // CHECK-NOT: ttg.fp4_to_fp
+  // CHECK: tt.return
+  // FOLD-LABEL: tt.func @fold_changes_chain(
+  // FOLD-SAME: [[A:%[^:]+]]: tensor<64x512xbf16, #{{[^>]+}}>, [[B:%[^:]+]]: tensor<256x128xi8, #{{[^>]+}}>
+  // FOLD: tt.trans [[A]] {order = array<i32: 1, 0>}
+  // FOLD: [[BT:%.+]] = tt.trans [[B]] {order = array<i32: 1, 0>}
+  // FOLD: ttg.fp4_to_fp [[BT]] {axis = 1 : i32}
+  // FOLD-NOT: tt.dot_scaled
+  // FOLD: tt.return
+  tt.func @fold_changes_chain(%a: tensor<64x512xbf16, #blocked2>, %b: tensor<256x128xi8, #blocked>, %scale_b: tensor<128x16xi8, #blocked1>, %wT: tensor<64x64xbf16, #blocked>, %v: tensor<128x64xbf16, #blocked>) -> tensor<64x64xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x128xf32, #blocked>
+    %s = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x512xbf16, #blocked2> * tensor<256x128xi8, #blocked>, tensor<128x16xi8, #blocked1> -> tensor<64x128xf32, #blocked>
+    %sT = tt.trans %s {order = array<i32: 1, 0>} : tensor<64x128xf32, #blocked> -> tensor<128x64xf32, #bt>
+    %sT16 = arith.truncf %sT : tensor<128x64xf32, #bt> to tensor<128x64xbf16, #bt>
+    %sT_a = ttg.convert_layout %sT16 : tensor<128x64xbf16, #bt> -> tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %w = tt.trans %wT {order = array<i32: 1, 0>} : tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #bt>
+    %w_b = ttg.convert_layout %w : tensor<64x64xbf16, #bt> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %cst2 = arith.constant dense<0.000000e+00> : tensor<128x64xf32, #blocked>
+    %p = tt.dot %sT_a, %w_b, %cst2, inputPrecision = tf32 : tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x64xf32, #blocked>
+    %pT = tt.trans %p {order = array<i32: 1, 0>} : tensor<128x64xf32, #blocked> -> tensor<64x128xf32, #bt>
+    %pT16 = arith.truncf %pT : tensor<64x128xf32, #bt> to tensor<64x128xbf16, #bt>
+    %pT_a = ttg.convert_layout %pT16 : tensor<64x128xbf16, #bt> -> tensor<64x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %v_b = ttg.convert_layout %v : tensor<128x64xbf16, #blocked> -> tensor<128x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %cst3 = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #blocked>
+    %q = tt.dot %pT_a, %v_b, %cst3, inputPrecision = tf32 : tensor<64x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x64xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x64xf32, #blocked>
+    tt.return %q : tensor<64x64xf32, #blocked>
   }
 }

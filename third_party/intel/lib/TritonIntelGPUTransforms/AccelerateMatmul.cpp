@@ -245,7 +245,7 @@ void annotateChainedDotKinds(ModuleOp mod) {
   });
 }
 
-// Also removes the marks of emulated mixed dots (see transposeDotScaledOp).
+// Also removes the marks of emulated mixed dots (see markEmulatedMixedFp4Dots).
 void clearChainedDotKindAttrs(ModuleOp mod) {
   StringRef attrName = ttgi::TritonIntelGPUDialect::getChainedDotKindAttrName();
   StringRef emulatedName =
@@ -384,7 +384,7 @@ static bool isEmulatedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
 // 16-bit B operand with its pairs of K values merged into bytes, so it is
 // loaded as it is, in the K order of the other operand; otherwise the dot is
 // decomposed into an upcast and a tt.dot. An mxfp4 x bf16 or fp16 dot is not
-// emulated (see transposeDotScaledOp).
+// emulated (see markEmulatedMixedFp4Dots).
 static bool isEmulatedMixedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
   if (tt::intel_env::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
     return false;
@@ -502,7 +502,7 @@ public:
             op, "dot_scaled is neither an emulated mxfp4 x mxfp4 nor an "
                 "emulated bf16/fp16 x mxfp4 dot");
     }
-    // Decided by transposeDotScaledOp, with the warps chosen below.
+    // Decided by markEmulatedMixedFp4Dots, with the warps chosen below.
     bool emulatedMixed = false;
     if constexpr (std::is_same_v<OpTy, tt::DotScaledOp>)
       emulatedMixed =
@@ -1335,6 +1335,12 @@ static bool emulatedMixedFp4Fits(tt::DotScaledOp dotOp, ModuleOp m,
   return emulatedMixedFp4FitsRegisters(dotOp, m, warps, grfEntries);
 }
 
+static bool hasScaleOnBOnly(tt::DotScaledOp dotOp) {
+  // The rewrite uses rank-2 transposes; batched dots are decomposed as-is.
+  return dotOp.getType().getRank() == 2 && !dotOp.getAScale() &&
+         dotOp.getBScale();
+}
+
 // Transposes the dots with a scale on B only, so that the decomposition has it
 // on A, except the emulated mixed (bf16 or fp16 x mxfp4) dots, which take their
 // mxfp4 operand as B, and marks those for BlockedToDPAS (see
@@ -1345,27 +1351,33 @@ static bool emulatedMixedFp4Fits(tt::DotScaledOp dotOp, ModuleOp m,
 //
 // Whether a candidate fits its registers depends on its warps, which depend on
 // its chained-dot kind, which transposing other dots can change (a dot feeding
-// A of a transposed dot then feeds B). So the other dots are transposed first,
-// then the candidates that no longer fit, until every remaining candidate fits
-// in the IR BlockedToDPAS sees.
-static void transposeDotScaledOp(ModuleOp m, StringRef grfMode) {
-  auto hasScaleOnBOnly = [](tt::DotScaledOp dotOp) {
-    // The rewrite uses rank-2 transposes; batched dots are decomposed as-is.
-    return dotOp.getType().getRank() == 2 && !dotOp.getAScale() &&
-           dotOp.getBScale();
-  };
+// A of a transposed dot then feeds B), and so can foldTransposeIntoProducers.
+// So the other dots are transposed first (transposeDotScaledOps), then
+// the transposes are folded, and then markEmulatedMixedFp4Dots transposes the
+// candidates that do not fit, until every remaining candidate fits in the IR
+// BlockedToDPAS sees.
+static void transposeDotScaledOps(ArrayRef<tt::DotScaledOp> dotOps) {
+  SmallVector<tt::TransOp> transposes;
+  for (tt::DotScaledOp dotOp : dotOps)
+    transposes.push_back(transposeDotScaledOp(dotOp));
+  for (tt::TransOp transpose : transposes)
+    sinkTransposeOp(transpose);
+}
+
+static void transposeDotScaledOps(ModuleOp m) {
   SmallVector<tt::DotScaledOp> toTranspose;
   m.walk([&](tt::DotScaledOp dotOp) {
     if (hasScaleOnBOnly(dotOp) && !isEmulatedMixedFp4ScaledDot(dotOp, m))
       toTranspose.push_back(dotOp);
   });
+  transposeDotScaledOps(toTranspose);
+}
+
+static void markEmulatedMixedFp4Dots(ModuleOp m, StringRef grfMode) {
+  SmallVector<tt::DotScaledOp> toTranspose;
   SmallVector<tt::DotScaledOp> emulated;
   while (true) {
-    SmallVector<tt::TransOp> transposes;
-    for (tt::DotScaledOp dotOp : toTranspose)
-      transposes.push_back(transposeDotScaledOp(dotOp));
-    for (tt::TransOp transpose : transposes)
-      sinkTransposeOp(transpose);
+    transposeDotScaledOps(toTranspose);
     // A transposed candidate has its scale on A, so it is not a candidate
     // anymore and the loop ends.
     toTranspose.clear();
@@ -1850,12 +1862,17 @@ public:
     bool supportBlockScaleDPAS = mod->hasAttr(
         ttgi::TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName());
     if (!supportBlockScaleDPAS)
-      transposeDotScaledOp(mod, grfMode);
+      transposeDotScaledOps(mod);
 
     // Before the chained-dot analysis and the DPAS layout choice, so that the
     // warps are chosen for the rewritten dots.
     if (foldTrans)
       foldTransposeIntoProducers(mod);
+
+    // After the fold, which can change the chained-dot kinds and so the warps
+    // of the emulated mixed dots.
+    if (!supportBlockScaleDPAS)
+      markEmulatedMixedFp4Dots(mod, grfMode);
 
     annotateChainedDotKinds(mod);
 
