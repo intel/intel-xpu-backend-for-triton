@@ -6,6 +6,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
@@ -778,6 +779,9 @@ private:
     // never both.
     int64_t pitch = -1;
     Value pitchValue;
+    // For a runtime pitch: whether it meets the hardware rules, checked when
+    // the kernel runs (see below).
+    Value pitchOk;
     bool isBroadcast = false;
     if (has1DReshapeStride) {
       auto strideAttr = op->getAttrOfType<IntegerAttr>(
@@ -817,8 +821,11 @@ private:
         int64_t pitchStride = getStride(strideAnalysis, op.getPtr(), pitchDim);
         if (pitchStride < 0) {
           // No constant stride: use the runtime stride that StrideAnalysis
-          // recovered. MaterializeBlockPointer already checked its 16-byte
-          // alignment.
+          // recovered. Divisibility cannot rule out a stride of 0 (from
+          // `expand`), a negative one or one past 24 bits, so the pitch is
+          // checked when the kernel runs: MaterializeBlockPointer checks it
+          // before the loop and versions the loop on it, and records the dim
+          // it checked. On any other dim, check it here.
           Value lda = ttgi::getRuntimeStrideValue(strideAnalysis, op.getPtr(),
                                                   pitchDim);
           if (!lda) {
@@ -828,7 +835,13 @@ private:
           OpBuilder bld(op);
           pitchValue = ttgi::materializePitchBytes(bld, op.getLoc(), lda,
                                                    elemSizeInBits / 8);
-          if (!pitchValue) {
+          auto checkedDim = op->getAttrOfType<IntegerAttr>(
+              ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName());
+          bool pitchChecked = checkedDim && checkedDim.getInt() == pitchDim;
+          if (!pitchChecked)
+            pitchOk = ttgi::materializeRuntimePitchCheck(bld, op.getLoc(), lda,
+                                                         elemSizeInBits / 8);
+          if (!pitchValue || (!pitchChecked && !pitchOk)) {
             LDBG("Unsupported lda type: " << lda.getType());
             return;
           }
@@ -838,8 +851,8 @@ private:
       }
     }
 
-    // A runtime pitch can't be range-checked here; MaterializeBlockPointer
-    // proved it 16-byte aligned and the row-width check covers the minimum.
+    // A runtime pitch can't be range-checked here; `pitchOk` checks it when
+    // the kernel runs.
     if (!ttgi::isBlockPitchSupported(
             pitchValue ? std::nullopt : std::optional<int64_t>(pitch),
             /*hasRuntimeStride=*/pitchValue != nullptr,
@@ -937,6 +950,19 @@ private:
           builder, loc,
           builder.getI32IntegerAttr(static_cast<int32_t>(baseWidthBytes)));
 
+    // With a runtime pitch, take the 2D block load only when the pitch is
+    // valid and keep the original load, without `ttig.block_io`, otherwise.
+    scf::IfOp pitchIf;
+    if (pitchOk) {
+      pitchIf = scf::IfOp::create(builder, loc, TypeRange{op.getType()},
+                                  pitchOk, /*withElseRegion=*/true);
+      builder.setInsertionPointToStart(pitchIf.elseBlock());
+      Operation *fallback = builder.clone(*op);
+      fallback->removeAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
+      scf::YieldOp::create(builder, loc, fallback->getResult(0));
+      builder.setInsertionPointToStart(pitchIf.thenBlock());
+    }
+
     auto blockPtrLoadOp = ttgi::Subgroup2DBlockLoadFromPtrOp::create(
         builder, loc, op.getType(), op.getPtr(), pitchOperand, heightOperand,
         widthOperand, mask, other,
@@ -960,7 +986,12 @@ private:
           ttgi::TritonIntelGPUDialect::getBlockIORuntimeColLimitAttrName(),
           builder.getUnitAttr());
 
-    op.replaceAllUsesWith(blockPtrLoadOp.getResult());
+    Value result = blockPtrLoadOp.getResult();
+    if (pitchIf) {
+      scf::YieldOp::create(builder, loc, result);
+      result = pitchIf.getResult(0);
+    }
+    op.replaceAllUsesWith(result);
     op.erase();
     LDBG("Converted load to ttig.2d_block_load_from_ptr: " << *blockPtrLoadOp);
   }

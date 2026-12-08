@@ -1002,13 +1002,13 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
   // Returns null if there is no runtime stride or the row is too narrow.
   //
   // A runtime pitch cannot be range-checked at compile time and the verifier
-  // only checks constant pitches, so we reuse the load path guards: the
-  // 16-byte alignment is proven by MaterializeBlockPointer, and the
-  // full_row >= 64 check below covers the minimum. Only prefetch uses this;
-  // the store path still needs a constant pitch.
+  // only checks constant pitches, so `pitchOk` is set to an i1 that checks it
+  // when the kernel runs; the caller must not issue the message when it is
+  // false. Only prefetch uses this; the store path still needs a constant
+  // pitch.
   Value getRuntimePitch(ConversionPatternRewriter &rewriter, Value ptr,
                         unsigned elemSizeInBits, unsigned dim,
-                        int64_t fullRowElems) const {
+                        int64_t fullRowElems, Value &pitchOk) const {
     Location loc = ptr.getLoc();
 
     constexpr int64_t MIN_PITCH = 64;
@@ -1017,6 +1017,10 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
 
     Value lda = getRuntimeStrideValue(strideAnalysis, ptr, dim);
     if (!lda)
+      return nullptr;
+    pitchOk =
+        materializeRuntimePitchCheck(rewriter, loc, lda, elemSizeInBits / 8);
+    if (!pitchOk)
       return nullptr;
     return materializePitchBytes(rewriter, loc, lda, elemSizeInBits / 8);
   }
@@ -1917,12 +1921,21 @@ struct PrefetchOpConversion
     unsigned pitchDim = isTransposeRequired ? colDim : rowDim;
     Value rowStrideInBytes =
         getPitch(rewriter, op.getPtr(), elemSizeInBits, pitchDim);
+    // Set for a runtime pitch: whether it is valid when the kernel runs.
+    Value runtimePitchOk;
     if (!rowStrideInBytes) {
       // No constant pitch: a prefetch may use a runtime stride. The full row
       // width is the contiguous tensor dimension.
       int64_t fullRowElems = tensorShape[rowDim];
-      rowStrideInBytes = getRuntimePitch(rewriter, op.getPtr(), elemSizeInBits,
-                                         pitchDim, fullRowElems);
+      rowStrideInBytes =
+          getRuntimePitch(rewriter, op.getPtr(), elemSizeInBits, pitchDim,
+                          fullRowElems, runtimePitchOk);
+      if (rowStrideInBytes) {
+        // An invalid pitch must not reach the hardware: use the largest valid
+        // one instead, and push every message out of bounds below.
+        rowStrideInBytes = b.select(runtimePitchOk, rowStrideInBytes,
+                                    b.i32_val(kMax2DBlockField));
+      }
     }
     if (!rowStrideInBytes)
       return failure();
@@ -2020,6 +2033,8 @@ struct PrefetchOpConversion
       } else if (maskElems.size()) {
         pred = targetInfo.shuffleIdx(rewriter, loc, maskElems[registerIdx], 0);
       }
+      if (runtimePitchOk)
+        pred = pred ? b.and_(pred, runtimePitchOk) : runtimePitchOk;
 
       if (pred) {
         // We leverage the GPU block I/O hardware out-of-bound protection
