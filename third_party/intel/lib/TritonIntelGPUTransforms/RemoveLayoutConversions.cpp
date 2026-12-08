@@ -1627,14 +1627,11 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // Rewriting a user whose other operands are not available in `layout`
     // converts each of them, so propagating into it trades the user's convert
     // for one per operand and leaves the rest of its slice in both layouts.
-    // A narrow [N, 1] load whose result feeds both an address and a
-    // tl.device_assert condition was loaded twice that way (#9094). Still
-    // propagate through a user whose results already have a remat in
+    // Still propagate through a user whose results already have a remat in
     // `layout`: forwardPropagateRemat does not rewrite it, and its users can
-    // reuse that remat (#8192).
+    // reuse that remat.
     auto isAvailable = [&](Value operand) {
-      auto type = dyn_cast<RankedTensorType>(operand.getType());
-      return !type || operand == value || type.getEncoding() == layout ||
+      return !isa<RankedTensorType>(operand.getType()) ||
              values.contains(operand) || getRematValue(operand, layout) ||
              isa_and_nonnull<arith::ConstantOp>(operand.getDefiningOp());
     };

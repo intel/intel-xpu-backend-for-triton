@@ -2,10 +2,9 @@
 
 // COM: https://github.com/intel/intel-xpu-backend-for-triton/issues/9094
 // COM: Two [2, 1] index loads, each feeding a gather address and a tl.device_assert bounds check, as Inductor emits for
-// COM: indirect indexing. Coalesce gives the index loads their own layout. Forward propagation after rematerializing
-// COM: the index pointer into that layout rewrote the bounds checks with converted operands. That left the checks in
-// COM: another layout than the gather, converted before each assert, and the index loaded a second time for them.
-// COM: All of it now ends up in the gather's layout, and each index is loaded once.
+// COM: indirect indexing. Coalesce gives the index loads their own layout. Rematerializing the index pointer in that
+// COM: layout must not propagate it into the bounds checks, whose other operands are not available in it. All of it
+// COM: ends up in the gather's layout, with no convert, and each index is loaded once.
 
 // CHECK-LABEL: tt.func public @min_gather_kernel
 // CHECK-COUNT-2: tt.load {{.*}} : tensor<2x1x!tt.ptr<i64>
@@ -121,6 +120,64 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
     %98 = ttg.convert_layout %96 : tensor<2x128x!tt.ptr<f32>, #blocked1> -> tensor<2x128x!tt.ptr<f32>, #blocked1>
     %99 = ttg.convert_layout %97 : tensor<2x128xf32, #blocked1> -> tensor<2x128xf32, #blocked1>
     tt.store %98, %99 : tensor<2x128x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: The load's convert is removed by rematerializing its address in the load's layout. The index also feeds an
+// COM: assert through a select whose condition is a scalar: a scalar operand needs no layout, so the select and the
+// COM: compare follow the index into the load's layout and the index is computed once.
+// CHECK-LABEL: tt.func public @select_with_scalar_condition
+// CHECK-COUNT-1: tt.make_range
+// CHECK-NOT:     tt.make_range
+// CHECK:         tt.return
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 16], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 32], warpsPerCTA = [2, 8], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @select_with_scalar_condition(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %flag: i1) {
+    %cst = arith.constant dense<2048> : tensor<1x2048xi32, #blocked>
+    %zero = arith.constant dense<0> : tensor<1x2048xi32, #blocked>
+    %0 = tt.make_range {end = 2048 : i32, start = 0 : i32} : tensor<2048xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<2048xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x2048xi32, #blocked>
+    %2 = arith.select %flag, %1, %zero : tensor<1x2048xi32, #blocked>
+    %3 = arith.cmpi slt, %2, %cst : tensor<1x2048xi32, #blocked>
+    tt.assert %3, "oob" : tensor<1x2048xi1, #blocked>
+    %4 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x2048x!tt.ptr<f16>, #blocked>
+    %5 = tt.addptr %4, %1 : tensor<1x2048x!tt.ptr<f16>, #blocked>, tensor<1x2048xi32, #blocked>
+    %6 = ttg.convert_layout %5 : tensor<1x2048x!tt.ptr<f16>, #blocked> -> tensor<1x2048x!tt.ptr<f16>, #blocked1>
+    %7 = tt.load %6 : tensor<1x2048x!tt.ptr<f16>, #blocked1>
+    tt.print " " {hex = false, isSigned = array<i32: 0>} : %7 : tensor<1x2048xf16, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: As above, but the assert compares two values computed from the index. Neither has been rematerialized; both
+// COM: are already being propagated into the load's layout, so the compare follows them.
+// CHECK-LABEL: tt.func public @compare_of_two_propagated_values
+// CHECK-COUNT-1: tt.make_range
+// CHECK-NOT:     tt.make_range
+// CHECK:         tt.return
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 16], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 32], warpsPerCTA = [2, 8], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @compare_of_two_propagated_values(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    %cst = arith.constant dense<2048> : tensor<1x2048xi32, #blocked>
+    %c3 = arith.constant dense<3> : tensor<1x2048xi32, #blocked>
+    %0 = tt.make_range {end = 2048 : i32, start = 0 : i32} : tensor<2048xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<2048xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x2048xi32, #blocked>
+    %2 = arith.addi %1, %cst : tensor<1x2048xi32, #blocked>
+    %3 = arith.muli %1, %c3 : tensor<1x2048xi32, #blocked>
+    %4 = arith.cmpi slt, %2, %3 : tensor<1x2048xi32, #blocked>
+    tt.assert %4, "oob" : tensor<1x2048xi1, #blocked>
+    %5 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x2048x!tt.ptr<f16>, #blocked>
+    %6 = tt.addptr %5, %1 : tensor<1x2048x!tt.ptr<f16>, #blocked>, tensor<1x2048xi32, #blocked>
+    %7 = ttg.convert_layout %6 : tensor<1x2048x!tt.ptr<f16>, #blocked> -> tensor<1x2048x!tt.ptr<f16>, #blocked1>
+    %8 = tt.load %7 : tensor<1x2048x!tt.ptr<f16>, #blocked1>
+    tt.print " " {hex = false, isSigned = array<i32: 0>} : %8 : tensor<1x2048xf16, #blocked1>
     tt.return
   }
 }
