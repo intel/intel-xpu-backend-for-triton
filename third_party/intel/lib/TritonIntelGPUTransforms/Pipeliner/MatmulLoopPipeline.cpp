@@ -36,7 +36,8 @@ namespace prefetchcost = mlir::triton::gpu::intel::prefetchcost;
 
 static ttg::DotOperandEncodingAttr allTransitiveUsesHaveDotEncoding(Value val);
 static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
-                                       int numStages);
+                                       int numStages,
+                                       std::optional<bool> &bodyMayClobber);
 
 namespace {
 
@@ -342,7 +343,8 @@ choosePrefetchToDrop(scf::ForOp forOp, int numStages,
 /// prefetcher.
 static SmallVector<PrefetchCandidate>
 collectPrefetchCandidates(scf::ForOp forOp, int numStages,
-                          const ttgi::PipelineTarget &target) {
+                          const ttgi::PipelineTarget &target,
+                          std::optional<bool> &bodyMayClobber) {
   constexpr unsigned kMaxElementwisePrefetchOps = 4;
   constexpr unsigned kMaxPerLoadPrefetchBytes = 16384;
 
@@ -360,7 +362,7 @@ collectPrefetchCandidates(scf::ForOp forOp, int numStages,
       continue;
 
     if (PrefetchCandidate::feedsDot(&op)) {
-      if (addressSliceBlocksPrefetch(forOp, &op, numStages))
+      if (addressSliceBlocksPrefetch(forOp, &op, numStages, bodyMayClobber))
         continue;
       candidates.emplace_back(&op);
     } else if (enableElementwisePrefetch &&
@@ -371,7 +373,7 @@ collectPrefetchCandidates(scf::ForOp forOp, int numStages,
              << tileBytes << " > " << kMaxPerLoadPrefetchBytes << " bytes)");
         continue;
       }
-      if (addressSliceBlocksPrefetch(forOp, &op, numStages))
+      if (addressSliceBlocksPrefetch(forOp, &op, numStages, bodyMayClobber))
         continue;
       candidates.emplace_back(&op);
       ++numElementwisePrefetch;
@@ -644,13 +646,6 @@ static void addDep(Operation *op, DenseSet<Operation *> &deps,
   }
 }
 
-/// The address a tt.load or tt.descriptor_load reads, as mayClobber takes it.
-static Value getReadAddress(Operation *load) {
-  if (auto loadOp = dyn_cast<tt::LoadOp>(load))
-    return loadOp.getPtr();
-  return cast<tt::DescriptorLoadOp>(load).getDesc();
-}
-
 /// Add the in-block slice of `op`'s operands to `deps`. `op` itself is added
 /// only when its operands reach it through iter_args.
 static void addOperandDeps(Operation *op, DenseSet<Operation *> &deps,
@@ -677,8 +672,13 @@ static void addOperandDeps(Operation *op, DenseSet<Operation *> &deps,
 /// where scheduleKeepsLoadOrder checks it. predicateOp masks only tt.load and
 /// prefetches, so any other op with effects in the slice, tt.descriptor_load
 /// included, would also run in the prologue, unmasked.
+/// `bodyMayClobber` caches whether an op in the body may clobber a read at an
+/// unknown address; it holds only while the body is unchanged, and
+/// preProcessLoopAndGetSchedule changes the body only after
+/// scheduleKeepsLoadOrder.
 static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
-                                       int numStages) {
+                                       int numStages,
+                                       std::optional<bool> &bodyMayClobber) {
   DenseSet<Operation *> deps, sameIteration;
   addOperandDeps(load, deps, /*includeArg=*/true);
   addOperandDeps(load, sameIteration, /*includeArg=*/false);
@@ -688,11 +688,12 @@ static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
         continue;
       if (isa<tt::DescriptorLoadOp>(op))
         return true;
-      Value addr = getReadAddress(op);
-      if (llvm::any_of(
-              forOp.getBody()->without_terminator(), [&](Operation &bodyOp) {
-                return tt::intel::AliasAnalysis::mayClobber(&bodyOp, addr);
-              })) {
+      if (!bodyMayClobber)
+        bodyMayClobber = llvm::any_of(
+            forOp.getBody()->without_terminator(), [](Operation &bodyOp) {
+              return tt::intel::AliasAnalysis::mayClobber(&bodyOp, Value());
+            });
+      if (*bodyMayClobber) {
         LDBG("No prefetch: the loop may clobber "
              << *op << " in the address of " << *load);
         return true;
@@ -870,12 +871,13 @@ static void rematerializeBoundaryMask(scf::ForOp forOp, tt::LoadOp loadOp) {
 /// candidate's prefetch, so it gets the candidates' check and its slice is in
 /// this set.
 static bool scheduleKeepsLoadOrder(scf::ForOp forOp, int numStages,
-                                   ArrayRef<PrefetchCandidate> candidates) {
+                                   ArrayRef<PrefetchCandidate> candidates,
+                                   std::optional<bool> &bodyMayClobber) {
   DenseSet<Operation *> moved;
   for (Operation &op : forOp.getBody()->without_terminator()) {
     if (!isa<ttgi::PrefetchOp, ttgi::DescriptorPrefetchOp>(op))
       continue;
-    if (addressSliceBlocksPrefetch(forOp, &op, numStages)) {
+    if (addressSliceBlocksPrefetch(forOp, &op, numStages, bodyMayClobber)) {
       LDBG("Not pipelining: the address of " << op << " may change");
       return false;
     }
@@ -892,10 +894,13 @@ static bool scheduleKeepsLoadOrder(scf::ForOp forOp, int numStages,
       addDep(&op, moved, /*includeArg=*/false);
   }
 
-  SmallVector<Operation *> stayed;
+  // The first op that stays in place and may clobber a read at an unknown
+  // address: every moved load after it would move ahead of it.
+  Operation *firstClobber = nullptr;
   for (Operation &op : forOp.getBody()->without_terminator()) {
     if (!moved.contains(&op)) {
-      stayed.push_back(&op);
+      if (!firstClobber && tt::intel::AliasAnalysis::mayClobber(&op, Value()))
+        firstClobber = &op;
       continue;
     }
     if (!isa<tt::LoadOp, tt::DescriptorLoadOp>(op)) {
@@ -905,12 +910,10 @@ static bool scheduleKeepsLoadOrder(scf::ForOp forOp, int numStages,
       }
       continue;
     }
-    Value addr = getReadAddress(&op);
-    for (Operation *before : stayed) {
-      if (tt::intel::AliasAnalysis::mayClobber(before, addr)) {
-        LDBG("Not pipelining: " << op << " would move ahead of " << *before);
-        return false;
-      }
+    if (firstClobber) {
+      LDBG("Not pipelining: " << op << " would move ahead of "
+                              << *firstClobber);
+      return false;
     }
   }
   return true;
@@ -921,13 +924,14 @@ bool ttgi::preProcessLoopAndGetSchedule(scf::ForOp &forOp, int numStages,
                                         mlir::scf::PipeliningOption &options) {
   // 1. First collect "interesting" operations with a stage where to schedule
   // them. This gives a coarse scheduling for the loop.
+  std::optional<bool> bodyMayClobber;
   SmallVector<PrefetchCandidate> candidates =
-      collectPrefetchCandidates(forOp, numStages, target);
+      collectPrefetchCandidates(forOp, numStages, target, bodyMayClobber);
   if (candidates.empty()) {
     LDBG("No loads to pipeline");
     return false;
   }
-  if (!scheduleKeepsLoadOrder(forOp, numStages, candidates))
+  if (!scheduleKeepsLoadOrder(forOp, numStages, candidates, bodyMayClobber))
     return false;
 
   LLVM_DEBUG({

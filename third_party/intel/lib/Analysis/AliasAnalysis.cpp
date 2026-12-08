@@ -351,6 +351,7 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
     assert((!modeled || ptr) && "modeled op returned null pointer");
     memOps.push_back(op);
     memOpPtrs.push_back(ptr); // may be null for interface-tracked ops
+    memOpUnboundAccess.push_back(declaresUnboundGlobalAccess(op));
   });
 
   // Run the dataflow solver.
@@ -447,13 +448,14 @@ AliasAnalysis::getCacheHintPeersAssumingDistinctArgs(Operation *queryOp) const {
 
   // An op with no pointer, or one whose global access is not bound to an
   // operand, is a peer of every op.
-  Value qPtr = memOpPtrs[queryIt - memOps.begin()];
-  bool qUniversal = !qPtr || declaresUnboundGlobalAccess(queryOp);
-  for (auto [mPtr, mOp] : llvm::zip(memOpPtrs, memOps)) {
+  size_t queryIdx = queryIt - memOps.begin();
+  Value qPtr = memOpPtrs[queryIdx];
+  bool qUniversal = !qPtr || memOpUnboundAccess[queryIdx];
+  for (auto [mPtr, mOp, mUnbound] :
+       llvm::zip(memOpPtrs, memOps, memOpUnboundAccess)) {
     if (mOp == queryOp)
       continue;
-    if (qUniversal || !mPtr || declaresUnboundGlobalAccess(mOp) ||
-        mayShareRoots(qPtr, mPtr))
+    if (qUniversal || !mPtr || mUnbound || mayShareRoots(qPtr, mPtr))
       peers.push_back(mOp);
   }
 

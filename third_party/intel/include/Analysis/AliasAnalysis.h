@@ -94,9 +94,11 @@ public:
   /// stage shared-memory reads (it ignores shared-memory writes and barriers
   /// that order only shared memory). `readPtr` is the read's address operand
   /// (a tt.load pointer or a tt.descriptor_load descriptor); it is not used
-  /// yet (every two pointers MayAlias, see the class comment) and is kept so
-  /// a refinement can use it without changing callers; such a refinement must
-  /// treat a pointer it has no facts for as aliasing everything.
+  /// yet (every two pointers MayAlias, see the class comment). A refinement
+  /// that uses it must treat a pointer it has no facts for, and a null
+  /// `readPtr` (a read at an unknown address), as aliasing everything. The
+  /// pipeliner and LICM pass a null `readPtr` and cache one answer per loop,
+  /// so such a refinement helps them only if they go back to per-load queries.
   /// Clobbers: any write to global memory or an unknown resource; any op
   /// without effect information (tt.call, triton_gen.barrier, unregistered
   /// ops); atomics, whatever their ordering or address; ttg.barrier with
@@ -178,6 +180,10 @@ private:
   /// Every memory-effect op in the function, in program order. Parallel to
   /// `memOpPtrs`.
   llvm::SmallVector<mlir::Operation *> memOps;
+
+  /// Whether each op of `memOps` declares a global access not bound to an
+  /// operand (see getCacheHintPeersAssumingDistinctArgs). Parallel to `memOps`.
+  llvm::SmallVector<bool> memOpUnboundAccess;
 
   /// Memoizes peer sets keyed by the query op. Lazily populated.
   mutable llvm::DenseMap<mlir::Operation *,

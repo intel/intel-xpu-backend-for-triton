@@ -669,6 +669,12 @@ def TritonIntelGPUAnnotateCacheControl
          load is skipped even if its own pointer is read-only. This is a
          defensive filter that may be redundant.
 
+    A load is also skipped when a peer from
+    `AliasAnalysis::getCacheHintPeersAssumingDistinctArgs` writes memory. A
+    `tt.call` counts as a write and is a peer of every op, so no load in a
+    function with a `tt.call` is annotated. A volatile `tt.load` is skipped:
+    its lowering ignores the cache hint.
+
     Stores are intentionally left untouched: unlike loads, annotating stores
     with `.cg` on cross-kernel producer/consumer buffers (e.g. layer-norm
     backward partial-sum scratch) introduces data races — a true coherence

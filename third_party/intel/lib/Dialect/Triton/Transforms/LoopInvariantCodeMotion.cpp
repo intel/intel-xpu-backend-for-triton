@@ -60,6 +60,10 @@ class LoopInvariantCodeMotionPass
     getOperation()->walk([&](LoopLikeOpInterface loopLike) {
       if (isLICMDisabled(loopLike))
         return;
+      // Whether an op in the loop may clobber a read at an unknown address.
+      // Hoisting cannot change it: only effect-free ops and non-volatile reads
+      // (none of which mayClobber reports) leave the loop.
+      std::optional<bool> loopMayClobber;
       moveLoopInvariantCode(
           loopLike.getLoopRegions(),
           // isDefinedOutsideOfRegion
@@ -79,9 +83,12 @@ class LoopInvariantCodeMotionPass
                   return loopLike.isDefinedOutsideOfLoop(v);
                 }))
               return false;
-            return isMemoryEffectFreeOrOnlyRead(op) &&
-                   !AliasAnalysis::mayClobber(loopLike.getOperation(),
-                                              loadOp.getPtr());
+            if (!isMemoryEffectFreeOrOnlyRead(op))
+              return false;
+            if (!loopMayClobber)
+              loopMayClobber =
+                  AliasAnalysis::mayClobber(loopLike.getOperation(), Value());
+            return !*loopMayClobber;
           },
           // moveOutOfRegion
           [&](Operation *op, Region *) {
