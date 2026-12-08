@@ -27,23 +27,24 @@ using namespace LLVMDIUtils;
 #define GEN_PASS_DEF_LLVMDILOCALVARIABLE
 #include "triton/Target/LLVMIR/Passes.h.inc"
 
-// The frontend attaches the target's NameLoc to every op created while
-// evaluating `name = ...`. Only the value that leaves the statement is the
-// source variable
-static bool isIntermediateOfNamedValue(Value value, StringAttr name) {
-  if (value.use_empty())
-    return false;
-  return llvm::all_of(value.getUsers(), [&](Operation *user) {
-    auto userLoc = dyn_cast<NameLoc>(user->getLoc());
-    return userLoc && userLoc.getName() == name;
-  });
-}
-
 // Identifies a source variable by name and the line it is assigned on.
 using VariableKey = std::tuple<StringAttr, StringAttr, unsigned>;
 static VariableKey getVariableKey(NameLoc nameLoc) {
   FileLineColLoc fileLoc = extractFileLoc(nameLoc.getChildLoc());
   return {nameLoc.getName(), fileLoc.getFilename(), fileLoc.getLine()};
+}
+
+// The frontend attaches the target's NameLoc to every op created while
+// evaluating `name = ...`. Only the value that leaves the statement is the
+// source variable.
+static bool isIntermediateOfNamedValue(Value value, NameLoc nameLoc) {
+  if (value.use_empty())
+    return false;
+  VariableKey key = getVariableKey(nameLoc);
+  return llvm::all_of(value.getUsers(), [&](Operation *user) {
+    auto userLoc = dyn_cast<NameLoc>(user->getLoc());
+    return userLoc && getVariableKey(userLoc) == key;
+  });
 }
 
 struct LLVMDILocalVariablePass
@@ -173,7 +174,7 @@ struct LLVMDILocalVariablePass
     if (auto nameLoc = dyn_cast<NameLoc>(loc)) {
       Location childLoc = nameLoc.getChildLoc();
       StringAttr nameAttr = nameLoc.getName();
-      if (isIntermediateOfNamedValue(op->getResult(0), nameAttr))
+      if (isIntermediateOfNamedValue(op->getResult(0), nameLoc))
         return;
 
       // also see reference of operation construction from
@@ -517,7 +518,7 @@ struct LLVMDILocalVariablePass
       auto nameLoc = dyn_cast<NameLoc>(op->getLoc());
       Value result = op->getResult(0);
       if (nameLoc && isa<LLVM::LLVMStructType>(result.getType()) &&
-          !isIntermediateOfNamedValue(result, nameLoc.getName()))
+          !isIntermediateOfNamedValue(result, nameLoc))
         tensorVariables.insert(getVariableKey(nameLoc));
     });
 

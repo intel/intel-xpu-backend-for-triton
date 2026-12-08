@@ -117,3 +117,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     llvm.return
   } loc(#loc)
 }
+
+// -----
+
+// COM: A variable reassigned from itself (`acc = acc + a`) keeps a dbg.value
+// COM: for each definition. Only an intermediate used on its own line
+// COM: (`%t` below) is skipped.
+#loc = loc("reassign.py":1:0)
+#loc1 = loc("reassign.py":2:0)
+#loc2 = loc("reassign.py":3:0)
+#loc3 = loc("acc"(#loc1))
+#loc4 = loc("acc"(#loc2))
+// CHECK: llvm.func @reassign_kernel
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @reassign_kernel(%arg0: i32, %arg1: i32) {
+    // CHECK: %[[T:.*]] = llvm.mul %arg0
+    // CHECK-NOT: llvm.intr.dbg.value {{.*}} = %[[T]] :
+    // CHECK: %[[ACC0:.*]] = llvm.add %[[T]]
+    // CHECK-NEXT: llvm.intr.dbg.value #{{.*}} = %[[ACC0]] : i32
+    // CHECK: %[[ACC1:.*]] = llvm.add %[[ACC0]]
+    // CHECK-NEXT: llvm.intr.dbg.value #{{.*}} = %[[ACC1]] : i32
+    %t = llvm.mul %arg0, %arg1 : i32 loc(#loc3)
+    %0 = llvm.add %t, %arg1 : i32 loc(#loc3)
+    %1 = llvm.add %0, %arg1 : i32 loc(#loc4)
+    llvm.return
+  } loc(#loc)
+}
