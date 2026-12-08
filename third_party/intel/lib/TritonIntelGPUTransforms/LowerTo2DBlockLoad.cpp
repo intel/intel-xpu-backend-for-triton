@@ -4,6 +4,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
@@ -100,16 +101,24 @@ public:
     // A tt.descriptor_load that cannot become a 2D block load (every one,
     // without 2D block IO) is lowered to a tt.load, unless the env var leaves
     // it to DescriptorLoadOpConversion.
-    bool lowerToLoad =
-        !tt::tools::getBoolEnv("TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD");
+    bool lowerToLoad = !mlir::triton::intel_env::getBoolEnv(
+        "TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD");
+    SmallVector<tt::DescriptorLoadOp> descLoadOps;
+    mod.walk([&](tt::DescriptorLoadOp op) { descLoadOps.push_back(op); });
+    for (tt::DescriptorLoadOp op : descLoadOps)
+      if (!isDescriptorLoadRowMajor(op)) {
+        op.emitOpError("does not support block_io = \"column_major\"");
+        return signalPassFailure();
+      }
     if (!has2DBlockIO && !lowerToLoad)
       return;
 
     // FIXME: Remove once IGC can split large 2D block loads.
     // Read the env var once and materialize it as an attribute on the ops
     // so downstream passes only need to check the attribute.
-    std::optional<bool> envOneMatrixPerLoad = tt::tools::isEnvValueBool(
-        tt::tools::getStrEnv("TRITON_INTEL_ONE_MATRIX_PER_LOAD_BT"));
+    std::optional<bool> envOneMatrixPerLoad =
+        tt::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+            "TRITON_INTEL_ONE_MATRIX_PER_LOAD_BT"));
     if (has2DBlockIO && envOneMatrixPerLoad.has_value()) {
       StringRef attrName =
           ttgi::TritonIntelGPUDialect::getOneMatrixPerLoadAttrName();
@@ -123,8 +132,6 @@ public:
       });
     }
 
-    SmallVector<tt::DescriptorLoadOp> descLoadOps;
-    mod.walk([&](tt::DescriptorLoadOp op) { descLoadOps.push_back(op); });
     DominanceInfo domInfo(mod);
     if (!has2DBlockIO) {
       for (auto op : descLoadOps)
@@ -158,14 +165,31 @@ private:
   /// Set once a load has been diagnosed, so it is not reported as unlowered.
   bool hasFailed = false;
 
+  static bool isDescriptorLoadRowMajor(tt::DescriptorLoadOp op) {
+    auto attr = op->getAttrOfType<StringAttr>(
+        ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
+    return !attr || ttgi::symbolizeBlockIOMode(attr.getValue()) !=
+                        ttgi::BlockIOMode::ColumnMajor;
+  }
+
   /// Convert a tt.descriptor_load to ttig.2d_block_load. Returns false if the
   /// load needs another lowering.
   bool
   convertDescriptorLoadOp(tt::DescriptorLoadOp op,
                           tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
-    auto tensorTy = cast<RankedTensorType>(op.getType());
-    if (!ttgi::isDescriptorLoadLowerableTo2DBlock(op, tensorTy,
-                                                  axisInfoAnalysis))
+    // A tt.trans of the inner two dims folds into a transposed 2D block load.
+    tt::TransOp trans = op->hasOneUse()
+                            ? dyn_cast<tt::TransOp>(*op->getUsers().begin())
+                            : tt::TransOp();
+    if (trans && (!ttgi::isInnerDimsTranspose(trans.getOrder()) ||
+                  !ttgi::isDescriptorLoadLowerableTo2DBlock(
+                      op, trans.getType(), axisInfoAnalysis,
+                      /*transposed=*/true)))
+      trans = nullptr;
+    auto tensorTy =
+        trans ? trans.getType() : cast<RankedTensorType>(op.getType());
+    if (!trans && !ttgi::isDescriptorLoadLowerableTo2DBlock(op, tensorTy,
+                                                            axisInfoAnalysis))
       return false;
 
     unsigned rank = tensorTy.getRank();
@@ -183,7 +207,6 @@ private:
     unsigned descRank = descType.getBlockType().getRank();
     assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
-    bool memoryRowMajor = ttgi::isMemoryRowMajor(op);
     bool oneMatrixPerLoadForBT =
         op->hasAttr(ttgi::TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
 
@@ -206,8 +229,8 @@ private:
     Location loc = op.getLoc();
     Type i32Ty = builder.getI32Type();
 
-    auto memLayout = memoryRowMajor ? ttgi::BlockIOMode::RowMajor
-                                    : ttgi::BlockIOMode::ColumnMajor;
+    auto memLayout =
+        trans ? ttgi::BlockIOMode::ColumnMajor : ttgi::BlockIOMode::RowMajor;
 
     // Extract all surface parameters from the runtime descriptor value.
     // This correctly handles loop-carried descriptors where fields change
@@ -289,7 +312,7 @@ private:
     UnitAttr padNanAttr = padNan ? builder.getUnitAttr() : UnitAttr();
 
     auto blockLoadOp = ttgi::Subgroup2DBlockLoadOp::create(
-        builder, loc, op.getType(), basePtr, baseWidth, baseHeight, basePitch,
+        builder, loc, tensorTy, basePtr, baseWidth, baseHeight, basePitch,
         offsetX, offsetY, batchStrides, batchOffsets, batchShapes, padNanAttr,
         ttgi::BlockIOModeAttr::get(builder.getContext(), memLayout));
 
@@ -299,7 +322,12 @@ private:
           ttgi::TritonIntelGPUDialect::getOneMatrixPerLoadAttrName(),
           builder.getUnitAttr());
 
-    op.replaceAllUsesWith(blockLoadOp.getResult());
+    if (trans) {
+      trans.replaceAllUsesWith(blockLoadOp.getResult());
+      trans.erase();
+    } else {
+      op.replaceAllUsesWith(blockLoadOp.getResult());
+    }
     op.erase();
     LDBG("Converted descriptor load to ttig.2d_block_load: " << *blockLoadOp);
     return true;
@@ -319,19 +347,8 @@ private:
     auto descType = cast<tt::TensorDescType>(desc.getType());
     unsigned descRank = descType.getBlockType().getRank();
     unsigned rank = resultTy.getRank();
-    // Column-major loads produce the inner two descriptor dims transposed.
-    auto blockIOAttr = op->getAttrOfType<StringAttr>(
-        ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
-    bool columnMajor =
-        blockIOAttr && ttgi::symbolizeBlockIOMode(blockIOAttr.getValue()) ==
-                           ttgi::BlockIOMode::ColumnMajor;
     if (op.getIndices().size() != descRank)
       return op.emitOpError("expects one index per descriptor dimension");
-    if (columnMajor && rank < 2)
-      return op.emitOpError("column_major load requires a result of rank >= 2");
-    if (failed(verifyInnerShape(op, descType.getBlockType().getShape(),
-                                resultTy.getShape(), columnMajor)))
-      return failure();
     unsigned numDroppedDims = descRank - rank;
 
     tt::intel::DescriptorDefinitions defs =
@@ -426,11 +443,6 @@ private:
     }
     OperandRange indices = op.getIndices();
 
-    SmallVector<unsigned> descDims =
-        llvm::to_vector(llvm::seq<unsigned>(0, descRank));
-    if (columnMajor)
-      std::swap(descDims[descRank - 2], descDims[descRank - 1]);
-
     auto inBounds = [&](Value index, Value shape) -> Value {
       Value zero = arith::ConstantIntOp::create(builder, loc, 0, 32);
       Value lower = arith::CmpIOp::create(
@@ -477,7 +489,7 @@ private:
     Value ptr = tt::SplatOp::create(builder, loc, ptrTensorTy, base);
     Value mask;
     for (unsigned dim = 0; dim < rank; ++dim) {
-      unsigned descDim = descDims[dim + numDroppedDims];
+      unsigned descDim = dim + numDroppedDims;
       Value index = indices[descDim];
       Value dimShape = shapes[descDim];
 
@@ -583,37 +595,6 @@ private:
     op.replaceAllUsesWith(result);
     op.erase();
     LDBG("Lowered descriptor load to tt.load: " << *load);
-    return success();
-  }
-
-  /// A rank-reducing load may only drop leading unit dims, and the remaining
-  /// dims (inner two swapped for column_major) must match the result shape.
-  static LogicalResult verifyInnerShape(Operation *op,
-                                        ArrayRef<int64_t> descShape,
-                                        ArrayRef<int64_t> shape,
-                                        bool columnMajor) {
-    size_t descRank = descShape.size(), rank = shape.size();
-    if (descRank < rank)
-      return op->emitOpError("descriptor rank must be >= result rank");
-    size_t rankDelta = descRank - rank;
-    for (size_t i = 0; i < rankDelta; ++i)
-      if (descShape[i] != 1)
-        return op->emitError()
-               << "rank-reducing descriptor op only supports dropping leading "
-                  "dimensions of size 1, but descriptor dim["
-               << i << "] = " << descShape[i];
-    for (size_t i = 0; i < rank; ++i) {
-      size_t descDim = rankDelta + i;
-      if (columnMajor && i >= rank - 2)
-        descDim = (i == rank - 2) ? descRank - 1 : descRank - 2;
-      if (descShape[descDim] != shape[i])
-        return op->emitError()
-               << "rank-reducing descriptor op requires that the result/source "
-                  "tensor shape matches the inner dimensions of the descriptor "
-                  "block type, but descriptor inner dim["
-               << i << "] = " << descShape[descDim] << " != tensor dim[" << i
-               << "] = " << shape[i];
-    }
     return success();
   }
 

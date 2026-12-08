@@ -3,6 +3,7 @@
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -998,6 +999,17 @@ bool isMemoryRowMajor(Operation *op) {
   return !mode || *mode == BlockIOMode::RowMajor;
 }
 
+bool isInnerDimsTranspose(ArrayRef<int32_t> order) {
+  unsigned rank = order.size();
+  if (rank < 2)
+    return false;
+  for (unsigned i = 0; i + 2 < rank; ++i)
+    if (order[i] != static_cast<int32_t>(i))
+      return false;
+  return order[rank - 2] == static_cast<int32_t>(rank - 1) &&
+         order[rank - 1] == static_cast<int32_t>(rank - 2);
+}
+
 bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
   if (!loadOp->hasAttr(TritonIntelGPUDialect::getBlockIOAttrName()))
     return false;
@@ -1007,8 +1019,9 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 
   bool hasDpas = hasDpasEncoding(tensorTy) || hasDotDpasEncoding(tensorTy);
 
-  std::optional<bool> enableBlockIOForAllLayout = triton::tools::isEnvValueBool(
-      triton::tools::getStrEnv("TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
+  std::optional<bool> enableBlockIOForAllLayout =
+      triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+          "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
   if (enableBlockIOForAllLayout.has_value() &&
       !enableBlockIOForAllLayout.value() && !hasDpas)
     return false;
@@ -1018,7 +1031,7 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
-    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
   if (!isBlockIOEligible(op, tensorTy))
     return false;
 
@@ -1043,13 +1056,11 @@ bool isDescriptorLoadLowerableTo2DBlock(
   unsigned descRank = descType.getBlockType().getRank();
   assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
-  bool memoryRowMajor = isMemoryRowMajor(op);
-
   // Validate that tile computation will succeed during LLVM lowering.
   bool oneMatrixPerLoadForBT =
       op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
 
-  unsigned contiguousDim = memoryRowMajor ? rank - 1 : rank - 2;
+  unsigned contiguousDim = transposed ? rank - 2 : rank - 1;
   auto encoding = dyn_cast_if_present<triton::gpu::DistributedEncodingTrait>(
       tensorTy.getEncoding());
   if (!encoding) {
@@ -1570,7 +1581,8 @@ matchStoreBoundaryClamp(triton::StoreOp op, unsigned contiguousDim,
                         std::optional<int64_t> pitchBytes,
                         triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
   // Read on every call: a cached value would outlive a change to it.
-  if (triton::tools::getBoolEnv("TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
+  if (mlir::triton::intel_env::getBoolEnv(
+          "TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
     return {};
   auto tensorTy = dyn_cast<RankedTensorType>(op.getValue().getType());
   if (!tensorTy || !pitchBytes)

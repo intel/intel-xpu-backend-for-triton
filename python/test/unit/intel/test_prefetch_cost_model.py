@@ -8,7 +8,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._C.libtriton import intel
+from triton.backends.intel.native import intel
 from triton._internal_testing import xpu_properties
 from triton.backends.intel.compiler import XPUBackend
 from triton.compiler.compiler import make_backend
