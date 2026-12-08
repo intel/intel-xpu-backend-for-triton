@@ -40,7 +40,7 @@ _JIT_MEMO: dict[tuple[int | None, str | None, bytes], bool] = {}
 def _build_probe_library() -> str:
     from .driver import compile_module_from_src  # deferred: heavy, and not needed to import this
     with open(os.path.join(os.path.dirname(_WORKER_SCRIPT), 'spirv_probes.c'), encoding='utf-8') as f:
-        return compile_module_from_src(src=f.read(), name='spirv_probes_impl').cache_path
+        return compile_module_from_src(src=f.read(), name='spirv_probes_impl')
 
 
 def _probe_library_path() -> str:

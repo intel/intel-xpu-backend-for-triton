@@ -36,7 +36,8 @@ def _clear_all_probe_caches():
     spirv_probes._TARGET_PROBE_CACHE.clear()
     spirv_probes._JIT_MEMO.clear()
     for fn in (spirv_probes._ocloc_builds_cached, spirv_probes.ocloc_accepts_long_vector,
-               spirv_probes.ocloc_accepts_maximum_registers, spirv_probes.ocloc_accepts_subgroup_bitcast_shuffle):
+               spirv_probes.ocloc_accepts_maximum_registers, spirv_probes.ocloc_accepts_subgroup_bitcast_shuffle,
+               spirv_probes._build_probe_library):
         fn.cache_clear()
 
 
@@ -329,6 +330,14 @@ def test_worker_gets_the_dll_directories(monkeypatch):
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
     assert spirv_probes._run_probe_worker_batch(5, (b"spv", )) == [(True, True)]
     assert commands[0][-3:] == ["5", "C:/sycl/bin", "C:/sycl/lib"]
+
+
+def test_probe_library_is_handed_over_as_a_path(monkeypatch):
+    # The parent passes the built library's path to the helper and never loads it: here it isn't even a library.
+    monkeypatch.setattr("triton.backends.intel.driver.get_hasher_common", MagicMock())
+    monkeypatch.setattr("triton.backends.intel.driver.get_cache_manager",
+                        lambda key: MagicMock(get_file=lambda name: "/fake/lib.so"))
+    assert spirv_probes._build_probe_library() == "/fake/lib.so"
 
 
 def test_worker_that_cannot_start_is_inconclusive(monkeypatch):
