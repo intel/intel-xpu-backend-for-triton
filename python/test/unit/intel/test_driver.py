@@ -608,3 +608,58 @@ def test_sycl_global_range_overflow(device):
     add_kernel[grid](x, x, output, n_elements, 16)
 
     torch.testing.assert_close(output.cpu(), (x + x).cpu(), rtol=0, atol=0)
+
+
+def test_kernel_cache_dir_with_remote_cache_manager(tmp_path, fresh_knobs):
+    from triton.backends.intel.driver import kernel_cache_dir
+    from triton.runtime.cache import CacheManager, RemoteCacheManager, get_cache_manager
+
+    class DictRemoteCacheBackend:
+        data = {}
+
+        def __init__(self, key):
+            self.key = key
+
+        def get(self, filenames):
+            return {name: self.data[name] for name in filenames if name in self.data}
+
+        def put(self, filename, data):
+            self.data[filename] = data
+
+    @triton.jit
+    def noop_kernel(x_ptr):
+        tl.store(x_ptr, tl.load(x_ptr))
+
+    fresh_knobs.cache.dir = str(tmp_path)
+    fresh_knobs.cache.manager_class = RemoteCacheManager
+    fresh_knobs.cache.remote_manager_class = DictRemoteCacheBackend
+    DictRemoteCacheBackend.data = {}
+
+    compiled = triton.compile(triton.compiler.ASTSource(fn=noop_kernel, signature={"x_ptr": "*fp32"}))
+    assert not hasattr(compiled.metadata, "cache_dir")
+
+    resolved = kernel_cache_dir(compiled.metadata.hash)
+    assert resolved == get_cache_manager(compiled.metadata.hash)._file_cache_manager.cache_dir
+    assert os.path.isdir(resolved)
+    assert os.path.dirname(resolved) == str(tmp_path)
+
+    class NoLocalDirCacheManager(CacheManager):
+
+        def __init__(self, key):
+            pass
+
+        def get_file(self, filename):
+            return None
+
+        def put(self, data, filename, binary=True):
+            return filename
+
+        def get_group(self, filename):
+            return None
+
+        def put_group(self, filename, group):
+            pass
+
+    fresh_knobs.cache.manager_class = NoLocalDirCacheManager
+    with pytest.raises(RuntimeError, match=compiled.metadata.hash):
+        kernel_cache_dir(compiled.metadata.hash)
