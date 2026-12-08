@@ -29,6 +29,7 @@ TARGET_PROBES = {
     "has_f8_conversions": "accepts_f8_conversions",
     "has_f4_conversions": "accepts_f4_conversions",
 }
+PROBED_KEYS = (*TARGET_PROBES, "has_256b_prefetch")
 OPTION_PROBES = ("accepts_long_vector", "accepts_maximum_registers", "accepts_subgroup_bitcast_shuffle")
 
 
@@ -150,6 +151,26 @@ def test_target_probes_follow_an_overridden_is_lts(monkeypatch):
     monkeypatch.setattr(compiler.XPUBackend, "is_lts", staticmethod(lambda ver: True))
     assert compiler.XPUBackend(_make_target(ROLLING)).properties["is_lts"] is True
     assert calls == []
+
+
+@pytest.mark.parametrize("key", PROBED_KEYS)
+def test_parse_target_reads_each_probed_key(monkeypatch, key):
+    # Every probe passes, so the one key the target reports as False is the only one off.
+    _stub_probes(monkeypatch)
+    props = compiler.XPUBackend(_make_target(SHAPE_CHECKED, **{key: False})).properties
+    assert [name for name in PROBED_KEYS if not props[name]] == [key]
+
+
+def test_parse_target_passes_the_knobs_and_its_arch_to_the_probes(monkeypatch):
+    seen, warmed = [], []
+    for name in TARGET_PROBES.values():
+        monkeypatch.setattr(spirv_probes, name, lambda native, arch, *args: seen.append((native, arch)) or True)
+    monkeypatch.setattr(spirv_probes, "warm_jit_probes", lambda *args: warmed.append(args))
+    compiler.XPUBackend(_make_target(ROLLING))
+    monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")
+    compiler.XPUBackend(_make_target(ROLLING))
+    assert seen == [(native, "no_such_chip") for native in (False, True) for _ in TARGET_PROBES]
+    assert len(warmed) == 1  # the JIT batch helper is not started for an AOT target
 
 
 @pytest.mark.parametrize(

@@ -548,7 +548,8 @@ def probe_target_capabilities(tgt_prop: dict, device_arch: str, native: bool, is
     """Values for the capabilities in `_TARGET_JIT_PROBES` that `tgt_prop` does not report.
 
     Each is probed against `ocloc` if `native`, else the driver's JIT. One that isn't probed is False, and so is one
-    whose probe fails; a failure isn't memoized, so the next call probes it again.
+    whose probe raises or is inconclusive. A probe that raises warns and isn't memoized, so the next call probes it
+    again. An inconclusive one, such as a hung helper, reads False for the rest of the process but is kept off disk.
     """
     from .driver import has_spirv_2d_block_io  # deferred, like the library build
     driver_version = tgt_prop.get('driver_version')
