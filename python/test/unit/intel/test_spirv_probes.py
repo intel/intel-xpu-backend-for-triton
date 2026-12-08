@@ -377,6 +377,22 @@ def test_aot_new_probes_fail_closed_and_main_probes_fail_open(monkeypatch, ocloc
         assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is True, name
 
 
+def test_helper_and_ocloc_share_one_timeout(monkeypatch):
+    timeouts = []
+
+    def fake_run(cmd, timeout, **kwargs):
+        timeouts.append(timeout)
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(spirv_probes, "_PROBE_TIMEOUT_SECONDS", 7)
+    monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
+    monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
+    spirv_probes._run_probe_worker_batch(5, (b"spv", ))
+    spirv_probes._ocloc_builds("no_such_chip", b"spv")  # the new probes
+    spirv_probes.ocloc_accepts_long_vector("no_such_chip")  # main's three
+    assert timeouts == [7, 7, 7]
+
+
 def test_probe_exception_warns_and_returns_false(monkeypatch):
     _stub_probes(monkeypatch)
     monkeypatch.setattr(spirv_probes, "accepts_f8_conversions", MagicMock(side_effect=RuntimeError("boom")))

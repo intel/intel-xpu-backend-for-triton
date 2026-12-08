@@ -19,7 +19,8 @@ import tempfile
 import threading
 import warnings
 
-# Generous bound on how long a probe child may run before it's assumed hung.
+# How long one probe subprocess may run before it's assumed hung: a JIT helper run (all of its modules) or one
+# `ocloc` build.
 _PROBE_TIMEOUT_SECONDS = 60
 
 # Markers the worker prints to stdout so the parent can distinguish setup
@@ -311,7 +312,7 @@ def _ocloc_builds(device_arch: str, spirv: bytes) -> bool:
             proc = subprocess.run([
                 'ocloc', 'compile', '-file', spv, '-o',
                 os.path.join(temp_dir, 'probe.o'), '-spirv_input', '-device', device_arch
-            ], capture_output=True, text=True, timeout=60)
+            ], capture_output=True, text=True, timeout=_PROBE_TIMEOUT_SECONDS)
         except (OSError, subprocess.TimeoutExpired):
             return False  # Opt-in feature probes fail closed when `ocloc` is unavailable or times out.
     return proc.returncode == 0
@@ -449,7 +450,7 @@ def _ocloc_accepts_extension(device_arch: str, extension: str, probe_spv: bytes)
             proc = subprocess.run([
                 'ocloc', 'compile', '-file', spv, '-o',
                 os.path.join(temp_dir, 'probe.o'), '-spirv_input', '-device', device_arch
-            ], capture_output=True, text=True, timeout=60)
+            ], capture_output=True, text=True, timeout=_PROBE_TIMEOUT_SECONDS)
         except (OSError, subprocess.TimeoutExpired):
             return True  # No usable `ocloc`: `make_zebin` reports it.
     output = proc.stdout + proc.stderr
