@@ -3,6 +3,7 @@
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -1018,8 +1019,9 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 
   bool hasDpas = hasDpasEncoding(tensorTy) || hasDotDpasEncoding(tensorTy);
 
-  std::optional<bool> enableBlockIOForAllLayout = triton::tools::isEnvValueBool(
-      triton::tools::getStrEnv("TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
+  std::optional<bool> enableBlockIOForAllLayout =
+      triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+          "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
   if (enableBlockIOForAllLayout.has_value() &&
       !enableBlockIOForAllLayout.value() && !hasDpas)
     return false;
@@ -1579,7 +1581,8 @@ matchStoreBoundaryClamp(triton::StoreOp op, unsigned contiguousDim,
                         std::optional<int64_t> pitchBytes,
                         triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
   // Read on every call: a cached value would outlive a change to it.
-  if (triton::tools::getBoolEnv("TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
+  if (mlir::triton::intel_env::getBoolEnv(
+          "TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
     return {};
   auto tensorTy = dyn_cast<RankedTensorType>(op.getValue().getType());
   if (!tensorTy || !pitchBytes)

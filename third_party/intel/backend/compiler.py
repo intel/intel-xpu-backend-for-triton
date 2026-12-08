@@ -1,5 +1,6 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
+from . import native
 from .native import intel
 from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
 from .track import track
@@ -986,6 +987,18 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
-    @functools.lru_cache()
+    @staticmethod
+    def get_cache_invalidating_env_vars():
+        if intel is None:
+            return {}
+        env_vars = intel.get_cache_invalidating_env_vars()
+        # knobs.intel.fast_math reads os.environ, which on Windows keeps a "" value the CRT drops.
+        if (fast_math := os.environ.get("TRITON_INTEL_FAST_MATH")) is not None:
+            env_vars["TRITON_INTEL_FAST_MATH"] = fast_math
+        return env_vars
+
     def hash(self):
-        return f'SPIR-V 1.5-{self.properties}'
+        # The backend's environment variables (intel/include/Utils/GetEnv.h) are not in core's
+        # CACHE_INVALIDATING_ENV_VARS: their values enter the compile and autotuning cache keys here.
+        env_vars = sorted(self.get_cache_invalidating_env_vars().items())
+        return f'SPIR-V 1.5-{self.properties}-{env_vars}{native.code_key()}'

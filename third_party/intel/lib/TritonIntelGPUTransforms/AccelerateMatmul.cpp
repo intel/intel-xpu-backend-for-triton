@@ -19,12 +19,12 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 
 #include "Dialect/TritonIntelGPU/IR/LinearLayoutConversions.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/LayoutUtils.h"
-#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -312,7 +312,7 @@ static bool hasBlockScaleDPASScales(tt::DotScaledOp op) {
 // as they are and never take a decoded bf16 copy through registers or shared
 // memory; otherwise the dot is decomposed into an upcast and a bf16 tt.dot.
 static bool isEmulatedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
-  if (tt::tools::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
+  if (tt::intel_env::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
     return false;
   // A target with bf8 DPAS lowers its DPAS as Xe3P, which does not emulate.
   if (mod->hasAttr(
