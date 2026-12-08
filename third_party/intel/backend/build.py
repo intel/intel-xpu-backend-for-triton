@@ -35,9 +35,6 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
            ccflags: list[str]) -> str:
     if impl := knobs.build.impl:
         return impl(name, src, srcdir, library_dirs, include_dirs, libraries)
-    # Loading the module relies on PyTorch being imported: it loads the SYCL runtime the module then uses and, on
-    # Windows, adds that runtime's DLL directory to the search path.
-    import torch  # noqa: F401
     cxx, is_sycl = _find_cxx()
     so = os.path.join(srcdir, f"{name}{sysconfig.get_config_var('EXT_SUFFIX')}")
     scheme = sysconfig.get_default_scheme()

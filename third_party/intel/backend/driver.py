@@ -530,6 +530,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
+    if os.name == "nt":
+        # The modules import syclN.dll; `find_sycl` adds its directory only for the intel-sycl-rt wheel, torch loads it.
+        import torch  # noqa: F401
     if name == 'arch_utils':
         return ArchParser(cache_path)
     if name == 'spirv_utils':

@@ -3,6 +3,7 @@ import io
 import os
 import re
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -221,7 +222,9 @@ def test_build_impl_gets_upstream_arguments(monkeypatch, tmp_path: pathlib.Path)
 
 
 def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
-    """`CXX` naming the SYCL compiler still gets `-fsycl`, and the caller's `ccflags` are left alone."""
+    """`CXX` naming the SYCL compiler still gets `-fsycl`, the caller's `ccflags` are left alone, and torch isn't
+    imported."""
+    monkeypatch.setitem(sys.modules, "torch", None)
     icpx = str(tmp_path / "icpx")
     monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: icpx if cmd in ("icpx", icpx) else None)
     monkeypatch.setenv("CXX", icpx)
@@ -232,6 +235,15 @@ def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
     intel_build._build("mod", "mod.cpp", str(tmp_path), [], [], [], ccflags)
     assert cmds[0][0] == icpx and "-fsycl" in cmds[0], cmds
     assert ccflags == ["-DFLAG"]
+
+
+def test_helper_loads_from_warm_cache_in_fresh_process(tmp_path: pathlib.Path):
+    """A helper loads in a process that hasn't imported torch, from a cold and then a warm cache. On Windows, with
+    `icpx` or `ONEAPI_ROOT`, only PyTorch makes the SYCL runtime DLL loadable, and a warm cache skips the build."""
+    code = f"import triton; from {extension_utils.__name__} import _get_extension_checker; _get_extension_checker()"
+    env = {**os.environ, "TRITON_CACHE_DIR": str(tmp_path)}
+    for _ in ("cold", "warm"):
+        subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 @pytest.fixture
