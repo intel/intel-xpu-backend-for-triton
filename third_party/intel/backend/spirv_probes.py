@@ -2,11 +2,13 @@
 Ground-truth probes for whether a SPIR-V extension is safe to emit, asking
 whichever side actually consumes the compiled module: the installed driver's
 own JIT (via Level Zero) for a regular compile, or `ocloc` for an AOT
-(`generate_native_code`) one. `accepts_*`
-below are the only entry points callers need; everything else is how each
-probe is actually run.
+(`generate_native_code`) one. `probe_target_capabilities` (target properties)
+and `accepts_long_vector`/`accepts_maximum_registers`/
+`accepts_subgroup_bitcast_shuffle` (compile options) below are the only entry
+points callers need; everything else is how each probe is actually run.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import hashlib
 import os
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import warnings
 
 # Generous bound on how long a probe child may run before it's assumed hung.
 _PROBE_TIMEOUT_SECONDS = 60
@@ -380,7 +383,7 @@ def _jit_accepts(device_id: int | None, driver_version: str | None, probe_spv: b
     return _JIT_MEMO[key]
 
 
-# Mapping from `parse_target` capability keys to their JIT probe (SPIR-V bytes, or LLVM IR that is translated first).
+# Mapping from `probe_target_capabilities` keys to their JIT probe (SPIR-V bytes, or LLVM IR that is translated first).
 _TARGET_JIT_PROBES: dict[str, bytes | str] = {
     'has_16bit_atomics': _16BIT_ATOMICS_PROBE_SPV,
     'has_subgroup_scaled_matrix_multiply_accumulate': _SCALED_DPAS_PROBE_SPV,
@@ -533,3 +536,65 @@ def accepts_256b_prefetch(native: bool, device_arch: str, device_id: int | None,
     Before 2.38, IGC does not check the shape against the platform and builds it for any part with 2D block I/O.
     """
     return _builds(native, device_arch, device_id, _PREFETCH_256B_IR, driver_version)
+
+
+# Per-process memo of probed target capabilities, so repeat `XPUBackend(target)` constructions don't probe again.
+_TARGET_PROBE_CACHE: dict[tuple[bool, str, int | None, str | None], dict[str, bool]] = {}
+_TARGET_PROBE_CACHE_LOCK = threading.Lock()
+
+
+def probe_target_capabilities(tgt_prop: dict, device_arch: str, native: bool, is_lts: bool) -> dict[str, bool]:
+    """Values for the capabilities in `_TARGET_JIT_PROBES` that `tgt_prop` does not report.
+
+    Each is probed against `ocloc` if `native`, else the driver's JIT. One that isn't probed is False, and so is one
+    whose probe fails; a failure isn't memoized, so the next call probes it again.
+    """
+    from .driver import has_spirv_2d_block_io  # deferred, like the library build
+    driver_version = tgt_prop.get('driver_version')
+    device_id = tgt_prop.get('device_id')
+
+    # These five are never probed on LTS, so there they stay off unless the target reports them, as before. All
+    # need extensions the SPIR-V translator only enables on non-LTS drivers.
+    probes = {
+        'has_16bit_atomics': accepts_16bit_atomics,
+        'has_subgroup_scaled_matrix_multiply_accumulate': accepts_scaled_dpas,
+        'has_subgroup_matrix_multiply_accumulate_bfloat8': accepts_bf8_dpas,
+        'has_f8_conversions': accepts_f8_conversions,
+        'has_f4_conversions': accepts_f4_conversions,
+    }
+    # IGC builds a 256B prefetch even for parts without it unless it checks the block shape against the platform,
+    # which its SPIR-V 2D block builtin resolver does. Kernels use that resolver on the same drivers
+    # (`has_spirv_2d_block_io`), so only those are probed, and only for the JIT; with the AOT knobs on, the target's
+    # value is kept.
+    if not native and has_spirv_2d_block_io(driver_version):
+        probes['has_256b_prefetch'] = accepts_256b_prefetch
+    memo_key = (native, device_arch, device_id, driver_version)
+    probed_values = _TARGET_PROBE_CACHE.get(memo_key, {})
+    missing = [] if is_lts else [name for name in probes if name not in tgt_prop and name not in probed_values]
+    if missing:
+
+        def probe(name):
+            try:
+                return bool(probes[name](native, device_arch, device_id, driver_version))
+            except Exception as e:  # A failed probe must not break backend construction: treat as unsupported.
+                warnings.warn(f"Probing {name} failed ({e!r}); assuming it is unsupported.")
+                return None  # Not memoized.
+
+        if native:  # One `ocloc` process per probe, so run them concurrently.
+            with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+                results = dict(zip(missing, pool.map(probe, missing)))
+        else:
+            try:  # Every uncached JIT probe, the option probes included, in one helper process.
+                warm_jit_probes(device_id, driver_version, missing)
+            except Exception:
+                pass  # Each probe below then reports its own failure.
+            results = {name: probe(name) for name in missing}
+        with _TARGET_PROBE_CACHE_LOCK:
+            entry = _TARGET_PROBE_CACHE.setdefault(memo_key, {})
+            entry.update({name: value for name, value in results.items() if value is not None})
+            probed_values = {**entry, **{name: False for name, value in results.items() if value is None}}
+    return {
+        name: False if is_lts or name not in probes else probed_values[name]
+        for name in _TARGET_JIT_PROBES
+        if name not in tgt_prop
+    }

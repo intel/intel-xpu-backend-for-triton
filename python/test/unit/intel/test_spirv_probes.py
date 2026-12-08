@@ -17,6 +17,7 @@ import pytest
 import triton.backends.intel.compiler as compiler
 import triton.backends.intel.spirv_probes as spirv_probes
 from triton.backends.compiler import GPUTarget
+from triton.backends.intel.driver import is_lts
 
 LTS, ROLLING = "1.3.30049+10", "1.6.35096+9"
 SHAPE_CHECKED = "1.13.39122"  # IGC 2.38: checks 2D block shapes against the platform
@@ -32,7 +33,7 @@ OPTION_PROBES = ("accepts_long_vector", "accepts_maximum_registers", "accepts_su
 
 
 def _clear_all_probe_caches():
-    compiler._TARGET_PROBE_CACHE.clear()
+    spirv_probes._TARGET_PROBE_CACHE.clear()
     spirv_probes._JIT_MEMO.clear()
     for fn in (spirv_probes._ocloc_builds_cached, spirv_probes.ocloc_accepts_long_vector,
                spirv_probes.ocloc_accepts_maximum_registers, spirv_probes.ocloc_accepts_subgroup_bitcast_shuffle):
@@ -58,12 +59,19 @@ def _make_target(driver_version, **tgt_prop):
     return GPUTarget("xpu", props, warp_size=32)
 
 
-def _stub_compiler_probes(monkeypatch):
-    """Replace every probe `compiler` calls with one that records its name and returns True."""
+def _probe_target(tgt_prop, native=False, device_arch="no_such_chip"):
+    """`probe_target_capabilities` on a plain target dict, with `is_lts` as `parse_target` derives it."""
+    return spirv_probes.probe_target_capabilities(tgt_prop, device_arch, native, is_lts(tgt_prop.get("driver_version")))
+
+
+def _stub_probes(monkeypatch):
+    """Replace every probe, where its caller looks it up, with one that records its name and returns True."""
     calls = []
-    for name in (*TARGET_PROBES.values(), *OPTION_PROBES, "accepts_256b_prefetch"):
-        monkeypatch.setattr(compiler, name, lambda *args, name=name: calls.append(name) or True)
-    monkeypatch.setattr(compiler, "warm_jit_probes", lambda *args: None)
+    for module, names in [(spirv_probes, (*TARGET_PROBES.values(), "accepts_256b_prefetch")),
+                          (compiler, OPTION_PROBES)]:
+        for name in names:
+            monkeypatch.setattr(module, name, lambda *args, name=name: calls.append(name) or True)
+    monkeypatch.setattr(spirv_probes, "warm_jit_probes", lambda *args: None)
     return calls
 
 
@@ -103,38 +111,48 @@ def _no_call(*args, **kwargs):
 @pytest.mark.parametrize("driver_version, reported, expected_val, expected_called", [
     (ROLLING, None, True, True),
     (LTS, None, False, False),
-    (ROLLING, False, False, False),
-    (ROLLING, True, True, False),
+    (ROLLING, False, None, False),
+    (ROLLING, True, None, False),
 ], ids=["rolling", "lts", "reported_false", "reported_true"])
 def test_target_probe_rules(monkeypatch, key, driver_version, reported, expected_val, expected_called):
-    # Target-reported values always win without probing; LTS never probes; rolling probes missing keys.
-    calls = _stub_compiler_probes(monkeypatch)
+    # Rolling probes missing keys; LTS never probes; a key the target reports is neither probed nor returned, so the
+    # target's value wins.
+    calls = _stub_probes(monkeypatch)
     extra = {} if reported is None else {key: reported}
-    props = compiler.XPUBackend(_make_target(driver_version, **extra)).properties
-    assert props[key] is expected_val
+    assert _probe_target({"driver_version": driver_version, **extra}).get(key) is expected_val
     assert (TARGET_PROBES[key] in calls) is expected_called
 
 
 @pytest.mark.parametrize("reported", [False, True])
-def test_sigmoid_and_fp4_dpas_follow_only_the_target(monkeypatch, reported):
-    # Not probed: even with every probe passing, these stay off unless the target reports them.
-    _stub_compiler_probes(monkeypatch)
+def test_unprobed_keys_follow_only_the_target(monkeypatch, reported):
+    # Not probed: even with every probe passing, these stay off unless the target reports them. The 256-bit loads and
+    # stores follow a reported 256B prefetch, never a probed one.
+    _stub_probes(monkeypatch)
     keys = ("has_sigmoid", "has_subgroup_scaled_matrix_multiply_accumulate_fp4")
-    extra = dict.fromkeys(keys, True) if reported else {}
-    props = compiler.XPUBackend(_make_target(ROLLING, **extra)).properties
-    assert all(props[key] is reported for key in keys)
+    extra = dict.fromkeys((*keys, "has_256b_prefetch"), True) if reported else {}
+    props = compiler.XPUBackend(_make_target(SHAPE_CHECKED, **extra)).properties
+    assert props["has_256b_prefetch"] is True
+    assert all(props[key] is reported for key in (*keys, "has_256b_load_store"))
 
 
 def test_lts_probes_only_long_vector(monkeypatch):
     # The translator takes long vectors from the probe on any driver; the other two stay off on LTS.
-    calls = _stub_compiler_probes(monkeypatch)
+    calls = _stub_probes(monkeypatch)
     opts = compiler.XPUBackend(_make_target(LTS, device_id=1)).parse_options({})
     assert calls == ["accepts_long_vector"]
     assert _option_flags(opts) == (True, False, False)
 
 
+def test_target_probes_follow_an_overridden_is_lts(monkeypatch):
+    # A backend subclass may override `is_lts`; `parse_target` passes its answer to the probes.
+    calls = _stub_probes(monkeypatch)
+    monkeypatch.setattr(compiler.XPUBackend, "is_lts", staticmethod(lambda ver: True))
+    assert compiler.XPUBackend(_make_target(ROLLING)).properties["is_lts"] is True
+    assert calls == []
+
+
 @pytest.mark.parametrize(
-    "driver_version, aot, reported, probed", [
+    "driver_version, native, reported, probed", [
         (LTS, False, None, False),
         (None, False, None, False),
         (ROLLING, False, None, False),
@@ -143,48 +161,44 @@ def test_lts_probes_only_long_vector(monkeypatch):
         (SHAPE_CHECKED, True, None, False),
         (SHAPE_CHECKED, True, True, False),
     ], ids=["lts", "unknown_version", "igc_before_2_38", "igc_2_38", "reported_false", "aot", "aot_reported_true"])
-def test_256b_prefetch_probed_only_where_igc_checks_the_shape(monkeypatch, driver_version, aot, reported, probed):
+def test_256b_prefetch_probed_only_where_igc_checks_the_shape(monkeypatch, driver_version, native, reported, probed):
     # Before 2.38, IGC builds a 256B prefetch even for parts without it. With the AOT knobs on, the target's value is
     # kept.
-    if aot:
-        monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")
-    calls = _stub_compiler_probes(monkeypatch)
+    calls = _stub_probes(monkeypatch)
     extra = {} if reported is None else {"has_256b_prefetch": reported}
-    props = compiler.XPUBackend(_make_target(driver_version, **extra)).properties
+    values = _probe_target({"driver_version": driver_version, **extra}, native)
     assert ("accepts_256b_prefetch" in calls) is probed
-    assert props["has_256b_prefetch"] is (probed or bool(reported))
-    # The 256-bit loads and stores follow the target only, never a probed prefetch.
-    assert props["has_256b_load_store"] is bool(reported)
+    assert values.get("has_256b_prefetch") is (probed if reported is None else None)
 
 
-def test_parse_target_memo_probes_only_what_is_missing(monkeypatch):
-    calls = _stub_compiler_probes(monkeypatch)
-    compiler.XPUBackend(_make_target(ROLLING, device_id=42, has_f8_conversions=False))
+def test_target_probe_memo_probes_only_what_is_missing(monkeypatch):
+    calls = _stub_probes(monkeypatch)
+    target = {"driver_version": ROLLING, "device_id": 42}
+    _probe_target({**target, "has_f8_conversions": False})
     assert sorted(calls) == sorted(set(TARGET_PROBES.values()) - {"accepts_f8_conversions"})
 
     calls.clear()
-    props = compiler.XPUBackend(_make_target(ROLLING, device_id=42)).properties
+    values = _probe_target(target)
     assert calls == ["accepts_f8_conversions"]
-    assert all(props[key] is True for key in TARGET_PROBES)
+    assert all(values[key] is True for key in TARGET_PROBES)
 
     calls.clear()
-    assert compiler.XPUBackend(_make_target(ROLLING, device_id=42)).properties == props
-    # A value the target reports still beats the memoized one.
-    assert compiler.XPUBackend(_make_target(ROLLING, device_id=42,
-                                            has_f8_conversions=False)).properties["has_f8_conversions"] is False
+    assert _probe_target(target) == values
+    # A key the target reports is left out even when memoized, so the target's value wins.
+    assert "has_f8_conversions" not in _probe_target({**target, "has_f8_conversions": False})
     assert calls == []
 
 
-def test_parse_target_memo_key_separates_native_arch_device_driver(monkeypatch):
-    calls = _stub_compiler_probes(monkeypatch)
-    for env, driver_version, device_id in [({}, ROLLING, 1), ({}, ROLLING, 2), ({}, "1.6.35096+10", 1),
-                                           ({"TRITON_INTEL_DEVICE_ARCH": "other_chip"}, ROLLING, 1),
-                                           ({"TRITON_XPU_GEN_NATIVE_CODE": "1"}, ROLLING, 1)]:
-        for name, value in env.items():
-            monkeypatch.setenv(name, value)
+def test_target_probe_memo_key_separates_native_arch_device_driver(monkeypatch):
+    calls = _stub_probes(monkeypatch)
+    for native, device_arch, device_id, driver_version in [(False, "no_such_chip", 1, ROLLING),
+                                                           (False, "no_such_chip", 2, ROLLING),
+                                                           (False, "no_such_chip", 1, "1.6.35096+10"),
+                                                           (False, "other_chip", 1, ROLLING),
+                                                           (True, "no_such_chip", 1, ROLLING)]:
         calls.clear()
-        compiler.XPUBackend(_make_target(driver_version, device_id=device_id))
-        assert len(calls) == len(TARGET_PROBES), (env, driver_version, device_id)
+        _probe_target({"driver_version": driver_version, "device_id": device_id}, native, device_arch)
+        assert len(calls) == len(TARGET_PROBES), (native, device_arch, device_id, driver_version)
 
 
 def test_builds_memo_skips_disk_reads_on_repeat(monkeypatch):
@@ -364,12 +378,17 @@ def test_aot_new_probes_fail_closed_and_main_probes_fail_open(monkeypatch, ocloc
 
 
 def test_probe_exception_warns_and_returns_false(monkeypatch):
-    _stub_compiler_probes(monkeypatch)
-    monkeypatch.setattr(compiler, "accepts_f8_conversions", MagicMock(side_effect=RuntimeError("boom")))
+    _stub_probes(monkeypatch)
+    monkeypatch.setattr(spirv_probes, "accepts_f8_conversions", MagicMock(side_effect=RuntimeError("boom")))
+    target = {"driver_version": ROLLING, "device_id": 99}
     with pytest.warns(UserWarning, match="Probing has_f8_conversions failed"):
-        props = compiler.XPUBackend(_make_target(ROLLING, device_id=99)).properties
-    assert props["has_f8_conversions"] is False
-    assert props["has_16bit_atomics"] is True
+        values = _probe_target(target)
+    assert values["has_f8_conversions"] is False
+    assert values["has_16bit_atomics"] is True
+    # The failure isn't memoized, unlike the results: once the probe works, only it runs again.
+    calls = _stub_probes(monkeypatch)
+    assert _probe_target(target)["has_f8_conversions"] is True
+    assert calls == ["accepts_f8_conversions"]
 
 
 @pytest.mark.parametrize("probe_ir, extension", [
