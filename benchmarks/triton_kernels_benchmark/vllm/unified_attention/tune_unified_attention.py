@@ -60,7 +60,10 @@ from vllm.transformers_utils.config import get_config, get_hf_text_config
 from vllm.triton_utils import triton
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.attention.ops import triton_unified_attention_config as runtime
-from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+from vllm.v1.attention.ops.triton_unified_attention import (
+    MAX_3D_QUERY_LEN,
+    unified_attention,
+)
 
 NUM_ROUNDS = 3
 WARMUP_MS = 10
@@ -177,7 +180,7 @@ def model_workloads(args):
             "softmax_scale": softmax_scale,
             "q_layout": args.q_layout,
             "kv_layout": args.kv_layout,
-            "seq_threshold_3d": 32,
+            "seq_threshold_3d": args.seq_threshold_3d if args.seq_threshold_3d is not None else 128 // kv_heads,
             "num_segments": 16,
         })
     if not cases:
@@ -291,8 +294,8 @@ def allocate_case(case, device, seed):
         cumulative.append(cumulative[-1] + length)
     segments = case["num_segments"]
     buffers = {}
-    # Allocate scratch buffers so decode batches can use the 3D path.
-    if max(q_lens) == 1:
+    # Allocate scratch for decode and short speculative verification batches.
+    if max(q_lens) <= MAX_3D_QUERY_LEN:
         padded = triton.next_power_of_2(dim)
         buffers = {
             "softmax_segm_output": torch.empty((sum(q_lens), q_heads, segments, padded), device=device,
@@ -473,6 +476,9 @@ def parse_args(argv=None):
                         help="KV tokens per sequence, including query tokens (range default: 1024)")
     parser.add_argument("--workloads", type=Path,
                         help="Optional JSON batches of [Q, KV] pairs; replaces batch/Q/KV range options")
+    parser.add_argument(
+        "--seq-threshold-3d", type=int, help="Serving 3D dispatch threshold (default: 128 // per-GPU KV heads); "
+        "override to match graph-capture settings")
     parser.add_argument("--block-size", type=int, default=32)
     parser.add_argument("--sliding-window", type=int, nargs="+",
                         help="Override model windows; 0 selects full attention")
@@ -506,6 +512,8 @@ def parse_args(argv=None):
     args.kv_len = args.kv_len if args.kv_len is not None else [1024]
     if min((args.batch_size or []) + args.query_len + args.kv_len + [args.tp_size, args.block_size]) <= 0:
         parser.error("Batch sizes, lengths, tensor parallel size and block size must be positive")
+    if args.seq_threshold_3d is not None and args.seq_threshold_3d < 0:
+        parser.error("--seq-threshold-3d must be nonnegative")
     if args.sliding_window is not None and min(args.sliding_window) < 0:
         parser.error("Sliding windows must be nonnegative")
     return args
