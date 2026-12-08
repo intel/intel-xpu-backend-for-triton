@@ -107,3 +107,40 @@ def test_emulated_fp4_dot_scaled_extreme_scales(scale_byte, device, monkeypatch)
     if scale_byte == 255:
         assert torch.isnan(emulated).all()
     torch.testing.assert_close(emulated, decomposed, rtol=0, atol=0, equal_nan=True)
+
+
+@triton.jit
+def mixed_fp4_dot_scaled_kernel(a_ptr, b_ptr, b_scale_ptr, c_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                                A_FORMAT: tl.constexpr):
+    rm = tl.arange(0, M)
+    rn = tl.arange(0, N)
+    rk = tl.arange(0, K)
+    a = tl.load(a_ptr + rm[:, None] * K + rk[None, :])
+    b = tl.load(b_ptr + tl.arange(0, K // 2)[:, None] * N + rn[None, :])
+    b_scale = tl.load(b_scale_ptr + rn[:, None] * (K // 32) + tl.arange(0, K // 32)[None, :])
+    acc = tl.dot_scaled(a, None, A_FORMAT, b, b_scale, "e2m1", tl.zeros((M, N), dtype=tl.float32))
+    tl.store(c_ptr + rm[:, None] * N + rn[None, :], acc)
+
+
+@pytest.mark.parametrize("a_format", ["bf16", "fp16"])
+def test_emulated_mixed_fp4_dot_scaled_boundary_scales(a_format, device, monkeypatch):
+    # bf16/fp16 x mxfp4 (see isEmulatedMixedFp4ScaledDot): each B value times its scale is exact in f32 and is
+    # rounded once to the 16-bit type, so the emulation gives the exactly rounded products, also for fp16 scales
+    # outside the fp16 range: 2^-25 (byte 102) and 2^16 (byte 143). A is an identity, so every output is one product.
+    M, N, K = 64, 64, 128
+    dtype = torch.float16 if a_format == "fp16" else torch.bfloat16
+    torch.manual_seed(0)
+    a = torch.eye(M, K, dtype=dtype)
+    b = torch.randint(0, 256, (K // 2, N), dtype=torch.uint8)
+    scale_bytes = torch.tensor([101, 102, 103, 127, 142, 143], dtype=torch.uint8)[torch.arange(N) % 6]
+    b_scale = scale_bytes[:, None].repeat(1, K // 32).contiguous()
+    # From byte 142 on, only 0 and +-0.5 stay finite in fp16 (0.5 * 2^16 = 32768): an infinite product would make
+    # its whole row NaN through the zeros of the identity.
+    b = torch.where((scale_bytes >= 142)[None, :], b & 0x99, b)
+    exact = (_decode(b, 0) * torch.exp2(scale_bytes.double() - 127)[None, :]).to(dtype).double()
+    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "0")
+    kernel = triton.jit(mixed_fp4_dot_scaled_kernel.fn)
+    c = torch.empty(M, N, dtype=torch.float32, device=device)
+    h = kernel[(1, )](a.to(device), b.to(device), b_scale.to(device), c, M, N, K, a_format, num_warps=8)
+    assert "tt.dot_scaled" in h.asm["ttgir"] and "ttg.fp4_to_fp" not in h.asm["ttgir"]
+    torch.testing.assert_close(c.cpu(), (a.double() @ exact).float(), rtol=0, atol=0)

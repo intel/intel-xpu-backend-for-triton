@@ -513,6 +513,9 @@ public:
         Value val = decoder.decode(byte, idx % 2,
                                    scales.empty() ? Value() : scales[idx / 2]);
         Value half;
+        // The f32 value times its scale is exact, so it is rounded once. The
+        // decomposition rounds the scale to fp16 first, which flushes scales
+        // below 2^-24 to zero and makes 2^16 and above infinite.
         if (isF16)
           half = tb.bitcast(
               LLVM::FPTruncOp::create(rewriter, loc, f16_ty, val).getResult(),
