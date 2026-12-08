@@ -26,6 +26,19 @@ namespace ttgi = mlir::triton::gpu::intel;
 
 #define CEIL(A, B) (((A) + (B) - 1) / (B))
 
+unsigned tt::TritonGEN::getMax2DBlockLoadVBlocks(unsigned elemSizeInBits,
+                                                 unsigned tileWidth) {
+  constexpr unsigned maxBitsPerRow = 64 * 8;
+  unsigned maxVBlocks = 4;
+  if (unsigned bitsPerBlockRow = elemSizeInBits * tileWidth)
+    maxVBlocks = std::min(maxVBlocks, maxBitsPerRow / bitsPerBlockRow);
+  if (elemSizeInBits == 32)
+    return std::min(maxVBlocks, 2u);
+  if (elemSizeInBits == 64)
+    return std::min(maxVBlocks, 1u);
+  return maxVBlocks;
+}
+
 template <typename OpTy, typename = std::enable_if_t<llvm::is_one_of<
                              OpTy, tt::TritonGEN::Matrix2DBlockLoadOp,
                              tt::TritonGEN::Matrix2DBlockStoreOp,
@@ -147,14 +160,7 @@ static LogicalResult verify2DBlockHWRestriction(OpTy op) {
     minTileWidth = 2;
     break;
   case 32:
-    if constexpr (!std::is_same_v<OpTy, tt::TritonGEN::Matrix2DBlockPrefetchOp>)
-      if (vBlocks == 4)
-        return op->emitOpError("v_blocks for 32 bit elements should be 1 or 2");
-    break;
   case 64:
-    if constexpr (!std::is_same_v<OpTy, tt::TritonGEN::Matrix2DBlockPrefetchOp>)
-      if (vBlocks != 1)
-        return op->emitOpError("v_blocks for 64 bit elements should be 1");
     break;
   default:
     llvm_unreachable("unexpected element size");
@@ -349,6 +355,13 @@ LogicalResult tt::TritonGEN::MatrixBlockScaleDPASOp::verify() {
 
 static LogicalResult
 verify2DBlockLoadHWRestriction(tt::TritonGEN::Matrix2DBlockLoadOp op) {
+  unsigned maxVBlocks = tt::TritonGEN::getMax2DBlockLoadVBlocks(
+      op.getElemSizeInBits(), op.getTileWidth());
+  if (op.getVBlocks() > maxVBlocks)
+    return op->emitOpError()
+           << "v_blocks for " << op.getElemSizeInBits()
+           << " bit elements should be at most " << maxVBlocks;
+
   VectorType resTy = op.getRes().getType();
   unsigned resElemTySize = resTy.getElementType().getIntOrFloatBitWidth();
   unsigned resSize = resTy.getNumElements() * resElemTySize;
