@@ -931,9 +931,9 @@ def _grf_mode_of(metadata):
 
 
 def _has_launch_hooks():
-    """Whether a launch hook is registered. The knobs hold hook chains, but code may also assign a function or None."""
+    """Whether a launch hook is registered."""
     hooks = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
-    return any(getattr(hook, "calls", hook) for hook in hooks)
+    return any(hook.calls for hook in hooks)
 
 
 class _BenchmarkState(threading.local):
