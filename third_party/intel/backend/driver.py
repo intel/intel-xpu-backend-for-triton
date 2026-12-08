@@ -362,14 +362,8 @@ class SpirvUtils:
         return self.shared_library.launch(args)
 
     def load_binary(self, *args):
-        # if we don't use parameter passing in this way,
-        # we will need to rewrite the line in the general part of the code:
-        # driver.active.utils.load_binary(
-        #     self.name, self.kernel, self.metadata.shared,
-        #     self.metadata.build_flags, is_spv, device, max_grf_mode) ->
-        # driver.active.utils.load_binary(
-        #     (self.name, self.kernel, self.metadata.shared,
-        #      self.metadata.build_flags, is_spv, device, max_grf_mode))
+        # Core passes 4 arguments; `_load_binary_args` completes them into the 7-tuple `driver.c` expects
+        # from the compile metadata recorded by `XPULauncher`.
         # PTSS-overflow detection happens at the C level (driver.c
         # tryRaisePTSSOutOfResources): when zeModuleCreate fails and the
         # IGC build log carries a PTSS marker, OutOfResources is raised
