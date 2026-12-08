@@ -12,12 +12,15 @@ lowest geometric-mean latency ratio among candidates within the tolerance.
 Run from this script's directory::
 
     python tune_unified_attention.py --model mistralai/Mixtral-8x7B-Instruct-v0.1 \
-      --tp-size 2 --batch-size 1 8 32 --query-len 1 --kv-len 1024 \
-      --tune --save-dir configs
+      --tp-size 2 --tune --save-dir configs
 
 The script reads model configuration without loading weights and generates
-synthetic attention tensors. Use ``--batch-size``, ``--query-len`` and
-``--kv-len`` for workload ranges. Model inputs default to QKV-sliced queries
+synthetic attention tensors. Without explicit batch/length options or a workload
+file, it uses ten batches: decode at batch sizes 1/8/32 and KV lengths 1024/8192,
+single-sequence prefills of 2048/8192 tokens, one mixed decode/prefill batch, and
+an eight-sequence verification batch with four query tokens and KV length 8192.
+Each model window is tuned separately. Use ``--batch-size``, ``--query-len`` and
+``--kv-len`` for uniform workload ranges. Model inputs default to QKV-sliced queries
 and interleaved KV; use ``--q-layout contiguous --kv-layout contiguous`` for
 separate contiguous tensors. Omit ``--tune`` to benchmark existing configs
 from ``--save-dir``. Control timing with ``--num-rounds``, ``--warmup-ms`` and
@@ -462,11 +465,12 @@ def parse_args(argv=None):
     parser.add_argument("--model-prefix", help="Select a nested model configuration before extracting its text config")
     parser.add_argument("--dtype", choices=("auto", "bfloat16", "float16", "fp8"), default="auto",
                         help="Query/K/V dtype")
-    parser.add_argument("--batch-size", type=int, nargs="+", help="Sequence counts (default: 1 8 32)")
+    parser.add_argument("--batch-size", type=int, nargs="+",
+                        help="Sequence counts for uniform ranges (range default: 1 8 32)")
     parser.add_argument("--query-len", type=int, nargs="+",
-                        help="Query tokens per sequence; 1 selects decode (default: 1)")
+                        help="Query tokens per sequence; 1 selects decode (range default: 1)")
     parser.add_argument("--kv-len", type=int, nargs="+",
-                        help="KV tokens per sequence, including query tokens (default: 1024)")
+                        help="KV tokens per sequence, including query tokens (range default: 1024)")
     parser.add_argument("--workloads", type=Path,
                         help="Optional JSON batches of [Q, KV] pairs; replaces batch/Q/KV range options")
     parser.add_argument("--block-size", type=int, default=32)
@@ -491,6 +495,13 @@ def parse_args(argv=None):
             args.sequence_batches = load_sequence_batches(args.workloads)
         except (OSError, ValueError) as error:
             parser.error(f"{args.workloads}: {error}")
+    elif all(value is None for value in (args.batch_size, args.query_len, args.kv_len)):
+        args.sequence_batches = [[[1, kv]] * batch for batch, kv in product((1, 8, 32), (1024, 8192))] + [
+            [[2048, 2048]],
+            [[8192, 8192]],
+            [[1, 8192], [256, 4096]],
+            [[4, 8192]] * 8,
+        ]
     args.query_len = args.query_len if args.query_len is not None else [1]
     args.kv_len = args.kv_len if args.kv_len is not None else [1024]
     if min((args.batch_size or []) + args.query_len + args.kv_len + [args.tp_size, args.block_size]) <= 0:
