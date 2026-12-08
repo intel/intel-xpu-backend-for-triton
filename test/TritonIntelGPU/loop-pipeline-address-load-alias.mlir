@@ -510,3 +510,43 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
     tt.return
   }
 }
+
+// -----
+
+// COM: A tt.descriptor_load in the loads' address slice: predicateOp cannot
+// COM: mask it, so in stage 0 it would run in the prologue even when the loop
+// COM: runs zero times.
+// CHECK-LABEL: @desc_load_feeds_address
+// CHECK-NOT: tt.descriptor_load {{.*}}<1xi32>
+// CHECK: scf.for
+// CHECK-NOT: ttig.descriptor_prefetch
+// CHECK: tt.return
+// S3-LABEL: @desc_load_feeds_address
+// S3-NOT: tt.descriptor_load {{.*}}<1xi32>
+// S3: scf.for
+// S3-NOT: ttig.descriptor_prefetch
+// S3: tt.return
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth=2}>
+#bl = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [32], order = [0]}>
+module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
+  tt.func public @desc_load_feeds_address(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %idx: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}, %arg4: i32 {tt.divisibility = 16 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i64, %arg7: i64, %n: i32) -> tensor<128x256xf32, #dpas> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x256xf32, #dpas>
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %descA = tt.make_tensor_descriptor %arg0, [%arg3, %arg5], [%arg6, %c1_i64] : <f16>, <128x64xf16>
+    %descB = tt.make_tensor_descriptor %arg1, [%arg5, %arg4], [%arg7, %c1_i64] : <f16>, <64x256xf16>
+    %descI = tt.make_tensor_descriptor %idx, [%n], [%c1_i64] : <i32>, <1xi32>
+    %result = scf.for %k = %c0_i32 to %n step %c1_i32 iter_args(%acc = %cst) -> (tensor<128x256xf32, #dpas>) : i32 {
+      %kt = tt.descriptor_load %descI[%k] : !tt.tensordesc<1xi32> -> tensor<1xi32, #bl>
+      %koff = tt.unsplat %kt : tensor<1xi32, #bl>
+      %a = tt.descriptor_load %descA[%c0_i32, %koff] {ttig.block_io = "row_major"} : !tt.tensordesc<128x64xf16> -> tensor<128x64xf16, #dot0>
+      %b = tt.descriptor_load %descB[%koff, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x256xf16> -> tensor<64x256xf16, #dot1>
+      %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf16, #dot0> * tensor<64x256xf16, #dot1> -> tensor<128x256xf32, #dpas>
+      scf.yield %d : tensor<128x256xf32, #dpas>
+    }
+    tt.return %result : tensor<128x256xf32, #dpas>
+  }
+}

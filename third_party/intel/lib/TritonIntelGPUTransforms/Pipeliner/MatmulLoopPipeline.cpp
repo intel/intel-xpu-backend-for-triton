@@ -674,9 +674,9 @@ static void addOperandDeps(Operation *op, DenseSet<Operation *> &deps,
 /// two stages and the expander rejects the loop, so for such a load this
 /// check only keeps a stray prefetch out. At numStages 2, stage 1 is the last
 /// stage, so a load reached only through iter_args runs in its own iteration,
-/// where scheduleKeepsLoadOrder checks it. predicateOp masks only loads and
-/// prefetches, so any other op with effects in the slice would also run in
-/// the prologue, unmasked.
+/// where scheduleKeepsLoadOrder checks it. predicateOp masks only tt.load and
+/// prefetches, so any other op with effects in the slice, tt.descriptor_load
+/// included, would also run in the prologue, unmasked.
 static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
                                        int numStages) {
   DenseSet<Operation *> deps, sameIteration;
@@ -686,6 +686,8 @@ static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
     if (isa<tt::LoadOp, tt::DescriptorLoadOp>(op)) {
       if (numStages <= 2 && !sameIteration.contains(op))
         continue;
+      if (isa<tt::DescriptorLoadOp>(op))
+        return true;
       Value addr = getReadAddress(op);
       if (llvm::any_of(
               forOp.getBody()->without_terminator(), [&](Operation &bodyOp) {
