@@ -301,8 +301,10 @@ def _tr_import_hook(name, *args, orig_import=__builtins__["__import__"], decorat
 
                 @functools.wraps(fn := kernel._init_handles)
                 def init_handles(*args, **kwargs):
-                    fn(*args, **kwargs)
-                    run = kernel._run
+                    run = fn(*args, **kwargs)
+                    # A load hook gets the launcher before it is published.
+                    if run is not kernel._run:
+                        return run
 
                     def kernel_run(*args, **kwargs):
                         sfx = f"_run_m{args[0]}_n{args[1]}_k{args[2]}"
@@ -315,6 +317,7 @@ def _tr_import_hook(name, *args, orig_import=__builtins__["__import__"], decorat
                             return run(*args, **kwargs)
 
                     kernel._run = kernel_run
+                    return kernel_run
 
                 kernel._init_handles = init_handles
 

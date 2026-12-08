@@ -11,7 +11,6 @@ add_triton_library(TritonIntelGPUTransforms
   LowerTo2DBlockLoad.cpp
   MarkFastMathReassocBarriers.cpp
   MaterializeBlockPointer.cpp
-  OptimizeDotOperands.cpp
   OptimizeReductionLocality.cpp
   Pipeliner/MatmulLoopPipeline.cpp
   Pipeliner/PrefetchCostModel.cpp
@@ -21,6 +20,7 @@ add_triton_library(TritonIntelGPUTransforms
   RemoveLayoutConversions.cpp
   RewriteDescriptorGatherScatter.cpp
   RewriteStackPtr.cpp
+  ShareDescriptorVectorWidth.cpp
   StageLargeFMADotsViaSLM.cpp
   Utility.cpp
   WidenLoadStoreEncoding.cpp

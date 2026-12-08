@@ -1,4 +1,3 @@
-#include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
@@ -359,8 +358,7 @@ struct CanonicalizeConvertFromConvert
     auto srcType = op.getSrc().getType();
     auto dstType = op.getType();
     if (mlir::isa<DotOperandEncodingAttr>(dstType.getEncoding()) &&
-        (mlir::isa<NvidiaMmaEncodingAttr>(srcType.getEncoding()) ||
-         mlir::isa<intel::DpasEncodingAttr>(srcType.getEncoding())))
+        mlir::isa<NvidiaMmaEncodingAttr>(srcType.getEncoding()))
       return failure();
 
     Operation *arg = op.getSrc().getDefiningOp();
@@ -876,6 +874,17 @@ LogicalResult MemDescReinterpretOp::verify() {
   return success();
 }
 
+std::optional<LocalLoadStore> LocalLoadStore::create(Operation *op) {
+  if (auto load = dyn_cast<LocalLoadOp>(op))
+    return LocalLoadStore{load.getSrc().getType(), load.getType(), false};
+  if (auto store = dyn_cast<LocalStoreOp>(op))
+    return LocalLoadStore{store.getDst().getType(), store.getSrc().getType(),
+                          true};
+  if (auto alloc = dyn_cast<LocalAllocOp>(op); alloc && alloc.getSrc())
+    return LocalLoadStore{alloc.getType(), alloc.getSrc().getType(), true};
+  return std::nullopt;
+}
+
 // LocalAllocOp
 void LocalAllocOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
@@ -1181,8 +1190,25 @@ LogicalResult LocalAtomicScatterRMWOp::verify() {
 
 // AsyncCopyGlobalToLocalOp
 LogicalResult AsyncCopyGlobalToLocalOp::verify() {
-  if (!getResult().getType().getMutableMemory())
+  auto srcTy = getSrc().getType();
+  auto dstTy = getResult().getType();
+  if (!isa<SharedMemorySpaceAttr>(dstTy.getMemorySpace()))
+    return emitOpError("destination must be in shared memory");
+  if (!dstTy.getMutableMemory())
     return emitOpError("Cannot store into immutable memory");
+  if (srcTy.getShape() != dstTy.getShape())
+    return emitOpError("source and destination shapes must match");
+  if (failed(verifySharedMemoryRank(*this, srcTy, dstTy, "source")))
+    return failure();
+  // Gluon may still be inferring the source layout.
+  if (lookupNumCTAs(*this) > 1 &&
+      isa_and_present<DistributedEncodingTrait>(srcTy.getEncoding())) {
+    auto cvt = toLinearLayout(srcTy).invertAndCompose(
+        toLinearLayoutIgnoringPadding(dstTy));
+    if (!cvt.isTrivialOver(StringAttr::get(getContext(), "block")))
+      return emitOpError(
+          "source and destination layouts must allow a CTA-local copy");
+  }
   return success();
 }
 

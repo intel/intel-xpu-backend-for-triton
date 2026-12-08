@@ -1,5 +1,6 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
+from . import native
 from .native import intel
 from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
 from .track import track
@@ -87,6 +88,9 @@ class XPUOptions:
     # Largest GRF mode the backend's automatic escalation will ever select
     # for this target, from `properties['max_grf_mode']` (see `GRF_MODES`).
     max_grf_mode: str = "256"
+    # Width in bytes of one GRF register on this target (32 or 64), from
+    # `properties['grf_register_size']` (see `grf_register_size_for`).
+    grf_register_size: int = 64
 
     def __post_init__(self):
         default_libdir = Path(__file__).parent / 'lib'
@@ -104,6 +108,10 @@ class XPUOptions:
     def hash(self):
         key = '_'.join([f'{name}-{val}' for name, val in self.__dict__.items()])
         return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    def sinks_in_loop_loads(self) -> bool:
+        """Whether ReduceVariableLiveness runs and sinks in-loop dot operand loads."""
+        return self.reduce_variable_liveness and self.in_loop_sink
 
 
 # The largest rebuild threshold that keeps every *accepted* kernel strictly below
@@ -178,8 +186,8 @@ def extract_spill_size_from_zebin(file):
 # `properties['max_grf_mode']` for every entry point.
 GRF_MODES = {"cri": ("128", "160", "192", "256", "512")}
 DEFAULT_GRF_MODES = ("128", "256")
-# The modes a large-GRF retry can select: `-cl-intel-<n>-GRF-per-thread` exists only for these, and `driver.c` and
-# `RegisterPressureAnalysis` read no other `max_grf_mode`.
+# The modes a large-GRF retry can select: `-cl-intel-<n>-GRF-per-thread` exists only for these, and `driver.c`
+# reads no other `max_grf_mode`.
 RETRY_GRF_MODES = tuple(mode for mode in GRF_MODE_BUILD_FLAGS if mode != 'auto')
 
 
@@ -204,6 +212,13 @@ def get_grf_modes(arch: dict) -> tuple[str, ...]:
     Keyed on the driver-only 'arch' key, like `get_max_grf_mode`.
     """
     return grf_modes_for(arch.get("arch"))
+
+
+# A GRF register holds one 32-bit value per lane of the native SIMD width, the smallest sub-group size: 32 B on DG2,
+# MTL and ARL, 64 B on PVC, Xe2 and later. Keyed on `sub_group_sizes`, a device fact, not on the arch name, which
+# `arch_parser.c` leaves empty for SKUs it does not list. `parse_target` turns it into `properties['grf_register_size']`.
+def grf_register_size_for(sub_group_sizes) -> int:
+    return 4 * min(sub_group_sizes)
 
 
 def accepts_default_grf(spill_size, is_lts):
@@ -365,11 +380,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # cosmetic: `make_zebin` interpolates it directly into an `ocloc`
         # flag (hard failure on a typo), `driver.c`'s JIT retry silently
         # falls back to 256 for anything that isn't exactly "512"/"128", and
-        # `RegisterPressureAnalysis` silently falls back to 512 for anything
-        # that isn't exactly "128"/"256": three different interpretations of
-        # the same bad value, with the worst combination (a permissive
-        # 512-byte pressure budget paired with a 256-GRF hardware ceiling)
-        # silently reproducing a register-pressure undercount.
+        # `AccelerateMatmul` falls back to 256 for anything non-numeric.
         # Validate here, once, so every downstream consumer agrees, against
         # the `grf_modes` a retry can select, so an override cannot name a
         # mode an explicit `grf_mode` request would reject as unknown, nor one
@@ -379,6 +390,17 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if dev_prop['max_grf_mode'] not in retry_modes:
             raise AssertionError(f"invalid max_grf_mode override {dev_prop['max_grf_mode']!r}: must be one of "
                                  f"{retry_modes} on {self.device_arch}")
+        # Width in bytes of one GRF register on this target; see
+        # `grf_register_size_for`. A driver- or out-of-tree arch-module-supplied
+        # override wins, as for `max_grf_mode`, and is validated here for the
+        # same reason: `RegisterPressureAnalysis` silently falls back to 32 for
+        # anything other than 32 or 64.
+        if (grf_register_size := tgt_prop.get('grf_register_size')) is None:
+            grf_register_size = grf_register_size_for(dev_prop['sub_group_sizes'])
+        dev_prop['grf_register_size'] = grf_register_size
+        if grf_register_size not in (32, 64):
+            raise AssertionError(f"invalid grf_register_size {grf_register_size!r}: must be one of (32, 64) on "
+                                 f"{self.device_arch}")
         return dev_prop
 
     def parse_options(self, opts) -> Any:
@@ -388,6 +410,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         args["is_lts"] = self.properties['is_lts']
         args["max_grf_mode"] = self.properties['max_grf_mode']
         args["local_mem_size"] = self.properties['local_mem_size']
+        args["grf_register_size"] = self.properties['grf_register_size']
         grf_mode = args.get("grf_mode", XPUOptions.grf_mode)
         if grf_mode not in ("default", "auto") and grf_mode not in (grf_modes := self.properties['grf_modes']):
             raise RuntimeError(f"Unknown grf_mode: {grf_mode}; expected 'default', 'auto' or one of {grf_modes} "
@@ -546,6 +569,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                            and not knobs.intel.disable_store_l1_write_back)
         module_opts.block_io_base_alignment = properties["block_io_base_alignment"]
         module_opts.max_grf_mode = opt.max_grf_mode
+        module_opts.grf_register_size = opt.grf_register_size
 
     @classmethod
     @track
@@ -610,6 +634,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         passes.ttir.add_convert_to_ttgpuir(pm, "xpu", opt.num_warps, opt.warp_size, opt.num_ctas)
         # optimize TTGIR
         passes.ttgpuir.add_coalesce(pm)
+        intel.passes.ttgpuir.add_share_descriptor_vector_width(pm)
         intel.passes.ttgpuir.add_rewrite_tensor_descriptor_gather_scatter(pm)
         if properties["has_256b_load_store"]:
             intel.passes.ttgpuir.add_widen_load_store_encoding(pm)
@@ -628,8 +653,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttgpuir.add_materialize_block_pointer(pm, knobs.intel.descriptor_block_io_relayout)
         intel.passes.ttgpuir.add_remove_layout_conversions(pm)
         intel.passes.ttgpuir.add_fold_fp_to_fp(pm)
-        intel.passes.ttgpuir.add_optimize_dot_operands(pm)
-        intel.passes.ttgpuir.add_hoist_layout_conversions(pm, opt.grf_mode)
+        intel.passes.ttgpuir.add_hoist_layout_conversions(pm, opt.grf_mode, opt.sinks_in_loop_loads())
         if os.environ.get("TRITON_INTEL_ANNOTATE_LATENCIES", "0") == "1":
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
             passes.ttgpuir.add_schedule_loops(pm)
@@ -964,6 +988,18 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
-    @functools.lru_cache()
+    @staticmethod
+    def get_cache_invalidating_env_vars():
+        if intel is None:
+            return {}
+        env_vars = intel.get_cache_invalidating_env_vars()
+        # knobs.intel.fast_math reads os.environ, which on Windows keeps a "" value the CRT drops.
+        if (fast_math := os.environ.get("TRITON_INTEL_FAST_MATH")) is not None:
+            env_vars["TRITON_INTEL_FAST_MATH"] = fast_math
+        return env_vars
+
     def hash(self):
-        return f'SPIR-V 1.5-{self.properties}'
+        # The backend's environment variables (intel/include/Utils/GetEnv.h) are not in core's
+        # CACHE_INVALIDATING_ENV_VARS: their values enter the compile and autotuning cache keys here.
+        env_vars = sorted(self.get_cache_invalidating_env_vars().items())
+        return f'SPIR-V 1.5-{self.properties}-{env_vars}{native.code_key()}'
