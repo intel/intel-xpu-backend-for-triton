@@ -45,7 +45,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton._internal_testing import is_compile_warmup, is_xpu
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 
 def expected_fp16_for_byte(byte: int) -> int:
@@ -167,15 +167,40 @@ def test_fp8e4m3fn_to_fp16_all_bytes(device):
 def test_fp8e4m3fn_to_fp16_dot_operand(op_idx, num_warps, k, block_io, device, tmp_path):
     """Exhaustive FP8E4M3FN -> FP16 conversion in dot operand layouts loaded by 2D block loads."""
     shape = (1024 // k, k) if op_idx == 0 else (k, 1024 // k)
-    src_shape = shape[::-1] if block_io == "column_major" else shape
+    transpose = block_io == "column_major"
+    src_shape = shape[::-1] if transpose else shape
     src_ty = f"{src_shape[0]}x{src_shape[1]}xf8E4M3FN"
     fp8_ty = f"{shape[0]}x{shape[1]}xf8E4M3FN"
     f16_ty = f"{shape[0]}x{shape[1]}xf16"
-    support_block_io = triton.runtime.driver.active.get_current_target().arch['has_2d_block_io']
+    support_block_io = xpu_properties()['has_2d_block_io']
+    # A transposed load reads the [src_shape] block in the layout whose tt.trans is #dot.
+    trans_dot = {
+        (0, 1, 32):
+        "#ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [16, 0], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>",
+        (0, 1, 64):
+        "#ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [16, 0], [32, 0], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>",
+        (1, 1, 32):
+        "#ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [16, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>",
+        (1, 1, 64):
+        "#ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>",
+        (1, 4, 32):
+        "#ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [16, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0]], block = []}>",
+        (1, 4, 64):
+        "#ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0]], block = []}>",
+    }[(op_idx, num_warps, k)] if transpose else "#dot"
+    load = (
+        f'tt.descriptor_load %src_desc[%c0_i32, %c0_i32] {{ttig.block_io = "row_major", ttig.desc_padding = 1 : i32}} '
+        f': !tt.tensordesc<{src_ty}> -> tensor<{src_ty}, #src>')
+    if transpose:
+        load = (f"%x_t = {load}\n        %x = tt.trans %x_t {{order = array<i32: 1, 0>}} : "
+                f"tensor<{src_ty}, #src> -> tensor<{fp8_ty}, #dot>")
+    else:
+        load = f"%x = {load}"
 
     ir = f"""
     #dpas = #ttig.dpas<{{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [{num_warps}, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}}>
     #dot = #ttg.dot_op<{{opIdx = {op_idx}, parent = #dpas, kWidth = {2 if op_idx == 1 else 1}}}>
+    #src = {trans_dot}
     module attributes {{{"ttig.support_2d_block_io, " if support_block_io else ""}"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = {num_warps} : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 16 : i32}} {{
       tt.func public @fp8_to_fp16(%src: !tt.ptr<f8E4M3FN> {{tt.divisibility = 16 : i32}}, %dst: !tt.ptr<f16> {{tt.divisibility = 16 : i32}}) {{
         %c0_i32 = arith.constant 0 : i32
@@ -187,7 +212,7 @@ def test_fp8e4m3fn_to_fp16_dot_operand(op_idx, num_warps, k, block_io, device, t
         %dst_cols = arith.constant {shape[1]} : i32
         %dst_stride = arith.constant {shape[1]} : i64
         %src_desc = tt.make_tensor_descriptor %src, [%src_rows, %src_cols], [%src_stride, %c1_i64] : !tt.ptr<f8E4M3FN>, !tt.tensordesc<{src_ty}>
-        %x = tt.descriptor_load %src_desc[%c0_i32, %c0_i32] {{ttig.block_io = "{block_io}", ttig.desc_padding = 1 : i32}} : !tt.tensordesc<{src_ty}> -> tensor<{fp8_ty}, #dot>
+        {load}
         %y = tt.fp_to_fp %x : tensor<{fp8_ty}, #dot> -> tensor<{f16_ty}, #dot>
         %dst_desc = tt.make_tensor_descriptor %dst, [%dst_rows, %dst_cols], [%dst_stride, %c1_i64] : !tt.ptr<f16>, !tt.tensordesc<{f16_ty}>
         tt.descriptor_store %dst_desc[%c0_i32, %c0_i32], %y : !tt.tensordesc<{f16_ty}>, tensor<{f16_ty}, #dot>
@@ -212,7 +237,7 @@ def test_fp8e4m3fn_to_fp16_dot_operand(op_idx, num_warps, k, block_io, device, t
         llir = kernel.asm["llir"]
         assert llir.count("spirv_Subgroup2DBlockLoad") + llir.count("GenISA.LSC2DBlockRead") > 0
 
-    loaded = (src.T if block_io == "column_major" else src).to(torch.int64)
+    loaded = (src.T if transpose else src).to(torch.int64)
     nan = torch.isin(loaded, torch.tensor(RESERVED_NAN_BYTES))
     expected = torch.tensor([expected_fp16_for_byte(b) for b in range(256)])[loaded]
     got = dst.cpu().view(torch.int16).to(torch.int64) & 0xFFFF

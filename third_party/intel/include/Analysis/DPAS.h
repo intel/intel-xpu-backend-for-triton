@@ -123,10 +123,22 @@ using DPASEngineTypeVariant =
 // Factory class used to create a concrete DPAS analysis.
 class DPASAnalysisFactory {
 public:
+  /// Whether some DPAS on the target of \p mod takes fp8 operands as they are:
+  /// the fp8 DPAS or the block scale DPAS. This capability selects the engine
+  /// types with the fp8 and block scale entries (DPASEngineTypeXe3P). A target
+  /// can report block scale DPAS without fp8 DPAS; its fp8 tt.dot_scaled must
+  /// still lower to the block scale DPAS, which the other engine types cannot
+  /// express (#8986). Whether a plain tt.dot uses fp8 DPAS is decided from the
+  /// fp8 DPAS capability itself.
+  static bool hasFP8OperandDPAS(ModuleOp mod) {
+    return mod->hasAttr(
+               TritonIntelGPUDialect::getSupportDPASWithBF8AttrName()) ||
+           mod->hasAttr(
+               TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName());
+  }
+
   static DPASAnalysisVariant createDPASAnalysis(ModuleOp mod) {
-    bool supportDPASWithBF8 =
-        mod->hasAttr(TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
-    if (!supportDPASWithBF8)
+    if (!hasFP8OperandDPAS(mod))
       return DPASAnalysisV1(mod);
     return DPASAnalysisV2(mod);
   }
@@ -169,13 +181,23 @@ public:
           if constexpr (std::is_same_v<OpTy, DotScaledOp>) {
             ScaleDotElemType aElemType = op.getAElemType();
             ScaleDotElemType bElemType = op.getBElemType();
-            // FP4 operands need their own feature; the scaled and BF8 features
-            // do not cover them.
+            // FP4 operands need their own feature of the block scaled DPAS;
+            // the scaled and BF8 features do not cover them. Without the block
+            // scaled DPAS, an mxfp4 x mxfp4 dot is emulated with plain DPAS
+            // instead, on targets without BF8 DPAS (see isEmulatedFp4ScaledDot
+            // in AccelerateMatmul).
+            auto mod = op->template getParentOfType<ModuleOp>();
+            bool blockScaled = mod->hasAttr(
+                TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName());
+            bool fp4 = blockScaled
+                           ? mod->hasAttr(
+                                 TritonIntelGPUDialect::
+                                     getSupportBlockScaleDPASWithFP4AttrName())
+                           : !mod->hasAttr(TritonIntelGPUDialect::
+                                               getSupportDPASWithBF8AttrName());
             if ((aElemType == ScaleDotElemType::E2M1 ||
                  bElemType == ScaleDotElemType::E2M1) &&
-                !op->template getParentOfType<ModuleOp>()->hasAttr(
-                    TritonIntelGPUDialect::
-                        getSupportBlockScaleDPASWithFP4AttrName()))
+                !fp4)
               return DPASAnalysisResult::False;
 
             if constexpr (std::is_same_v<DPASEngineType, DPASEngineTypeXe3P>) {

@@ -69,22 +69,25 @@ def get_matmul_autotune_configs() -> List[triton.Config]:
     return configs
 
 
-def is_xpu_cri() -> bool:
-    return DEVICE == 'xpu' and triton.runtime.driver.active.get_current_target().arch.get('arch') == 'cri'
+def accepted_grf_mode_configs(configs: List[triton.Config]) -> List[triton.Config]:
+    """The configs whose grf_mode the backend lists for the current XPU; none off XPU. The autotuner does not skip a
+    config whose mode the device rejects."""
+    if DEVICE != 'xpu':
+        return []
+    grf_modes = triton.compiler.make_backend(triton.runtime.driver.active.get_current_target()).properties['grf_modes']
+    return [c for c in configs if c.kwargs['grf_mode'] in grf_modes]
 
 
 def get_cri_matmul_autotune_configs() -> List[triton.Config]:
-    # Only CRI accepts these GRF modes.
-    if not is_xpu_cri():
-        return []
-    return [
+    # GRF modes only some devices (CRI) accept.
+    return accepted_grf_mode_configs([
         triton.Config(
             {'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '192'},
             num_stages=3, num_warps=32),
         triton.Config(
             {'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 1024, 'BLOCK_SIZE_K': 16, 'GROUP_SIZE_M': 4, 'grf_mode': '512'},
             num_stages=2, num_warps=32),
-    ]
+    ])
 
 
 @triton.autotune(
@@ -163,10 +166,8 @@ def get_matmul_batched_autotune_configs() -> List[triton.Config]:
 
 
 def get_cri_matmul_batched_autotune_configs() -> List[triton.Config]:
-    # Only CRI accepts these GRF modes.
-    if not is_xpu_cri():
-        return []
-    return [
+    # GRF modes only some devices (CRI) accept.
+    return accepted_grf_mode_configs([
         triton.Config(
             {'BLOCK_SIZE_M': m, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '512'},
             num_stages=2, num_warps=32) for m in [256, 64]
@@ -174,7 +175,7 @@ def get_cri_matmul_batched_autotune_configs() -> List[triton.Config]:
         triton.Config(
             {'BLOCK_SIZE_M': 64, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '192'},
             num_stages=2, num_warps=32)
-    ]
+    ])
 
 
 # pylint: disable=unused-argument

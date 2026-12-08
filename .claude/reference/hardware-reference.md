@@ -26,32 +26,39 @@ Key performance characteristics per Xe-core:
 - **Xe-HPG**: 128 FP32 ops/cycle, 2048 FP16/BF16 ops/cycle (via XMX)
 
 ### GRF Register Specifications
-- **Register width**: 32 bytes (256 bits)
-- **Effective GRF payload** (SIMD16): 64 bytes (16 lanes × 4 bytes)
+- **Register width**: 4 bytes times the smallest sub-group size (the native SIMD
+  width): 32 bytes on DG2, MTL and ARL (SIMD8); 64 bytes on PVC, BMG, LNL, PTL, NVL
+  and CRI (SIMD16). The backend exposes it as `properties['grf_register_size']`
+  (`grf_register_size_for` in `third_party/intel/backend/compiler.py`); a target
+  dict that carries `grf_register_size` overrides it, and the value must be 32 or 64.
 
 ### GRF Modes
 
-| Mode | Registers | Total Size | Threads per XVE | Build Flag |
+Total Size is per hardware thread: registers × register width.
+
+| Mode | Registers | Total Size (32 B / 64 B registers) | Threads per XVE | Build Flag |
 |------|-----------|------------|-----------------|------------|
-| Small GRF (128) | 128 | 4 KB | 8 (max occupancy) | `-cl-intel-128-GRF-per-thread` |
-| GRF (160, CRI only) | 160 | 5 KB | Reduced (not measured) | None (SPIR-V execution mode only) |
-| GRF (192, CRI only) | 192 | 6 KB | Reduced (not measured) | None (SPIR-V execution mode only) |
-| Large GRF (256) | 256 | 8 KB | 4 (halved occupancy) | `-cl-intel-256-GRF-per-thread` |
-| XLarge GRF (512, CRI only) | 512 | 16 KB | 2 (quartered occupancy) | `-cl-intel-512-GRF-per-thread` |
+| Small GRF (128) | 128 | 4 KB / 8 KB | 8 (max occupancy) | `-cl-intel-128-GRF-per-thread` |
+| GRF (160, CRI only) | 160 | 10 KB (64 B) | Reduced (not measured) | None (SPIR-V execution mode only) |
+| GRF (192, CRI only) | 192 | 12 KB (64 B) | Reduced (not measured) | None (SPIR-V execution mode only) |
+| Large GRF (256) | 256 | 8 KB / 16 KB | 4 (halved occupancy) | `-cl-intel-256-GRF-per-thread` |
+| XLarge GRF (512, CRI only) | 512 | 32 KB (64 B) | 2 (quartered occupancy) | `-cl-intel-512-GRF-per-thread` |
 | Auto Large GRF | Auto | Auto | Auto | `-cl-intel-enable-auto-large-GRF-mode` |
 
-The largest GRF mode the *automatic* escalation paths (spill-triggered ocloc
-retry, `driver.c`'s JIT retry) will select is target-dependent: `"512"` on
-`cri`, `"256"` on every other target (PVC, BMG, ...). See
-`get_max_grf_mode()` in `third_party/intel/backend/compiler.py`, the single
-source of truth for this policy.
-
-The explicit `grf_mode` values a target accepts (besides `'default'` and
-`'auto'`) come from `get_grf_modes()` in the same file: `'128'`, `'160'`,
-`'192'`, `'256'` and `'512'` on `cri`; `'128'` and `'256'` everywhere else. Off LTS an
-explicit mode is requested through the kernel's `SPV_INTEL_maximum_registers`
-execution mode rather than the build flags above; `'160'` and `'192'` have no
-build flag and are therefore rejected on LTS.
+The GRF modes a target accepts (besides `'default'` and `'auto'`) and the
+largest one its automatic escalation paths (spill-triggered ocloc retry,
+`driver.c`'s JIT retry) select come from the `GRF_MODES` table in
+`third_party/intel/backend/compiler.py`, keyed on `device_arch`: `cri` accepts
+`'128'`, `'160'`, `'192'`, `'256'`, `'512'` (largest `'512'`); every other
+target accepts `'128'`, `'256'` (largest `'256'`). The backend exposes them as
+`properties['grf_modes']` and `properties['max_grf_mode']`; a target dict that
+carries `max_grf_mode` overrides the largest mode, which must be one of
+`grf_modes` that has a retry build flag (`'128'`, `'256'`, `'512'`), so CRI's
+`'160'` and `'192'` are rejected. `get_max_grf_mode()`/`get_grf_modes()`
+are deprecated lookups on the same table. Off LTS an explicit mode is requested
+through the kernel's `SPV_INTEL_maximum_registers` execution mode rather than
+the build flags above; `'160'` and `'192'` have no build flag and are therefore
+rejected on LTS.
 
 ### Supported Subgroup Sizes (typical)
 | Architecture | Subgroup Sizes |
@@ -85,7 +92,7 @@ Capabilities queried via Level Zero and set as module attributes:
 | `has_subgroup_matrix_multiply_accumulate` | `ttig.support_subgroup_matrix_multiply_accumulate` | DPAS support |
 | `has_subgroup_matrix_multiply_accumulate_bfloat8` | `ttig.support_subgroup_matrix_multiply_accumulate_bf8` | BF8/HF8 in DPAS (Xe3P+) |
 | `has_subgroup_scaled_matrix_multiply_accumulate` | `ttig.support_subgroup_scaled_matrix_multiply_accumulate` | Block Scale DPAS (BDPAS) |
-| `has_subgroup_2d_block_io` | `ttig.support_2d_block_io` | 2D block load/store/prefetch |
+| `has_2d_block_io` | `ttig.support_2d_block_io` | 2D block load/store/prefetch |
 | `has_16bit_atomics` | `ttig.support_16bit_atomics` | Native 16-bit atomic operations |
 | `has_bfloat16_arithmetic` | `ttig.support_bfloat16_arithmetic` | BF16 native arithmetic |
 | `has_bfloat16_conversion` | `ttig.support_bfloat16_conversion` | BF16 conversion instructions |
@@ -93,7 +100,8 @@ Capabilities queried via Level Zero and set as module attributes:
 | `has_f4_conversions` | `ttig.support_f4_conversion` | FP4 (E2M1) conversions |
 | `has_predicated_io` | `ttig.support_predicated_io` | Predicated load/store |
 | `has_256b_prefetch` | `ttig.support_prefetch_256b` | 256-byte 2D block prefetch |
-| `max_grf_mode` (derived, `get_max_grf_mode()`) | `ttig.max_grf_mode` | Largest GRF mode ("256"/"512") this target's automatic escalation paths select; read by `RegisterPressureAnalysis::getGRFBytesPerHardwareThread` to resolve `UnknownGRFSizeAssumption::Largest` for both `'default'` and `'auto'` GRF mode |
+| `max_grf_mode` (derived from `GRF_MODES`, `properties['max_grf_mode']`) | `ttig.max_grf_mode` | Largest GRF mode ("256"/"512") this target's automatic escalation paths select; read by `AccelerateMatmul` (`getMaxGRFEntries`) to bound the GRF a `'default'` or `'auto'` kernel can end up with |
+| `grf_register_size` (derived from `sub_group_sizes`, `properties['grf_register_size']`) | `ttig.grf_register_size` | Width in bytes of one GRF register (32 or 64); read by `RegisterPressureAnalysis` to turn a GRF mode's register count into a byte budget (32 if absent or not 32/64) |
 | `l1_store_write_bypass` (derived: `device_arch == "bmg"`) | `ttig.store_l1_write_back` | Driver default L1 store policy is write-bypass (BMG): narrow-row 2D block stores are written back through L1, unless `TRITON_INTEL_DISABLE_STORE_L1_WRITE_BACK` is set |
 
 ### DPAS Hardware Constants
@@ -123,7 +131,7 @@ DpasEncodingAttr parameters and layout details are in `intel-layout-encodings.md
 - Same scaled types as Xe2
 
 #### Factory Selection
-`DPASAnalysisFactory::createDPASAnalysis()` selects V1 (Xe2) or V2 (Xe3P) based on `support_subgroup_matrix_multiply_accumulate_bf8` module attribute.
+`DPASAnalysisFactory::createDPASAnalysis()` selects V2 (Xe3P) when the module has `support_subgroup_matrix_multiply_accumulate_bf8` or `support_subgroup_scaled_matrix_multiply_accumulate` (`DPASAnalysisFactory::hasFP8OperandDPAS()`: some DPAS on the target takes fp8 operands as they are; the DPAS lowering uses the same check to pick its engine types), V1 (Xe2) otherwise. An fp8 `tt.dot_scaled` needs the Xe3P engine types to lower to the block scale DPAS (#8986). Whether a plain `tt.dot` uses fp8 DPAS is decided from the bf8 attribute alone, in either variant.
 
 ### Memory Hierarchy
 

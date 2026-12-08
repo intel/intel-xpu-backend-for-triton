@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: lib/Dialect/TritonGPU/Transforms/AccelerateMatmul.cpp
+// copied-from-sha256: 60ca5f06db386c45dfd46e1447d9ff92bc5c376183c92ac21f9125f85d00fee2
+// clang-format on
 #include "Dialect/TritonIntelGPU/IR/Attributes.h"
 #include "Dialect/TritonIntelGPU/Transforms/DecomposeScaledBlocked.h"
 #include "Dialect/TritonIntelGPU/Transforms/Utility.h"
@@ -15,9 +19,12 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 
 #include "Dialect/TritonIntelGPU/IR/LinearLayoutConversions.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -63,13 +70,13 @@ static void setAttrOnBOperand(Operation *op, StringRef attrName,
     descLoadOp->setAttr(attrName, attr);
 }
 
-unsigned getOpsPerChannel(Type elemType, ModuleOp m) {
+/// \p supportsFP8 is whether the DPAS instruction the dot lowers to takes fp8
+/// operands as they are (DPASCapability::supportsFP8).
+unsigned getOpsPerChannel(Type elemType, bool supportsFP8) {
   assert((elemType.isIntOrFloat() || isa<tt::PackedFloat4E2M1Type>(elemType)) &&
          "unsupported type for DpasEncodingAttr");
 
   unsigned dpasElemBitWidths = getIntOrFloatOrPtrBitWidth(elemType);
-  bool supportsFP8 =
-      m->hasAttr(ttgi::TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
   if (!supportsFP8 && llvm::isa<Float8E5M2Type, Float8E4M3FNType>(elemType))
     dpasElemBitWidths *= 2; // We are upcasting FP8 to FP16.
 
@@ -298,14 +305,87 @@ static bool hasBlockScaleDPASScales(tt::DotScaledOp op) {
          op.deduceScaleFactor() == 32;
 }
 
+// Whether \p op, an mxfp4 x mxfp4 `tt.dot_scaled` on a target without
+// block-scaled DPAS, is lowered with bf16 DPAS that decode the packed fp4
+// operands themselves (see the DPAS lowering of tt.dot_scaled on Xe2). The
+// packed operands then take the int8 DPAS operand layouts, so they are loaded
+// as they are and never take a decoded bf16 copy through registers or shared
+// memory; otherwise the dot is decomposed into an upcast and a bf16 tt.dot.
+static bool isEmulatedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
+  if (tt::intel_env::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
+    return false;
+  // A target with bf8 DPAS lowers its DPAS as Xe3P, which does not emulate.
+  if (mod->hasAttr(
+          ttgi::TritonIntelGPUDialect::getSupportDPASWithBF8AttrName()))
+    return false;
+  if (op.getAElemType() != tt::ScaleDotElemType::E2M1 ||
+      op.getBElemType() != tt::ScaleDotElemType::E2M1 || !op.getLhsKPack() ||
+      !op.getRhsKPack())
+    return false;
+  RankedTensorType retTy = op.getType();
+  if (retTy.getRank() != 2 || !retTy.getElementType().isF32())
+    return false;
+  if (ttg::TritonGPUDialect::getThreadsPerWarp(mod) != 16)
+    return false;
+  std::optional<ttgi::DpasEncodingAttr::DPASCapability> dpasCap =
+      ttgi::DpasEncodingAttr::getDPASCapability(mod);
+  if (!dpasCap || dpasCap->executionSize != 16 || dpasCap->systolicDepth != 8 ||
+      dpasCap->repeatCount != 8)
+    return false;
+  // One emulated instruction is an int8-shaped M=8 x N=16 x K=64 (fp4) tile.
+  int64_t m = retTy.getShape()[0], n = retTy.getShape()[1];
+  int64_t kBytes = op.getA().getType().getShape()[1];
+  if (m < 8 || n < 16 || kBytes % 32 != 0)
+    return false;
+  // The scales are mx ones, e8m0 with one byte per 32 fp4 values along K:
+  // hasBlockScaleDPASScales checks that before this is called.
+  return true;
+}
+
+// The layout of a scale of an emulated mxfp4 dot (see isEmulatedFp4ScaledDot)
+// that gives every thread the scales of the bytes it holds of the packed
+// operand of type \p operandTy: the operand layout with the K coordinate (in
+// bytes) divided by 16, the 16 bytes of one scale block. Lanes and warps that
+// only move within a block hold the same scales; registers that do are
+// dropped, so the scale of an operand register is the scale register whose
+// index is the operand register index without the bits of the dropped
+// registers (the DPAS lowering computes the same). A scale is
+// [non-K, K / 32] for both operands.
+static tt::LinearLayout
+getEmulatedFp4ScaleLayout(RankedTensorType operandTy, unsigned opIdx,
+                          ArrayRef<int64_t> scaleShape) {
+  tt::LinearLayout operandLayout = ttg::toLinearLayout(operandTy);
+  unsigned kDim = opIdx == 0 ? 1 : 0;
+  StringAttr kRegister = StringAttr::get(operandTy.getContext(), "register");
+  tt::LinearLayout::BasesT bases;
+  for (const auto &[inDim, inDimBases] : operandLayout.getBases()) {
+    std::vector<std::vector<int32_t>> newBases;
+    for (const std::vector<int32_t> &basis : inDimBases) {
+      std::vector<int32_t> newBasis = {basis[1 - kDim], basis[kDim] >> 4};
+      if (inDim == kRegister && newBasis[0] == 0 && newBasis[1] == 0)
+        continue;
+      newBases.push_back(std::move(newBasis));
+    }
+    bases[inDim] = std::move(newBases);
+  }
+  SmallVector<StringAttr> outDims =
+      tt::standardOutDimNames(operandTy.getContext(), 2);
+  return tt::LinearLayout(std::move(bases),
+                          {{outDims[0], int32_t(scaleShape[0])},
+                           {outDims[1], int32_t(scaleShape[1])}},
+                          /*requireSurjective=*/true);
+}
+
 template <typename OpTy, typename = std::enable_if_t<llvm::is_one_of<
                              OpTy, tt::DotOp, tt::DotScaledOp>::value>>
 class BlockedToDPAS : public OpRewritePattern<OpTy> {
   using TensorValue = TypedValue<RankedTensorType>;
 
 public:
-  BlockedToDPAS(MLIRContext *context, int benefit, StringRef grfMode)
-      : OpRewritePattern<OpTy>(context, benefit), grfMode(grfMode) {}
+  BlockedToDPAS(MLIRContext *context, int benefit, StringRef grfMode,
+                bool emulateScaledFp4 = false)
+      : OpRewritePattern<OpTy>(context, benefit), grfMode(grfMode),
+        emulateScaledFp4(emulateScaledFp4) {}
 
   LogicalResult matchAndRewrite(OpTy op,
                                 PatternRewriter &rewriter) const override {
@@ -321,6 +401,12 @@ public:
 
     auto funcOp = op->template getParentOfType<FunctionOpInterface>();
     ModuleOp mod = funcOp->template getParentOfType<ModuleOp>();
+    if constexpr (std::is_same_v<OpTy, tt::DotScaledOp>) {
+      if (emulateScaledFp4 && !isEmulatedFp4ScaledDot(op, mod))
+        return rewriter.notifyMatchFailure(
+            op, "dot_scaled is not an emulated mxfp4 dot");
+    }
+
     auto dpasAnalysis = ttgi::DPASAnalysisFactory::createDPASAnalysis(mod);
 
     // Ensure function-wide DPAS applicability.
@@ -338,6 +424,16 @@ public:
         ttgi::DpasEncodingAttr::getDPASCapability(mod);
     if (!dpasCap.has_value())
       return failure();
+    // This pattern only handles tt.dot_scaled on targets with block scale
+    // DPAS, which takes fp8 operands as they are even where the non-scaled
+    // DPAS does not (#8986).
+    if constexpr (std::is_same_v<OpTy, tt::DotScaledOp>) {
+      if (!dpasCap->supportsFP8) {
+        // emplace destroys the current value before it constructs the new one.
+        unsigned executionSize = dpasCap->executionSize;
+        dpasCap.emplace(executionSize, /*dpasSupportsFP8=*/true);
+      }
+    }
 
     // Create a DPAS encoding for the requested number of warps.
     ArrayRef<int64_t> retShape = oldRetType.getShape();
@@ -349,7 +445,7 @@ public:
     auto oldBType = cast<RankedTensorType>(b.getType());
 
     Type elemType = oldAType.getElementType();
-    unsigned opsPerChan = getOpsPerChannel(elemType, mod);
+    unsigned opsPerChan = getOpsPerChannel(elemType, dpasCap->supportsFP8);
 
     // Verify shape for DPAS dot. Does not apply to tt::DotScaledOp.
     if constexpr (std::is_same_v<OpTy, tt::DotOp>) {
@@ -416,24 +512,22 @@ public:
     Value res = nullptr;
     if constexpr (std::is_same<OpTy, tt::DotScaledOp>::value) {
       MLIRContext *ctx = rewriter.getContext();
-      TensorValue scaleA = op.getAScale();
-      if (scaleA) {
-        tt::LinearLayout scaleALayout = BlockScaledDPAStoLinearLayout(
-            scaleA.getType().getShape(), dpasEnc, 3);
-        RankedTensorType newScaleAType = scaleA.getType().cloneWithEncoding(
-            ttg::LinearEncodingAttr::get(ctx, scaleALayout));
-        scaleA = ttg::ConvertLayoutOp::create(rewriter, scaleA.getLoc(),
-                                              newScaleAType, scaleA);
-      }
-      TensorValue scaleB = op.getBScale();
-      if (scaleB) {
-        tt::LinearLayout scaleBLayout = BlockScaledDPAStoLinearLayout(
-            scaleB.getType().getShape(), dpasEnc, 4);
-        RankedTensorType newScaleBType = scaleB.getType().cloneWithEncoding(
-            ttg::LinearEncodingAttr::get(ctx, scaleBLayout));
-        scaleB = ttg::ConvertLayoutOp::create(rewriter, scaleB.getLoc(),
-                                              newScaleBType, scaleB);
-      }
+      auto convertScale = [&](TensorValue scale, unsigned opIdx,
+                              RankedTensorType operandTy) -> TensorValue {
+        if (!scale)
+          return scale;
+        ArrayRef<int64_t> shape = scale.getType().getShape();
+        tt::LinearLayout layout =
+            emulateScaledFp4
+                ? getEmulatedFp4ScaleLayout(operandTy, opIdx, shape)
+                : BlockScaledDPAStoLinearLayout(shape, dpasEnc, opIdx + 3);
+        RankedTensorType newType = scale.getType().cloneWithEncoding(
+            ttg::LinearEncodingAttr::get(ctx, layout));
+        return ttg::ConvertLayoutOp::create(rewriter, scale.getLoc(), newType,
+                                            scale);
+      };
+      TensorValue scaleA = convertScale(op.getAScale(), 0, newAType);
+      TensorValue scaleB = convertScale(op.getBScale(), 1, newBType);
       auto newOp = tt::DotScaledOp::create(
           rewriter, op.getLoc(), newRetType, a, b, newAcc, scaleA, scaleB,
           op.getAElemType(), op.getBElemType(), op.getFastMath());
@@ -453,6 +547,9 @@ public:
 
 private:
   std::string grfMode;
+  // Whether tt.dot_scaled ops are only converted when they are emulated
+  // mxfp4 dots (targets without block-scaled DPAS).
+  bool emulateScaledFp4;
 
   /// True if B plus the accumulator of the dot do not fit in \p grfEntries.
   static bool exceedsRegistersWhenDuplicated(
@@ -1141,11 +1238,11 @@ static void transposeDotScaledOp(ModuleOp m) {
 // used outside it. It ends at leaves that are cheap to transpose: splats and
 // splat constants, expand_dims of a rank-1 value (the axis swaps), tt.trans
 // (it cancels), descriptor loads (when RemoveLayoutConversions later gives each
-// use its own load, OptimizeDotOperands makes trans(load) a column-major load;
-// otherwise the transpose stays), select conditions (one tt.trans of the mask)
-// and values defined outside the block (transposed once there). Every new value
-// takes the type tt.trans infers for the old one, so the types seen by the
-// users of the transposes do not change.
+// use its own load, LowerTo2DBlockLoad folds trans(load) into a transposed 2D
+// block load; otherwise the transpose stays), select conditions (one tt.trans
+// of the mask) and values defined outside the block (transposed once there).
+// Every new value takes the type tt.trans infers for the old one, so the types
+// seen by the users of the transposes do not change.
 namespace {
 
 constexpr std::array<int32_t, 2> transposeOrder = {1, 0};
@@ -1196,11 +1293,11 @@ tt::DotOp getDotFedAsA(tt::TransOp trans) {
 
 // The shape check of BlockedToDPAS for `dot` with result shape `shape`.
 bool fitsDPASShape(tt::DotOp dot, ArrayRef<int64_t> shape,
-                   const ttgi::DpasEncodingAttr::DPASCapability &dpasCap,
-                   ModuleOp mod) {
+                   const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
   RankedTensorType aType = dot.getA().getType();
-  return isDPASDotShape(shape, aType.getShape().back(), dpasCap,
-                        getOpsPerChannel(aType.getElementType(), mod));
+  return isDPASDotShape(
+      shape, aType.getShape().back(), dpasCap,
+      getOpsPerChannel(aType.getElementType(), dpasCap.supportsFP8));
 }
 
 bool isFreeLeaf(Operation *def) {
@@ -1283,8 +1380,7 @@ struct TransposeRegion {
 
 std::optional<TransposeRegion>
 collectRegion(ArrayRef<tt::TransOp> roots,
-              const ttgi::DpasEncodingAttr::DPASCapability &dpasCap,
-              ModuleOp mod) {
+              const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
   Block *block = roots.front()->getBlock();
   TransposeRegion region;
   region.roots.assign(roots.begin(), roots.end());
@@ -1338,8 +1434,8 @@ collectRegion(ArrayRef<tt::TransOp> roots,
     if (!dot)
       continue;
     ArrayRef<int64_t> shape = dot.getType().getShape();
-    if (fitsDPASShape(dot, shape, dpasCap, mod) &&
-        !fitsDPASShape(dot, {shape[1], shape[0]}, dpasCap, mod))
+    if (fitsDPASShape(dot, shape, dpasCap) &&
+        !fitsDPASShape(dot, {shape[1], shape[0]}, dpasCap))
       return std::nullopt;
   }
 
@@ -1548,13 +1644,12 @@ void foldTransposeIntoProducers(ModuleOp mod) {
           !isa<tt::FuncOp, scf::ForOp>(trans->getParentOp()))
         return;
       tt::DotOp dot = getDotFedAsA(trans);
-      if (dot && fitsDPASShape(dot, dot.getType().getShape(), *dpasCap, mod) &&
+      if (dot && fitsDPASShape(dot, dot.getType().getShape(), *dpasCap) &&
           sliceHasDot(trans))
         rootsPerBlock[trans->getBlock()].push_back(trans);
     });
     for (auto &[block, roots] : rootsPerBlock) {
-      std::optional<TransposeRegion> region =
-          collectRegion(roots, *dpasCap, mod);
+      std::optional<TransposeRegion> region = collectRegion(roots, *dpasCap);
       if (!region) {
         LDBG("fold-trans: region rejected in block of " << *roots.front());
         continue;
@@ -1600,6 +1695,9 @@ public:
       patterns.add<BlockedToDPAS<tt::DotScaledOp>>(context, benefitDefault + 1,
                                                    grfMode);
       patterns.add<UpcastScaledBlocked>(context, benefitDefault + 1);
+    } else {
+      patterns.add<BlockedToDPAS<tt::DotScaledOp>>(
+          context, benefitDefault + 1, grfMode, /*emulateScaledFp4=*/true);
     }
     ttgi::populateDecomposeScaledBlockedPatterns(patterns, benefitDefault);
     if (applyPatternsGreedily(mod, std::move(patterns)).failed())

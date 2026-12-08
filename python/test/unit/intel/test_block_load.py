@@ -7,7 +7,7 @@ from functools import partial
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_compile_warmup, is_xpu
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 
 # ---------------------------------------------------------------------------
@@ -17,8 +17,8 @@ from triton._internal_testing import is_compile_warmup, is_xpu
                          [[256, 64], [256, 32], [128, 32], [128, 16], [128, 8], [64, 64], [64, 32], [32, 32], [16, 64]])
 @pytest.mark.parametrize("dtype_str", ["float32", "float16", "int8"])
 @pytest.mark.skipif(not is_xpu(), reason="Block descriptor tests are specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 @pytest.mark.enable_warmup
 def test_block_tdesc_load_dpas_layout(M, N, dtype_str, device, tmp_path: pathlib.Path):
     """Load A and B matrices through tensor descriptors with DPAS dot_op encoding.
@@ -125,8 +125,7 @@ def test_block_tdesc_load_dpas_layout(M, N, dtype_str, device, tmp_path: pathlib
 @pytest.mark.parametrize("TRANSPOSE_B", [True, False])
 @pytest.mark.skipif(not is_xpu(), reason="Block descriptor tests are specific to the XPU backend")
 @pytest.mark.xfail(
-    not (triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io']
-         and triton.runtime.driver.active.get_current_target().arch['has_subgroup_matrix_multiply_accumulate']),
+    not (xpu_properties()['has_2d_block_io'] and xpu_properties()['has_subgroup_matrix_multiply_accumulate']),
     reason="Block loads and/or DPAS not supported on this architecture", run=False)
 @pytest.mark.enable_warmup
 def test_block_tdesc_dot_product(BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP_SIZE_M, TRANSPOSE_A, TRANSPOSE_B,
@@ -253,29 +252,34 @@ def test_block_tdesc_dot_product(BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, GROUP
 # ---------------------------------------------------------------------------
 @pytest.mark.skipif(not is_xpu(), reason="Block descriptor tests are specific to the XPU backend")
 @pytest.mark.xfail(
-    not (triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io']
-         and triton.runtime.driver.active.get_current_target().arch['has_subgroup_matrix_multiply_accumulate']),
+    not (xpu_properties()['has_2d_block_io'] and xpu_properties()['has_subgroup_matrix_multiply_accumulate']),
     reason="Block loads and/or DPAS not supported on this architecture", run=False)
 @pytest.mark.parametrize("threads_per_warp", [16, 32])
 def test_block_tdesc_column_major_load(threads_per_warp, device, tmp_path: pathlib.Path):
-    """Verify that a column_major descriptor load correctly loads a transposed matrix.
+    """Verify that a descriptor load transposed by tt.trans correctly loads a transposed matrix.
 
     B is stored in physical memory as [N, K] row-major (N rows, K contiguous
-    columns).  The descriptor shape is therefore [N, K], and the tensor
-    descriptor load uses ``ttig.block_io = "column_major"`` to indicate that the
-    result type is tensor<K x N> (the last two descriptor dimensions are
-    permuted to align with the result type).
+    columns).  The descriptor shape is therefore [N, K]; the load reads the
+    [N, K] block and tt.trans makes it tensor<K x N>.
 
     The test constructs a single-tile TTGIR matmul kernel that loads A
     row-major and B column-major, computes C = A × B, and stores the result.
     The output is verified against ``torch.mm(A, B_stored.T)``.
     """
     M, K, N = 64, 32, 64
+    # The layout whose tt.trans is #dot1.
+    trans_b = {
+        16:
+        "#ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[16, 0], [0, 0], [0, 0]], block = []}>",
+        32:
+        "#ttg.linear<{register = [[0, 1], [0, 4], [0, 8], [0, 16], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 2]], warp = [[16, 0], [0, 0], [0, 0]], block = []}>",
+    }[threads_per_warp]
 
     ir = f"""
     #dpas = #ttig.dpas<{{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = {threads_per_warp}, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}}>
     #dot0 = #ttg.dot_op<{{opIdx = 0, parent = #dpas, kWidth=1}}>
     #dot1 = #ttg.dot_op<{{opIdx = 1, parent = #dpas, kWidth=2}}>
+    #trans_b = {trans_b}
     module attributes {{ttig.min_sg_size = 16 : i32, ttig.support_bfloat16_conversion, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io, "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = {threads_per_warp} : i32}} {{
         tt.func public @column_major_load_tpw{threads_per_warp}(%a_ptr: !tt.ptr<f16> {{tt.divisibility = 16 : i32}},
                                                                 %b_ptr: !tt.ptr<f16> {{tt.divisibility = 16 : i32}},
@@ -294,14 +298,13 @@ def test_block_tdesc_column_major_load(threads_per_warp, device, tmp_path: pathl
             %a = tt.descriptor_load %desc_a [%c0_i32, %c0_i32] {{ttig.block_io = "row_major"}}
                  : !tt.tensordesc<{M}x{K}xf16> -> tensor<{M}x{K}xf16, #dot0>
 
-            // B stored as [{N}, {K}] row-major in memory (N rows, K contiguous cols).
-            // column_major load: the permuteDescDim logic swaps the last two descriptor
-            // dimensions before extracting surface parameters, so the result is
-            // tensor<{K}x{N}xf16, #dot1> (the transposed view of the [{N},{K}] storage).
+            // B stored as [{N}, {K}] row-major in memory (N rows, K contiguous cols),
+            // transposed to tensor<{K}x{N}xf16, #dot1> after the load.
             %desc_b = tt.make_tensor_descriptor %b_ptr, [%cN_i32, %cK_i32], [%cK_i64, %c1_i64]
                       : !tt.ptr<f16>, !tt.tensordesc<{N}x{K}xf16>
-            %b = tt.descriptor_load %desc_b [%c0_i32, %c0_i32] {{ttig.block_io = "column_major"}}
-                 : !tt.tensordesc<{N}x{K}xf16> -> tensor<{K}x{N}xf16, #dot1>
+            %b_nk = tt.descriptor_load %desc_b [%c0_i32, %c0_i32] {{ttig.block_io = "row_major"}}
+                    : !tt.tensordesc<{N}x{K}xf16> -> tensor<{N}x{K}xf16, #trans_b>
+            %b = tt.trans %b_nk {{order = array<i32: 1, 0>}} : tensor<{N}x{K}xf16, #trans_b> -> tensor<{K}x{N}xf16, #dot1>
 
             // C = A x B  (dimensions: [{M},{K}] x [{K},{N}] -> [{M},{N}])
             %C_init = arith.constant dense<0.000000e+00> : tensor<{M}x{N}xf32, #dpas>
@@ -332,12 +335,13 @@ def test_block_tdesc_column_major_load(threads_per_warp, device, tmp_path: pathl
 
     kernel[(1, 1, 1)](A, B_stored, C)
 
-    # C should equal A x B_stored.T  (since B was loaded via column_major).
+    # C should equal A x B_stored.T  (since B was transposed after the load).
     expected = torch.mm(A.to(torch.float32), B_stored.to(torch.float32).T)
     torch.testing.assert_close(C, expected, atol=1e-1, rtol=1e-2)
     assert 'spirv_Subgroup2DBlockStoreINTEL' in llir or 'GenISA.LSC2DBlockWrite' in llir
-    load_count = llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
-    assert load_count >= 2
+    # B and its tt.trans become one transposed 2D block load.
+    assert 'spirv_Subgroup2DBlockLoadTransposeINTEL' in llir or re.search(
+        r'GenISA\.LSC2DBlockRead\.\w+\([^)]*i1 true, i1 \w+, i32 \d+\)', llir)
 
 
 # ---------------------------------------------------------------------------
@@ -381,8 +385,8 @@ ROW_LIMIT_BOUNDS = [
     # overflow-safe i64 height runs; every row is valid.
     [(2**33, True)])
 @pytest.mark.skipif(not is_xpu(), reason="Row-limit zero fill is specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 @pytest.mark.enable_warmup
 def test_row_limit_zero_fill(bound, i64, device):
     BM, BK, num_tiles = 32, 64, 4
@@ -432,8 +436,8 @@ def row_limit_dot_rank3_kernel(a_ptr, eye_ptr, out_ptr, bound, batch_bound, K: t
 @pytest.mark.parametrize("bound", [70, 64, 33, 3, 0, 128])
 @pytest.mark.parametrize("batch_bound", [2, 1, 0])
 @pytest.mark.skipif(not is_xpu(), reason="Row-limit zero fill is specific to the XPU backend")
-@pytest.mark.xfail(not triton.runtime.driver.active.get_current_target().arch['has_subgroup_2d_block_io'],
-                   reason="Block loads not supported on this architecture", run=False)
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
 @pytest.mark.enable_warmup
 def test_row_limit_zero_fill_rank3(bound, batch_bound, device):
     BB, BM, BK, num_tiles = 2, 32, 64, 4

@@ -406,10 +406,10 @@ private:
 
     tt::TensorDescType descTy = makeTensorDescOp->getResult().getType();
     auto tensorTy = cast<RankedTensorType>(descTy.getBlockType());
-    // `tt.descriptor_load` only requires a matching element type and count, so
-    // the block shape may differ from the loaded shape (e.g. a rank-reducing
-    // load). The collapsed dimension is found in the loaded shape while the
-    // fusion indexes the descriptor's shape/strides, so the two must agree.
+    // The loaded shape may drop leading unit dims of the block shape (a
+    // rank-reducing load). The collapsed dimension is found in the loaded shape
+    // while the fusion indexes the descriptor's shape/strides, so the two must
+    // agree.
     if (!llvm::equal(tensorTy.getShape(), descLoadOp.getType().getShape()))
       return false;
 

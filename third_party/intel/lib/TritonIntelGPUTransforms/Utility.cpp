@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "triton/Analysis/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -575,7 +576,7 @@ LogicalResult getConvertBackwardSlice(
   DenseSet<std::pair<OpOperand *, Attribute>> seen;
   SmallVector<std::pair<OpOperand *, Attribute>> queue;
 
-  bool enableForLoopSupport = mlir::triton::tools::getBoolEnv(
+  bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
   auto enqueue = [&](OpOperand &operand, Attribute encoding) {
@@ -632,12 +633,17 @@ LogicalResult getConvertBackwardSlice(
         return failure();
     slice.insert(currentValue);
 
+    // If there is already an existing conversion to the target layout, we don't
+    // need to propagate to the operands. This is per-use rather than per-value,
+    // so if another use fails the check, we may still traverse the operands.
     Value existing;
     if (getExistingConversion &&
         (existing = getExistingConversion(*currentValueUse, encoding))) {
+      // Upstream dropped this check. Keep it so that a slice that also
+      // needs `existing` in another encoding fails.
       if (failed(updateLayout(existing, encoding)))
         return failure();
-      currentValue = existing;
+      continue;
     }
     if (auto forOp = currentValue.getDefiningOp<scf::ForOp>()) {
       if (stopPropagation && stopPropagation(forOp))

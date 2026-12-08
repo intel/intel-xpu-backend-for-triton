@@ -190,6 +190,19 @@ def is_xpu():
     return False if target is None else target.backend == "xpu"
 
 
+def xpu_properties(target=None) -> dict:
+    """
+    The Intel backend's properties for `target` (default: the current device's target): the capabilities and
+    per-arch policies (`grf_modes`, `max_grf_mode`, ...) the compiler decides from, the same for every way a target
+    is built. Tests key on these, or on the compiled kernel's own decision, rather than on the arch name.
+    """
+    from triton.compiler.compiler import make_backend
+    # The driver, not `get_current_target()`, which is None under the interpreter.
+    return make_backend(target or triton.runtime.driver.active.get_current_target()).properties
+
+
+# Arch-name checks. They read the driver-only 'arch' key and do not say what the compiler decides: prefer
+# `xpu_properties()` or the compiled kernel (TTGIR `ttig.*` attributes, `metadata`). Kept for out-of-tree callers.
 def is_xpu_arl_h():
     target = get_current_target()
     return target is not None and target.backend == 'xpu' and target.arch["arch"] == 'arl_h'

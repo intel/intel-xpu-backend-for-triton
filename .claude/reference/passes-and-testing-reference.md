@@ -107,7 +107,6 @@ Module attributes for device capabilities are listed in `intel-gpu-hardware.md` 
 |------|----------|---------|------|
 | AccelerateMatmul | `tritonintelgpu-accelerate-matmul` | OpRewritePattern (greedy) | DPASAnalysis |
 | MaterializeBlockPointer | `tritonintelgpu-materialize-block-pointer` | Manual walk + annotation | `support_2d_block_io` |
-| OptimizeDotOperands | `tritonintelgpu-optimize-dot-operands` | OpRewritePattern (greedy) | — |
 | RemoveLayoutConversions | `tritonintelgpu-remove-layout-conversions` | Multi-stage (walk + greedy) | — |
 | ReduceDataDuplication | `tritonintelgpu-reduce-data-duplication` | OpRewritePattern (greedy) | — |
 | Pipeline | `tritonintelgpu-pipeline` | Loop transform + options | `support_2d_block_io` |
@@ -169,7 +168,6 @@ TTIR passes:
 
 TTGIR passes:
 - `-tritonintelgpu-accelerate-matmul`
-- `-tritonintelgpu-optimize-dot-operands`
 - `-tritonintelgpu-remove-layout-conversions`
 - `-tritonintelgpu-materialize-block-pointer`
 - `-tritonintelgpu-pipeline`
@@ -225,6 +223,8 @@ module attributes {
 
 ### Architecture Detection Functions
 
+Kept for out-of-tree callers; in python/test, tutorials, benchmarks and utils use `xpu_properties()` or the compiled kernel instead (pre-commit hook `no-xpu-arch-name-checks`).
+
 From `triton/_internal_testing.py`:
 
 ```python
@@ -249,6 +249,7 @@ is_xpu_xe3p()    # Same as is_xpu_cri()
 ### Device Capability Checks
 
 From `triton/_internal_testing.py`:
+- `xpu_properties(target=None)`: the Intel backend's properties for `target` (default: the current device), the keys the compiler decides from
 - `check_type_supported(dtype, device)` — xfails on unsupported dtypes (e.g., float64)
 - `check_threads_supported(num_warps, threads_per_warp, device)` — xfails on unsupported warp/workgroup sizes
 

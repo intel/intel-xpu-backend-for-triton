@@ -32,11 +32,21 @@ class _CompilationFailedError(_UnsupportedPreloadError):
     pass
 
 
+def _cache_invalidating_env_vars():
+    """The cache-invalidating env vars that are set: core's, plus each backend's (those enter only its hash())."""
+    from triton._C.libtriton import get_cache_invalidating_env_vars
+    from triton.backends import backends
+
+    environment = dict(get_cache_invalidating_env_vars())
+    for backend in backends.values():
+        if get := getattr(backend.compiler, "get_cache_invalidating_env_vars", None):
+            environment.update(get())
+    return environment
+
+
 @contextmanager
 def _cache_invalidating_environment(environment):
-    from triton._C.libtriton import get_cache_invalidating_env_vars
-
-    previous = get_cache_invalidating_env_vars()
+    previous = _cache_invalidating_env_vars()
     changed_names = previous.keys() | environment.keys()
     previous_raw = {name: os.environ.get(name) for name in changed_names}
     try:
@@ -433,11 +443,9 @@ class ProcessPoolWarmupDispatcher:
             output.write(json.dumps({"phase": phase, "test": test}, sort_keys=True) + "\n")
 
     def dispatch(self, *args, kernel, grid, test, **kwargs):
-        from triton._C.libtriton import get_cache_invalidating_env_vars
-
         with self._capture_lock:
             instrumentation_mode = triton.knobs.compilation.instrumentation_mode
-            environment = get_cache_invalidating_env_vars()
+            environment = _cache_invalidating_env_vars()
             captures = self._capture_preloads(
                 instrumentation_mode,
                 environment,
@@ -475,14 +483,12 @@ class ProcessPoolWarmupDispatcher:
 
     def dispatch_ir(self, path, *, options, test):
         """Queue the compilation of a textual IR kernel file, as `triton.compile(path)` would do."""
-        from triton._C.libtriton import get_cache_invalidating_env_vars
-
         with open(path, encoding="utf-8") as input_file:
             ir_text = input_file.read()
         extension = os.path.splitext(path)[1][1:]
         options = dict(options or {})
         with self._capture_lock:
-            environment = get_cache_invalidating_env_vars()
+            environment = _cache_invalidating_env_vars()
             instrumentation_mode = triton.knobs.compilation.instrumentation_mode
             phase = self.current_phase
             # Record before the dedupe check, as `dispatch` does: a test reusing an already
