@@ -27,9 +27,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-env:
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}
-
 jobs:
   build:
     name: Build PyTorch
@@ -73,5 +70,6 @@ jobs:
 
       - name: Clean up workspace
         if: ${{ always() }}
+        shell: bash
         run: |
-          Remove-Item -LiteralPath ${{ env.NEW_WORKSPACE }} -Force -Recurse -ErrorAction Ignore
+          rm -rf /c/gh${{ github.run_id }} || true
