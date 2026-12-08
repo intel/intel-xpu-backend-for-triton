@@ -386,7 +386,7 @@ static bool isEmulatedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
 // decomposed into an upcast and a tt.dot. An mxfp4 x bf16 or fp16 dot is not
 // emulated (see transposeDotScaledOp).
 static bool isEmulatedMixedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
-  if (tt::tools::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
+  if (tt::intel_env::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
     return false;
   // A target with bf8 DPAS lowers its DPAS as Xe3P, which does not emulate.
   if (mod->hasAttr(
