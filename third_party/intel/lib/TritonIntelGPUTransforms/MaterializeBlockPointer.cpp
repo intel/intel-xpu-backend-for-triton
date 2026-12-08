@@ -6,6 +6,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -45,8 +46,9 @@ namespace {
 /// cannot correctly handle the [H,W] register-strides-rows encoding produced
 /// by the 1D->2D reshape rewrites.
 static bool isBlockIOForAllLayoutsExplicitlyDisabled() {
-  auto enableBlockIOForAllLayout = tt::tools::isEnvValueBool(
-      tt::tools::getStrEnv("TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
+  auto enableBlockIOForAllLayout =
+      tt::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+          "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
   return enableBlockIOForAllLayout.has_value() &&
          !enableBlockIOForAllLayout.value();
 }

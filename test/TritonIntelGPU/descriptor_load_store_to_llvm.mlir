@@ -594,10 +594,12 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// The column-major remap happens in value space, before the rank shift.
+// A rank-reducing load transposed by tt.trans still vectorizes along its
+// contiguous dim.
 
 #blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [2, 8], warpsPerCTA = [1, 1], order = [0, 1]}>
 
+#blocked_t0 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 2], warpsPerCTA = [1, 1], order = [1, 0]}>
 module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_predicated_io"} {
   // CHECK-LABEL: llvm.func spir_kernelcc @rank_reducing_colmaj_load_vectorized
   tt.func public @rank_reducing_colmaj_load_vectorized(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %arg1: i32, %arg2: i32, %arg3: i64 {tt.divisibility = 16 : i32}) -> tensor<8x16xf32, #blocked> {
@@ -606,7 +608,8 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
     %c1_i64 = arith.constant 1 : i64
     %desc = tt.make_tensor_descriptor %arg0, [%arg2, %arg2, %c8_i32], [%arg3, %arg3, %c1_i64] : <f32>, <1x16x8xf32>
     // CHECK-COUNT-2: triton_gen.predicated_load {{.*}} : (!llvm.ptr<1>, i1, vector<4xi32>) -> vector<4xi32>
-    %l = tt.descriptor_load %desc[%arg1, %c0_i32, %c0_i32] {ttig.block_io = "column_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<1x16x8xf32> -> tensor<8x16xf32, #blocked>
+    %bt1 = tt.descriptor_load %desc[%arg1, %c0_i32, %c0_i32] {ttig.block_io = "row_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<1x16x8xf32> -> tensor<16x8xf32, #blocked_t0>
+    %l = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<16x8xf32, #blocked_t0> -> tensor<8x16xf32, #blocked>
     tt.return %l : tensor<8x16xf32, #blocked>
   }
 }
@@ -714,85 +717,6 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
     // Outside the loop: constant-0 offsets, also block-level.
     %ret = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<4x4xf32> -> tensor<4x4xf32, #blocked>
     tt.return %ret : tensor<4x4xf32, #blocked>
-  }
-}
-
-// -----
-
-// Test column_major descriptor load with MIXED divisibility of inner dims:
-// This exercises the permuteDescDim path in LoadStoreOpToLLVM.cpp.
-//
-// Descriptor shape=[17, 16], block_shape=[16, 8].
-// The column_major flag swaps the inner two dims before the load, so:
-//   - result tensor shape is [8, 16] (desc[1], desc[0])
-//   - result dim0 maps to desc dim1: shape=16, offset=8 → blockLevelDims
-//   - result dim1 maps to desc dim0: shape=17, offset=0 → perElementDims
-//
-// Descriptor divisibility analysis (before the inner-dim swap):
-//   desc dim0: shape=17 NOT divisible by block_shape[0]=16 → per-element
-//   desc dim1: shape=16 divisible by block_shape[1]=8, offset=8 div by 8 → block-level
-//
-// After permuteDescDim swaps the inner dims, the CORRECT output maps:
-//   result dim0 (= desc dim1) → block-level: icmp uses base offset 8 directly
-//   result dim1 (= desc dim0) → per-element: icmp uses (per_thread + 0)
-//
-// NOTE: This test is written for the CORRECT post-fix expected output.
-// The current code has a bug in how permuteDescDim remaps blockLevelDims /
-// perElementDims. With the bug, the output SWAPS the classifications:
-//   result dim0 → per-element (per_thread + 8) vs shape 16
-//   result dim1 → block-level (0 directly) vs shape 17
-// The CHECK patterns below document the CORRECT behavior. They will FAIL until
-// the companion permuteDescDim bug-fix is applied to LoadStoreOpToLLVM.cpp.
-
-#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [1, 1], order = [1, 0]}>
-
-// Note: ttig.support_2d_block_io is intentionally absent so this op is
-// lowered via the predicated scatter/gather path, not 2D block I/O.
-module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_predicated_io"} {
-  // CHECK-LABEL: llvm.func spir_kernelcc @colmaj_mixed_inner_div
-  tt.func public @colmaj_mixed_inner_div(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> (tensor<8x16xf32, #blocked>) {
-    %c1_i64 = arith.constant 1 : i64
-    %c16_i64 = arith.constant 16 : i64
-    %c17_i32 = arith.constant 17 : i32
-    %c16_i32 = arith.constant 16 : i32
-    %c8_i32 = arith.constant 8 : i32
-    %c0_i32 = arith.constant 0 : i32
-    // desc shape=[17, 16]: dim0 NOT divisible by 16; dim1 divisible by 8.
-    // offset=[0, 8]: both divisible by their respective block sizes.
-
-    %desc = tt.make_tensor_descriptor %arg0, [%c17_i32, %c16_i32], [%c16_i64, %c1_i64] : <f32>, <16x8xf32>
-
-    // COM: -----------------------------------------------------------------------
-    // COM: EXPECTED CHECK PATTERNS (activate once the permuteDescDim fix lands):
-    // COM:
-    // COM:   %[[OFF8:.*]] = llvm.mlir.constant(8 : i32) : i32
-    // COM:   %[[DESC:.*]] = llvm.insertvalue %{{.*}}, %{{.*}}[4] : !llvm.struct<(i64, i64, i64, i64, ptr<1>)>
-    // COM:   %[[SHAPE0:.*]] = llvm.extractvalue %[[DESC]][0] : !llvm.struct<(i64, i64, i64, i64, ptr<1>)>
-    // COM:   %[[SHAPE1:.*]] = llvm.extractvalue %[[DESC]][1] : !llvm.struct<(i64, i64, i64, i64, ptr<1>)>
-    // COM:
-    // COM:   Block-level check for result dim0 (= desc dim1, shape=16, offset=8):
-    // COM:     %[[PSHAPE0:.*]] = llvm.trunc %[[SHAPE1]] : i64 to i32
-    // COM:     llvm.icmp "sge" %[[OFF8]], %{{.*}} : i32
-    // COM:     llvm.icmp "slt" %[[OFF8]], %[[PSHAPE0]] : i32
-    // COM:
-    // COM:   Per-element check for result dim1 (= desc dim0, shape=17, offset=0):
-    // COM:     %[[ELEM1:.*]] = llvm.add %{{.*}}, %{{.*}} : i32
-    // COM:     %[[PSHAPE1:.*]] = llvm.trunc %[[SHAPE0]] : i64 to i32
-    // COM:     llvm.icmp "sge" %[[ELEM1]], %{{.*}} : i32
-    // COM:     llvm.icmp "slt" %[[ELEM1]], %[[PSHAPE1]] : i32
-    // COM:
-    // COM: CURRENT (BUGGY) output swaps the classifications:
-    // COM:   result dim0 → per-element check: add(per_thread, 8) vs shape1=16
-    // COM:   result dim1 → block-level check: constant 0 vs shape0=17
-    // COM: The bug is in how permuteDescDim remaps blockLevelDims/perElementDims
-    // COM: indices via permDimIdx in LoadStoreOpToLLVM.cpp.
-    // COM: -----------------------------------------------------------------------
-
-    // Verify at least the function compiles and emits a predicated load.
-    // CHECK: triton_gen.predicated_load %{{.*}}, %{{.*}}, %{{.*}} {cache_control = Default} : (!llvm.ptr<1>, i1, i32) -> i32
-
-    %3 = tt.descriptor_load %desc[%c0_i32, %c8_i32] {ttig.block_io = "column_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<16x8xf32> -> tensor<8x16xf32, #blocked>
-    tt.return %3 : tensor<8x16xf32, #blocked>
   }
 }
 

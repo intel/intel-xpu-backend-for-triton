@@ -16,5 +16,7 @@ python/test/unit/language/test_conversions.py::test_typeconvert_rounding_edges
 python/test/unit/language/test_conversions.py::test_typeconvert_upcast_fnuz_nan
 # tests NVIDIA E5M2 conversion
 python/test/unit/language/test_conversions.py::test_typeconvert_e5m2_bf16_all_encodings
+# tests NVIDIA float8e4b15 to FP8 conversion
+python/test/unit/language/test_conversions.py::test_typeconvert_e4b15_to_fp8
 # tests NVIDIA saturating FP8 conversion
 python/test/unit/language/test_conversions.py::test_typeconvert_fp8_rounding_edges
