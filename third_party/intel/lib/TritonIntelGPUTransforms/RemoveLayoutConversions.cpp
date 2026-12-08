@@ -1621,9 +1621,30 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // multiple times, producing incorrect results (e.g., double-counting).
     if (!canBeRemat(user))
       continue;
-    if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-        user->hasTrait<OpTrait::Elementwise>())
-      setEncoding(values, user->getResults(), layout, changed, user);
+    if (!user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() &&
+        !user->hasTrait<OpTrait::Elementwise>())
+      continue;
+    // Rewriting a user whose other operands are not available in `layout`
+    // converts each of them, so propagating into it trades the user's convert
+    // for one per operand and leaves the rest of its slice in both layouts.
+    // A narrow [N, 1] load whose result feeds both an address and a
+    // tl.device_assert condition was loaded twice that way (#9094). Still
+    // propagate through a user whose results already have a remat in
+    // `layout`: forwardPropagateRemat does not rewrite it, and its users can
+    // reuse that remat (#8192).
+    auto isAvailable = [&](Value operand) {
+      auto type = dyn_cast<RankedTensorType>(operand.getType());
+      return !type || operand == value || type.getEncoding() == layout ||
+             values.contains(operand) || getRematValue(operand, layout) ||
+             isa_and_nonnull<arith::ConstantOp>(operand.getDefiningOp());
+    };
+    auto hasRemat = [&](Value result) {
+      return static_cast<bool>(getRematValue(result, layout));
+    };
+    if (!llvm::all_of(user->getOperands(), isAvailable) &&
+        !llvm::all_of(user->getResults(), hasRemat))
+      continue;
+    setEncoding(values, user->getResults(), layout, changed, user);
   }
   return changed;
 }
