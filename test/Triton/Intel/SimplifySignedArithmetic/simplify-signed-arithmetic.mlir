@@ -32,7 +32,7 @@ tt.func public @remsi_from_make_range() -> tensor<128xi32> {
 // CHECK-LABEL: @remsi_from_make_range
 // CHECK: %[[RANGE:.*]] = tt.make_range
 // CHECK: %[[C64:.*]] = arith.constant dense<64>
-// CHECK: %[[REM:.*]] = arith.remui %[[RANGE]], %[[C64]]
+// CHECK: %[[REM:.*]] = arith.remsi %[[RANGE]], %[[C64]]
 // CHECK: tt.return %[[REM]]
 }
 
@@ -127,7 +127,7 @@ tt.func public @remsi_from_splat() -> tensor<128xi32> {
 // CHECK: %[[PID:.*]] = tt.get_program_id x
 // CHECK: %[[SPLAT:.*]] = tt.splat %[[PID]]
 // CHECK: %[[C64:.*]] = arith.constant dense<64>
-// CHECK: %[[REM:.*]] = arith.remui %[[SPLAT]], %[[C64]]
+// CHECK: %[[REM:.*]] = arith.remsi %[[SPLAT]], %[[C64]]
 // CHECK: tt.return %[[REM]]
 }
 
@@ -146,7 +146,7 @@ tt.func public @remsi_from_expand_dims() -> tensor<1x128xi32> {
 // CHECK: %[[RANGE:.*]] = tt.make_range
 // CHECK: %[[EXPANDED:.*]] = tt.expand_dims %[[RANGE]]
 // CHECK: %[[C32:.*]] = arith.constant dense<32>
-// CHECK: %[[REM:.*]] = arith.remui %[[EXPANDED]], %[[C32]]
+// CHECK: %[[REM:.*]] = arith.remsi %[[EXPANDED]], %[[C32]]
 // CHECK: tt.return %[[REM]]
 }
 
@@ -167,7 +167,7 @@ tt.func public @remsi_from_broadcast() -> tensor<64x128xi32> {
 // CHECK: %[[EXPANDED:.*]] = tt.expand_dims %[[RANGE]]
 // CHECK: %[[BROADCAST:.*]] = tt.broadcast %[[EXPANDED]]
 // CHECK: %[[C16:.*]] = arith.constant dense<16>
-// CHECK: %[[REM:.*]] = arith.remui %[[BROADCAST]], %[[C16]]
+// CHECK: %[[REM:.*]] = arith.remsi %[[BROADCAST]], %[[C16]]
 // CHECK: tt.return %[[REM]]
 }
 
@@ -213,7 +213,7 @@ tt.func public @typical_triton_indexing() -> tensor<128xi32> {
 // CHECK: %[[SPLAT:.*]] = tt.splat %[[OFFSET]]
 // CHECK: %[[IDX:.*]] = arith.addi %[[SPLAT]], %[[RANGE]]
 // CHECK: %[[C256:.*]] = arith.constant dense<256>
-// CHECK: %[[REM:.*]] = arith.remui %[[IDX]], %[[C256]]
+// CHECK: %[[REM:.*]] = arith.remsi %[[IDX]], %[[C256]]
 // CHECK: tt.return %[[REM]]
 }
 
@@ -1061,4 +1061,25 @@ tt.func public @remsi_over_divui_by_two(%arg0: i32) -> i32 {
 // CHECK-LABEL: @remsi_over_divui_by_two
 // CHECK: arith.divui
 // CHECK: arith.remui
+}
+
+// -----
+
+// A tensor remainder by a power of two stays signed (#9084): as `remui`, LLVM
+// folds `(pid * 64 + lane) % 64` to `lane`, which collapses the kernel into one
+// basic block and hangs IGC's SWSB pass on BMG. Other remainders still convert.
+// CHECK-LABEL: @remsi_tensor_pow2_stays_signed
+tt.func public @remsi_tensor_pow2_stays_signed() -> (tensor<128xi32>, tensor<128xi32>, i32) {
+  %range = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+  %c64 = arith.constant dense<64> : tensor<128xi32>
+  %c48 = arith.constant dense<48> : tensor<128xi32>
+  %pid = tt.get_program_id x : i32
+  %c64s = arith.constant 64 : i32
+  // CHECK: arith.remsi %{{.*}}, %{{.*}} : tensor<128xi32>
+  %pow2 = arith.remsi %range, %c64 : tensor<128xi32>
+  // CHECK: arith.remui %{{.*}}, %{{.*}} : tensor<128xi32>
+  %other = arith.remsi %range, %c48 : tensor<128xi32>
+  // CHECK: arith.remui %{{.*}}, %{{.*}} : i32
+  %scalar = arith.remsi %pid, %c64s : i32
+  tt.return %pow2, %other, %scalar : tensor<128xi32>, tensor<128xi32>, i32
 }

@@ -4,6 +4,7 @@
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/Verifier.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -106,7 +107,26 @@ private:
       typename = std::enable_if_t<llvm::is_one_of<
           OpTy, arith::DivSIOp, arith::RemSIOp, arith::CeilDivSIOp>::value>>
   bool isCandidate(OpTy op) const {
+    if constexpr (std::is_same_v<OpTy, arith::RemSIOp>) {
+      if (isTensorRemByPowerOfTwo(op))
+        return false;
+    }
     return isNonNegative(op.getLhs()) && isStrictlyPositive(op.getRhs());
+  }
+
+  /// `tensor % 2^k`, the `rn % BLOCK_N` of a GEMM template. Left signed on
+  /// purpose (#9084): as `remui`, LLVM folds `(pid * 2^k + lane) % 2^k` to
+  /// `lane`, which collapses the kernel into one basic block and makes IGC
+  /// pick a register allocator whose SWSB hangs on BMG.
+  static bool isTensorRemByPowerOfTwo(arith::RemSIOp op) {
+    if (!isa<RankedTensorType>(op.getType()))
+      return false;
+    Value rhs = op.getRhs();
+    if (auto splat = rhs.getDefiningOp<tt::SplatOp>())
+      rhs = splat.getSrc();
+    APInt divisor;
+    return matchPattern(rhs, m_ConstantInt(&divisor)) &&
+           divisor.isStrictlyPositive() && divisor.isPowerOf2();
   }
 
   /// Helper: Check if select matches pattern: select(x < 0, xor(x, -1), x)

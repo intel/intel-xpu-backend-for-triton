@@ -69,9 +69,9 @@ tt.func @grouped_pid_swizzle(%out: !tt.ptr<i32>) {
 
 // CHECK-LABEL: tt.func @grouped_pid_swizzle
 // CHECK-NOT:     arith.divsi
-// CHECK-NOT:     arith.remsi
 // CHECK:         arith.divui %{{.*}}, %{{.*}} : i32
-// CHECK:         arith.remui %{{.*}}, %{{.*}} : tensor<256xi32>
+// COM: The tensor remainder by a power of two stays signed, see #9084.
+// CHECK:         arith.remsi %{{.*}}, %{{.*}} : tensor<256xi32>
 
 // -----
 
