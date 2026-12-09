@@ -694,6 +694,55 @@ TEST_F(AliasAnalysisTest, ImpureInlineAsmIsPeer) {
               ::testing::Contains(ttgAsmOp.getOperation()));
 }
 
+TEST_F(AliasAnalysisTest, InterfaceTrackedOpIsLocatedAtEffectOperand) {
+  // tt.atomic_store declares its write on its pointer operand.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto value =
+      arith::ConstantOp::create(*builder, loc, builder->getF32FloatAttr(0.0f));
+  auto storeOp = triton::AtomicStoreOp::create(
+      *builder, loc, argA, value, /*mask=*/Value(),
+      triton::MemSemantic::RELAXED, triton::MemSyncScope::GPU);
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(storeOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Not(::testing::Contains(storeOp.getOperation())));
+}
+
+TEST_F(AliasAnalysisTest, CacheEffectDoesNotMakePeer) {
+  // ttig.prefetch reads through its pointer operand; its write to the L2
+  // cache names no operand but is not a global-memory effect.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto prefetchOp = triton::gpu::intel::PrefetchOp::create(
+      *builder, loc, argA, triton::CacheModifier::NONE,
+      triton::EvictionPolicy::NORMAL, /*isVolatile=*/false);
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(prefetchOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Not(::testing::Contains(prefetchOp.getOperation())));
+}
+
 TEST_F(AliasAnalysisTest, NonMemoryOpsDoNotPessimize) {
   // Verify that a function containing only pure ops (no memory effects)
   // does not pessimize aliasing. Two distinct-arg loads should remain
