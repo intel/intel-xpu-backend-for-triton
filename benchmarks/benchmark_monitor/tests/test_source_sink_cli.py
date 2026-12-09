@@ -527,7 +527,9 @@ def test_header_counts_storm_flags_and_pluralises():
     sup = SuppressionResult(storms=(StormDigest("flash-attn", 12, 19.0, 30.0), ))
     text = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), sup))
     assert "1 regressing case tonight (1 series); 0 new, 12 new series folded into storms." in text
-    assert "flash-attn: 12 new, median -19.0%, worst -30.0%" in text
+    assert "flash-attn: 12 new, median 19.0% worse, worst 30.0% worse" in text  # no sign: a family mixes directions
+    sourced = SuppressionResult(storms=(StormDigest("gemm", 10, 8.0, 9.0, "micro"), ))
+    assert "gemm (micro): 10 new" in MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), sourced))
     plain = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), SuppressionResult(new=(v, ))))
     assert "1 regressing case tonight (1 series); 1 new." in plain and "storms" not in plain
 

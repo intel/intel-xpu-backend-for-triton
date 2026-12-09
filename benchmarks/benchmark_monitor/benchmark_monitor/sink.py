@@ -162,6 +162,10 @@ def _families(sup: SuppressionResult, verdicts: Iterable[Verdict] = ()) -> list[
     return sorted(out, key=lambda d: (d["source"], d["family"], str(d["night"])))
 
 
+def _source_tag(source: str) -> str:
+    return f" ({_cell(source)})" if source else ""
+
+
 def _confirmed_families(sup: SuppressionResult, verdicts: Iterable[Verdict] = ()) -> list[str]:
     rows = []
     for d in _families(sup, verdicts):
@@ -180,7 +184,8 @@ def _suppression_lines(sup: SuppressionResult, verdicts: Iterable[Verdict] = ())
     lines += _short_list("Sustained", *_flagged(sup.sustained))
     lines += _short_list("Muted (flip-flop)", *_flagged(sup.muted))
     lines += _short_list("Storms", [
-        f"{_cell(d.family)}: {d.count} new, median {-d.median_drop:+.1f}%, worst {-d.worst_drop:+.1f}%"
+        f"{_cell(d.family)}{_source_tag(d.source)}: {d.count} new, "
+        f"median {d.median_drop:.1f}% worse, worst {d.worst_drop:.1f}% worse"  # mixed metric directions: no sign
         for d in sup.storms
     ])
     lines += _short_list("Suspect sources", [f"{_cell(src)}: {_cell(why)}" for src, why in sorted(sup.suspect.items())])
