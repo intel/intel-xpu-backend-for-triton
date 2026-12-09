@@ -249,7 +249,7 @@ jobs:
           E2E_DTYPE=${{ inputs.dtype }}
           PYTHON_VERSION=$PYTHON_VERSION
           PYTORCH_REPO=pytorch/pytorch
-          PYTORCH_COMMIT_ID=$(<.github/pins/pytorch.txt)"
+          PYTORCH_COMMIT_ID=$PYTORCH_COMMIT_ID
           PYTORCH_VERSION=$PYTORCH_VERSION
           BENCHMARK_REPO=$BENCHMARK_REPO
           BENCHMARK_COMMIT_ID=$BENCHMARK_COMMIT_ID
