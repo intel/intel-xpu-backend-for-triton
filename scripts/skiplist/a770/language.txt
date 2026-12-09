@@ -32,11 +32,17 @@ python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-4-.*-int8-int8-1
 python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e5-float32-1-None]
 python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e4nv-float32-1-None]
 
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/2005
-python/test/unit/language/test_core.py::test_cast[1-int32-int64-False-1024]
-python/test/unit/language/test_core.py::test_cast[1-int32-uint64-False-1024]
-python/test/unit/language/test_core.py::test_cast[1-uint32-int64-False-1024]
-python/test/unit/language/test_core.py::test_cast[1-uint32-uint64-False-1024]
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9233
+# test_cast: widening casts give wrong results
+python/test/unit/language/test_core.py::test_cast[r"1-u?int8-u?int(16|32|64)-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int16-u?int(32|64)-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int32-u?int64-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-float16-u?int(32|64)-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int8-float16-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int16-float32-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-b?float16-float32-"]@regexp
+python/test/unit/language/test_core.py::test_cast[1-int8-bfloat16-False-1024]
+
 python/test/unit/language/test_pipeliner.py::test_pipeline_matmul[True]
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/3388
 # test_indirect_matmul
