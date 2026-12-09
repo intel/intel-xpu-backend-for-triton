@@ -235,9 +235,11 @@ enum class CandidateResult { Accepted, Declined, Exhausted };
 enum class ScalarHandling { LookThrough, SplatLeaves };
 
 /// What a wrap obligation needs. `Check` discharges it statically or guards
-/// it. `AssumeNoSignedWrap` treats signed overflow as undefined, as C does and
-/// as Triton's overflow sanitizer checks for its default arithmetic, so every
-/// wrap obligation holds; `NonNegative` obligations are still proven.
+/// it. `AssumeNoSignedWrap` is for a caller that guarantees no traversed add,
+/// subtract or multiply wraps as signed, so the wrap obligations of those
+/// operations hold. `NonNegative` obligations are still proven, as is the wrap
+/// obligation of an unsigned loop's IV-stepping iter_arg, which no operation
+/// computes.
 enum class WrapHandling { Check, AssumeNoSignedWrap };
 
 class SymbolicBoundsProver {

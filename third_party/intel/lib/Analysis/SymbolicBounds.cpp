@@ -993,7 +993,9 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
           quotientInfo[{q, varyingLoopKey(dividend)}] = std::move(info);
         return AffineForm::symbol(q);
       })
-      .Case<arith::RemSIOp>([&](auto op) {
+      .Case<arith::RemSIOp, arith::RemUIOp>([&](auto op) {
+        constexpr bool isUnsigned =
+            std::is_same_v<decltype(op), arith::RemUIOp>;
         std::optional<int64_t> c = getFoldedConstant(op.getRhs());
         if (!c || *c <= 0)
           return giveUp();
@@ -1006,6 +1008,10 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
             normalizeImpl(dividend, ctx, obligations, placement, depth + 1);
         if (x.overflowed())
           return giveUp();
+        if constexpr (isUnsigned) {
+          // Equal to remsi exactly when the dividend is non-negative.
+          obligations.push_back({Obligation::NonNegative, def, x, 0});
+        }
         Symbol q = symbolFor(SymbolKind::Quotient, dividend, *c, placement);
         // Not stored when cut off by the depth cap, as for divsi.
         if (!exhausted && !quotientInfo.count({q, varyingLoopKey(dividend)})) {
@@ -1747,8 +1753,14 @@ bool SymbolicBoundsProver::isLoopIvPlusSmallConstant(arith::AddIOp add,
 
 bool SymbolicBoundsProver::dischargeTier1(const Obligation &o, QueryContext ctx,
                                           CandidateSet &cs) {
-  if (o.kind == Obligation::Wrap && wraps == WrapHandling::AssumeNoSignedWrap)
-    return true;
+  // The exception is an iter_arg's `IV + c` (owned by its loop), which is not
+  // an addition the program performs. In a signed loop it can only leave its
+  // range if the yield's addi wraps.
+  if (o.kind == Obligation::Wrap && wraps == WrapHandling::AssumeNoSignedWrap) {
+    auto loop = dyn_cast_or_null<scf::ForOp>(o.op);
+    if (!loop || !loop.getUnsignedCmp())
+      return true;
+  }
   Bounds b = bound(o.expr, ctx, cs);
   mergePreconditions(cs, b);
   if (b.exhausted) {
