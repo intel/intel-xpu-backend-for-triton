@@ -15,7 +15,6 @@
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/TypeSwitch.h"
 
 namespace ttng = mlir::triton::nvidia_gpu;
 
@@ -25,18 +24,12 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
   using namespace nvidia_gpu;
   // Init, inval and wait execute on the CTA that owns the mbarrier.
   if (gpu::lookupNumCTAs(op) == 1 ||
-      isa<InitBarrierOp, InvalBarrierOp, WaitBarrierOp, CLCLoadResultOp,
-          gpu::AsyncCopyGlobalToLocalOp>(op))
+      isa<InitBarrierOp, InvalBarrierOp, WaitBarrierOp>(op))
     return false;
   if (access.isShared(gpu::SharedKind::Barrier))
     return hasCrossCTAMBarrierUse(cast<gpu::MBarrierOpInterface>(op)) ||
            hasCGABroadcast(cast<gpu::MemDescType>(access.value.getType()));
-  if (access.isShared(gpu::SharedKind::Async))
-    return hasCrossCTAAsyncSharedAccess(op);
-  if (auto store = dyn_cast<AsyncSharedStoreOp>(op))
-    return isCrossCTALoadStore(store.getDst().getType(),
-                               store.getSrc().getType());
-  return hasCrossCTASharedAccess(op).value_or(true);
+  return mayHaveCrossCTAAccess(op);
 }
 
 void SMemData::merge(const SMemData &other) {
@@ -179,10 +172,6 @@ usesStayLocal(Value root,
         calleeReturns.at(root).push_back(use.getOperandNumber());
         continue;
       }
-      // TMEM loads and stores only access the issuing CTA's tensor memory.
-      if (isa<triton::gpu::LocalDeallocOp, ttng::TMEMLoadOp, ttng::TMEMStoreOp>(
-              user))
-        continue;
       // Wait dependencies only keep allocations live.
       if (auto wait = dyn_cast<ttng::WaitBarrierOp>(user);
           wait && wait.getAlloc() != value)
@@ -195,7 +184,7 @@ usesStayLocal(Value root,
           return false;
         continue;
       }
-      if (ttng::hasCrossCTASharedAccess(user).value_or(true))
+      if (ttng::mayHaveCrossCTAAccess(user))
         return false;
     }
   }
@@ -203,7 +192,7 @@ usesStayLocal(Value root,
 }
 
 bool hasRegionLocalUses(Value root) {
-  if (ttng::hasCrossCTASharedAccess(root.getDefiningOp()).value_or(false))
+  if (ttng::mayHaveCrossCTAAccess(root.getDefiningOp()))
     return false;
   DenseMap<Value, SmallVector<unsigned>> calleeReturns;
   return usesStayLocal(root, calleeReturns);
@@ -222,29 +211,30 @@ bool SMemModel::isRegionLocal(Value value) {
          });
 }
 
-bool SMemModel::mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses) {
-  namespace tt = triton;
-  namespace ttg = triton::gpu;
-  namespace tti = triton::instrument;
+// Impure assembly and externs can hide a wait or a notification to a peer.
+bool isOpaqueCall(Operation *op) {
+  return isa<ElementwiseInlineAsmOp, gpu::InlineAsmOp, ExternElementwiseOp>(
+             op) &&
+         !isMemoryEffectFree(op);
+}
 
-  // We may just notify a different WS partition with barriers or global atomics
-  return llvm::TypeSwitch<Operation *, bool>(op)
-      // Atomic loads and polls model a write to prevent elimination.
-      .Case<tt::AtomicLoadOp, tt::AtomicPollOp,
-            tti::ExperimentalGSanAtomicLoadOp>([](auto) { return false; })
-      // Pure inline assembly and extern calls have no payload to publish.
-      .Case<tt::AtomicOpInterface, tt::GridDependencyLaunchDependentsOp,
-            tt::ElementwiseInlineAsmOp, ttg::InlineAsmOp,
-            tt::ExternElementwiseOp>([](auto) { return true; })
-      .Case<ttg::LocalAtomicScatterRMWOp>(
-          [&](auto atomic) { return !isRegionLocal(atomic.getDst()); })
-      .Case<ttg::MBarrierOpInterface>([&](auto) {
-        return llvm::any_of(accesses, [&](const MemoryAccess &access) {
-          return access.isShared(ttg::SharedKind::Barrier) &&
-                 !isRegionLocal(access.value);
-        });
-      })
-      .Default(false);
+// A peer can advance the phase of a counter we are still waiting on.
+// Even a notification through a different counter or a global atomic can
+// tell the peer to proceed.
+bool SMemModel::mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses) {
+  // Atomic loads and polls model a write to prevent elimination.
+  if (isa<AtomicLoadOp, AtomicPollOp, instrument::ExperimentalGSanAtomicLoadOp>(
+          op))
+    return false;
+  if (auto atomic = dyn_cast<gpu::LocalAtomicScatterRMWOp>(op))
+    return !isRegionLocal(atomic.getDst());
+  if (isa<AtomicOpInterface, GridDependencyLaunchDependentsOp>(op) ||
+      isOpaqueCall(op))
+    return true;
+  return llvm::any_of(accesses, [&](const MemoryAccess &access) {
+    return access.isShared(gpu::SharedKind::Barrier) &&
+           !isRegionLocal(access.value);
+  });
 }
 
 static bool scratchBufferUsesWarpSync(Operation *op) {
@@ -436,10 +426,16 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   }
 
   bool hasScratch = allocation.getBufferId(op) != Allocation::InvalidBufferId;
-  fixed = cluster ? FixedSync::fromStages(ttng::getClusterBarrierStages(op),
-                                          coverage(SyncKind::ClusterBarrier))
-                  : FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
-                                          fullBarrier);
+  if (cluster) {
+    // Only explicit strong phases drain native TMEM transfers before joining.
+    auto kind = isa<ttng::ClusterBarrierOp>(op) ? SyncKind::ClusterTMemBarrier
+                                                : SyncKind::ClusterBarrier;
+    fixed = FixedSync::fromStages(ttng::getClusterBarrierStages(op),
+                                  coverage(kind));
+  } else {
+    fixed = FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
+                                  fullBarrier);
+  }
   if (mode == Mode::SynchronizationOnly)
     return {};
 

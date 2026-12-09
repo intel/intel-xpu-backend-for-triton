@@ -4935,6 +4935,39 @@ def test_padded_shared_layout_subslice(interval_pairs, shared_layout, slice_m_of
     assert (output == ref_output).all()
 
 
+@pytest.mark.parametrize("policy", ["tree", "sequential"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int16])
+@pytest.mark.parametrize("keep_dims", [False, True])
+def test_sum_in_thread_policy(policy, dtype, keep_dims):
+    warp_size = ttgl.constexpr(THREADS_PER_WARP)
+
+    @gluon.jit
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def kernel(X, Y, POLICY: ttgl.constexpr, KEEP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, warp_size // 4], [4, 1], [1, 0])
+        rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+        cols = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))
+        x = ttgl.load(X + rows[:, None] * 128 + cols[None, :])
+        x = x.to(Y.dtype.element_ty)
+        result = ttgl.reduce(x, 1, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+        ttgl.static_assert(result.dtype == Y.dtype.element_ty)
+        ttgl.store(Y + (rows[:, None] if KEEP else rows), result)
+
+    values = torch.arange(16 * 128, device="cuda", dtype=torch.int32).reshape(16, 128) % 17
+    if dtype == torch.float16:
+        inp = (values.float() * .125).to(dtype)
+        expected = inp.float().sum(1)
+    else:
+        inp = (values + 1000).to(dtype)
+        expected = inp.to(torch.int32).sum(1, dtype=torch.int32)
+    out = torch.empty_like(expected)
+    kernel[(1, )](inp, out, policy, keep_dims)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("n", [4, 128])
 @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
 @pytest.mark.parametrize("warps_per_cta", [[4, 1], [1, 4]])
@@ -6776,6 +6809,38 @@ def test_shared_gather_cga(num_ctas, broadcast_mask):
     torch.testing.assert_close(out, expected)
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
+def test_shared_reinterpret_resets_cta_offset():
+
+    @gluon.jit
+    def offsets(layout: ttgl.constexpr):
+        row = ttgl.arange(0, 2, layout=ttgl.SliceLayout(1, layout))[:, None]
+        col = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))[None, :]
+        return ttgl.program_id(0) * 256 + row * 128 + col
+
+    @gluon.jit
+    def kernel(x, y, parent: ttgl.constexpr, child: ttgl.constexpr, writer: ttgl.constexpr, reader: ttgl.constexpr):
+        buf = ttgl.allocate_shared_memory(ttgl.int32, [8, 128], parent)
+        # Reinterpret starts a new layout at word 256 in each CTA. Both
+        # views access the same local words, with different warp owners.
+        dst = buf.slice(6, 2)
+        src = buf.slice(4, 4).reinterpret(layout=child).slice(0, 2)
+        dst.store(ttgl.load(x + offsets(writer)))
+        ttgl.store(y + offsets(reader), src.load(reader))
+
+    cols = [[0, 1 << i] for i in range(7)]
+    parent = ttgl.SharedLinearLayout(cols + [[3, 0], [6, 0]], [[2, 0]])
+    child = ttgl.SharedLinearLayout(cols + [[3, 0]], [[2, 0]])
+    writer = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[1, 0]])
+    reader = ttgl.DistributedLinearLayout([], cols[2:], cols[:2], [[1, 0]], [2, 128])
+    x = torch.arange(64 * 256, device="cuda", dtype=torch.int32)
+    y = torch.empty_like(x)
+    compiled = kernel[(64, )](x, y, parent, child, writer, reader, num_ctas=2, num_warps=4)
+    ptx = compiled.asm["ptx"]
+    assert re.search(r"\bbar(?:rier)?\.sync\b", ptx[ptx.index("st.shared"):ptx.index("ld.shared")])
+    torch.testing.assert_close(y, x)
+
+
 @gluon.jit
 def shared_subslice_two_ctas_kernel(
     inp,
@@ -6785,12 +6850,14 @@ def shared_subslice_two_ctas_kernel(
     OP: ttgl.constexpr,
     alloc_layout: ttgl.constexpr,
     tile_layout: ttgl.constexpr,
+    shared_layout: ttgl.constexpr,
 ):
-    shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, order=[1, 0], cga_layout=[[1, 0]])
     alloc_rows = ttgl.arange(0, 4, layout=ttgl.SliceLayout(1, alloc_layout))
     alloc_cols = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, alloc_layout))
     alloc_offsets = alloc_rows[:, None] * 32 + alloc_cols[None, :]
     initial = ttgl.load(inp + alloc_offsets)
+    # The initializer can write a peer's shared memory.
+    ttgl.barrier(cluster=True)
     smem = ttgl.allocate_shared_memory(ttgl.int32, [4, 32], shared_layout, value=initial)
     ttgl.barrier(cluster=True)
 
@@ -6826,15 +6893,26 @@ def shared_subslice_two_ctas_kernel(
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
 @pytest.mark.parametrize("op", ["load", "store", "gather", "scatter", "atomic"])
-def test_shared_subslice_two_ctas(op):
+@pytest.mark.parametrize("skewed", [False, True], ids=["sharded", "skewed"])
+def test_shared_subslice_two_ctas(op, skewed):
     inp = torch.arange(4 * 32, dtype=torch.int32, device="cuda").reshape(4, 32)
     values = torch.arange(2 * 32, dtype=torch.int32, device="cuda").reshape(2, 32) + 1000
     if op == "atomic":
         values.fill_(1)
     result = torch.empty((2, 32), dtype=torch.int32, device="cuda")
     final = torch.empty_like(inp)
-    alloc_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[1, 0]])
-    tile_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[0, 0]])
+    num_warps = 1 if skewed else 4
+    alloc_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, num_warps], [1, 0], cga_layout=[[1, 0]])
+    if skewed:
+        # The low row bit selects the issuing CTA. Slicing at row 2 flips it.
+        shared_layout = ttgl.SharedLinearLayout(
+            offset_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [3, 0]],
+            block_bases=[[1, 0]],
+        )
+        tile_layout = alloc_layout
+    else:
+        shared_layout = ttgl.SwizzledSharedLayout(1, 1, 1, order=[1, 0], cga_layout=[[1, 0]])
+        tile_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, num_warps], [1, 0], cga_layout=[[0, 0]])
 
     compiled = shared_subslice_two_ctas_kernel[(1, )](
         inp,
@@ -6844,13 +6922,14 @@ def test_shared_subslice_two_ctas(op):
         OP=op,
         alloc_layout=alloc_layout,
         tile_layout=tile_layout,
-        num_warps=4,
+        shared_layout=shared_layout,
+        num_warps=num_warps,
         num_ctas=2,
     )
 
     ptx = compiled.asm["ptx"]
     if op in ("load", "gather"):
-        assert "ld.shared::cluster" in ptx
+        assert "barrier.cluster.arrive" in ptx[ptx.rindex("ld.shared::cluster"):]
         expected = inp[2:4]
         if op == "gather":
             expected = expected.reshape(2, 16, 2).flip(-1).reshape(2, 32)
@@ -6865,8 +6944,8 @@ def test_shared_subslice_two_ctas(op):
             assert "st.shared::cluster" in ptx
         else:
             expected[2:4] += values + 1
-            assert "atom.shared::cluster.cluster.relaxed.add.u32" in ptx
-            assert "red.shared::cluster.cluster.relaxed.inc.u32" in ptx
+            assert re.search(r"\batom\.[^;]*shared::cluster\.[^;]*add\.u32", ptx)
+            assert re.search(r"\b(?:atom|red)\.[^;]*shared::cluster\.[^;]*inc\.u32", ptx)
             torch.testing.assert_close(result, inp[2:4], atol=0, rtol=0)
         torch.testing.assert_close(final, expected, atol=0, rtol=0)
 
