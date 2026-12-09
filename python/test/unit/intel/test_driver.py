@@ -303,7 +303,7 @@ def test_find_sycl_skips_oneapi_root(monkeypatch, no_icpx, recwarn, tmp_path: pa
     warned = [str(w.message) for w in recwarn]
     if warns:
         assert any("does not provide SYCL" in m for m in warned), f"half an install was skipped silently: {warned}"
-        # The warning points at the code that looked for SYCL, not into the driver.
+        # The warning points at the code that looked for SYCL, not into `sycl_runtime`.
         assert [w.filename for w in recwarn if "does not provide SYCL" in str(w.message)] == [__file__]
     else:
         assert not warned, f"unexpected warnings: {warned}"
@@ -433,7 +433,7 @@ def _fake_sycl_setup(monkeypatch, tmp_path: pathlib.Path, torch_runtime: str | N
     wheel_root = tmp_path / "venv"
     _make_sycl_install(wheel_root, "libsycl.so.9", headers=torch_headers, wheel=True, header_version=wheel_version)
     monkeypatch.setattr(
-        intel_driver, "_find_sycl_from_wheel", lambda include_dir:
+        sycl_runtime, "_find_sycl_from_wheel", lambda include_dir:
         (include_dir + ([str(wheel_root / "include")] if torch_headers else []), [str(wheel_root / "lib")]))
 
     _fake_torch(monkeypatch, tmp_path, None if torch_runtime is None else (torch_runtime, torch_runtime))
@@ -444,7 +444,7 @@ def _fake_sycl_setup(monkeypatch, tmp_path: pathlib.Path, torch_runtime: str | N
 
 def _fake_loaded_runtime(monkeypatch, loaded: pathlib.Path | None):
     """Makes the copy of PyTorch's runtime the process has loaded look like `loaded` (None: none is)."""
-    monkeypatch.setattr(intel_driver, "_loaded_sycl_runtime", lambda runtime: None if loaded is None else str(loaded))
+    monkeypatch.setattr(sycl_runtime, "_loaded_sycl_runtime", lambda runtime: None if loaded is None else str(loaded))
 
 
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
@@ -491,10 +491,10 @@ def test_find_sycl_with_wheel_without_record(monkeypatch, recwarn, tmp_path: pat
 
     `find_sycl` also looks at the wheel when `icpx` is found, so a missing RECORD must not fail the search.
     """
-    find_sycl_from_wheel = intel_driver._find_sycl_from_wheel
+    find_sycl_from_wheel = sycl_runtime._find_sycl_from_wheel
     oneapi, _, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime=None)
     # The real wheel finder, reading the metadata faked below.
-    monkeypatch.setattr(intel_driver, "_find_sycl_from_wheel", find_sycl_from_wheel)
+    monkeypatch.setattr(sycl_runtime, "_find_sycl_from_wheel", find_sycl_from_wheel)
 
     def metadata(name):
         if name == "intel-sycl-rt":
@@ -504,7 +504,7 @@ def test_find_sycl_with_wheel_without_record(monkeypatch, recwarn, tmp_path: pat
     monkeypatch.setattr(importlib.metadata, "metadata", metadata)
     monkeypatch.setattr(importlib.metadata, "files", lambda name: None)
 
-    assert intel_driver._find_sycl_from_wheel(["include"]) == (["include"], [])
+    assert sycl_runtime._find_sycl_from_wheel(["include"]) == (["include"], [])
     include_dir, sycl_dirs, use_sycl_compiler = intel_driver.find_sycl([])
     assert sycl_dirs == [str(oneapi / "lib")]
     assert use_sycl_compiler
@@ -541,10 +541,10 @@ def _fake_windows_sycl_setup(monkeypatch, tmp_path: pathlib.Path, torch_runtime:
     monkeypatch.delenv("ONEAPI_ROOT", raising=False)
     # The wheel's finder on Windows returns the DLL's `bin` and the import library's `lib`.
     wheel_dirs = [str(wheel_root / "bin"), str(wheel_root / "lib")]
-    monkeypatch.setattr(intel_driver, "_find_sycl_from_wheel", lambda include_dir:
+    monkeypatch.setattr(sycl_runtime, "_find_sycl_from_wheel", lambda include_dir:
                         (include_dir + [str(wheel_root / "include")], wheel_dirs))
     added = []
-    monkeypatch.setattr(intel_driver, "_add_wheel_dll_directory", added.append)
+    monkeypatch.setattr(sycl_runtime, "_add_wheel_dll_directory", added.append)
     libraries = []
     for name in ("torch_xpu.dll", "c10_xpu.dll"):
         library = tmp_path / "torch" / "lib" / name
@@ -1138,7 +1138,7 @@ def test_find_sycl_adds_wheel_dll_directory_only_when_chosen(monkeypatch, tmp_pa
     """The wheel's `bin` becomes a DLL directory of the process only when the helpers use the wheel."""
     _, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime)
     added = []
-    monkeypatch.setattr(intel_driver, "_add_wheel_dll_directory", added.append)
+    monkeypatch.setattr(sycl_runtime, "_add_wheel_dll_directory", added.append)
 
     _, sycl_dirs, _ = intel_driver.find_sycl([])
 
