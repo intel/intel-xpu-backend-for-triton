@@ -821,6 +821,119 @@ def kernel_cache_dir(kernel_hash: str) -> str:
     return cache_dir
 
 
+_MISSING = object()
+
+
+class _HostDescriptorVariants:
+    """Host-side tensor descriptors on a core that does not key them.
+
+    Core compiles a host `TensorDescriptor` argument for its dtype and block shape only, so its kernel assumes
+    nothing about the descriptor's shape, padding or TF32 rounding and gets no 2D block I/O. On the first launch with
+    new descriptor facts this compiles a variant with the backend's descriptor key (the key the fork's core passes)
+    and launches it through the variant's own launcher. A variant that fails to compile or load is not retried, core's
+    kernel runs instead. Consumers that load core's binary themselves get core's kernel, and `warmup()` does not
+    precompile variants.
+    """
+
+    def __init__(self, src, metadata, paths):
+        from triton.compiler import make_backend
+        self.src, self.metadata, self.paths = src, metadata, paths
+        self._backend = make_backend(metadata.target)
+        self.by_facts = {}  # (shape, padding, round) per descriptor -> variant, None if it failed
+        self.by_key = {}  # backend key per descriptor -> variant, None if it failed
+        self.lock = threading.Lock()
+        self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
+
+    @staticmethod
+    def find(src):
+        """`(arg_path, attr_path)` pairs for unkeyed host descriptor arguments: [] in tree (the fork's core keys
+        them), when every descriptor is already keyed, for non-Triton/variant sources, under TRITON_KERNEL_OVERRIDE,
+        or with TRITON_INTEL_HOST_DESC_VARIANTS=0. Matches core's `specialize.cc`, which keys host descriptors
+        regardless of `do_not_specialize`."""
+        fn = getattr(src, "fn", None)
+        if native.in_libtriton or fn is None or getattr(src, "ext", None) != "ttir":
+            return []
+        if getattr(src, "_intel_desc_variant", False) or knobs.compilation.override:
+            return []
+        if os.environ.get("TRITON_INTEL_HOST_DESC_VARIANTS", "1").lower() in ("0", "false"):
+            return []
+        arg_names = getattr(fn, "arg_names", ())
+        name_to_fn_idx = {n: idx for idx, n in enumerate(arg_names)}
+        paths = []
+
+        def visit(ty, arg_path, attr_path):
+            if isinstance(ty, tuple):
+                for j, t in enumerate(ty):
+                    visit(t, arg_path + (j, ), attr_path + (j, ))
+            elif isinstance(ty, str) and ty.startswith("tensordesc"):
+                paths.append((arg_path, attr_path))
+
+        for sig_idx, (name, ty) in enumerate(src.signature.items()):
+            fn_idx = name_to_fn_idx.get(name, sig_idx)
+            visit(ty, (sig_idx, ), (fn_idx, ))
+        attrs = getattr(src, "attrs", None) or {}
+        return [(arg_p, attr_p) for arg_p, attr_p in paths if not attrs.get(attr_p)]
+
+    def select(self, args):
+        descs, facts = [], []
+        for arg_path, _ in self.paths:
+            d = args[arg_path[0]]
+            for j in arg_path[1:]:
+                d = d[j]
+            descs.append(d)
+            # Must mirror every field read by `XPUBackend.get_tensordesc_specialization`.
+            facts += (tuple(d.shape), getattr(d, "padding", None), bool(getattr(d, "round_f32_to_tf32", False)))
+        facts = tuple(facts)
+        variant = self.by_facts.get(facts, _MISSING)
+        if variant is _MISSING:
+            key = tuple(self._backend.get_tensordesc_specialization(d) for d in descs)
+            variant = self.by_key.get(key, _MISSING)
+            if variant is _MISSING:
+                with self.lock:
+                    variant = self.by_key.get(key, _MISSING)
+                    if variant is _MISSING:
+                        variant = self.by_key[key] = self._compile(key)
+                    if len(self.by_facts) < 4096:
+                        self.by_facts[facts] = variant
+            elif len(self.by_facts) < 4096:
+                with self.lock:
+                    if len(self.by_facts) < 4096:
+                        self.by_facts[facts] = variant
+        self._last.variant = variant
+        return variant
+
+    def _compile(self, key):
+        from triton.compiler import compile as triton_compile
+        from .compiler import XPUOptions
+        attrs = dict(self.src.attrs or {})
+        for (_, attr_path), k in zip(self.paths, key):
+            attrs[attr_path] = self._backend.parse_attr(k)
+        src = type(self.src)(self.src.fn, self.src.signature, self.src.constants, attrs)
+        src._intel_desc_variant = True
+        # Reconstruct compile options from metadata (JSON turned tuples into lists;
+        # warp_size/num_warps reflect the post-annotation values recorded by the compiler).
+        options = {
+            k: tuple(v) if isinstance(v, list) else v
+            for k, v in self.metadata._asdict().items()
+            if k in XPUOptions.__dataclass_fields__
+        }
+        try:
+            variant = triton_compile(src, target=self.metadata.target, options=options)
+            variant.run  # noqa: B018 - loads the binary now, so that a load failure falls back here too
+        except Exception as e:  # noqa: BLE001 - whatever fails, core's kernel is already loaded and runs instead
+            warnings.warn(f"triton_intel: {self.metadata.name}: no host descriptor variant for {key} "
+                          f"({type(e).__name__}: {e}), running the generic kernel")
+            return None
+        return variant
+
+
+def launched_kernel(kernel):
+    """The kernel the last launch of `kernel` ran on this thread: its host descriptor variant if any, else `kernel`."""
+    variants = getattr(getattr(kernel, "_run", None), "host_desc_variants", None)
+    last = getattr(variants._last, "variant", None) if variants is not None else None
+    return kernel if last is None else last
+
+
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -851,6 +964,8 @@ class XPULauncher(object):
         self.profile_scratch_align = metadata.profile_scratch_align
         self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
         self._benchmark_state = triton.runtime.driver.active._benchmark_state
+        paths = _HostDescriptorVariants.find(src)
+        self.host_desc_variants = _HostDescriptorVariants(src, metadata, paths) if paths else None
         # Last, so that a launcher whose construction fails leaves no record.
         _launcher_metadata.pending[metadata.name] = metadata
 
@@ -902,6 +1017,19 @@ class XPULauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
+        if self.host_desc_variants is not None:
+            variant = self.host_desc_variants.select(args)
+            if variant is not None:
+                if launch_metadata is not None:
+                    v_meta = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)
+                    if v_meta is None and hasattr(launch_metadata, "data"):
+                        from triton.compiler.compiler import LazyDict
+                        v_meta = LazyDict({**launch_metadata.data, "function": variant.function})
+                        v_meta.extras = list(getattr(launch_metadata, "extras", ()))
+                    if v_meta is not None:
+                        launch_metadata = v_meta
+                return variant.run(gridX, gridY, gridZ, stream, variant.function, variant.packed_metadata,
+                                   launch_metadata, launch_enter_hook, launch_exit_hook, *args)
         launched_grf_modes = self._benchmark_state.launched_grf_modes
         if launched_grf_modes is not None:
             launched_grf_modes.append(_grf_mode_of(kernel_metadata.grf_mode, _build_flags_of(function)))
