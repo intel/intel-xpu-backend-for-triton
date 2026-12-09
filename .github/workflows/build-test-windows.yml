@@ -81,6 +81,7 @@ jobs:
       # version in pypi, so instead of installing ninja with pip we use a preinstalled 1.12.1 on the
       # runner.
       - name: Build Triton wheel
+        id: build-triton
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
@@ -115,7 +116,7 @@ jobs:
 
       # Unit tests require `build` directory.
       - name: Run unit tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build-triton.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
@@ -242,14 +243,17 @@ jobs:
           pip install (Get-Item ${{ env.NEW_WORKSPACE }}\dist\*.whl)
           python -c 'import triton; print(triton.__version__)'
 
+      # The last setup step. The test steps below run even if an earlier test step failed, but not
+      # when the setup failed, so that each of them doesn't fail with its own error.
       - name: Install test dependencies
+        id: test-deps
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           pip install -r scripts\requirements-test.txt
           pip uninstall pytest_forked -y
 
       - name: Run core tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
@@ -257,7 +261,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --core
 
       - name: Run gluon tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
@@ -265,7 +269,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --gluon
 
       - name: Run triton kernels tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
@@ -273,7 +277,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --triton-kernels
 
       - name: Run interpreter tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
@@ -281,7 +285,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --interpreter
 
       - name: Run tutorials
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
@@ -291,7 +295,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --tutorial
 
       - name: Run instrumentation tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
@@ -299,7 +303,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --instrumentation
 
       - name: Pass rate
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           # oneAPI is required for sycl-ls, which is used by scripts/capture-hw-details.sh
