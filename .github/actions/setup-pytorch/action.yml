@@ -1,8 +1,8 @@
 # Clones PyTorch (or loads from cache) to directory "pytorch", or to "<workspace>/pytorch" when workspace is set.
 # Uses the existing Python; on Windows, the venv in .venv when there is one.
 # Within one workflow run, one job can upload the wheel (upload_artifact) and the others install it (download_artifact).
-# Across runs, a cache miss installs the wheel that wheels-pytorch-linux.yml (on Windows wheels-pytorch-windows.yml)
-# built on main when the cache key matches.
+# Across runs, a cache miss installs the wheel that wheels-pytorch-linux.yml (with lts wheels-pytorch-linux-lts.yml,
+# on Windows wheels-pytorch-windows.yml) built on main when the cache key matches.
 # On Windows, only source mode is supported.
 # Sets the following environment variables:
 # * PYTORCH_REPO
@@ -172,7 +172,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        PRODUCER: ${{ runner.os == 'Windows' && 'wheels-pytorch-windows.yml' || 'wheels-pytorch-linux.yml' }}
+        PRODUCER: ${{ runner.os == 'Windows' && 'wheels-pytorch-windows.yml' || inputs.lts == 'true' && 'wheels-pytorch-linux-lts.yml' || 'wheels-pytorch-linux.yml' }}
         ARTIFACT_PREFIX: ${{ runner.os == 'Windows' && 'pytorch-windows-py' || 'pytorch-py' }}
         VENV_BIN: ${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}
       run: |
@@ -320,7 +320,7 @@ runs:
       if: ${{ steps.find-wheel.outputs.found == 'true' }}
       shell: bash
       env:
-        PRODUCER: ${{ runner.os == 'Windows' && 'wheels-pytorch-windows.yml' || 'wheels-pytorch-linux.yml' }}
+        PRODUCER: ${{ runner.os == 'Windows' && 'wheels-pytorch-windows.yml' || inputs.lts == 'true' && 'wheels-pytorch-linux-lts.yml' || 'wheels-pytorch-linux.yml' }}
       run: |
         mkdir -p "$PYTORCH_PATH/dist"
         cp "${{ steps.find-wheel.outputs.dir }}"/*.whl "$PYTORCH_PATH/dist/"

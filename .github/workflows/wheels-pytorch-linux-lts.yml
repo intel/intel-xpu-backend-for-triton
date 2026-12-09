@@ -1,0 +1,58 @@
+name: PyTorch wheels (Linux LTS)
+
+# wheels-pytorch-linux.yml for the LTS driver: setup-pytorch installs this wheel when lts is true.
+# Its own workflow, so a slow or failed LTS build does not hold back the rolling wheel.
+# After a oneAPI update on the LTS runners, dispatch this workflow so the wheel's key matches again.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/pins/pytorch.txt
+      - scripts/patch-pytorch.sh
+      - scripts/patch/**
+      - .github/actions/setup-pytorch/**
+      - .github/workflows/wheels-pytorch-linux-lts.yml
+
+permissions: read-all
+
+# One build at a time; a newer queued run replaces an older queued one
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build PyTorch
+    # The runners of the LTS jobs in build-test.yml
+    runs-on:
+      - linux
+      - max1100
+      - lts
+      - runner-0.0.22
+    timeout-minutes: 720
+    strategy:
+      matrix:
+        python:
+          # Keep in sync with the Python versions of the LTS CI jobs that build PyTorch
+          - "3.11"
+      fail-fast: false
+    env:
+      PYTHON_VERSION: ${{ matrix.python }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Python
+        uses: ./.github/actions/setup-python
+        with:
+          python_version: ${{ matrix.python }}
+
+      - name: Setup PyTorch
+        uses: ./.github/actions/setup-pytorch
+        with:
+          lts: true
+          # setup-pytorch finds the wheel by this name
+          upload_artifact: pytorch-py${{ matrix.python }}
