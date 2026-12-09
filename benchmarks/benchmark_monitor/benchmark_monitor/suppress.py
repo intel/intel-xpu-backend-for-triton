@@ -1,6 +1,8 @@
 """Alert suppression applied AFTER the gate (the gate is never changed). Pure and stateless.
 
-Everything is derived from the per-night verdict history, so a missed night or a rerun cannot desync state.
+Everything is derived from the per-night verdict history, so there is no stored state to desync: a rerun gives
+the same answer, and a missed night is bridged as described below. Replayed nights are judged on the history
+given, so the result is only stable when that history reaches far enough back (see ``apply``).
 It reports new episodes only (a flag that continues is "sustained"), folds a storm into one digest line per
 family, confirms an episode after ``confirm_nights`` nights, holds back flags of a partial run, and mutes
 flip-flopping series. Every knob is configurable. 0 turns the matching rule off for ``storm_threshold``,
@@ -9,11 +11,24 @@ flip-flopping series. Every knob is configurable. 0 turns the matching rule off 
 ``flip_short_share`` has no off value. A source that does not run every night (a catalog scope with
 ``expected_nightly: false``) belongs in ``sparse_sources``, so that its data gaps are not read as a bad run.
 
-Episodes that start in a storm are not confirmed one by one. The family is confirmed once, as a
-``ConfirmedFamily``, on the first later data night on which its streak reaches ``confirm_nights`` and at least
+Episodes that start in a storm are not confirmed one by one. The family is confirmed once per source and storm
+night, as a ``ConfirmedFamily``, after ``confirm_nights`` nights: on the first later data night on which its streak reaches ``confirm_nights`` and at least
 one of its storm-started cases is still regressing (live, not muted). Like a case confirmation, it survives a
 missed or partial night. A storm counts live flags only: if a broad regression first appears on a partial-run or
 data-gap night, its flags are held, that night is not a storm night, and its cases are confirmed one by one.
+
+What continues an episode: a series' episode is its run of consecutive data nights with status ``REGRESSION``.
+``REGRESSION`` continues it, and only an explicit ``MISSING`` verdict of that series bridges it (the night is
+skipped, as if the series had not been due). Every other status ends the episode: ``OK``, ``IMPROVEMENT``,
+``INSUFFICIENT_HISTORY`` and ``NOISY``, and so does a night on which the series has no verdict at all. In
+particular a large step can end in ``NOISY``: the regressed point enters the gate's CV window, so the series reads
+``noisy`` for a while, and the episode is over after one ``new`` night. Such a step is not confirmed here; the
+cause is the gate's CV check, not suppression.
+
+A storm is decided per (source, family): ``storm_threshold`` live new flags of one family within one source on
+one night. Which cases belong to a storm is decided by the keys actually folded into that night's digest, not by
+the family name: a muted case, or a case of a suspect source, that starts an episode that night is not in the
+digest and stays an ordinary case.
 
 A "source" is ``SeriesKey.source``. A "data night" of a source is a night with at least one non-missing
 verdict, so a night with no report never makes a standing flag new again. A series' own ``missing`` nights
@@ -40,12 +55,15 @@ def identity(benchmark: str) -> str:
     return benchmark
 
 
+_COUNTS = ("confirm_nights", "storm_threshold", "coverage_history", "max_gap_days", "flip_episodes", "flip_days")
+
+
 @dataclass(frozen=True)
 class SuppressConfig:  # pylint: disable=too-many-instance-attributes
     """Suppression knobs, validated on creation. ``confirm_nights`` below 1 is clamped to 1 (confirm on the
-    first night); a negative count or a ratio outside 0..1 raises ``ValueError``."""
+    first night); a count that is not an integer, a negative count or a ratio outside 0..1 raises ``ValueError``."""
 
-    storm_threshold: int = 10  # live new episodes of ONE family on one night
+    storm_threshold: int = 10  # live new episodes of ONE family of ONE source on one night
     confirm_nights: int = 2
     min_coverage: float = 0.7  # partial-run ratio: tonight's count / recent median
     coverage_history: int = 10
@@ -57,7 +75,11 @@ class SuppressConfig:  # pylint: disable=too-many-instance-attributes
     sparse_sources: frozenset[str] = frozenset()  # sources not expected every night: no data-gap check
 
     def __post_init__(self) -> None:
-        for name in ("storm_threshold", "coverage_history", "max_gap_days", "flip_episodes", "flip_days"):
+        for name in _COUNTS:
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"{name} must be an integer, got {value!r}")
+        for name in _COUNTS[1:]:
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be >= 0, got {getattr(self, name)}")
         for name in ("min_coverage", "flip_short_share"):
@@ -69,12 +91,13 @@ class SuppressConfig:  # pylint: disable=too-many-instance-attributes
 
 @dataclass(frozen=True)
 class StormDigest:
-    """One storm line: how many new episodes one family contributed."""
+    """One storm line: how many new episodes one family of one source contributed."""
 
     family: str
     count: int
     median_drop: float  # percent, positive = worse
     worst_drop: float
+    source: str = ""
 
 
 @dataclass(frozen=True)
@@ -120,12 +143,17 @@ class SuppressionResult:  # pylint: disable=too-many-instance-attributes
         return len(keys) + len(self.storms) + len(self.confirmed_families)
 
 
+def _key_order(k: SeriesKey) -> tuple[str, ...]:
+    """Total order on series keys, so that every list is deterministic whatever the input order."""
+    return (k.benchmark, k.params, k.platform, k.tag, k.compiler, k.metric, k.source)
+
+
 class _History:
     """Flags, data nights and the per-source "previous night" derived from the verdict history."""
 
     def __init__(self, history: Mapping[date, Sequence[Verdict]], tonight: date) -> None:
         self.tonight = tonight
-        self.nights = sorted(d for d in history if d <= tonight)
+        self.nights = sorted(d for d in history if d <= tonight)  # nights after tonight are not known yet
         self.flags: dict[date, dict[SeriesKey, Verdict]] = {
             d: {v.key: v
                 for v in history[d]
@@ -175,7 +203,7 @@ class _History:
         new, sustained = [], []
         for v in self.flags.get(self.tonight, {}).values():
             (sustained if self.is_flagged(v.key, self.previous(v.key.source, self.tonight, v.key)) else new).append(v)
-        order = lambda v: (-(v.drop_pct or 0.0), v.key.benchmark, v.key.params)  # noqa: E731
+        order = lambda v: (-(v.drop_pct or 0.0), _key_order(v.key))  # noqa: E731
         return sorted(new, key=order), sorted(sustained, key=order)
 
 
@@ -236,16 +264,16 @@ def suspect_reason(h: _History, source: str, night: date, cfg: SuppressConfig) -
 
 
 def _digest(flags: Sequence[Verdict], cfg: SuppressConfig) -> tuple[StormDigest, ...]:
-    groups: dict[str, list[Verdict]] = defaultdict(list)
+    groups: dict[tuple[str, str], list[Verdict]] = defaultdict(list)
     for v in flags:
-        groups[cfg.family_of(v.key.benchmark)].append(v)
+        groups[v.key.source, cfg.family_of(v.key.benchmark)].append(v)
     lines = [
         StormDigest(fam, len(vs), statistics.median(v.drop_pct or 0.0
                                                     for v in vs), max(v.drop_pct or 0.0
-                                                                      for v in vs))
-        for fam, vs in groups.items()
+                                                                      for v in vs), src)
+        for (src, fam), vs in groups.items()
     ]
-    return tuple(sorted(lines, key=lambda s: (-s.count, s.family)))
+    return tuple(sorted(lines, key=lambda s: (-s.count, s.family, s.source)))
 
 
 @dataclass
@@ -259,7 +287,7 @@ class _Night:  # pylint: disable=too-many-instance-attributes
     flip: set[SeriesKey]
     suspect: dict[str, str]
     live: list[Verdict]  # new, not muted, from a source that is not suspect
-    storm_families: frozenset[str]  # families with >= storm_threshold live new flags
+    folded: frozenset[SeriesKey]  # live new flags of the (source, family) groups with >= storm_threshold of them
 
 
 def _night(history: Mapping[date, Sequence[Verdict]], cfg: SuppressConfig, night: date) -> _Night:
@@ -271,9 +299,10 @@ def _night(history: Mapping[date, Sequence[Verdict]], cfg: SuppressConfig, night
     flip = {k for k in streaks if is_flip_flop(prior[k], streaks[k], cfg)}
     suspect = {s: r for s in h.checked if (r := suspect_reason(h, s, night, cfg))}
     live = [v for v in new if v.key not in flip and v.key.source not in suspect]
-    counts = Counter(cfg.family_of(v.key.benchmark) for v in live)
-    storming = frozenset(f for f, n in counts.items() if cfg.storm_threshold > 0 and n >= cfg.storm_threshold)
-    return _Night(h, new, today, streaks, flip, suspect, live, storming)
+    counts = Counter((v.key.source, cfg.family_of(v.key.benchmark)) for v in live)
+    storming = {g for g, c in counts.items() if cfg.storm_threshold > 0 and c >= cfg.storm_threshold}
+    folded = frozenset(v.key for v in live if (v.key.source, cfg.family_of(v.key.benchmark)) in storming)
+    return _Night(h, new, today, streaks, flip, suspect, live, folded)
 
 
 class StormGroup(NamedTuple):
@@ -284,17 +313,16 @@ class StormGroup(NamedTuple):
     night: date  # the storm night
 
 
-def _storm_started(nt: _Night, cfg: SuppressConfig, storms: Mapping[date,
-                                                                    frozenset[str]]) -> dict[StormGroup, list[Verdict]]:
-    """Cases regressing live on *nt*'s night whose episode began, on an earlier night, in a storm of their family."""
+def _storm_started(nt: _Night, cfg: SuppressConfig,
+                   storms: Mapping[date, frozenset[SeriesKey]]) -> dict[StormGroup, list[Verdict]]:
+    """Cases regressing live on *nt*'s night whose episode began, on an earlier night, folded into a storm digest."""
     out: dict[StormGroup, list[Verdict]] = defaultdict(list)
     for v in nt.today:
         if v.key in nt.flip or v.key.source in nt.suspect:
             continue
         start = nt.h.episode(v.key)[0]
-        fam = cfg.family_of(v.key.benchmark)
-        if start < nt.h.tonight and fam in storms.get(start, ()):
-            out[StormGroup(v.key.source, fam, start)].append(v)
+        if start < nt.h.tonight and v.key in storms.get(start, ()):
+            out[StormGroup(v.key.source, cfg.family_of(v.key.benchmark), start)].append(v)
     return out
 
 
@@ -302,26 +330,34 @@ def _qualifies(nt: _Night, cfg: SuppressConfig, vs: Sequence[Verdict]) -> bool:
     return max(nt.streaks[v.key] for v in vs) >= cfg.confirm_nights
 
 
-def _confirmable(h: _History, cfg: SuppressConfig, nights: Mapping[date, _Night], storms: Mapping[date, frozenset[str]],
-                 key: SeriesKey, ep: tuple[date, ...], i: int) -> bool:
+def _confirmable(h: _History, cfg: SuppressConfig, nights: Mapping[date, _Night],
+                 storms: Mapping[date, frozenset[SeriesKey]], key: SeriesKey, ep: tuple[date, ...], i: int) -> bool:
     """Whether night ``ep[i]`` of *key*'s episode could have confirmed it, judged on that night's own view."""
-    fam = cfg.family_of(key.benchmark)
-    return (fam not in storms[ep[0]] and key.source not in nights[ep[i]].suspect
+    return (key not in storms[ep[0]] and key.source not in nights[ep[i]].suspect
             and not is_flip_flop(_prior_episodes(h, cfg, [key], ep[i])[key], i + 1, cfg))
 
 
 def apply(history: Mapping[date, Sequence[Verdict]], cfg: SuppressConfig | None, tonight: date) -> SuppressionResult:
-    """Suppress and group the verdicts of *tonight* given the per-night verdict *history*."""
+    """Suppress and group the verdicts of *tonight* given the per-night verdict *history*.
+
+    Input contract: at most one verdict per series per night; a series that is not due on a night is given an
+    explicit ``MISSING`` verdict, and only that bridges its episode (no verdict, or any other status, ends it).
+
+    History needed: earlier nights are replayed, each judged on its own look-back window, so *history* must reach
+    back at least ``flip_days`` + ``max_gap_days`` + ``confirm_nights`` nights before the first night that is
+    replayed (the start of the earliest episode that can still matter). With a shorter history an early night
+    sees fewer earlier episodes than it did when it ran, and a confirmation can be repeated or lost.
+    """
     cfg = cfg or SuppressConfig()
     n = _night(history, cfg, tonight)
     h, suspect = n.h, n.suspect
-    # One storm definition everywhere: >= storm_threshold LIVE new flags of one family on one night.
+    # One storm definition everywhere: >= storm_threshold LIVE new flags of one (source, family) on one night.
     nights = {d: _night(history, cfg, d) for d in h.nights if d != tonight}
     nights[tonight] = n
-    storms_by_night = {d: nt.storm_families for d, nt in nights.items()}
-    storm_nights = frozenset(d for d, fams in storms_by_night.items() if fams)
-    shown = [v for v in n.live if cfg.family_of(v.key.benchmark) not in n.storm_families]
-    folded = [v for v in n.live if cfg.family_of(v.key.benchmark) in n.storm_families]
+    storms_by_night = {d: nt.folded for d, nt in nights.items()}
+    storm_nights = frozenset(d for d, keys in storms_by_night.items() if keys)
+    shown = [v for v in n.live if v.key not in n.folded]
+    folded = [v for v in n.live if v.key in n.folded]
     held = {s: c for s in suspect if (c := sum(1 for v in n.new if v.key.source == s))}
 
     confirmed = []
@@ -335,7 +371,7 @@ def apply(history: Mapping[date, Sequence[Verdict]], cfg: SuppressConfig | None,
         if ok(last) and not any(ok(i) for i in range(cfg.confirm_nights - 1, last)):
             confirmed.append(Confirmed(v.key, v, n.streaks[v.key], ep[0]))
 
-    # A storm-started family is confirmed once: tonight qualifies and no earlier night did.
+    # A storm-started family is confirmed once per source and storm night: tonight qualifies and no earlier night did.
     families = []
     seen = {  # (source, family, storm night) groups that already qualified on an earlier night
         g
@@ -345,8 +381,7 @@ def apply(history: Mapping[date, Sequence[Verdict]], cfg: SuppressConfig | None,
     for group, vs in sorted(_storm_started(n, cfg, storms_by_night).items(), key=lambda kv: kv[0]):
         if group in seen or not _qualifies(n, cfg, vs):
             continue
-        keys = tuple(
-            sorted((v.key for v in vs), key=lambda k: (k.benchmark, k.params, k.platform, k.tag, k.compiler, k.metric)))
+        keys = tuple(sorted((v.key for v in vs), key=_key_order))
         families.append(ConfirmedFamily(group.source, group.family, tonight, group.night, keys))
 
     warnings = [
@@ -355,7 +390,7 @@ def apply(history: Mapping[date, Sequence[Verdict]], cfg: SuppressConfig | None,
         if c and max(c) < tonight
     ]
     warnings += [f"{s}: {held[s]} new flag(s) held back, {r}" for s, r in sorted(suspect.items()) if s in held]
-    linked = {c.key for c in confirmed}
+    linked = {c.key for c in confirmed} | {k for f in families for k in f.keys}
     sustained = tuple(v for v in n.today if v not in n.new and v.key not in linked and v.key not in n.flip)
     return SuppressionResult(new=tuple(shown), confirmed=tuple(confirmed), sustained=sustained,
                              muted=tuple(v for v in n.today
