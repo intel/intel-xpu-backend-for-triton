@@ -162,10 +162,9 @@ jobs:
 
       - name: Install transformers package
         if: inputs.suite == 'all' || inputs.suite == 'huggingface'
-        shell: bash
         run: |
-          cd "$PYTORCH_PATH"
-          pip install -r .ci/docker/ci_commit_pins/huggingface-requirements.txt
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
+          bash -c 'cd "$PYTORCH_PATH" && pip install -r .ci/docker/ci_commit_pins/huggingface-requirements.txt'
 
       - name: Install torchvision package
         if: inputs.suite == 'all' || inputs.suite == 'timm_models' || inputs.suite == 'torchbench'
