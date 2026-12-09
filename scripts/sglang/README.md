@@ -11,6 +11,12 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   `$TRITON_PROJ/sglang` without its Rust extensions.
 - `sglang-pin.txt` - upstream commit.
 - `sglang-test-fix.patch` - XPU fixes on top of the pin.
+- `sglang-xpu-extend-attention.patch` - applied after it: on XPU, SGLang's
+  extend attention kernel (`_fwd_kernel`) loads Q, K and V of the current chunk
+  and stores O through tensor descriptors (2D block IO), with an unmasked loop
+  off the diagonal and exp2, in the common causal case (#8803). Every other
+  feature keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`.
+  It adds `test_extend_attention_no_prefix`.
 - `install-sgl-kernel-xpu.sh` - builds `sgl-kernel-xpu` at
   `sgl-kernel-xpu-pin.txt` and installs the wheel, providing the `sgl_kernel`
   module. **BMG/Xe2 only**; see `sgl_kernel` below.

@@ -1,0 +1,403 @@
+XPU: tensor-descriptor path for SGLang's extend attention kernel (_fwd_kernel), issue #8803.
+Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
+
+diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
+index 6a7bff0..70f30fc 100644
+--- a/python/sglang/kernels/ops/attention/extend_attention.py
++++ b/python/sglang/kernels/ops/attention/extend_attention.py
+@@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+ from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
+ from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+ from sglang.srt.environ import envs
+-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
++from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip, is_xpu
+ 
+ _is_hip = is_hip()
++_is_xpu = is_xpu()
+ _is_gfx95 = _is_hip and is_gfx95_supported()
+ _is_gfx1250 = _is_hip and is_gfx1250_supported()
+ 
+@@ -393,6 +394,40 @@ def build_unified_kv_indices(
+     return unified_kv_indptr, unified_kv_indices, prefix_lens
+ 
+ 
++@triton.jit
++def _fwd_tensor_desc_block(
++    q,
++    k_desc,
++    v_desc,
++    start_n,
++    offs_qm,
++    offs_n,
++    acc,
++    deno,
++    e_max,
++    qk_scale,
++    CAUSAL: tl.constexpr,
++    USE_EXP2: tl.constexpr,
++):
++    k = k_desc.load([start_n, 0])
++    qk = tl.dot(q, k.T, out_dtype=tl.float32) * qk_scale
++    if CAUSAL:
++        qk = tl.where(offs_qm[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf"))
++    row_max = tl.max(qk, 1)
++    row_max_fixed = tl.where(row_max == float("-inf"), -1e20, row_max)
++    n_e_max = tl.maximum(row_max_fixed, e_max)
++    if USE_EXP2:
++        re_scale = tl.exp2(e_max - n_e_max)
++        p = tl.exp2(qk - n_e_max[:, None])
++    else:
++        re_scale = tl.exp(e_max - n_e_max)
++        p = tl.exp(qk - n_e_max[:, None])
++    deno = deno * re_scale + tl.sum(p, 1)
++    v = v_desc.load([start_n, 0])
++    acc = tl.dot(p.to(v.dtype), v, acc * re_scale[:, None])
++    return acc, deno, n_e_max
++
++
+ @triton.jit
+ def _fwd_kernel(
+     Q_Extend,
+@@ -468,6 +503,7 @@ def _fwd_kernel(
+     aux0_stride_t=0,
+     aux0_stride_h=0,
+     aux0_len=0,
++    USE_TENSOR_DESC: tl.constexpr = False,
+ ):
+     if USE_COMPACT_TILE_GRID:
+         output_tile = tl.program_id(0)
+@@ -540,15 +576,27 @@ def _fwd_kernel(
+             1.0,
+         )
+ 
+-    offs_q = (
+-        (cur_seq_extend_start_idx + cur_block_m * BLOCK_M + offs_m[:, None])
+-        * stride_qbs
+-        + cur_head * stride_qh
+-        + offs_d[None, :]
+-    )
+-    q = tl.load(
+-        Q_Extend + offs_q, mask=(mask_m[:, None]) & (mask_d[None, :]), other=0.0
+-    )
++    if USE_TENSOR_DESC:
++        # Per-sequence descriptors: rows past the end of this sequence read as
++        # zeros, not as the next sequence's tokens.
++        seq_start = cur_seq_extend_start_idx.to(tl.int64)
++        q_desc = tl.make_tensor_descriptor(
++            Q_Extend + seq_start * stride_qbs + cur_head * stride_qh,
++            shape=[cur_seq_len_extend, Lq],
++            strides=[stride_qbs, 1],
++            block_shape=[BLOCK_M, BLOCK_DMODEL],
++        )
++        q = q_desc.load([cur_block_m * BLOCK_M, 0])
++    else:
++        offs_q = (
++            (cur_seq_extend_start_idx + cur_block_m * BLOCK_M + offs_m[:, None])
++            * stride_qbs
++            + cur_head * stride_qh
++            + offs_d[None, :]
++        )
++        q = tl.load(
++            Q_Extend + offs_q, mask=(mask_m[:, None]) & (mask_d[None, :]), other=0.0
++        )
+ 
+     if BLOCK_DPE > 0:
+         offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
+@@ -761,7 +809,7 @@ def _fwd_kernel(
+         cur_block_m_end = tl.where(
+             block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
+         )
+-    extend_end = 0 if SKIP_EXTEND else cur_block_m_end
++    extend_end = 0 if SKIP_EXTEND or USE_TENSOR_DESC else cur_block_m_end
+     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
+     # so no tile under this floor holds an unmasked element -- tight for any
+     # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
+@@ -919,6 +967,38 @@ def _fwd_kernel(
+ 
+             e_max = n_e_max
+ 
++    if USE_TENSOR_DESC:
++        k_desc = tl.make_tensor_descriptor(
++            K_Extend + seq_start * stride_kbs + cur_kv_head * stride_kh,
++            shape=[cur_seq_len_extend, Lq],
++            strides=[stride_kbs, 1],
++            block_shape=[BLOCK_N, BLOCK_DMODEL],
++        )
++        v_desc = tl.make_tensor_descriptor(
++            V_Extend + seq_start * stride_vbs + cur_kv_head * stride_vh,
++            shape=[cur_seq_len_extend, Lv],
++            strides=[stride_vbs, 1],
++            block_shape=[BLOCK_N, BLOCK_DV],
++        )
++        qk_scale = sm_scale * LOG2E if USE_EXP2 else sm_scale
++        block_start = cur_block_m * BLOCK_M
++        offs_qm = block_start + offs_m
++        # Keys before this block come before every query row of it: no mask.
++        for start_n in range(0, block_start, BLOCK_N):
++            start_n = tl.multiple_of(start_n, BLOCK_N)
++            acc, deno, e_max = _fwd_tensor_desc_block(
++                q, k_desc, v_desc, start_n, offs_qm, offs_n, acc, deno, e_max,
++                qk_scale, False, USE_EXP2,
++            )
++        # The diagonal block: causal mask. Keys past the end of the sequence
++        # read as zeros and are masked, as they are later than every row kept.
++        for start_n in range(block_start, cur_block_m_end, BLOCK_N):
++            start_n = tl.multiple_of(start_n, BLOCK_N)
++            acc, deno, e_max = _fwd_tensor_desc_block(
++                q, k_desc, v_desc, start_n, offs_qm, offs_n, acc, deno, e_max,
++                qk_scale, True, USE_EXP2,
++            )
++
+     if HAS_SINK:
+         cur_sink = tl.load(sink_ptr + cur_head)
+         if USE_EXP2:
+@@ -948,7 +1028,18 @@ def _fwd_kernel(
+         + offs_dv[None, :]
+     )
+     deno_safe = tl.where(no_kv, 1.0, deno)
+-    if STORE_TRANSPOSE:
++    if USE_TENSOR_DESC:
++        o_desc = tl.make_tensor_descriptor(
++            O_Extend + seq_start * stride_obs + cur_head * stride_oh,
++            shape=[cur_seq_len_extend, Lv],
++            strides=[stride_obs, 1],
++            block_shape=[BLOCK_M, BLOCK_DV],
++        )
++        o_desc.store(
++            [cur_block_m * BLOCK_M, 0],
++            (acc / deno_safe[:, None]).to(O_Extend.dtype.element_ty),
++        )
++    elif STORE_TRANSPOSE:
+         tl.store(
+             O_Extend + offs_o.T,
+             (acc / deno_safe[:, None]).T,
+@@ -1192,6 +1283,35 @@ def extend_attention_fwd(
+         )
+ 
+     use_compact_tile_grid = compact_q_tiles is not None
++
++    use_tensor_desc = _use_tensor_desc(
++        q_extend,
++        k_extend,
++        v_extend,
++        o_extend,
++        Lq,
++        Lv,
++        is_causal=is_causal,
++        custom_mask=custom_mask,
++        sliding_window_size=sliding_window_size,
++        logit_cap=logit_cap,
++        xai_temperature_len=xai_temperature_len,
++        sinks=sinks,
++        score_mod=score_mod,
++        aux_tensors=aux_tensors,
++        block_boundaries=block_boundaries,
++        skip_extend=skip_extend,
++        use_fp8=USE_FP8_PREFIX or USE_FP8_EXTEND,
++        BLOCK_DPE=BLOCK_DPE,
++        use_compact_tile_grid=use_compact_tile_grid,
++    )
++    if use_tensor_desc:
++        # No request has a prefix: leave the prefix loop out of the kernel.
++        if kv_indices.numel() == 0 and not identity_kv_indices:
++            skip_prefix = True
++        BLOCK_M, BLOCK_N, num_warps = _TENSOR_DESC_BLOCK_SIZES[BLOCK_DMODEL]
++        BLOCK_N_PREFIX = BLOCK_N
++        USE_EXP2 = True
+     if use_compact_tile_grid:
+         grid = (compact_q_tiles, head_num)
+     else:
+@@ -1199,6 +1319,8 @@ def extend_attention_fwd(
+     num_stages = (
+         _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
+     )
++    if use_tensor_desc:
++        num_stages = 2
+ 
+     extra_kargs = {}
+     if _is_hip:
+@@ -1288,12 +1410,79 @@ def extend_attention_fwd(
+         aux0_stride_t=aux0_stride_t,
+         aux0_stride_h=aux0_stride_h,
+         aux0_len=aux0_len,
++        USE_TENSOR_DESC=use_tensor_desc,
+         num_warps=num_warps,
+         num_stages=num_stages,
+         **extra_kargs,
+     )
+ 
+ 
++# BLOCK_DMODEL -> (BLOCK_M, BLOCK_N, num_warps) of the descriptor path, measured on a B580.
++_TENSOR_DESC_BLOCK_SIZES = {128: (128, 16, 8), 256: (128, 16, 16)}
++
++
++def _tensor_desc_ok(t):
++    # Tensor descriptors need a 16-byte aligned base, 16-byte multiple strides
++    # but the last, and a last stride of 1.
++    es = t.element_size()
++    return (
++        t.data_ptr() % 16 == 0
++        and t.stride(-1) == 1
++        and all((s * es) % 16 == 0 for s in t.stride()[:-1])
++    )
++
++
++def _use_tensor_desc(
++    q_extend,
++    k_extend,
++    v_extend,
++    o_extend,
++    Lq,
++    Lv,
++    *,
++    is_causal,
++    custom_mask,
++    sliding_window_size,
++    logit_cap,
++    xai_temperature_len,
++    sinks,
++    score_mod,
++    aux_tensors,
++    block_boundaries,
++    skip_extend,
++    use_fp8,
++    BLOCK_DPE,
++    use_compact_tile_grid,
++):
++    """XPU: whether extend_attention_fwd takes the tensor-descriptor path of _fwd_kernel.
++
++    It covers the common causal case only; every other feature keeps the pointer path.
++    """
++    return (
++        _is_xpu
++        and envs.SGLANG_TRITON_XPU_TENSOR_DESC.get()
++        and is_causal
++        and custom_mask is None
++        and sliding_window_size <= 0
++        and logit_cap <= 0
++        and xai_temperature_len <= 0
++        and sinks is None
++        and score_mod is None
++        and aux_tensors is None
++        and block_boundaries is None
++        and not skip_extend
++        and not use_fp8
++        and BLOCK_DPE == 0
++        and not use_compact_tile_grid
++        and Lq == Lv
++        and triton.next_power_of_2(Lq) in _TENSOR_DESC_BLOCK_SIZES
++        and Lq > 64
++        and q_extend.dtype == k_extend.dtype == v_extend.dtype
++        and q_extend.dtype in (torch.bfloat16, torch.float16)
++        and all(_tensor_desc_ok(t) for t in (q_extend, k_extend, v_extend, o_extend))
++    )
++
++
+ @triton.jit
+ def _fwd_kernel_unified(
+     Q,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0f6e98f..b514b31 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1609,6 +1609,9 @@ class Envs:
+     # ragged-aware launch). HIP only (ignored elsewhere), and used only when it
+     # launches fewer tiles than the legacy grid; 0 turns it off.
+     SGLANG_TRITON_COMPACT_EXTEND_ATTENTION = EnvBool(True)
++    # XPU only: extend attention loads Q, K and V of the current chunk and stores O through tensor
++    # descriptors (2D block IO) when the call allows it; 0 keeps the pointer path.
++    SGLANG_TRITON_XPU_TENSOR_DESC = EnvBool(True)
+     # Raise if Triton loads a kernel after the engine starts serving. This
+     # verifies that startup warmup covers every kernel specialization used at
+     # serving time.
+diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
+index 2a6a3b3..8805a24 100644
+--- a/test/registered/attention/test_triton_attention_kernels.py
++++ b/test/registered/attention/test_triton_attention_kernels.py
+@@ -324,6 +324,86 @@ class TestTritonAttention(CustomTestCase):
+         for value in attention_values:
+             self._test_extend_attention_once(19, 12331, 12, 4, value)
+ 
++    def test_extend_attention_no_prefix(self):
++        # No request has a prefix, so on XPU the tensor-descriptor path of
++        # _fwd_kernel leaves the prefix loop out. The lengths are not all
++        # multiples of its 128 x 16 tiles, and include 1.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        device = get_device()
++        dtype = torch.bfloat16
++        ext_lens = [1, 15, 128, 129, 300, 1024]
++        B = len(ext_lens)
++        tokens = sum(ext_lens)
++        qo_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
++        qo_indptr[1:] = torch.cumsum(
++            torch.tensor(ext_lens, dtype=torch.int32, device=device), dim=0
++        )
++        kv_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
++        kv_indices = torch.empty((0,), dtype=torch.int64, device=device)
++        orig_use_tensor_desc = ea._use_tensor_desc
++        # (H_Q, H_KV, D, takes the descriptor path on XPU)
++        for H_Q, H_KV, D, expect_desc in (
++            (12, 2, 128, True),
++            (16, 4, 256, True),
++            (8, 8, 96, True),
++            (8, 8, 64, False),
++        ):
++            q = torch.empty((tokens, H_Q, D), dtype=dtype, device=device)
++            k = torch.empty((tokens, H_KV, D), dtype=dtype, device=device)
++            v = torch.empty((tokens, H_KV, D), dtype=dtype, device=device)
++            for t in (q, k, v):
++                t.normal_(mean=0.1, std=0.2)
++            o_ref = torch.empty((tokens, H_Q, D), dtype=torch.float32, device=device)
++            extend_attention_fwd_torch(
++                q.float(),
++                k.float(),
++                v.float(),
++                o_ref,
++                k.float(),
++                v.float(),
++                qo_indptr,
++                kv_indptr,
++                kv_indices,
++                -1,
++            )
++            for use_desc in (True, False):
++                taken = []
++
++                def spy(*args, **kwargs):
++                    taken.append(orig_use_tensor_desc(*args, **kwargs))
++                    return taken[-1]
++
++                o = torch.empty_like(q)
++                with temp_set_env(
++                    allow_sglang=True, SGLANG_TRITON_XPU_TENSOR_DESC=str(use_desc)
++                ), unittest.mock.patch.object(ea, "_use_tensor_desc", spy):
++                    extend_attention_fwd(
++                        q,
++                        k,
++                        v,
++                        o,
++                        k,
++                        v,
++                        qo_indptr,
++                        kv_indptr,
++                        kv_indices,
++                        None,
++                        True,
++                        None,
++                        max(ext_lens),
++                        1.0,
++                        1.0,
++                    )
++                self.assertEqual(taken, [use_desc and expect_desc and ea._is_xpu])
++                torch.testing.assert_close(
++                    o.float(),
++                    o_ref,
++                    rtol=1e-2,
++                    atol=1e-3,
++                    msg=f"H_Q={H_Q} H_KV={H_KV} D={D} descriptor switch {use_desc}",
++                )
++
+     def test_extend_attention_block_sizes(self):
+         from sglang.kernels.ops.attention import extend_attention as ea
+ 

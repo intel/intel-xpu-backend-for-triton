@@ -3,8 +3,8 @@
 # Install SGLang for XPU benchmarking/testing.
 #
 # Clones SGLang, checks out the pinned commit (sglang-pin.txt), applies the local
-# XPU patches (sglang-test-fix.patch) and installs it in
-# editable mode. Torch/Triton dependencies are stripped from SGLang's
+# XPU patches (sglang-test-fix.patch, then sglang-xpu-extend-attention.patch) and
+# installs it in editable mode. Torch/Triton dependencies are stripped from SGLang's
 # requirements so the repository's own (latest) torch and triton are kept.
 #
 # Whenever the source tree is prepared it is first brought back to a pristine
@@ -69,6 +69,8 @@ cd "$ROOT"
 
 SGLANG_DIR="$ROOT/sglang"
 SGLANG_PATCH="$SGLANG_SCRIPTS_DIR/sglang-test-fix.patch"
+# XPU kernel change on top of the test fixes: tensor descriptors in extend attention (#8803).
+SGLANG_KERNEL_PATCH="$SGLANG_SCRIPTS_DIR/sglang-xpu-extend-attention.patch"
 
 # Use SGLANG_PIN environment variable if set, otherwise read from file.
 if [ -z "${SGLANG_PIN:-}" ]; then
@@ -89,6 +91,7 @@ clone_sglang() {
 # Apply the XPU-specific changes on top of a pristine checkout.
 patch_sglang() {
   git -C "$SGLANG_DIR" apply "$SGLANG_PATCH"
+  git -C "$SGLANG_DIR" apply "$SGLANG_KERNEL_PATCH"
 
   # That's how sglang assumes we'll pick out platform for now.
   # NOTE: python/pyproject.toml is tracked upstream, so the reset in prepare_source
@@ -175,8 +178,9 @@ installed_at_pin() {
   head="$(git -C "$SGLANG_DIR" rev-parse HEAD)" || return 1
   [ "$head" = "$want" ] || return 1
 
-  # The patch has to be applied already, i.e. reverse-applying it must be possible.
+  # The patches have to be applied already, i.e. reverse-applying them must be possible.
   git -C "$SGLANG_DIR" apply --reverse --check "$SGLANG_PATCH" 2>/dev/null || return 1
+  git -C "$SGLANG_DIR" apply --reverse --check "$SGLANG_KERNEL_PATCH" 2>/dev/null || return 1
 }
 
 # Dependencies SGLang needs at runtime but that pyproject_xpu.toml deliberately
