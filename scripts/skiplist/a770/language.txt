@@ -43,7 +43,10 @@ python/test/unit/language/test_core.py::test_cast[r"1-u?int16-float32-"]@regexp
 python/test/unit/language/test_core.py::test_cast[r"1-b?float16-float32-"]@regexp
 python/test/unit/language/test_core.py::test_cast[1-int8-bfloat16-False-1024]
 
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9234
+# test_pipeline_matmul: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_pipeliner.py::test_pipeline_matmul[True]
+
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/3388
 # test_indirect_matmul
 python/test/unit/language/test_pipeliner.py::test_indirect_matmul
