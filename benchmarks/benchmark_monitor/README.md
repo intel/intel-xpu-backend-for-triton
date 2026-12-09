@@ -7,16 +7,34 @@ into one point per night, gates each series against its own recent history, and 
 
 ```
 pip install -e benchmarks/benchmark_monitor
-python -m benchmark_monitor --artifacts DIR --scope nightly-b580-micro --as-of 2026-11-16 --format md
+python -m benchmark_monitor --artifacts DIR --catalog ci-catalog.yaml --scope ci-b580-micro --as-of 2026-11-16 --format md
 ```
 
-`DIR` is searched recursively for `*-report.csv` files (wide or long format). Other flags: `--catalog PATH`
-(default: the shipped catalog), `--nights N` (nights to report, default 30; the pipeline also gates a few hidden
-warm-up nights before them, `flip_days` + `max_gap_days` + `confirm_nights`, so the first reported night has its full
-suppression look-back and a standing regression is not re-confirmed because the window starts there),
-`--history-days N` (calendar days read before the first gated night, warm-up included; default 3 x the largest catalog window,
-0 = all history; the gate's `window` counts points, so gaps need a wider span), `--format md|json`, `--out PATH`.
-Exit code 2 means a bad argument or catalog.
+`DIR` is searched recursively for `*-report.csv` files (wide or long format), for example the unzipped
+`benchmark-reports-triton` artifact of a `triton-benchmarks.yml` run. A scope selects reports by `tags`, and the
+shipped `nightly-b580-micro` scope selects `client`. The benchmark workflows tag their runs `ci` (scheduled),
+`pr-<n>` or `test`, so for those artifacts use a catalog with a scope on the tag you want: copy
+`benchmark_monitor/catalog/default.yaml` to `ci-catalog.yaml` and add this line under `scopes:`
+
+```
+  ci-b580-micro: {source: micro, platform: b580, tags: [ci], benchmarks: ["*"]}
+```
+
+Other flags: `--nights N` (nights to report, default 30; the pipeline also gates hidden warm-up nights
+before them, `max(flip_days, coverage_history)` + `max_gap_days` + `confirm_nights`, so the first reported night has
+its full suppression look-back), `--history-days N` (calendar days read before the first gated night, warm-up
+included; default 3 x the largest catalog window, 0 = all history, negative is rejected; the gate's `window` counts
+points, so gaps need a wider span), `--format md|json`, `--out PATH` and `--catalog PATH` (default: the shipped
+catalog). A file that is not a known report format, lacks an identity column
+(`benchmark` and `params` for wide, `benchmark`, `run_uuid` and `value_name` for long) or has rows with an unparsable timestamp is
+skipped in whole or in part and listed under the report's warnings.
+
+Exit codes: 0 whenever a report is written, regressions included (read the report, not the exit code, to find
+regressions); 2 for a bad argument, catalog or unreadable report (`error: ...` on stderr).
+
+Timestamps without a UTC offset are read as UTC. Both report writers stamp local `datetime.now()`, so a runner whose
+clock is not UTC shifts which night its runs land in.
+
 Runtime dependency: `pyyaml`; Python 3.11 or newer.
 
 ## The catalog

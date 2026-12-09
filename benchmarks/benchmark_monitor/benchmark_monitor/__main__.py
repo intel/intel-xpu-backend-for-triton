@@ -14,6 +14,13 @@ from benchmark_monitor.sink import JsonSink, MarkdownSink
 from benchmark_monitor.source import ArtifactSource
 
 
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be >= 0 (0 = all history)")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="benchmark_monitor")
     ap.add_argument("--catalog", default=None, help="catalog YAML (default: the shipped default.yaml)")
@@ -23,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--nights", type=int, default=30,
                     help="nights of verdict history to evaluate and suppress over (>= 1)")
     ap.add_argument(
-        "--history-days", type=int, default=None, help=
+        "--history-days", type=_non_negative_int, default=None, help=
         "calendar days of history to read before the first evaluated night (default: 3 x the largest catalog window; "
         "0 = all history). The gate then takes the last `window` points per series")
     ap.add_argument("--format", choices=("md", "json"), default="md")
@@ -39,13 +46,13 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args: argparse.Namespace) -> int:
     catalog = load_catalog(args.catalog)
     if args.scope not in catalog.scopes:
-        print(f"unknown scope {args.scope!r}; known: {sorted(catalog.scopes)}", file=sys.stderr)
+        print(f"error: unknown scope {args.scope!r}; known: {sorted(catalog.scopes)}", file=sys.stderr)
         return 2
     if not Path(args.artifacts).is_dir():
-        print(f"--artifacts {args.artifacts!r} is not a directory", file=sys.stderr)
+        print(f"error: --artifacts {args.artifacts!r} is not a directory", file=sys.stderr)
         return 2
     if args.nights < 1:
-        print(f"--nights must be at least 1, got {args.nights}", file=sys.stderr)
+        print(f"error: --nights must be at least 1, got {args.nights}", file=sys.stderr)
         return 2
     as_of = args.as_of or datetime.now(timezone.utc).date()
     try:

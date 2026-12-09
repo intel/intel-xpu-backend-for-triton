@@ -108,5 +108,6 @@ def run(catalog: Catalog, source: Source, scope_names: Iterable[str], as_of: dat
     if cfg.family_of is identity:  # a custom family_of wins over the catalog's
         cfg = replace(cfg, family_of=catalog.family_of)
     result = apply(history, cfg, as_of)
+    read = tuple(dict.fromkeys(getattr(source, "warnings", ())))  # e.g. skipped files, from the source layer
     return Report(as_of=as_of, verdicts=tuple(history[as_of]), suppression=result,
-                  warnings=tuple(warnings) + result.warnings)
+                  warnings=read + tuple(w for w in warnings if w not in read) + result.warnings)

@@ -141,9 +141,10 @@ def test_cli_end_to_end_with_real_gate(tmp_path):
 
 
 def test_cli_unreadable_report_is_an_error_not_a_traceback(tmp_path, capsys):
-    (tmp_path / "a-report.csv").write_bytes(b"benchmark,tflops\n\xff\xfe,1\n")  # not UTF-8
+    (tmp_path / "a-report.csv").write_bytes(b"benchmark,params,tflops\n\xff\xfe,{},1\n")  # not UTF-8
     assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]) == 2
-    (tmp_path / "a-report.csv").write_text("benchmark,tflops\n" + "x" * 200_000 + ",1\n")  # csv.Error: field limit
+    (tmp_path / "a-report.csv").write_text("benchmark,params,tflops\n" + "x" * 200_000 +
+                                           ",{},1\n")  # csv.Error: field limit
     assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]) == 2
     assert capsys.readouterr().err.count("error:") == 2
 
@@ -156,7 +157,7 @@ def test_cli_errors_exit_2(tmp_path, capsys):
     assert main(base + ["--catalog", str(bad)]) == 2  # invalid catalog
     assert main(["--artifacts", str(tmp_path / "nope"), "--scope", "nightly-b580-micro"]) == 2  # not a directory
     err = capsys.readouterr().err
-    assert err.count("error:") == 2 and "not a directory" in err
+    assert err.count("error:") == 3 and "error: --artifacts" in err and "not a directory" in err
 
 
 def test_cli_default_catalog_and_undeclared_metric_warning(tmp_path, capsys):
@@ -188,7 +189,7 @@ def test_cli_unknown_scope(tmp_path, capsys):
         str(Path(__file__).parent.parent / "benchmark_monitor/catalog/default.yaml"), "--artifacts",
         str(tmp_path), "--scope", "nope"
     ]) == 2
-    assert "unknown scope" in capsys.readouterr().err
+    assert "error: unknown scope" in capsys.readouterr().err
 
 
 def test_import_without_network():
@@ -568,3 +569,86 @@ def test_suspect_sources_and_held_warnings_reach_the_markdown():
     assert "## Suspect sources (1)" in text and "- micro: previous data night is 5 days back" in text
     assert "micro: 1 new flag(s) held back, previous data night is 5 days back" in text  # result.warnings
     assert "0 new" in text
+
+
+def test_history_start_clamps_overflow_and_cli_rejects_negative_days(tmp_path, capsys):
+    assert history_start(date(2026, 11, 30), 10**6, 20) == date.min
+    assert history_start(date(2026, 11, 30), 10**12, 20) == date.min
+    assert history_start(date(1, 1, 1), None, 20) == date.min
+    # warm-up nights before 0001-01-01 do not exist: a clean error, not a traceback
+    assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--as-of", "0001-01-01"]) == 2
+    assert capsys.readouterr().err.startswith("error:")
+    with pytest.raises(SystemExit) as exc:
+        main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--history-days", "-1"])
+    assert exc.value.code == 2 and "error:" in capsys.readouterr().err
+
+
+def test_bom_does_not_hide_the_identity_columns(tmp_path, cat):
+    for name, row in (("w", wide), ("l", long)):
+        rows = [row(params='{"N": 1}'), row(params='{"N": 2}')]
+        cols = ["params", "run_uuid"] + [c for c in rows[0] if c not in ("params", "run_uuid")]
+        p = tmp_path / f"{name}-report.csv"
+        with p.open("w", newline="", encoding="utf-8-sig") as f:  # a spreadsheet re-save: BOM first
+            w = csv.DictWriter(f, fieldnames=cols)
+            w.writeheader()
+            w.writerows(rows)
+    sc = scope(cat, "nightly-b580-micro")
+    obs = list(CsvReportSource([tmp_path / "w-report.csv"], cat).observations(sc, D1, D2))
+    assert {o.key.params for o in obs} == {'{"N":1}', '{"N":2}'} and {o.run_id for o in obs} == {"r1"}
+    obs = list(CsvReportSource([tmp_path / "l-report.csv"], cat).observations(scope(cat, "nightly-b580-vllm"), D1, D2))
+    assert {o.run_id for o in obs} == {"r2"}
+
+
+def test_file_without_identity_column_is_skipped_with_a_warning(tmp_path, cat):
+    sc, vllm = scope(cat, "nightly-b580-micro"), scope(cat, "nightly-b580-vllm")
+    cases = [
+        (wide(), "params", sc),
+        (wide(), "benchmark", sc),
+        (long(), "run_uuid", vllm),
+        (long(), "value_name", vllm),  # also breaks the format detection: reported as unknown
+        (long(), "benchmark", vllm),
+    ]
+    for i, (row, drop, scp) in enumerate(cases):
+        p = write(tmp_path / f"{i}-report.csv", [{k: v for k, v in row.items() if k != drop}])
+        src = CsvReportSource([p], cat)
+        assert not list(src.observations(scp, D1, D2))
+        assert len(src.warnings) == 1 and p.name in src.warnings[0]
+        if drop != "value_name":
+            assert drop in src.warnings[0]
+
+
+def test_unknown_format_and_bad_timestamps_warn(tmp_path, cat):
+    unknown = write(tmp_path / "u-report.csv", [{"benchmark": "softmax", "speed": "1"}])
+    bad = write(tmp_path / "t-report.csv", [
+        wide(datetime="yesterday"),
+        wide(datetime="1999-01-01"),
+        wide(datetime=""),
+        wide(datetime="0000-00-00 00:00:00"),
+        wide()
+    ])
+    src = CsvReportSource([unknown, bad], cat)
+    obs = list(src.observations(scope(cat, "nightly-b580-micro"), D1, D2))
+    assert len(obs) == 2  # only the good row, tflops and gbps
+    assert len(src.warnings) == 2
+    assert "unknown report format" in src.warnings[0] and "u-report.csv" in src.warnings[0]
+    assert "2 row(s) with an unparsable timestamp" in src.warnings[1]
+
+
+def test_cli_surfaces_source_warnings(tmp_path, capsys):
+    write(tmp_path / "u-report.csv", [{"benchmark": "softmax", "speed": "1"}])
+    assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--as-of", "2026-11-12"]) == 0
+    assert "unknown report format" in capsys.readouterr().out
+
+
+def test_benchmark_glob_and_run_id_are_applied(tmp_path, cat):
+    p = write(tmp_path / "g-report.csv",
+              [wide(benchmark="softmax", run_uuid="a"),
+               wide(benchmark="gemm", run_uuid="b")])
+    only = type(scope(cat, "nightly-b580-micro"))(name="s", source="micro", platform="b580", tags=("client", ),
+                                                  benchmarks=("soft*", ))
+    obs = list(CsvReportSource([p], cat).observations(only, D1, D2))
+    assert {o.key.benchmark for o in obs} == {"softmax"}
+    assert {o.run_id for o in obs} == {"a"}
+    p = write(tmp_path / "h-report.csv", [long(run_uuid="x")])
+    obs = list(CsvReportSource([p], cat).observations(scope(cat, "nightly-b580-vllm"), D1, D2))
+    assert [o.run_id for o in obs] == ["x"]
