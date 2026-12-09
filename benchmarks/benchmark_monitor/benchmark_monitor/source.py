@@ -20,6 +20,11 @@ ATTR_COLUMNS = ("libigc1_version", "level_zero_version", "gpu_device", "agama_ve
                 "compiler_version", "benchmarking_method", "triton_commit", "gh_run_id")
 # Wide-format value columns -> metric name.
 WIDE_METRICS = {"tflops": "tflops", "hbm_gbs": "gbps"}
+# Columns that identify a series or its run; a file without them is skipped (a missing column would
+# silently default to "" and merge series). Names as written by build_report.py (wide) and
+# transform_results.py (long).
+REQUIRED_WIDE = ("benchmark", "params")
+REQUIRED_LONG = ("benchmark", "run_uuid", "value_name")
 
 
 class Source(Protocol):
@@ -69,32 +74,43 @@ class CsvReportSource:
     wide: ``tflops``/``hbm_gbs`` columns from build_report.py, melted to metrics tflops/gbps (kind "micro").
     A scope with source "artifact" accepts both kinds. SeriesKey.source is the kind of the file the row came
     from ("micro" or "third_party"), so long and wide series never merge under one key.
+
+    Files that are skipped or partly unusable add a line to ``warnings`` (the caller puts them in the report).
     """
 
     def __init__(self, paths: Iterable[str | Path], catalog: Catalog):
         self.paths = tuple(Path(p) for p in paths)
         self.catalog = catalog
+        self.warnings: list[str] = []
+        self._bad_ts = 0
 
     def observations(self, scope: Scope, start: date, end: date) -> Iterator[Observation]:
         for path in self.paths:
-            with path.open(newline="", encoding="utf-8") as handle:
+            with path.open(newline="", encoding="utf-8-sig") as handle:  # utf-8-sig: a spreadsheet may add a BOM
                 reader = csv.DictReader(handle)
                 fields = set(reader.fieldnames or ())
                 if {"value_name", "value"} <= fields:
-                    kind = "third_party"
+                    kind, required = "third_party", REQUIRED_LONG
                 elif fields & set(WIDE_METRICS):
-                    kind = "micro"
+                    kind, required = "micro", REQUIRED_WIDE
                 else:
+                    self.warnings.append(f"{path}: unknown report format (no value_name/value or tflops/hbm_gbs "
+                                         "columns); file skipped")
                     continue
                 if scope.source not in (kind, "artifact"):
                     continue
+                missing = [c for c in required if c not in fields]
+                if missing:
+                    names = ", ".join(missing)
+                    self.warnings.append(f"{path}: {kind} report lacks column(s) {names}; file skipped")
+                    continue
+                self._bad_ts = 0
                 for row in reader:
                     yield from self._row(row, kind, scope, start, end)
+                if self._bad_ts:
+                    self.warnings.append(f"{path}: {self._bad_ts} row(s) with an unparsable timestamp were skipped")
 
     def _row(self, row: dict[str, str], kind: str, scope: Scope, start: date, end: date) -> Iterator[Observation]:
-        moment = _parse_ts(row.get("ts") or row.get("datetime") or "")
-        if moment is None or not start <= utc_night(moment) <= end:
-            return
         benchmark = row.get("benchmark") or ""
         if scope.tags and (row.get("tag") or "") not in scope.tags:
             return
@@ -103,6 +119,14 @@ class CsvReportSource:
         if scope.groups and not _any_glob(row.get("benchmark_group") or "", scope.groups):
             return
         if self.catalog.normalize_platform(row.get("gpu_device") or "") != scope.platform:
+            return
+        text = row.get("ts") or row.get("datetime") or ""
+        moment = _parse_ts(text)
+        if moment is None:
+            if text.strip().strip("0-: .T"):  # empty and all-zero timestamps are placeholders: silent
+                self._bad_ts += 1
+            return
+        if not start <= utc_night(moment) <= end:
             return
         if kind == "third_party":
             values = [(row.get("value_name") or "", _finite(row.get("value", "")))]
@@ -126,10 +150,13 @@ class ArtifactSource:
     def __init__(self, directory: str | Path, catalog: Catalog):
         self.directory = Path(directory)
         self.catalog = catalog
+        self.warnings: list[str] = []
 
     def observations(self, scope: Scope, start: date, end: date) -> Iterator[Observation]:
         paths = sorted(self.directory.rglob("*-report.csv"))
-        return CsvReportSource(paths, self.catalog).observations(scope, start, end)
+        inner = CsvReportSource(paths, self.catalog)
+        inner.warnings = self.warnings  # shared, so callers read them from this source
+        return inner.observations(scope, start, end)
 
 
 def gated_observations(catalog: Catalog, observations: Iterable[Observation]) -> tuple[list[Observation], list[str]]:
