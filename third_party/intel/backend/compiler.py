@@ -1,6 +1,7 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
 from . import native
+from . import knobs as _knobs  # noqa: F401
 from .native import intel
 from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts,
                      kernel_cache_dir)
@@ -12,7 +13,7 @@ from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import OutOfResources
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 from typing import Any, Dict, Tuple, Union
 from types import ModuleType
@@ -54,11 +55,11 @@ class XPUOptions:
     allow_fp8e4nv: bool = False
     allow_fp8e4b15: bool = True
     grf_mode: str = 'default'
-    loop_distribute: bool = knobs.intel.enable_loop_distribution
-    optimize_load_masks: bool = not knobs.intel.disable_optimize_load_masks
-    code_sinking: bool = knobs.intel.enable_code_sinking
-    sub_32_dpas: bool = knobs.intel.enable_sub_32_dpas
-    dynamic_shared_memory: bool = knobs.intel.dynamic_shared_memory
+    loop_distribute: bool = field(default_factory=lambda: knobs.intel.enable_loop_distribution)
+    optimize_load_masks: bool = field(default_factory=lambda: not knobs.intel.disable_optimize_load_masks)
+    code_sinking: bool = field(default_factory=lambda: knobs.intel.enable_code_sinking)
+    sub_32_dpas: bool = field(default_factory=lambda: knobs.intel.enable_sub_32_dpas)
+    dynamic_shared_memory: bool = field(default_factory=lambda: knobs.intel.dynamic_shared_memory)
     use_barrier: bool = False
     # Default TRITON_INTEL_PIPELINE_TILE_BARRIER (on); a kernel option, so it is part of the cache key.
     tile_barrier: bool = True
