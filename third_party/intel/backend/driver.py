@@ -17,7 +17,8 @@ from functools import cached_property, lru_cache
 from triton import knobs
 import triton
 from triton.runtime import _allocation
-from triton.runtime.build import _build, platform_key, _load_module_from_path
+from triton.runtime.build import platform_key, _load_module_from_path
+from .build import _build
 from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
@@ -561,6 +562,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
+    if os.name == "nt":
+        # The modules import syclN.dll; `find_sycl` adds its directory only for the intel-sycl-rt wheel, torch loads it.
+        import torch  # noqa: F401
     if name == 'arch_utils':
         return ArchParser(cache_path)
     if name == 'spirv_utils':

@@ -6,6 +6,7 @@ import io
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import weakref
@@ -24,6 +25,7 @@ from triton._internal_testing import xpu_properties
 from triton.backends.intel import extension_utils
 from triton.backends.intel.compiler import REBUILD_SPILL_BYTES_PER_THREAD
 from triton.backends.compiler import GPUTarget
+from triton.backends.intel import build as intel_build
 from triton.backends.intel import compiler as intel_compiler
 from triton.backends.intel.driver import _grf_mode_of, find_sycl_icpx, has_bf16_fpext, has_spirv_2d_block_io
 from triton.backends.intel.errors import IntelGPUError
@@ -214,6 +216,40 @@ def test_n_spills_zero_without_spills(device):
     y = torch.empty(1, dtype=torch.float32, device=device)
     kernel = _tiny[(1, )](x, y)
     assert kernel.n_spills == 0
+
+
+def test_build_impl_gets_upstream_arguments(monkeypatch, tmp_path: pathlib.Path):
+    """`knobs.build.impl` is called with upstream's six arguments, so an impl written for upstream works."""
+    calls = []
+    monkeypatch.setattr(triton.knobs.build, "impl", lambda *args: calls.append(args) or "impl.so")
+    args = ("mod", "mod.cpp", str(tmp_path), ["lib_dir"], ["include_dir"], ["lib"])
+    assert intel_build._build(*args, ["-DFLAG"]) == "impl.so"
+    assert calls == [args]
+
+
+def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
+    """`CXX` naming the SYCL compiler still gets `-fsycl`, the caller's `ccflags` are left alone, and torch isn't
+    imported."""
+    monkeypatch.setitem(sys.modules, "torch", None)
+    icpx = str(tmp_path / "icpx")
+    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: icpx if cmd in ("icpx", icpx) else None)
+    monkeypatch.setenv("CXX", icpx)
+    monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    cmds = []
+    monkeypatch.setattr(intel_build.subprocess, "run", lambda cmd, **kwargs: cmds.append(cmd))
+    ccflags = ["-DFLAG"]
+    intel_build._build("mod", "mod.cpp", str(tmp_path), [], [], [], ccflags)
+    assert cmds[0][0] == icpx and "-fsycl" in cmds[0], cmds
+    assert ccflags == ["-DFLAG"]
+
+
+def test_helper_loads_from_warm_cache_in_fresh_process(tmp_path: pathlib.Path):
+    """A helper loads in a process that hasn't imported torch, from a cold and then a warm cache. On Windows, with
+    `icpx` or `ONEAPI_ROOT`, only PyTorch makes the SYCL runtime DLL loadable, and a warm cache skips the build."""
+    code = f"import triton; from {extension_utils.__name__} import _get_extension_checker; _get_extension_checker()"
+    env = {**os.environ, "TRITON_CACHE_DIR": str(tmp_path)}
+    for _ in ("cold", "warm"):
+        subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 @pytest.fixture
