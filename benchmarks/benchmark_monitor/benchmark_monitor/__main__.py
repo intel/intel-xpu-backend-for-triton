@@ -17,6 +17,13 @@ from benchmark_monitor.sink import JsonSink, MarkdownSink
 from benchmark_monitor.source import ArtifactSource, gated_observations
 
 
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be >= 0 (0 = all history)")
+    return value
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="benchmark_monitor")
     ap.add_argument("--catalog", default=None, help="catalog YAML (default: the shipped default.yaml)")
@@ -24,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scope", required=True)
     ap.add_argument("--as-of", type=date.fromisoformat, default=None, help="YYYY-MM-DD (default: today, UTC)")
     ap.add_argument(
-        "--history-days", type=int, default=None,
+        "--history-days", type=_non_negative_int, default=None,
         help="calendar days of history to read before --as-of (default: 3 x the largest catalog window; "
         "0 = all history). The gate then takes the last `window` points per series")
     ap.add_argument("--format", choices=("md", "json"), default="md")
@@ -44,22 +51,25 @@ def history_start(as_of: date, history_days: int | None, max_window: int) -> dat
         history_days = max_window * 3
     if history_days <= 0:
         return date.min
-    return as_of - timedelta(days=history_days)
+    try:
+        return as_of - timedelta(days=history_days)
+    except OverflowError:  # a span reaching before year 1 is the same as all history
+        return date.min
 
 
 def _run(args: argparse.Namespace) -> int:
     catalog = load_catalog(args.catalog)
     if args.scope not in catalog.scopes:
-        print(f"unknown scope {args.scope!r}; known: {sorted(catalog.scopes)}", file=sys.stderr)
+        print(f"error: unknown scope {args.scope!r}; known: {sorted(catalog.scopes)}", file=sys.stderr)
         return 2
     if not Path(args.artifacts).is_dir():
-        print(f"--artifacts {args.artifacts!r} is not a directory", file=sys.stderr)
+        print(f"error: --artifacts {args.artifacts!r} is not a directory", file=sys.stderr)
         return 2
     as_of = args.as_of or datetime.now(timezone.utc).date()
     start = history_start(as_of, args.history_days, catalog.max_window())
-    observations, warnings = gated_observations(
-        catalog,
-        ArtifactSource(args.artifacts, catalog).observations(catalog.scopes[args.scope], start, as_of))
+    source = ArtifactSource(args.artifacts, catalog)
+    observations, warnings = gated_observations(catalog, source.observations(catalog.scopes[args.scope], start, as_of))
+    warnings = source.warnings + warnings
     by_key = defaultdict(list)
     for obs in observations:
         by_key[obs.key].append(obs)
