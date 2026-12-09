@@ -177,7 +177,7 @@ For detailed instructions on how to debug Triton's frontend, please refer to thi
 
 **Configuration knobs**
 
-See [`python/triton/knobs.py`](python/triton/knobs.py) (and [`third_party/intel/backend/knobs.py`](third_party/intel/backend/knobs.py) for Intel/XPU knobs) for the full list of configuration knobs. You can set those knobs directly in python or use environment variables to control them. Below are some of the environment variables you can specify (see `knobs.py` for the full list):
+See [`python/triton/knobs.py`](python/triton/knobs.py) for the full list of configuration knobs. You can set those knobs directly in python or use environment variables to control them. Below are some of the environment variables you can specify (see `knobs.py` for the full list):
 
 - `MLIR_ENABLE_DUMP=1` dumps the IR before every MLIR pass Triton runs, for all
    kernels. Use `MLIR_ENABLE_DUMP=kernelName` to dump for a specific kernel only.

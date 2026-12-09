@@ -1,7 +1,6 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
 from . import native
-from . import knobs as _knobs  # noqa: F401
 from .native import intel
 from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts,
                      kernel_cache_dir)
