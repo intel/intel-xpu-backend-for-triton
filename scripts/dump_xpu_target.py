@@ -16,7 +16,11 @@ import sys
 
 
 def ocloc_version():
-    return subprocess.run(["ocloc", "--version"], check=True, capture_output=True, text=True).stdout.strip()
+    # An old `ocloc` has no --version: report that instead of crashing, so that `--check` shows a mismatch.
+    result = subprocess.run(["ocloc", "--version"], check=False, capture_output=True, text=True)
+    if result.returncode != 0:
+        return "unknown (ocloc has no --version, an old driver stack)"
+    return result.stdout.strip()
 
 
 def dump(path):
