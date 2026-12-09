@@ -75,14 +75,18 @@ def config_id(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def candidate_configs(static, is_3d):
+def candidate_configs(static, workload):
     """Generate candidates with BMG's accumulator and 3D GRF limits."""
     target = triton.runtime.driver.active.get_current_target()
     is_bmg = (target.backend == "xpu"
               and target.arch.get("arch") == "bmg")  # arch-name-ok: tuning policy validated only on BMG
-    grf_modes = ("256", ) if is_bmg and is_3d else ("default", "256")
+    grf_modes = ("256", ) if is_bmg and workload.is_3d else ("default", "256")
     padded_head_size = triton.next_power_of_2(static.head_size)
-    return [{"block_m": m, "tile_size": t, "num_warps": w, "num_stages": s, "grf_mode": g}
+    heads = ["MAX"]
+    if not workload.is_3d and workload.q_len_bucket > 0:
+        heads += [h for h in (1, 2, 4, 8) if h < static.num_queries_per_kv and static.num_queries_per_kv % h == 0]
+    return [{"block_m": m, "tile_size": t, "num_warps": w, "num_stages": s, "grf_mode": g, "heads_per_program": h}
+            for h in heads
             for m in (16, 32, 64, 128)
             for t in (16, 32, 64, 128)
             for w in (2, 4, 8, 16)
@@ -392,8 +396,8 @@ def tune(args, workloads, device):
         key = attention_key(inputs)
         row = {"id": case["id"], "options": []}
         grouped[key].append(row)
-        configs = (config for config in candidate_configs(key[0], key[1].is_3d)
-                   if runtime.validate_config(runtime.AttentionConfig(**config), key[0]))
+        configs = (config for config in candidate_configs(key[0], key[1])
+                   if runtime.validate_config(runtime.AttentionConfig(**config), key[0], key[1]))
         for config in configs:
             option = {"id": config_id(config), "config": config, "status": "pending", "samples_ms": []}
             row["options"].append(option)
