@@ -272,7 +272,7 @@ def test_sink_lists_each_case_once_with_all_its_metrics():
     assert "- b-attn / b580 / triton `{}`: tflops -9.1%, gbps -9.0%" in text
     assert text.count("a-gemm / b580 / triton") == 2  # New and Confirmed only
     assert "## Confirmed (2, 3 series)" in text
-    assert "b-attn / b580 / triton `{}`: gbps 2 nights since 2026-11-01, tflops 2 nights since 2026-11-01" in text
+    assert "b-attn / b580 / triton `{}`: gbps -9.0% (2 nights since 2026-11-01), tflops -9.1% (2 nights since 2026-11-01)" in text
 
 
 def test_case_order_is_deterministic():
@@ -324,8 +324,6 @@ def test_cli_gappy_series_keeps_enough_points_for_the_window(tmp_path):
     assert main(argv) == 0
     data = json.loads(out.read_text())
     assert data["counts"] == {"regression": 1} and data["verdicts"][0]["n_history"] == 11
-    assert main(argv + ["--history-days", "20", "--nights", "1", "--out", str(out)]) == 0  # the old behaviour: masked
-    assert json.loads(out.read_text())["counts"] == {"insufficient_history": 1}
 
 
 def _signed_report(higher_is_better):
@@ -472,3 +470,101 @@ def test_cli_flags_negative_ns_per_arg_regression(tmp_path):
     data = json.loads(out.read_text())
     assert data["counts"] == {"regression": 1}
     assert data["verdicts"][0]["key"]["metric"] == "ns_per_arg" and data["verdicts"][0]["n_history"] == 11
+
+
+def _th(higher=True):
+    return Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, higher)
+
+
+def test_labels_in_bullets_are_escaped():
+    """Artifact text must not break a bullet across lines, close its code span or start a heading."""
+    from benchmark_monitor.suppress import Confirmed, SuppressionResult  # pylint: disable=import-outside-toplevel
+    key = SeriesKey("micro", "b580", "client", "gemm\n# x", "triton\n## y", "tflops", '{"a": "`\nb"}')
+    v = Verdict(key, D1, Status.REGRESSION, 9.0, -5.0, 10.0, 0.1, 9, _th())
+    sup = SuppressionResult(new=(v, ), confirmed=(Confirmed(key, v, 2, D1), ), sustained=(v, ))
+    text = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), sup, ("scope `a\n# w", )))
+    assert "gemm # x / b580 / triton ## y `{\"a\": \"' b\"}`: tflops -9.0%" in text
+    assert text.count("gemm # x") == 3  # New, Confirmed, Sustained: one line each
+    assert not [line for line in text.splitlines() if line.startswith(("# x", "## y", "# w"))]
+    assert "- scope 'a # w" in text
+
+
+def test_confirmed_rows_show_the_change():
+    text = MarkdownSink(io.StringIO()).render(_signed_report(False))
+    assert "time_us +20.0% (2 nights since" not in text  # no confirmed rows in this report
+    from benchmark_monitor.suppress import Confirmed, SuppressionResult  # pylint: disable=import-outside-toplevel
+    rep = _signed_report(False)
+    v = rep.verdicts[0]
+    sup = SuppressionResult(confirmed=(Confirmed(v.key, v, 2, D1), ))
+    text = MarkdownSink(io.StringIO()).render(Report(rep.as_of, rep.verdicts, sup))
+    assert "- gemm / b580 / triton `{}`: time_us +20.0% (2 nights since 2026-11-01)" in text
+
+
+def test_json_sink_writes_non_finite_numbers_as_null(tmp_path):
+    from benchmark_monitor.suppress import SuppressionResult  # pylint: disable=import-outside-toplevel
+    key = SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", "{}")
+    v = Verdict(key, D1, Status.REGRESSION, float("inf"), float("nan"), float("-inf"), 0.1, 9, _th())
+    path = tmp_path / "n.json"
+    JsonSink(path).emit(Report(date(2026, 11, 16), (v, ), SuppressionResult(new=(v, ))))
+    text = path.read_text()
+    assert "NaN" not in text and "Infinity" not in text
+    row = json.loads(text, parse_constant=pytest.fail)["verdicts"][0]  # strict: parse_constant fires on nan/inf
+    assert row["drop_pct"] is None and row["z"] is None and row["baseline_median"] is None
+
+
+def test_cli_rejects_huge_nights_and_clamps_huge_history(tmp_path, capsys):
+    base = ["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]
+    assert main(base + ["--nights", "99999999"]) == 2
+    assert capsys.readouterr().err.startswith("error:")
+    assert main(base + ["--history-days", "99999999999"]) == 0  # beyond year 1 reads everything, no traceback
+
+
+def test_header_counts_storm_flags_and_pluralises():
+    from benchmark_monitor.suppress import StormDigest, SuppressionResult  # pylint: disable=import-outside-toplevel
+    key = SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", "{}")
+    v = Verdict(key, D1, Status.REGRESSION, 19.0, -5.0, 10.0, 0.1, 9, _th())
+    sup = SuppressionResult(storms=(StormDigest("flash-attn", 12, 19.0, 30.0), ))
+    text = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), sup))
+    assert "1 regressing case tonight (1 series); 0 new, 12 new series folded into storms." in text
+    assert "flash-attn: 12 new, median -19.0%, worst -30.0%" in text
+    plain = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), SuppressionResult(new=(v, ))))
+    assert "1 regressing case tonight (1 series); 1 new." in plain and "storms" not in plain
+
+
+def test_confirmed_family_top_cases_are_the_worst_first():
+    rep = _families_report()
+    drops = {0: 5.0, 1: 7.0, 2: 30.0, 3: 6.0, 4: 20.0}  # flash-attn-2 is the worst case, then -4, -1
+    verdicts = tuple(
+        Verdict(k, D2, Status.REGRESSION, drops[int(k.benchmark[-1])], -5.0, 10.0, 0.1, 9, _th())
+        for k in rep.suppression.confirmed_families[0].keys)
+    rep = Report(rep.as_of, verdicts, rep.suppression)
+    text = MarkdownSink(io.StringIO()).render(rep)
+    top = next(line for line in text.splitlines() if "flash-attn (micro)" in line)
+    assert top.index("flash-attn-2") < top.index("flash-attn-4") < top.index(
+        "flash-attn-1") and "flash-attn-0" not in top
+    path = io.StringIO()
+    JsonSink(path).emit(rep)
+    assert [
+        c.split(" / ")[0] for c in json.loads(path.getvalue())["suppression"]["confirmed_families"][0]["top_cases"]
+    ] == ["flash-attn-2", "flash-attn-4", "flash-attn-1"]
+
+
+def test_suspect_sources_and_held_warnings_reach_the_markdown():
+    from benchmark_monitor.pipeline import run  # pylint: disable=import-outside-toplevel
+    from datetime import timezone  # pylint: disable=import-outside-toplevel
+    from benchmark_monitor import Observation  # pylint: disable=import-outside-toplevel
+
+    class Gappy:  # runs five nights ago, then tonight with a drop: a 5-day data gap
+
+        def observations(self, sc, _start, end):
+            key = SeriesKey(sc.source, sc.platform, "client", "gemm", "triton", "tflops", "{}")
+            for i in range(30):
+                day = end - timedelta(days=5 + i)
+                yield Observation(key, f"r{i}", datetime(day.year, day.month, day.day, 3, tzinfo=timezone.utc), 10.0)
+            yield Observation(key, "now", datetime(end.year, end.month, end.day, 3, tzinfo=timezone.utc), 5.0)
+
+    rep = run(load_catalog(), Gappy(), ["nightly-b580-micro"], date(2026, 11, 20), 1)
+    text = MarkdownSink(io.StringIO()).render(rep)
+    assert "## Suspect sources (1)" in text and "- micro: previous data night is 5 days back" in text
+    assert "micro: 1 new flag(s) held back, previous data night is 5 days back" in text  # result.warnings
+    assert "0 new" in text

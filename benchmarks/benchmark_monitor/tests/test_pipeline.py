@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from benchmark_monitor import Observation, SeriesKey, Status, Verdict, load_catalog
-from benchmark_monitor.pipeline import run
+from benchmark_monitor.pipeline import run, sparse_sources, warmup_nights
 from benchmark_monitor.suppress import SuppressConfig
 
 AS_OF = date(2026, 11, 10)
@@ -39,7 +39,8 @@ def test_run_builds_history_applies_suppression_and_uses_catalog_families():
     cat = load_catalog()
     src = FakeSource(["flash-attn-a", "batched-flash-attn-b"])
     rep = run(cat, src, ["nightly-b580-micro"], AS_OF, 6, gate=fake_gate)
-    assert src.calls == [("nightly-b580-micro", date(2026, 9, 6), AS_OF)]  # first night - 3 x max window
+    first = AS_OF - timedelta(days=5 + warmup_nights(SuppressConfig()))  # 6 requested nights + the hidden warm-up
+    assert src.calls == [("nightly-b580-micro", first - timedelta(days=3 * cat.max_window()), AS_OF)]
     assert rep.as_of == AS_OF and len(rep.verdicts) == 2
     assert all(v.status is Status.REGRESSION for v in rep.verdicts)
     assert rep.suppression.new == () and len(rep.suppression.sustained) == 2  # flagged since night 7
@@ -81,11 +82,11 @@ def test_real_gate_new_then_confirmed():
     assert not second.suppression.new and len(second.suppression.confirmed) == 1
 
 
-def test_nights_must_be_positive_and_short_lookback_warns():
+def test_nights_must_be_positive_and_bounded():
     with pytest.raises(ValueError, match="at least 1"):
         run(load_catalog(), FakeSource([]), ["nightly-b580-micro"], AS_OF, 0, gate=fake_gate)
-    rep = run(load_catalog(), StepSource(AS_OF), ["nightly-b580-micro"], AS_OF, 5)
-    assert any("flip-flop look-back" in w for w in rep.warnings)
+    with pytest.raises(ValueError, match="before year 1"):
+        run(load_catalog(), FakeSource([]), ["nightly-b580-micro"], AS_OF, 99999999, gate=fake_gate)
 
 
 def test_baseline_history_is_fetched_before_the_evaluated_nights():
@@ -111,7 +112,8 @@ def test_overlapping_scopes_do_not_double_count():
     seen = []
 
     def counting_gate(series, thresholds, night):
-        seen.append(sum(p.n_raw for p in series.points if p.night == night))
+        if night == AS_OF:
+            seen.append(sum(p.n_raw for p in series.points if p.night == night))
         return fake_gate(series, thresholds, night)
 
     other = replace(cat.scopes["nightly-b580-micro"], name="other")
@@ -130,7 +132,8 @@ def test_rows_of_one_run_in_one_scope_are_all_kept_and_averaged():
     got = []
 
     def value_gate(series, thresholds, night):
-        got.append({p.night: p.value for p in series.points}[night])
+        if night == AS_OF:
+            got.append({p.night: p.value for p in series.points}[night])
         return fake_gate(series, thresholds, night)
 
     class Rows:
@@ -148,7 +151,8 @@ def test_distinct_runs_of_one_series_are_kept_across_scopes():
     seen = []
 
     def counting_gate(series, thresholds, night):
-        seen.append(sum(p.n_raw for p in series.points if p.night == night))
+        if night == AS_OF:
+            seen.append(sum(p.n_raw for p in series.points if p.night == night))
         return fake_gate(series, thresholds, night)
 
     class Two:
@@ -170,10 +174,81 @@ def test_distinct_runs_of_one_series_are_kept_across_scopes():
     assert seen == [2]  # A (shared) + B, not A + A + B
 
 
-@pytest.mark.parametrize("nights,warns", [(1, True), (2, False)])
-def test_few_nights_warn_that_nothing_can_be_confirmed(nights, warns):
-    rep = run(load_catalog(), FakeSource(["gemm"]), ["nightly-b580-micro"], AS_OF, nights, gate=fake_gate)
-    assert any("nothing can be confirmed" in w for w in rep.warnings) is warns
+@pytest.mark.parametrize("nights", [1, 2, 3])
+def test_a_standing_regression_is_confirmed_once_whatever_the_window(nights):
+    """Hidden warm-up nights give suppression its look-back, so a short --nights neither re-confirms a standing
+    regression every night with a moving "since" date nor reports it as new again."""
+    cat, step = load_catalog(), AS_OF - timedelta(days=4)  # flagged 5 nights ago: long confirmed
+    for night in (AS_OF, AS_OF + timedelta(days=1)):
+        rep = run(cat, StepSource(step), ["nightly-b580-micro"], night, nights, gate=fake_gate)
+        assert not rep.suppression.new and not rep.suppression.confirmed and len(rep.suppression.sustained) == 1
+        assert not rep.warnings
+
+
+def test_confirmation_is_reported_on_the_night_it_happens_even_with_one_requested_night():
+    cat = load_catalog()
+    on_step = run(cat, FakeSource(["gemm"], flagged_from=10), ["nightly-b580-micro"], AS_OF, 1, gate=fake_gate)
+    assert len(on_step.suppression.new) == 1
+    nxt = run(cat, FakeSource(["gemm"], flagged_from=10), ["nightly-b580-micro"], AS_OF + timedelta(days=1), 1,
+              gate=fake_gate)
+    assert [(c.streak, c.first_night) for c in nxt.suppression.confirmed] == [(2, AS_OF)]
+
+
+def test_warmup_covers_a_weekend_gap_near_the_window_edge():
+    """No runs on the 3 nights before the regression's second night (a long weekend), the regression started 2
+    nights before the window: without warm-up the series would look new again (or never confirm)."""
+    cat = load_catalog()
+
+    class Gappy:
+
+        def observations(self, scope, start, end):
+            key = SeriesKey(scope.source, scope.platform, "client", "gemm", "triton", "tflops", "{}")
+            for i in range((end - start).days + 1):
+                day = start + timedelta(days=i)
+                if AS_OF - timedelta(days=4) <= day < AS_OF:  # a gap before tonight
+                    continue
+                low = day >= AS_OF - timedelta(days=6)
+                yield Observation(key, f"r{i}", datetime(day.year, day.month, day.day, 3, tzinfo=timezone.utc),
+                                  5.0 if low else 10.0)
+
+    rep = run(cat, Gappy(), ["nightly-b580-micro"], AS_OF, 1, gate=fake_gate)
+    assert not rep.suppression.new and not rep.suppression.confirmed
+    assert len(rep.suppression.sustained) == 1 or rep.suppression.held  # a standing flag, not a fresh one
+
+
+def test_warmup_nights_come_from_the_effective_config():
+    assert warmup_nights(SuppressConfig()) == 28 + 3 + 2
+    assert warmup_nights(SuppressConfig(flip_days=7, coverage_history=5, max_gap_days=1, confirm_nights=3)) == 11
+    assert warmup_nights(SuppressConfig(flip_days=1, coverage_history=10)) == 10 + 3 + 2  # the baseline is longer
+
+
+def test_report_covers_only_the_requested_nights():
+    rep = run(load_catalog(), FakeSource(["gemm"]), ["nightly-b580-micro"], AS_OF, 2, gate=fake_gate)
+    assert rep.as_of == AS_OF and {v.night for v in rep.verdicts} == {AS_OF}
+
+
+def test_scope_order_does_not_change_which_rows_count():
+    seen = []
+
+    def counting_gate(series, thresholds, night):
+        if night == AS_OF:
+            seen.append(sum(p.n_raw for p in series.points if p.night == night))
+        return fake_gate(series, thresholds, night)
+
+    class Rows:  # one run, two rows with the same key and time; the narrower scope returns only one
+
+        def observations(self, scope, _start, _end):
+            key = SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", "{}")
+            moment = datetime(2026, 11, 10, 3, tzinfo=timezone.utc)
+            rows = [Observation(key, "A", moment, 10.0), Observation(key, "A", moment, 20.0)]
+            yield from rows[:1] if scope.name == "narrow" else rows
+
+    cat = load_catalog()
+    base = cat.scopes["nightly-b580-micro"]
+    cat = replace(cat, scopes={**cat.scopes, "narrow": replace(base, name="narrow")})
+    for order in (["narrow", "nightly-b580-micro"], ["nightly-b580-micro", "narrow"]):
+        run(cat, Rows(), order, AS_OF, 1, gate=counting_gate)
+    assert seen == [2, 2]
 
 
 class WeeklySource:
@@ -199,7 +274,37 @@ def test_scope_not_expected_nightly_is_not_held_for_its_gaps():
 
 
 def test_one_nightly_scope_keeps_the_gap_check_for_its_source():
-    from benchmark_monitor.pipeline import sparse_sources  # pylint: disable=import-outside-toplevel
     cat = load_catalog(overlays=[WEEKLY])
     assert sparse_sources(cat, ["weekly-micro"]) == {"micro"}
     assert sparse_sources(cat, ["weekly-micro", "nightly-b580-micro"]) == frozenset()
+
+
+ARTIFACT = ("version: 1\nscopes:\n"
+            "  weekly-artifact: {source: artifact, platform: b580, tags: [client], expected_nightly: false}\n"
+            "  nightly-artifact: {source: artifact, platform: b580, tags: [client], expected_nightly: true}\n")
+
+
+def test_weekly_artifact_scope_is_sparse_for_both_file_kinds():
+    cat = load_catalog(overlays=[ARTIFACT])
+    assert sparse_sources(cat, ["weekly-artifact"]) == {"micro", "third_party"}
+    assert sparse_sources(cat, ["weekly-artifact", "nightly-artifact"]) == frozenset()
+
+
+def test_nightly_artifact_scope_keeps_micro_dense_next_to_a_weekly_micro_scope():
+    cat = load_catalog(overlays=[WEEKLY, ARTIFACT])
+    assert sparse_sources(cat, ["nightly-artifact", "weekly-micro"]) == frozenset()
+    assert sparse_sources(cat, ["weekly-micro"]) == {"micro"}
+
+
+def test_weekly_artifact_scope_regressions_are_reported_not_held():
+    cat = load_catalog(overlays=[ARTIFACT])
+
+    class WeeklyMicro(WeeklySource):  # an artifact scope's series carry the file kind as their source
+
+        def observations(self, scope, start, end):
+            for o in super().observations(scope, start, end):
+                yield Observation(replace(o.key, source="micro"), o.run_id, o.observed_at, o.value)
+
+    rep = run(cat, WeeklyMicro(), ["weekly-artifact"], AS_OF, 15, gate=fake_gate)
+    assert [v.key.benchmark for v in rep.suppression.new] == ["gemm"] and not rep.suppression.held
+    assert not rep.suppression.suspect

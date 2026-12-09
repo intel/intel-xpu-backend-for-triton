@@ -48,8 +48,12 @@ def _run(args: argparse.Namespace) -> int:
         print(f"--nights must be at least 1, got {args.nights}", file=sys.stderr)
         return 2
     as_of = args.as_of or datetime.now(timezone.utc).date()
-    report = run(catalog, ArtifactSource(args.artifacts, catalog), [args.scope], as_of, args.nights,
-                 history_days=args.history_days)
+    try:
+        report = run(catalog, ArtifactSource(args.artifacts, catalog), [args.scope], as_of, args.nights,
+                     history_days=args.history_days)
+    except ValueError as exc:  # e.g. --nights reaching before year 1
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     sink_cls = MarkdownSink if args.format == "md" else JsonSink
     sink_cls(args.out or sys.stdout).emit(report)
