@@ -20,9 +20,8 @@ namespace mlir::triton::intel {
 
 /// Function-local alias analysis.
 ///
-/// For a given memory-effect op, returns all other memory-effect ops in
-/// the same function whose pointers may alias the query op's pointers, in
-/// program order. Tracks:
+/// For a given tracked op, returns all other tracked ops in the same function
+/// whose pointers may alias the query op's pointers, in program order. Tracks:
 ///   - "Modeled" ops with known pointer resolution:
 ///     `tt.load/store/atomic_rmw/atomic_cas` and the five
 ///     `tt.descriptor_*` ops (base resolved through
@@ -51,12 +50,12 @@ namespace mlir::triton::intel {
 /// pointer.
 ///
 /// If the dataflow solver fails to initialize, every query conservatively
-/// returns the full set of memory-effect ops in the function (minus self).
+/// returns the full set of tracked ops in the function (minus self).
 class AliasAnalysis {
 public:
   explicit AliasAnalysis(triton::FuncOp func);
 
-  /// Returns all memory-effect ops in the same function whose pointers may
+  /// Returns all tracked ops in the same function whose pointers may
   /// alias `queryOp`'s pointers, in program order. Excludes `queryOp`
   /// itself. An empty result means no aliasing peer was found.
   /// `queryOp` must be a tracked op. Tracked ops fall into two categories:
@@ -92,8 +91,8 @@ public:
   /// NotTracked. `Known` means the dataflow solver resolved the pointer to a
   /// non-empty set of entry-block pointer arguments. `Unknown` means the
   /// solver marked the pointer's origin opaque (e.g., `arith.select` fallback).
-  /// `NotTracked` means the pointer was never seeded in the solver (it is not
-  /// a memory-effect op operand). `Unknown` and `NotTracked` are both
+  /// `NotTracked` means the pointer was never seeded in the solver (no tracked
+  /// op accesses memory through it). `Unknown` and `NotTracked` are both
   /// conservative: a caller that wants "is this pointer known?" should pattern
   /// match on `kind == Known`.
   PointerRootsResult getPointerRoots(mlir::Value ptr) const;
@@ -127,7 +126,7 @@ private:
   /// to `memOps`.
   llvm::SmallVector<llvm::SmallVector<mlir::Value, 1>> memOpPtrs;
 
-  /// Every memory-effect op in the function, in program order. Parallel to
+  /// Every tracked op in the function, in program order. Parallel to
   /// `memOpPtrs`.
   llvm::SmallVector<mlir::Operation *> memOps;
 

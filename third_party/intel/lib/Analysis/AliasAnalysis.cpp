@@ -265,7 +265,7 @@ private:
 //===----------------------------------------------------------------------===//
 
 AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
-  // Collect every memory-effect op in program order.
+  // Collect every tracked op in program order.
   func.walk([&](Operation *op) {
     std::optional<MemOpPointers> ptrs = getMemOpPointers(op);
     if (!ptrs)
