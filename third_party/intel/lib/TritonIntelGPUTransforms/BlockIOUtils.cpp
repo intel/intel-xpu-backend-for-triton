@@ -3,6 +3,7 @@
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -40,6 +41,33 @@ bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
     return *constPitchBytes >= minPitch && *constPitchBytes % 16 == 0 &&
            *constPitchBytes <= maxPitch;
   return hasRuntimeStride && fullRowBytes >= minPitch;
+}
+
+// Check a descriptor's load/store-time index in the stride-one dimension.
+// Unlike isDescriptorAligned (base pointer / pitch), an unknown divisibility
+// must refuse here: make_tensor_descriptor makes no alignment promise about the
+// indices, so there is no contract to fall back on. isDivisible alone was
+// once unsound because triton::intel::getFinalValue resolved an scf.for
+// iteration argument to its init operand without looking at the yielded update,
+// so an index initialized to zero and advanced by an odd step was proved from
+// the zero and an odd offsetX reached the 2D block message (issue #7990).
+// getFinalValue now stops at such an argument, and the dataflow analysis -
+// which trusts tt.divisibility hints - must still agree; being a conjunction it
+// can only refuse more. isDivisible is kept rather than replaced because
+// it also refuses a nested-loop induction variable that the analysis would
+// admit, so dropping it would widen the gate; it is not kept for soundness.
+bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
+                              Value v, unsigned divisor) {
+  // Note for future callers: an unknown divisibility is reported as 1, so
+  // calling this with divisor == 1 degrades it to a no-op. That is the correct
+  // answer at that divisor - everything is 1-aligned - but it is not a check.
+  const AxisInfo *info = axisInfo.getAxisInfo(v);
+  int64_t div = info ? info->getDivisibility(0) : 1;
+  if (div % divisor != 0) {
+    LDBG("Index " << v << " has divisibility " << div << ", need " << divisor);
+    return false;
+  }
+  return isDivisible(triton::intel::getFinalValue(v), divisor);
 }
 
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
@@ -519,6 +547,11 @@ getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                                                   totalBytesPerRowPerMatrix));
     }
     vBlocks = std::min(vBlocks, 4u);
+    // A load reads at most 2 blocks of 32-bit and 1 block of 64-bit elements.
+    if (packedElemSizeInBits == 32)
+      vBlocks = std::min(vBlocks, 2u);
+    else if (packedElemSizeInBits == 64)
+      vBlocks = 1;
     constexpr unsigned GRF_SIZE = 64;
     if (sizeInfo.tileHeight * sizeInfo.tileWidth * packedElemSizeInBits / 8 <
         GRF_SIZE)
@@ -1018,8 +1051,9 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 
   bool hasDpas = hasDpasEncoding(tensorTy) || hasDotDpasEncoding(tensorTy);
 
-  std::optional<bool> enableBlockIOForAllLayout = triton::tools::isEnvValueBool(
-      triton::tools::getStrEnv("TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
+  std::optional<bool> enableBlockIOForAllLayout =
+      triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+          "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
   if (enableBlockIOForAllLayout.has_value() &&
       !enableBlockIOForAllLayout.value() && !hasDpas)
     return false;
@@ -1579,7 +1613,8 @@ matchStoreBoundaryClamp(triton::StoreOp op, unsigned contiguousDim,
                         std::optional<int64_t> pitchBytes,
                         triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
   // Read on every call: a cached value would outlive a change to it.
-  if (triton::tools::getBoolEnv("TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
+  if (mlir::triton::intel_env::getBoolEnv(
+          "TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
     return {};
   auto tensorTy = dyn_cast<RankedTensorType>(op.getValue().getType());
   if (!tensorTy || !pitchBytes)

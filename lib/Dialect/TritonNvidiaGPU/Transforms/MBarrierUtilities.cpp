@@ -1,6 +1,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/MBarrierUtilities.h"
 
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
 
@@ -29,29 +30,17 @@ bool isCrossCTAGatherScatter(ttg::MemDescType memDescTy, RankedTensorType regTy,
                              unsigned axis) {
   MLIRContext *ctx = memDescTy.getContext();
   LinearLayout sharedLayout = ttg::toLinearLayoutIgnoringPadding(memDescTy);
-  SmallVector<StringAttr> allDims =
-      standardOutDimNames(ctx, memDescTy.getRank());
-  StringAttr axisDim = allDims[axis];
+  auto axisDim = standardOutDimNames(ctx, memDescTy.getRank())[axis];
   auto kRegister = StringAttr::get(ctx, "register");
   auto kBlock = StringAttr::get(ctx, "block");
-
-  // Runtime indices may select any shard of the indexed axis.
-  if (!sharedLayout.sublayoutIsZero({kBlock}, {axisDim}))
-    return true;
-
-  // High coordinate bits fixed by the subview origin may select a peer.
-  if (memDescTy.getShape() != memDescTy.getAllocShape()) {
-    auto inverse = sharedLayout.pseudoinvert();
-    for (auto [dim, size] : llvm::zip_equal(allDims, memDescTy.getShape()))
-      if (getInputBasisMask(inverse, dim, {kBlock}) >= uint64_t(size))
-        return true;
-  }
-
   LinearLayout regLayout =
       ttg::toLinearLayout(regTy).removeZeroBasesAlongDim(kRegister);
+  // The conversion includes every possible runtime index along the axis.
+  // High coordinate bits fixed by the subview origin can also select a peer.
   LinearLayout conversion =
       getGatherScatterLayout(sharedLayout, regLayout, axisDim);
-  return !conversion.isIdentityOnOutDim(kBlock);
+  return !conversion.isIdentityOnOutDim(kBlock) ||
+         ttg::getSharedSubviewMasks(memDescTy).block;
 }
 
 std::optional<bool> hasCrossCTASharedAccess(Operation *op) {
@@ -60,16 +49,11 @@ std::optional<bool> hasCrossCTASharedAccess(Operation *op) {
           ttng::TMALoadLikeOpInterface>(op) &&
       ttg::lookupNumCTAs(op) == 1)
     return false;
-  if (auto load = dyn_cast<ttg::LocalLoadOp>(op))
-    return isCrossCTALoadStore(load.getSrc().getType(), load.getType());
-  if (auto store = dyn_cast<ttg::LocalStoreOp>(op))
-    return isCrossCTALoadStore(store.getDst().getType(),
-                               store.getSrc().getType(),
-                               /*isStore=*/true);
-  if (auto alloc = dyn_cast<ttg::LocalAllocOp>(op))
-    return alloc.getSrc() &&
-           isCrossCTALoadStore(alloc.getType(), alloc.getSrc().getType(),
-                               /*isStore=*/true);
+  if (auto transfer = ttg::LocalLoadStore::create(op))
+    return isCrossCTALoadStore(transfer->memTy, transfer->regTy,
+                               transfer->isStore);
+  if (isa<ttg::LocalAllocOp>(op))
+    return false;
   if (auto gather = dyn_cast<ttg::LocalGatherOp>(op))
     return isCrossCTAGatherScatter(gather.getSrc().getType(), gather.getType(),
                                    gather.getAxis());

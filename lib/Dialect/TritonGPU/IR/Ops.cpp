@@ -1,4 +1,3 @@
-#include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
@@ -359,8 +358,7 @@ struct CanonicalizeConvertFromConvert
     auto srcType = op.getSrc().getType();
     auto dstType = op.getType();
     if (mlir::isa<DotOperandEncodingAttr>(dstType.getEncoding()) &&
-        (mlir::isa<NvidiaMmaEncodingAttr>(srcType.getEncoding()) ||
-         mlir::isa<intel::DpasEncodingAttr>(srcType.getEncoding())))
+        mlir::isa<NvidiaMmaEncodingAttr>(srcType.getEncoding()))
       return failure();
 
     Operation *arg = op.getSrc().getDefiningOp();
@@ -874,6 +872,17 @@ LogicalResult MemDescReinterpretOp::verify() {
                        << (srcIsTmem ? " contiguous columns available)"
                                      : " contiguous bytes available)");
   return success();
+}
+
+std::optional<LocalLoadStore> LocalLoadStore::create(Operation *op) {
+  if (auto load = dyn_cast<LocalLoadOp>(op))
+    return LocalLoadStore{load.getSrc().getType(), load.getType(), false};
+  if (auto store = dyn_cast<LocalStoreOp>(op))
+    return LocalLoadStore{store.getDst().getType(), store.getSrc().getType(),
+                          true};
+  if (auto alloc = dyn_cast<LocalAllocOp>(op); alloc && alloc.getSrc())
+    return LocalLoadStore{alloc.getType(), alloc.getSrc().getType(), true};
+  return std::nullopt;
 }
 
 // LocalAllocOp

@@ -72,36 +72,11 @@ jobs:
         run:
           python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
-      - name: Identify PyTorch commit id
-        if: (inputs.pytorch_ref || '') != ''
-        id: commit-id
-        uses: ./.github/actions/get-commit-id
+      - name: Setup PyTorch
+        uses: ./.github/actions/setup-pytorch
         with:
-          repository: pytorch/pytorch
-          branch: ${{ inputs.pytorch_ref || '' }}
-
-      - name: Set PyTorch commit id
-        if: (inputs.pytorch_ref || '') != ''
-        shell: bash
-        run: |
-          echo ${{ steps.commit-id.outputs.commit_id }} > .github/pins/pytorch.txt
-
-      - name: Install PyTorch (source)
-        run: |
-          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
-          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-          # Required to build on Windows
-          $env:CMAKE_SHARED_LINKER_FLAGS = "/FORCE:MULTIPLE"
-          $env:CMAKE_MODULE_LINKER_FLAGS = "/FORCE:MULTIPLE"
-          $env:CMAKE_EXE_LINKER_FLAGS = "/FORCE:MULTIPLE"
-          $env:TORCH_XPU_ARCH_LIST = "bmg"
-          bash -c "PYTORCH_PROJ=/c/gh${{ github.run_id }}-${{ github.run_attempt }}/pytorch ./scripts/install-pytorch.sh --source"
-
-      - name: PyTorch version
-        run: |
-          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
-          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-          python -c 'import torch;print(torch.__version__)'
+          ref: ${{ inputs.pytorch_ref || '' }}
+          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Clean up Triton cache
         shell: bash

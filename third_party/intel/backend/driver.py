@@ -17,7 +17,8 @@ from functools import cached_property, lru_cache
 from triton import knobs
 import triton
 from triton.runtime import _allocation
-from triton.runtime.build import _build, platform_key, _load_module_from_path
+from triton.runtime.build import platform_key, _load_module_from_path
+from .build import _build
 from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
@@ -37,37 +38,48 @@ ARG_KERNEL = None
 ARG_TUPLE = None
 
 
-def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+def _find_sycl_from_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the `icpx` on `PATH`: only the compiler knows where its runtime and headers are."""
     include_dir = include_dir.copy()
     icpx_path = shutil.which("icpx")
-    if icpx_path:
-        # only `icpx` compiler knows where sycl runtime binaries and header files are
-        compiler_root = os.path.abspath(f"{icpx_path}/../..")
-        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-        sycl_dir = os.path.join(compiler_root, "lib")
-        return include_dir, [sycl_dir]
+    if not icpx_path:
+        return include_dir, []
+    compiler_root = os.path.abspath(f"{icpx_path}/../..")
+    include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
+    return include_dir, [os.path.join(compiler_root, "lib")]
 
+
+def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the compiler under `ONEAPI_ROOT`, if the variable names an install that has one."""
+    include_dir = include_dir.copy()
     oneapi_root = os.getenv("ONEAPI_ROOT")
-    if oneapi_root:
-        # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
-        # installed here (a VTune-only install has no `compiler` directory at all). Check that both
-        # paths exist before returning them.
-        # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
-        compiler_root = os.path.join(oneapi_root, "compiler", "latest")
-        sycl_dir = os.path.join(compiler_root, "lib")
-        if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
-            include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-            return include_dir, [sycl_dir]
-        if os.path.isdir(compiler_root):
-            # A compiler directory with only half of SYCL in it is not something a normal install
-            # leaves behind, and the SYCL found below may be a different version than the one
-            # meant to be used, so do not skip it silently.
-            warnings.warn(
-                f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
-                "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
-                stacklevel=2,
-            )
+    if not oneapi_root:
+        return include_dir, []
+    # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
+    # installed here (a VTune-only install has no `compiler` directory at all). Check that both
+    # paths exist before returning them.
+    # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
+    compiler_root = os.path.join(oneapi_root, "compiler", "latest")
+    sycl_dir = os.path.join(compiler_root, "lib")
+    if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
+        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
+        return include_dir, [sycl_dir]
+    if os.path.isdir(compiler_root):
+        # A compiler directory with only half of SYCL in it is not something a normal install
+        # leaves behind, and the SYCL found below may be a different version than the one
+        # meant to be used, so do not skip it silently.
+        warnings.warn(
+            f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
+            "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
+            # Point at the caller of `find_sycl_icpx`, as before it called this function.
+            stacklevel=3,
+        )
+    return include_dir, []
 
+
+def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the `intel-sycl-rt` wheel, which PyTorch's XPU wheels depend on."""
+    include_dir = include_dir.copy()
     try:
         sycl_rt = importlib.metadata.metadata("intel-sycl-rt")
     except importlib.metadata.PackageNotFoundError:
@@ -92,6 +104,15 @@ def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
             sycl_dirs.append(str(sycl_dir))
 
     return include_dir, sycl_dirs
+
+
+def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The first SYCL found among `icpx` on `PATH`, `ONEAPI_ROOT` and the `intel-sycl-rt` wheel."""
+    for finder in (_find_sycl_from_icpx, _find_sycl_from_oneapi_root):
+        found_include_dir, sycl_dirs = finder(include_dir)
+        if sycl_dirs:
+            return found_include_dir, sycl_dirs
+    return _find_sycl_from_wheel(include_dir)
 
 
 def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
@@ -541,6 +562,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
+    if os.name == "nt":
+        # The modules import syclN.dll; `find_sycl` adds its directory only for the intel-sycl-rt wheel, torch loads it.
+        import torch  # noqa: F401
     if name == 'arch_utils':
         return ArchParser(cache_path)
     if name == 'spirv_utils':
@@ -759,6 +783,18 @@ def serialize_args(args, constants, signature, dir_path):
         json.dump(args_dict, json_file, indent=4)
 
 
+def kernel_cache_dir(kernel_hash: str) -> str:
+    cache = get_cache_manager(kernel_hash)
+    cache_dir = getattr(cache, "cache_dir", None)
+    if cache_dir is None:
+        # Upstream RemoteCacheManager has no public local cache_dir; fall back to its backing FileCacheManager.
+        cache_dir = getattr(getattr(cache, "_file_cache_manager", None), "cache_dir", None)
+    if not cache_dir:
+        raise RuntimeError(
+            f"{type(cache).__name__} does not provide a local cache directory for dumping kernel {kernel_hash}")
+    return cache_dir
+
+
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -775,8 +811,10 @@ class XPULauncher(object):
 
         # Serialize KernelArguments for TritonKernelRunner
         self.serialize_kernel_args = knobs.intel.enable_dump_kernel_args
-        self.cache_dir = metadata.cache_dir
-        self.dump_dir = self._resolve_dump_dir(metadata.cache_dir)
+        self.cache_dir = self.dump_dir = None
+        if self.serialize_kernel_args:
+            self.cache_dir = kernel_cache_dir(metadata.hash)
+            self.dump_dir = self._resolve_dump_dir(self.cache_dir)
         self.print_dump_kernel_args_info = knobs.intel.print_dump_kernel_args_info
         self.constants = constants
         self.signature = signature
@@ -911,9 +949,9 @@ def _grf_mode_of(metadata):
 
 
 def _has_launch_hooks():
-    """Whether a launch hook is registered. The knobs hold hook chains, but code may also assign a function or None."""
+    """Whether a launch hook is registered."""
     hooks = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
-    return any(getattr(hook, "calls", hook) for hook in hooks)
+    return any(hook.calls for hook in hooks)
 
 
 class _BenchmarkState(threading.local):

@@ -4,6 +4,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
@@ -100,8 +101,8 @@ public:
     // A tt.descriptor_load that cannot become a 2D block load (every one,
     // without 2D block IO) is lowered to a tt.load, unless the env var leaves
     // it to DescriptorLoadOpConversion.
-    bool lowerToLoad =
-        !tt::tools::getBoolEnv("TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD");
+    bool lowerToLoad = !mlir::triton::intel_env::getBoolEnv(
+        "TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD");
     SmallVector<tt::DescriptorLoadOp> descLoadOps;
     mod.walk([&](tt::DescriptorLoadOp op) { descLoadOps.push_back(op); });
     for (tt::DescriptorLoadOp op : descLoadOps)
@@ -115,8 +116,9 @@ public:
     // FIXME: Remove once IGC can split large 2D block loads.
     // Read the env var once and materialize it as an attribute on the ops
     // so downstream passes only need to check the attribute.
-    std::optional<bool> envOneMatrixPerLoad = tt::tools::isEnvValueBool(
-        tt::tools::getStrEnv("TRITON_INTEL_ONE_MATRIX_PER_LOAD_BT"));
+    std::optional<bool> envOneMatrixPerLoad =
+        tt::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+            "TRITON_INTEL_ONE_MATRIX_PER_LOAD_BT"));
     if (has2DBlockIO && envOneMatrixPerLoad.has_value()) {
       StringRef attrName =
           ttgi::TritonIntelGPUDialect::getOneMatrixPerLoadAttrName();

@@ -77,6 +77,9 @@ def warps_per_cta(layout):
 
 layouts = [
     BlockedLayout([1, 1], [2, 16], [4, 1], [1, 0]),
+    # 4 lanes along the contiguous dim: the block count, not the 64-byte row, limits 32-bit and 64-bit loads
+    BlockedLayout([1, 1], [8, 4], [4, 1], [1, 0]),
+    BlockedLayout([1, 2], [8, 4], [4, 1], [1, 0]),
     # DPAS layout
     DpasLayout(repeatCount=8, systolic_depth=8, execution_size=16, ops_per_chan=1, threads_per_warp=16,
                warps_per_cta=[1, 4], rep_cluster=[1, 2]),
