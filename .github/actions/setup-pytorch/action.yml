@@ -13,7 +13,7 @@ name: setup-pytorch
 description: Build and install PyTorch wheels
 inputs:
   workspace:
-    description: Directory for the PyTorch tree as a bash path (Windows callers pass a short one such as /c/gh<run_id>-<run_attempt>), keep empty for the current directory
+    description: Directory for the PyTorch tree as a bash path (Windows callers pass a short one such as /c/gh<run_id>-<run_attempt>, with a job suffix where jobs of a run can share a runner), keep empty for the current directory
     default: ""
   venv:
     description: Python virtual environment to install PyTorch into, as a Windows path (Windows only); the action fails when it is missing. Keep empty for the existing Python

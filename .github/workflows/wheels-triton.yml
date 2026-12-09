@@ -37,7 +37,7 @@ jobs:
         run: |
           # A process left behind by an earlier job can keep files of its workspace locked. That only
           # affects the old directory, so don't fail this job.
-          rm -rf /c/gh* || echo "::warning::Could not remove all old workspaces in C:\\gh*: files are still in use"
+          rm -rf /c/gh* || echo "::warning::Could not remove all old workspaces in C:\\gh*, see the errors above"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace

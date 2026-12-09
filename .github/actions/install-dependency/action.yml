@@ -20,7 +20,7 @@ inputs:
     description: Workspace directory
     default: ""
   venv:
-    description: Python virtual environment to activate on Windows
+    description: Python virtual environment to activate on Windows, as a Windows path; Windows callers whose venv is not .venv in the checkout must pass it
     default: .venv
 runs:
   using: "composite"
