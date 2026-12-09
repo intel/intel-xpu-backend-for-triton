@@ -120,6 +120,7 @@ jobs:
         uses: ./.github/actions/setup-pytorch
         with:
           workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Clean up Triton cache
         shell: bash

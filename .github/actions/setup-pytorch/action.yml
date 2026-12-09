@@ -1,5 +1,5 @@
 # Clones PyTorch (or loads from cache) to directory "pytorch", or to "<workspace>/pytorch" when workspace is set.
-# Uses the existing Python; on Windows, the venv in .venv when there is one.
+# Uses the existing Python; on Windows, the venv given by the venv input when it is set.
 # Within one workflow run, one job can upload the wheel (upload_artifact) and the others install it (download_artifact).
 # Across runs, a cache miss installs the wheel that wheels-pytorch-linux.yml (on Windows wheels-pytorch-windows.yml)
 # built on main when the cache key matches.
@@ -13,7 +13,10 @@ name: setup-pytorch
 description: Build and install PyTorch wheels
 inputs:
   workspace:
-    description: Directory for the PyTorch tree as a bash path (Windows callers pass a short one such as /c/gh<run_id>), keep empty for the current directory
+    description: Directory for the PyTorch tree as a bash path (Windows callers pass a short one such as /c/gh<run_id>-<run_attempt>), keep empty for the current directory
+    default: ""
+  venv:
+    description: Python virtual environment to install PyTorch into, as a Windows path (Windows only); the action fails when it is missing. Keep empty for the existing Python
     default: ""
   oneapi:
     description: Directory with oneAPI BaseKit (Linux only)
@@ -83,6 +86,17 @@ runs:
           PYTHON_VERSION="$(python -c 'import sys; print(f"{sys.version_info[0]}.{ sys.version_info[1]}")')"
           echo "PYTHON_VERSION=$PYTHON_VERSION" >> "$GITHUB_ENV"
         fi
+
+    - name: Check venv (Windows)
+      if: runner.os == 'Windows' && inputs.venv != ''
+      shell: pwsh
+      env:
+        VENV: ${{ inputs.venv }}
+      run: |
+        if (-not (Test-Path "$env:VENV\Scripts\activate.ps1")) {
+          echo "::error::No Python venv in $env:VENV"
+          exit 1
+        }
 
     - name: Set PyTorch path
       shell: bash
@@ -293,8 +307,9 @@ runs:
         GIT_CONFIG_COUNT: '1'
         GIT_CONFIG_KEY_0: core.symlinks
         GIT_CONFIG_VALUE_0: 'false'
+        VENV: ${{ inputs.venv }}
       run: |
-        if (Test-Path .venv\Scripts\activate.ps1) { .venv\Scripts\activate.ps1 }
+        if ($env:VENV) { & "$env:VENV\Scripts\activate.ps1" }
         Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
         # Required to build on Windows
         $env:CMAKE_SHARED_LINKER_FLAGS = "/FORCE:MULTIPLE"
@@ -338,8 +353,10 @@ runs:
     - name: Install PyTorch (Windows)
       if: ${{ runner.os == 'Windows' && inputs.mode == 'source' }}
       shell: pwsh
+      env:
+        VENV: ${{ inputs.venv }}
       run: |
-        if (Test-Path .venv\Scripts\activate.ps1) { .venv\Scripts\activate.ps1 }
+        if ($env:VENV) { & "$env:VENV\Scripts\activate.ps1" }
         bash -c 'pip install "$PYTORCH_PATH"/dist/*.whl'
 
     - name: Install PyTorch (from wheels)
@@ -352,11 +369,13 @@ runs:
     # Before the upload and the cache save, so a wheel that fails to import is not shared
     - name: Get PyTorch version
       shell: bash
+      env:
+        VENV: ${{ inputs.venv }}
       run: |
         if [[ $RUNNER_OS == Windows ]]; then
           # The venv and oneAPI (setvars.bat) are loaded through pwsh on Windows
           PYTORCH_VERSION="$(pwsh -Command '
-            if (Test-Path .venv\Scripts\activate.ps1) { .venv\Scripts\activate.ps1 }
+            if ($env:VENV) { & "$env:VENV\Scripts\activate.ps1" }
             Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" | Out-Null
             python -c "import torch; print(torch.__version__)"
             exit $LASTEXITCODE
