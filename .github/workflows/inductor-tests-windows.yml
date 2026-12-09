@@ -31,6 +31,7 @@ env:
   PYTHONIOENCODING: utf-8
   PYTHON_VERSION: "${{ inputs.python_version || '3.11' }}"
   NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
+  NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   build:
@@ -76,7 +77,7 @@ jobs:
         uses: ./.github/actions/setup-pytorch
         with:
           ref: ${{ inputs.pytorch_ref || '' }}
-          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
           venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Clean up Triton cache

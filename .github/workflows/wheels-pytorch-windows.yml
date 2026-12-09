@@ -43,7 +43,9 @@ jobs:
       fail-fast: false
     env:
       PYTHON_VERSION: ${{ matrix.python }}
-      NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
+      # One directory per job: jobs of the matrix can run on the same runner one after the other
+      NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python }}
+      NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -67,7 +69,7 @@ jobs:
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
-          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
           venv: ${{ env.NEW_WORKSPACE }}\.venv
           # setup-pytorch finds the wheel by this name
           upload_artifact: pytorch-windows-py${{ matrix.python }}
@@ -76,4 +78,4 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf /c/gh${{ github.run_id }}-${{ github.run_attempt }} || true
+          rm -rf ${{ env.NEW_WORKSPACE_BASH }} || true

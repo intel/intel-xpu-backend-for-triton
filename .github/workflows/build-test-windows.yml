@@ -26,7 +26,6 @@ permissions: read-all
 env:
   PYTHONIOENCODING: utf-8
   PYTHON_VERSION: "3.11"
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
   SKIPLIST: --skip-list scripts/skiplist/${{ inputs.skip_list }}
   TRITON_TEST_CMD: bash -x scripts/test-triton.sh --skip-pytorch-install --skip-pip-install --skip-list scripts/skiplist/${{ inputs.skip_list }} --reports-dir reports --run-all ${{ inputs.ignore_errors && '--ignore-errors' || '' }}
   # Unit tests run ctest and lit, which emit no junit XML, so `--reports-dir` is not needed. Passing it
@@ -43,6 +42,9 @@ jobs:
     outputs:
       wheel: ${{ steps.build-wheel.outputs.status }}
       artifact-label: ${{ steps.artifact-label.outputs.name }}
+    env:
+      # One directory per job: Build and Tests can run on the same runner one after the other
+      NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}-build
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -140,6 +142,10 @@ jobs:
       - windows
       - ${{ inputs.runner_label }}
     timeout-minutes: 900
+    env:
+      # One directory per job: Build and Tests can run on the same runner one after the other
+      NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}-tests
+      NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}-tests
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -169,7 +175,7 @@ jobs:
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
-          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
           venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Identify GPU
@@ -182,10 +188,10 @@ jobs:
       - name: Report environment details
         shell: bash
         run: |
-          cd /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          cd ${{ env.NEW_WORKSPACE_BASH }}
           mkdir -p reports
 
-          cat <<EOF | tee /c/gh${{ github.run_id }}-${{ github.run_attempt }}/reports/.env
+          cat <<EOF | tee ${{ env.NEW_WORKSPACE_BASH }}/reports/.env
           TIMESTAMP=$(date '+%Y%m%d%H%M%S')
           GITHUB_RUN_ID=$GITHUB_RUN_ID
           GITHUB_RUN_NUMBER=$GITHUB_RUN_NUMBER

@@ -70,6 +70,7 @@ permissions: read-all
 env:
   PYTHONIOENCODING: utf-8
   NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
+  NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
   TRITON_DISABLE_LINE_INFO: 1
   PYTHON_VERSION: "3.11"
   BENCHMARK_REPO: pytorch/benchmark
@@ -119,7 +120,7 @@ jobs:
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
-          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
           venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Clean up Triton cache
@@ -176,7 +177,7 @@ jobs:
           repository: pytorch/vision
           ref: ${{ env.TORCHVISION_COMMIT_ID }}
           extra-cache-key: ${{ env.PYTORCH_VERSION }}
-          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
           venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Install torchaudio package
@@ -187,7 +188,7 @@ jobs:
           repository: pytorch/audio
           ref: ${{ env.TORCHAUDIO_COMMIT_ID }}
           extra-cache-key: ${{ env.PYTORCH_VERSION }}
-          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
           venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Install timm package
@@ -198,7 +199,7 @@ jobs:
           repository: huggingface/pytorch-image-models
           ref: ${{ env.TIMM_COMMIT_ID }}
           extra-cache-key: ${{ env.PYTORCH_VERSION }}
-          workspace: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
           venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Clone pytorch benchmark
@@ -236,8 +237,8 @@ jobs:
       - name: Report environment details
         shell: bash
         run: |
-          mkdir -p /c/gh${{ github.run_id }}-${{ github.run_attempt }}/inductor_log
-          cat <<EOF | tee /c/gh${{ github.run_id }}-${{ github.run_attempt }}/inductor_log/e2e.env
+          mkdir -p ${{ env.NEW_WORKSPACE_BASH }}/inductor_log
+          cat <<EOF | tee ${{ env.NEW_WORKSPACE_BASH }}/inductor_log/e2e.env
           TIMESTAMP=$(date '+%Y%m%d%H%M%S')
           JOB_NAME=${{ join(inputs.*, '-') }}
           GITHUB_RUN_ID=$GITHUB_RUN_ID
@@ -276,7 +277,7 @@ jobs:
           bash -c '
           cd "$PYTORCH_PATH"
 
-          export WORKSPACE="/c/gh${{ github.run_id }}-${{ github.run_attempt }}"
+          export WORKSPACE="${{ env.NEW_WORKSPACE_BASH }}"
 
           if [[ "${{ inputs.TORCH_COMPILE_DEBUG }}" = "1" ]] ; then
             export TORCH_COMPILE_DEBUG="1"
