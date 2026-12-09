@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 from triton._internal_testing import xpu_properties
-from triton.backends.intel.compiler import XPUBackend
+from triton.backends.intel.compiler import XPUBackend, XPUOptions
 from triton.compiler.compiler import make_backend
 
 
@@ -79,3 +79,11 @@ def test_in_loop_sink_precedence(env, option, expected, monkeypatch):
     assert isinstance(backend, XPUBackend)
     opts = {} if option is None else {"in_loop_sink": option}
     assert backend.parse_options(opts).in_loop_sink is expected
+
+
+@pytest.mark.parametrize("reduce_variable_liveness", [True, False])
+@pytest.mark.parametrize("in_loop_sink", [True, False])
+def test_hlc_predicts_sinks_only_when_rvl_sinks(reduce_variable_liveness, in_loop_sink):
+    # HoistLayoutConversions' in-loop-sink option: RVL sinks in-loop loads only when it runs with its sink on.
+    opts = XPUOptions(reduce_variable_liveness=reduce_variable_liveness, in_loop_sink=in_loop_sink)
+    assert opts.sinks_in_loop_loads() is (reduce_variable_liveness and in_loop_sink)

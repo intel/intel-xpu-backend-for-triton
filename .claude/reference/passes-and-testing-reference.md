@@ -107,7 +107,6 @@ Module attributes for device capabilities are listed in `intel-gpu-hardware.md` 
 |------|----------|---------|------|
 | AccelerateMatmul | `tritonintelgpu-accelerate-matmul` | OpRewritePattern (greedy) | DPASAnalysis |
 | MaterializeBlockPointer | `tritonintelgpu-materialize-block-pointer` | Manual walk + annotation | `support_2d_block_io` |
-| OptimizeDotOperands | `tritonintelgpu-optimize-dot-operands` | OpRewritePattern (greedy) | — |
 | RemoveLayoutConversions | `tritonintelgpu-remove-layout-conversions` | Multi-stage (walk + greedy) | — |
 | ReduceDataDuplication | `tritonintelgpu-reduce-data-duplication` | OpRewritePattern (greedy) | — |
 | Pipeline | `tritonintelgpu-pipeline` | Loop transform + options | `support_2d_block_io` |
@@ -169,7 +168,6 @@ TTIR passes:
 
 TTGIR passes:
 - `-tritonintelgpu-accelerate-matmul`
-- `-tritonintelgpu-optimize-dot-operands`
 - `-tritonintelgpu-remove-layout-conversions`
 - `-tritonintelgpu-materialize-block-pointer`
 - `-tritonintelgpu-pipeline`

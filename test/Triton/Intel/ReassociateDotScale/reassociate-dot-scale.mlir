@@ -430,3 +430,75 @@ module {
   // CHECK: arith.mulf %{{.*}}, %[[DOT]]
   // CHECK-NOT: arith.mulf {{.*}} fastmath<reassoc>
 }
+
+// -----
+
+module {
+  // COM: fp8 operands — no rewrite. Widening the fp8 operand with arith.extf does
+  // COM: not lower (an fp8 value is an integer in LLVM), and scaling it inside
+  // COM: fp8 would lose precision and overflow.
+  // CHECK-LABEL: tt.func public @no_rewrite_fp8_operand
+  tt.func public @no_rewrite_fp8_operand(%a_inv: tensor<128x64xf8E4M3FN>, %b_ptr: !tt.ptr<f8E4M3FN>, %scale_scalar: f32, %lb: i32, %ub: i32, %step: i32) -> tensor<128x128xf32> {
+    %c64 = arith.constant 64 : i32
+    %zero_acc = arith.constant dense<0.000000e+00> : tensor<128x128xf32>
+
+    %result = scf.for %iv = %lb to %ub step %step iter_args(%acc = %zero_acc) -> (tensor<128x128xf32>) : i32 {
+      %b_offset = arith.muli %iv, %c64 : i32
+      %b_ptr_off = tt.addptr %b_ptr, %b_offset : !tt.ptr<f8E4M3FN>, i32
+      %b_ptr_splat = tt.splat %b_ptr_off : !tt.ptr<f8E4M3FN> -> tensor<64x128x!tt.ptr<f8E4M3FN>>
+      %b_var = tt.load %b_ptr_splat : tensor<64x128x!tt.ptr<f8E4M3FN>>
+
+      %dot_res = tt.dot %a_inv, %b_var, %zero_acc : tensor<128x64xf8E4M3FN> * tensor<64x128xf8E4M3FN> -> tensor<128x128xf32>
+      %scale_splat = tt.splat %scale_scalar : f32 -> tensor<128x128xf32>
+      %scaled_dot = arith.mulf %scale_splat, %dot_res : tensor<128x128xf32>
+
+      %acc_new = arith.addf %acc, %scaled_dot : tensor<128x128xf32>
+      scf.yield %acc_new : tensor<128x128xf32>
+    }
+    tt.return %result : tensor<128x128xf32>
+  }
+
+  // COM: The rewrite would insert the arith.extf and the reassoc multiply in the
+  // COM: loop body before the dot, so check for them there.
+  // CHECK: scf.for
+  // CHECK-NOT: arith.extf
+  // CHECK-NOT: arith.mulf {{.*}} fastmath<reassoc>
+  // CHECK: %[[DOT:.*]] = tt.dot %{{.*}}, %{{.*}}, %{{.*}} : tensor<128x64xf8E4M3FN> * tensor<64x128xf8E4M3FN> -> tensor<128x128xf32>
+  // CHECK: arith.mulf %{{.*}}, %[[DOT]]
+}
+
+// -----
+
+module {
+  // COM: f16 operands with an fp8 dot result — no rewrite. The scale has the dot
+  // COM: result's type, so it is fp8: tl.dot never produces this, but tt.dot
+  // COM: allows it, and the rewrite would widen the fp8 scale with arith.extf.
+  // CHECK-LABEL: tt.func public @no_rewrite_fp8_scale
+  tt.func public @no_rewrite_fp8_scale(%a_inv: tensor<128x64xf16>, %b_ptr: !tt.ptr<f16>, %scale_scalar: f8E4M3FN, %lb: i32, %ub: i32, %step: i32) -> tensor<128x128xf8E4M3FN> {
+    %c64 = arith.constant 64 : i32
+    %zero_acc = arith.constant dense<0.000000e+00> : tensor<128x128xf8E4M3FN>
+
+    %result = scf.for %iv = %lb to %ub step %step iter_args(%acc = %zero_acc) -> (tensor<128x128xf8E4M3FN>) : i32 {
+      %b_offset = arith.muli %iv, %c64 : i32
+      %b_ptr_off = tt.addptr %b_ptr, %b_offset : !tt.ptr<f16>, i32
+      %b_ptr_splat = tt.splat %b_ptr_off : !tt.ptr<f16> -> tensor<64x128x!tt.ptr<f16>>
+      %b_var = tt.load %b_ptr_splat : tensor<64x128x!tt.ptr<f16>>
+
+      %dot_res = tt.dot %a_inv, %b_var, %zero_acc : tensor<128x64xf16> * tensor<64x128xf16> -> tensor<128x128xf8E4M3FN>
+      %scale_splat = tt.splat %scale_scalar : f8E4M3FN -> tensor<128x128xf8E4M3FN>
+      %scaled_dot = arith.mulf %scale_splat, %dot_res : tensor<128x128xf8E4M3FN>
+
+      %acc_new = arith.addf %acc, %scaled_dot : tensor<128x128xf8E4M3FN>
+      scf.yield %acc_new : tensor<128x128xf8E4M3FN>
+    }
+    tt.return %result : tensor<128x128xf8E4M3FN>
+  }
+
+  // COM: The rewrite would insert the arith.extf and the reassoc multiply in the
+  // COM: loop body before the dot, so check for them there.
+  // CHECK: scf.for
+  // CHECK-NOT: arith.extf
+  // CHECK-NOT: arith.mulf {{.*}} fastmath<reassoc>
+  // CHECK: %[[DOT:.*]] = tt.dot %{{.*}}, %{{.*}}, %{{.*}} : tensor<128x64xf16> * tensor<64x128xf16> -> tensor<128x128xf8E4M3FN>
+  // CHECK: arith.mulf %{{.*}}, %[[DOT]]
+}

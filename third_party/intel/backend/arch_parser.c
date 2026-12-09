@@ -10,6 +10,12 @@
 
 #include <sycl/sycl.hpp>
 
+// Which architectures the SYCL headers name depends on the release, and
+// __SYCL_COMPILER_VERSION does not reliably tell (release lines overlap, e.g.
+// 2025.2.2 has a higher value than 2025.3.0). The headers define a
+// __SYCL_TARGET_INTEL_GPU_<NAME>__ macro for each architecture they name, so
+// test for that instead.
+
 #if defined(_WIN32)
 #define EXPORT_FUNC __declspec(dllexport)
 #else
@@ -28,7 +34,7 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_arl_s:
     arch = "arl_s";
     break;
-#if __SYCL_COMPILER_VERSION >= 20251010
+#ifdef __SYCL_TARGET_INTEL_GPU_BMG_G31__
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31:
 #endif
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21:
@@ -46,26 +52,32 @@ extern "C" EXPORT_FUNC const char *parse_device_arch(uint64_t dev_arch) {
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_pvc:
     arch = "pvc";
     break;
-#if __SYCL_COMPILER_VERSION >= 20250000
+#ifdef __SYCL_TARGET_INTEL_GPU_PTL_H__
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_ptl_h:
     arch = "ptl_h";
     break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_PTL_U__
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_ptl_u:
     arch = "ptl_u";
     break;
 #endif
-#if __SYCL_COMPILER_VERSION >= 20260331
+#ifdef __SYCL_TARGET_INTEL_GPU_NVL_S__
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_s:
     arch = "nvl_s";
     break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_NVL_U__
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_u:
     arch = "nvl_u";
     break;
+#endif
+#ifdef __SYCL_TARGET_INTEL_GPU_NVL_P__
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_nvl_p:
     arch = "nvl_p";
     break;
 #endif
-#if __SYCL_COMPILER_VERSION >= 20260930
+#ifdef __SYCL_TARGET_INTEL_GPU_CRI__
   case sycl::ext::oneapi::experimental::architecture::intel_gpu_cri:
     arch = "cri";
     break;

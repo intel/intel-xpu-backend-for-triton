@@ -18,6 +18,11 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 
 @triton.jit
+def nop_arg(x):
+    pass
+
+
+@triton.jit
 def nop_args(
     t1,
     t2,
@@ -59,11 +64,11 @@ def do_bench_walltime(fn):
         print("Running %d benchmarking iterations..." % n_repeat)
         # Benchmark
         torch.xpu.synchronize()
-        start_time = time.time()
+        start_time = time.perf_counter()
         for _ in range(n_repeat):
             fn()
         torch.xpu.synchronize()
-        end_time = time.time()
+        end_time = time.perf_counter()
         wall_time_ms = (end_time - start_time) * 1e3 / n_repeat
         mses.append(wall_time_ms)
 
@@ -111,11 +116,20 @@ def main(use_tensor_desc: bool, reports_dir: str = None):
             writer.writerow([input_type, round(sorted(usecs)[len(usecs) >> 1], 2)])
 
 
+def bench_single_arg():
+    launch = nop_arg[(1, )]
+    usecs = do_bench_walltime(lambda: launch(6)) * 1000.0
+    print(usecs)
+    print(sorted(usecs)[len(usecs) >> 1])
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Benchmark launch overhead for Triton kernels")
     parser.add_argument("--reports", type=str, default=None, help="Path to directory for CSV reports")
     args = parser.parse_args()
 
+    print("launch overhead of kernel with a single scalar argument")
+    bench_single_arg()
     print("launch overhead of kernel with Tensor inputs")
     main(use_tensor_desc=False, reports_dir=args.reports)
     print("launch overhead of kernel with TensorDescriptor inputs")

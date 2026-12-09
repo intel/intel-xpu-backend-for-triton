@@ -1,12 +1,14 @@
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-hoist-layout-conversions="grf-mode=128 corridor-op-cap=5" | FileCheck %s
 
-// COM: A twin that merges into a hoisted sibling charges its loop for the merge,
-// COM: whichever is decided first. Own file: corridor-op-cap=5 would rerun every
-// COM: case of hoist-layout-conversions.mlir under that cap.
-
-// COM: %t is refused after %h, the hoist it merges into, so its loop is charged
-// COM: at the refusal (+48) and the later group {%y} stays stamped. %t's own
-// COM: fate is not checked.
+// COM: The joint retry refuses the groups of two shared sources in sibling
+// COM: loops, in either loop order. %s feeds the twins %t and %h (same type);
+// COM: %q feeds %y and %z (different types, not twins). Every convert widens
+// COM: its source (%s 16 -> 64 B/lane, %q 8 -> 32 B/lane), so each needs the
+// COM: budget (256 B/lane at 128 GRF), and the loops already exceed it.
+// COM: corridor-op-cap=5 makes the first refusals conservatively charged; the
+// COM: joint retry, measured on the moved IR, refuses each group too, and all
+// COM: four converts are stamped. Own file: the cap would rerun every case of
+// COM: hoist-layout-conversions.mlir under it.
 
 #blk = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -16,8 +18,8 @@
 #dot_ar = #ttg.dot_op<{opIdx = 0, parent = #dpasr, kWidth = 1}>
 #dot_br = #ttg.dot_op<{opIdx = 1, parent = #dpasr, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  // CHECK-LABEL: tt.func @late_refusal_merge_now_charged
-  tt.func @late_refusal_merge_now_charged(%arg0: tensor<32x16xf16, #blk>, %arg1: tensor<16x16xf16, #blk>, %arg2: tensor<16x16xf16, #blk>,
+  // CHECK-LABEL: tt.func @twins_refused_alone_and_together
+  tt.func @twins_refused_alone_and_together(%arg0: tensor<32x16xf16, #blk>, %arg1: tensor<16x16xf16, #blk>, %arg2: tensor<16x16xf16, #blk>,
       %arg3: tensor<128x32xf16, #dot_a>, %arg4: tensor<128x16xf32, #dpas>) -> (tensor<128x16xf32, #dpas>, tensor<128x16xf32, #dpasr>, tensor<128x16xf32, #dpas>) {
     %c0 = arith.constant 0 : i32
     %c8 = arith.constant 8 : i32
@@ -27,12 +29,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %zAr = arith.constant dense<0.000000e+00> : tensor<128x16xf16, #dot_ar>
     %zCr = arith.constant dense<0.000000e+00> : tensor<128x16xf32, #dpasr>
     // CHECK: %[[S:.*]] = arith.addf %arg0, %arg0
-    // CHECK: ttg.convert_layout %[[S]] : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     %s = arith.addf %arg0, %arg0 : tensor<32x16xf16, #blk>
-    // CHECK: %[[Q:.*]] = arith.addf %arg1, %arg1
-    // CHECK: ttg.convert_layout %[[Q]] : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
+    // CHECK-NEXT: %[[Q:.*]] = arith.addf %arg1, %arg1
     %q = arith.addf %arg1, %arg1 : tensor<16x16xf16, #blk>
-    // CHECK: scf.for
+    // CHECK-NEXT: scf.for
+    // CHECK-NEXT: ttg.convert_layout %[[S]] {tt.no_licm} : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     %r2 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%acc = %arg4) -> (tensor<128x16xf32, #dpas>) : i32 {
       %t = ttg.convert_layout %s : tensor<32x16xf16, #blk> -> tensor<32x16xf16, #dot_b>
       %d = tt.dot %arg3, %t, %acc, inputPrecision = tf32 : tensor<128x32xf16, #dot_a> * tensor<32x16xf16, #dot_b> -> tensor<128x16xf32, #dpas>
@@ -46,11 +47,15 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
       %e = tt.dot %zA16, %y, %x4, inputPrecision = tf32 : tensor<128x16xf16, #dot_a> * tensor<16x16xf16, #dot_b> -> tensor<128x16xf32, #dpas>
       scf.yield %e : tensor<128x16xf32, #dpas>
     }
+    // CHECK: scf.for
+    // CHECK-NEXT: ttg.convert_layout %[[S]] {tt.no_licm}
     %r1 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%acc = %r2) -> (tensor<128x16xf32, #dpas>) : i32 {
       %h = ttg.convert_layout %s : tensor<32x16xf16, #blk> -> tensor<32x16xf16, #dot_b>
       %d = tt.dot %zA32, %h, %acc, inputPrecision = tf32 : tensor<128x32xf16, #dot_a> * tensor<32x16xf16, #dot_b> -> tensor<128x16xf32, #dpas>
       scf.yield %d : tensor<128x16xf32, #dpas>
     }
+    // CHECK: scf.for
+    // CHECK-NEXT: ttg.convert_layout %[[Q]] {tt.no_licm}
     %r3 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%acc = %zCr) -> (tensor<128x16xf32, #dpasr>) : i32 {
       %z = ttg.convert_layout %q : tensor<16x16xf16, #blk> -> tensor<16x16xf16, #dot_br>
       %d = tt.dot %zAr, %z, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_ar> * tensor<16x16xf16, #dot_br> -> tensor<128x16xf32, #dpasr>
@@ -75,9 +80,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: %h hoists uncredited; %t still merges into it, so loop 2 is charged
-// COM: (+48) and the later group {%y} stays stamped. %t's own fate is not
-// COM: checked.
+// COM: The same loops with %h's loop first: the order does not change the
+// COM: decisions, all four converts are stamped.
 
 #blk = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [4, 1], A = [32, 16], B = [16, 16], C = [32, 16]}>
@@ -87,8 +91,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 #dot_ar = #ttg.dot_op<{opIdx = 0, parent = #dpasr, kWidth = 1}>
 #dot_br = #ttg.dot_op<{opIdx = 1, parent = #dpasr, kWidth = 2}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  // CHECK-LABEL: tt.func @uncharged_merge_now_charged
-  tt.func @uncharged_merge_now_charged(%arg0: tensor<32x16xf16, #blk>, %arg1: tensor<16x16xf16, #blk>, %arg2: tensor<16x16xf16, #blk>,
+  // CHECK-LABEL: tt.func @twins_refused_in_either_order
+  tt.func @twins_refused_in_either_order(%arg0: tensor<32x16xf16, #blk>, %arg1: tensor<16x16xf16, #blk>, %arg2: tensor<16x16xf16, #blk>,
       %arg3: tensor<128x32xf16, #dot_a>, %arg4: tensor<128x16xf32, #dpas>) -> (tensor<128x16xf32, #dpas>, tensor<128x16xf32, #dpasr>, tensor<128x16xf32, #dpas>) {
     %c0 = arith.constant 0 : i32
     %c8 = arith.constant 8 : i32
@@ -98,18 +102,18 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %zAr = arith.constant dense<0.000000e+00> : tensor<128x16xf16, #dot_ar>
     %zCr = arith.constant dense<0.000000e+00> : tensor<128x16xf32, #dpasr>
     // CHECK: %[[S:.*]] = arith.addf %arg0, %arg0
-    // CHECK: ttg.convert_layout %[[S]] : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     %s = arith.addf %arg0, %arg0 : tensor<32x16xf16, #blk>
-    // CHECK: scf.for
+    // CHECK-NEXT: scf.for
+    // CHECK-NEXT: ttg.convert_layout %[[S]] {tt.no_licm} : tensor<32x16xf16, #{{.*}}> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     %r1 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%acc = %arg4) -> (tensor<128x16xf32, #dpas>) : i32 {
       %h = ttg.convert_layout %s : tensor<32x16xf16, #blk> -> tensor<32x16xf16, #dot_b>
       %d = tt.dot %zA32, %h, %acc, inputPrecision = tf32 : tensor<128x32xf16, #dot_a> * tensor<32x16xf16, #dot_b> -> tensor<128x16xf32, #dpas>
       scf.yield %d : tensor<128x16xf32, #dpas>
     }
     // CHECK: %[[Q:.*]] = arith.addf %arg1, %arg1
-    // CHECK: ttg.convert_layout %[[Q]] : tensor<16x16xf16, #{{.*}}> -> tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}, kWidth = 2}>>
     %q = arith.addf %arg1, %arg1 : tensor<16x16xf16, #blk>
-    // CHECK: scf.for
+    // CHECK-NEXT: scf.for
+    // CHECK-NEXT: ttg.convert_layout %[[S]] {tt.no_licm}
     %r2 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%acc = %r1) -> (tensor<128x16xf32, #dpas>) : i32 {
       %t = ttg.convert_layout %s : tensor<32x16xf16, #blk> -> tensor<32x16xf16, #dot_b>
       %d = tt.dot %arg3, %t, %acc, inputPrecision = tf32 : tensor<128x32xf16, #dot_a> * tensor<32x16xf16, #dot_b> -> tensor<128x16xf32, #dpas>
@@ -123,6 +127,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
       %e = tt.dot %zA16, %y, %x4, inputPrecision = tf32 : tensor<128x16xf16, #dot_a> * tensor<16x16xf16, #dot_b> -> tensor<128x16xf32, #dpas>
       scf.yield %e : tensor<128x16xf32, #dpas>
     }
+    // CHECK: scf.for
+    // CHECK-NEXT: ttg.convert_layout %[[Q]] {tt.no_licm}
     %r3 = scf.for %iv = %c0 to %c8 step %c1 iter_args(%acc = %zCr) -> (tensor<128x16xf32, #dpasr>) : i32 {
       %z = ttg.convert_layout %q : tensor<16x16xf16, #blk> -> tensor<16x16xf16, #dot_br>
       %d = tt.dot %zAr, %z, %acc, inputPrecision = tf32 : tensor<128x16xf16, #dot_ar> * tensor<16x16xf16, #dot_br> -> tensor<128x16xf32, #dpasr>

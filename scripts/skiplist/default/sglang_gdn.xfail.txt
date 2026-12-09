@@ -1,0 +1,2 @@
+# Checks for host synchronization with torch.cuda.set_sync_debug_mode, which XPU has no equivalent of
+registered/kernels/ops/attention/test_gdn_mis_output.py::TestGDNMISOutput::test_mis_reset_preserves_other_slots_without_host_synchronization

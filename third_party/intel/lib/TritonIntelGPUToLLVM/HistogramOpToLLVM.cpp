@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: lib/Conversion/TritonGPUToLLVM/HistogramOpToLLVM.cpp
+// copied-from-sha256: 4a69d98dc86be1ee185b9be2a63276900ea84ffa331d2c4914d3b18a2acd5a24
+// clang-format on
 #include "PatternTritonGPUOpToLLVM.h"
 
 using namespace mlir;
