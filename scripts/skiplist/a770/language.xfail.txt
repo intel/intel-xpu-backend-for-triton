@@ -40,3 +40,7 @@ python/test/unit/language/test_libdevice.py::test_libdevice_unsigned_conversions
 python/test/unit/language/test_conversions.py::test_typeconvert_upcast[float8e4b15-float64]
 python/test/unit/language/test_core.py::test_dot3d[r".*-float64-float64"]@regexp
 python/test/unit/language/test_core.py::test_dot[r".*-float64-1-None"]@regexp
+python/test/unit/language/test_core.py::test_indirect_load[float64]
+python/test/unit/language/test_core.py::test_indirect_store[float64]
+python/test/unit/language/test_core.py::test_strided_load[float64]
+python/test/unit/language/test_core.py::test_strided_store[float64]
