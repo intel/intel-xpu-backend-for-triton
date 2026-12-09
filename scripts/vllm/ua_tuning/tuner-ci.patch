@@ -1,6 +1,6 @@
 --- a/tune_unified_attention.py
 +++ b/tune_unified_attention.py
-@@ -356,7 +356,8 @@
+@@ -365,7 +365,8 @@
          graph.reset()
  
  
@@ -10,7 +10,7 @@
      """Benchmark candidates in shuffled rounds, storing timings and resource failures."""
      generator = random.Random(seed)
      for _ in range(num_rounds):
-@@ -370,7 +371,7 @@
+@@ -379,7 +380,7 @@
                          unified_attention(**inputs)
                          torch.xpu.synchronize(device)
                          option["status"] = "ok"
@@ -19,7 +19,7 @@
                  option["samples_ms"].append(value)
              except triton.runtime.autotuner.OutOfResources as error:
                  option.update(status="resource_error", error=f"{type(error).__name__}: {error}")
-@@ -378,12 +379,12 @@
+@@ -387,12 +388,12 @@
  
  
  @torch.inference_mode()
@@ -34,7 +34,7 @@
          key = attention_key(inputs)
          row = {"id": case["id"], "options": []}
          grouped[key].append(row)
-@@ -400,6 +401,7 @@
+@@ -409,6 +410,7 @@
              num_rounds=args.num_rounds,
              warmup_ms=args.warmup_ms,
              rep_ms=args.rep_ms,
@@ -42,7 +42,7 @@
          )
          print(f"Measured {index + 1}/{len(workloads)}: {case['id']}", flush=True)
          del inputs
-@@ -410,14 +412,14 @@
+@@ -419,14 +421,14 @@
  
  
  @torch.inference_mode()
@@ -60,7 +60,7 @@
              for _ in range(args.num_rounds)
          ]
          print(f"{case['id']}: {statistics.median(samples) * 1000:.3f} us", flush=True)
-@@ -500,20 +502,21 @@
+@@ -522,20 +524,21 @@
      return args
  
  
