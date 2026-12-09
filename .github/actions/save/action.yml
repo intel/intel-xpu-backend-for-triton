@@ -27,7 +27,8 @@ runs:
 
         TEMP_ITEM=$(mktemp -d -p ${{ inputs.root }})
         if [[ $OSTYPE == msys ]]; then
-          # dereference symlinks on Windows
+          # Windows: copy symlink targets, not the links: cp fails to recreate links whose target is not copied yet,
+          # and one link in a PyTorch submodule points to its parent
           cp -rLT ${{ inputs.path }} $TEMP_ITEM
         else
           cp -rT ${{ inputs.path }} $TEMP_ITEM

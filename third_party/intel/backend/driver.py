@@ -17,7 +17,8 @@ from functools import cached_property, lru_cache
 from triton import knobs
 import triton
 from triton.runtime import _allocation
-from triton.runtime.build import _build, platform_key, _load_module_from_path
+from triton.runtime.build import platform_key, _load_module_from_path
+from .build import _build
 from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
@@ -561,6 +562,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
+    if os.name == "nt":
+        # The modules import syclN.dll; `find_sycl` adds its directory only for the intel-sycl-rt wheel, torch loads it.
+        import torch  # noqa: F401
     if name == 'arch_utils':
         return ArchParser(cache_path)
     if name == 'spirv_utils':
@@ -779,6 +783,18 @@ def serialize_args(args, constants, signature, dir_path):
         json.dump(args_dict, json_file, indent=4)
 
 
+def kernel_cache_dir(kernel_hash: str) -> str:
+    cache = get_cache_manager(kernel_hash)
+    cache_dir = getattr(cache, "cache_dir", None)
+    if cache_dir is None:
+        # Upstream RemoteCacheManager has no public local cache_dir; fall back to its backing FileCacheManager.
+        cache_dir = getattr(getattr(cache, "_file_cache_manager", None), "cache_dir", None)
+    if not cache_dir:
+        raise RuntimeError(
+            f"{type(cache).__name__} does not provide a local cache directory for dumping kernel {kernel_hash}")
+    return cache_dir
+
+
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -795,8 +811,10 @@ class XPULauncher(object):
 
         # Serialize KernelArguments for TritonKernelRunner
         self.serialize_kernel_args = knobs.intel.enable_dump_kernel_args
-        self.cache_dir = metadata.cache_dir
-        self.dump_dir = self._resolve_dump_dir(metadata.cache_dir)
+        self.cache_dir = self.dump_dir = None
+        if self.serialize_kernel_args:
+            self.cache_dir = kernel_cache_dir(metadata.hash)
+            self.dump_dir = self._resolve_dump_dir(self.cache_dir)
         self.print_dump_kernel_args_info = knobs.intel.print_dump_kernel_args_info
         self.constants = constants
         self.signature = signature

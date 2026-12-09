@@ -520,6 +520,11 @@ getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                                                   totalBytesPerRowPerMatrix));
     }
     vBlocks = std::min(vBlocks, 4u);
+    // A load reads at most 2 blocks of 32-bit and 1 block of 64-bit elements.
+    if (packedElemSizeInBits == 32)
+      vBlocks = std::min(vBlocks, 2u);
+    else if (packedElemSizeInBits == 64)
+      vBlocks = 1;
     constexpr unsigned GRF_SIZE = 64;
     if (sizeInfo.tileHeight * sizeInfo.tileWidth * packedElemSizeInBits / 8 <
         GRF_SIZE)
