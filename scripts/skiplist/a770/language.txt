@@ -52,10 +52,6 @@ python/test/unit/language/test_pipeliner.py::test_pipeline_matmul[True]
 python/test/unit/language/test_pipeliner.py::test_indirect_matmul[r"\d-128-128-"]@regexp
 
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/3388
-python/test/unit/language/test_core.py::test_indirect_load[float64]
-python/test/unit/language/test_core.py::test_indirect_store[float64]
-python/test/unit/language/test_core.py::test_strided_load[float64]
-python/test/unit/language/test_core.py::test_strided_store[float64]
 # test_float_annotation
 python/test/unit/language/test_annotations.py::test_float_annotation[r"dtype(12-0\.0|13-42\.0|14-inf|15-nan)"]@regexp
 # test_tensor_descriptor_batched_gemm_2d_tma
