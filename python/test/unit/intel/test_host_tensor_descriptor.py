@@ -8,13 +8,14 @@ rank-3 form had (device-side descriptors included), and that the collapse still
 happens when elementwise ops or a permute sit between the load and its reshape.
 """
 
+import importlib
+
 import pytest
 import torch
 
 import triton
 import triton.language as tl
 from triton._internal_testing import is_xpu, xpu_properties
-import importlib
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 
@@ -615,84 +616,115 @@ def test_host_descriptor_bool_copy(device):
     assert "ttig.block_io" not in ttgir, "expected the generic descriptor path"
 
 
+def _copy_launch_metadata(grid, metadata, args):
+    return {"kernel_hash": metadata.hash, "desc": args["desc"]}
+
+
+@triton.jit(launch_metadata=_copy_launch_metadata)
+def _copy_kernel(desc, out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    tile = desc.load([0, 0])
+    offs_m = tl.arange(0, BLOCK_M)[:, None]
+    offs_n = tl.arange(0, BLOCK_N)[None, :]
+    tl.store(out_ptr + offs_m * BLOCK_N + offs_n, tile)
+
+
+_TYPE_NAMES = {torch.float16: "fp16", torch.float32: "fp32", torch.float8_e5m2: "fp8e5", torch.float8_e4m3fn: "fp8e4nv"}
+
+
+def _compile_unspecialized_copy(dtype, BM, BN):
+    """`_copy_kernel` with no host descriptor key (attrs={}), as a core without the backend's key compiles it."""
+    from triton.compiler import ASTSource
+    t = _TYPE_NAMES[dtype]
+    return triton.compile(
+        ASTSource(_copy_kernel, signature={"desc": f"tensordesc<{t}[{BM},{BN}]>", "out_ptr": f"*{t}"},
+                  constexprs={"BLOCK_M": BM, "BLOCK_N": BN}, attrs={}))
+
+
+def _oob_source(dtype, device, M=11, N=20, BN=32):
+    # A 16-byte-aligned row stride (BN) sliced to N columns, so a [16, BN] block has out-of-bounds elements.
+    return torch.arange(M * BN, device=device, dtype=torch.float32).reshape(M, BN).to(dtype)[:, :N]
+
+
+def _check_padded_copy(out, src, padding):
+    M, N = src.shape
+    out_f = out.to(torch.float32)
+    torch.testing.assert_close(out_f[:M, :N], src.to(torch.float32), rtol=0, atol=0)
+    oob = torch.ones_like(out_f, dtype=torch.bool)
+    oob[:M, :N] = False
+    assert (torch.isnan(out_f[oob]) if padding == "nan" else out_f[oob] == 0).all()
+
+
+@triton.jit
+def _select_copy_kernel(a_desc, b_desc, out_ptr, flag_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    offs = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+    tl.store(out_ptr + offs, a_desc.load([0, 0]))
+    tl.store(out_ptr + BLOCK_M * BLOCK_N + offs, b_desc.load([0, 0]))
+    if tl.load(flag_ptr) != 0:
+        d = a_desc
+    else:
+        d = b_desc
+    tl.store(out_ptr + 2 * BLOCK_M * BLOCK_N + offs, d.load([0, 0]))
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.parametrize("use_a", [False, True])
+@pytest.mark.parametrize("mode", ["padding", "tf32"])
+def test_host_descriptor_select(mode, use_a, device):
+    """Two host descriptors merged by a runtime `if`: each load keeps its own descriptor's padding or TF32 rounding,
+    and the direct loads of descriptors whose padding is in the key stay descriptor-native."""
+    BM, BN = 16, 32
+    flag = torch.tensor([int(use_a)], device=device, dtype=torch.int32)
+    if mode == "padding":
+        a = _oob_source(torch.float16, device, BN=BN)
+        b = _oob_source(torch.float16, device, BN=BN).add_(1)
+        a_desc = TensorDescriptor.from_tensor(a, [BM, BN])
+        b_desc = TensorDescriptor.from_tensor(b, [BM, BN], padding="nan")
+    else:
+        a = b = torch.full((BM, BN), 1.0 + 2.0**-20, device=device, dtype=torch.float32)
+        a_desc = TensorDescriptor.from_tensor(a, [BM, BN], round_f32_to_tf32=True)
+        b_desc = TensorDescriptor.from_tensor(b, [BM, BN])
+    out = torch.empty((3, BM, BN), device=device, dtype=a.dtype)
+    kernel = _select_copy_kernel[(1, )](a_desc, b_desc, out, flag, BM, BN)
+
+    if mode == "padding":
+        _check_padded_copy(out[0], a, "zero")
+        _check_padded_copy(out[1], b, "nan")
+        _check_padded_copy(out[2], a if use_a else b, "zero" if use_a else "nan")
+        ttgir = launched_kernel(kernel).asm["ttgir"]
+        assert ttgir.count("tt.descriptor_load") == 2, "direct loads left the native path"
+    else:
+        rounded = torch.ones_like(a)
+        torch.testing.assert_close(out[0], rounded, rtol=0, atol=0)
+        torch.testing.assert_close(out[1], b, rtol=0, atol=0)
+        torch.testing.assert_close(out[2], rounded if use_a else b, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float8_e5m2, torch.float8_e4m3fn])
 @pytest.mark.parametrize("padding", ["zero", "nan"])
 def test_unspecialized_host_descriptor_runtime_padding(dtype, padding, monkeypatch, device):
     """Unspecialized host descriptors (attrs={}) must honour runtime padding on GPU, including FP8 NaN."""
-    from triton.compiler import ASTSource
-
     # Keep launcher variant specialization off so this exercises the unspecialized kernel out of tree too.
     monkeypatch.setenv("TRITON_INTEL_HOST_DESC_VARIANTS", "0")
-
-    @triton.jit
-    def copy_kernel(desc, out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-        tile = desc.load([0, 0])
-        offs_m = tl.arange(0, BLOCK_M)[:, None]
-        offs_n = tl.arange(0, BLOCK_N)[None, :]
-        tl.store(out_ptr + offs_m * BLOCK_N + offs_n, tile)
-
-    M, N, BM, BN = 11, 20, 16, 32
-    # Allocate a 16-byte-aligned row stride (BN=32) and slice columns to N so OOB elements exist.
-    src = torch.arange(M * BN, device=device, dtype=torch.float32).reshape(M, BN).to(dtype)[:, :N]
-    desc = TensorDescriptor.from_tensor(src, [BM, BN], padding=padding)
+    BM, BN = 16, 32
+    src = _oob_source(dtype, device, BN=BN)
     out = torch.empty((BM, BN), device=device, dtype=dtype)
-
-    type_name = {
-        torch.float16: "fp16",
-        torch.float32: "fp32",
-        torch.float8_e5m2: "fp8e5",
-        torch.float8_e4m3fn: "fp8e4nv",
-    }[dtype]
-    ast_src = ASTSource(
-        copy_kernel,
-        signature={"desc": f"tensordesc<{type_name}[{BM},{BN}]>", "out_ptr": f"*{type_name}"},
-        constexprs={"BLOCK_M": BM, "BLOCK_N": BN},
-        attrs={},
-    )
-    k = triton.compile(ast_src)
-    k[(1, 1, 1)](desc, out)
-
-    out_f = out.to(torch.float32)
-    torch.testing.assert_close(out_f[:M, :N], src.to(torch.float32), rtol=0, atol=0)
-    oob = torch.ones((BM, BN), device=device, dtype=torch.bool)
-    oob[:M, :N] = False
-    if padding == "nan":
-        assert torch.isnan(out_f[oob]).all()
-    else:
-        assert (out_f[oob] == 0).all()
+    desc = TensorDescriptor.from_tensor(src, [BM, BN], padding=padding)
+    _compile_unspecialized_copy(dtype, BM, BN)[(1, 1, 1)](desc, out)
+    _check_padded_copy(out, src, padding)
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("round_f32_to_tf32", [False, True])
 def test_unspecialized_host_descriptor_runtime_tf32(round_f32_to_tf32, monkeypatch, device):
     """Unspecialized host descriptors (attrs={}) must honour runtime round_f32_to_tf32 on GPU."""
-    from triton.compiler import ASTSource
-
     monkeypatch.setenv("TRITON_INTEL_HOST_DESC_VARIANTS", "0")
-
-    @triton.jit
-    def copy_kernel(desc, out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-        tile = desc.load([0, 0])
-        offs_m = tl.arange(0, BLOCK_M)[:, None]
-        offs_n = tl.arange(0, BLOCK_N)[None, :]
-        tl.store(out_ptr + offs_m * BLOCK_N + offs_n, tile)
-
     BM, BN = 16, 32
     # 1.0 + 2^-20 differs from its TF32 rounding (1.0).
     src = torch.full((BM, BN), 1.0 + 2.0**-20, device=device, dtype=torch.float32)
-    desc = TensorDescriptor.from_tensor(src, [BM, BN], round_f32_to_tf32=round_f32_to_tf32)
     out = torch.empty((BM, BN), device=device, dtype=torch.float32)
-
-    ast_src = ASTSource(
-        copy_kernel,
-        signature={"desc": f"tensordesc<fp32[{BM},{BN}]>", "out_ptr": "*fp32"},
-        constexprs={"BLOCK_M": BM, "BLOCK_N": BN},
-        attrs={},
-    )
-    k = triton.compile(ast_src)
-    k[(1, 1, 1)](desc, out)
-
+    desc = TensorDescriptor.from_tensor(src, [BM, BN], round_f32_to_tf32=round_f32_to_tf32)
+    _compile_unspecialized_copy(torch.float32, BM, BN)[(1, 1, 1)](desc, out)
     expected = torch.ones_like(src) if round_f32_to_tf32 else src
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
@@ -700,54 +732,64 @@ def test_unspecialized_host_descriptor_runtime_tf32(round_f32_to_tf32, monkeypat
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
 def test_host_descriptor_launcher_variants(monkeypatch, device):
-    """Exercise launcher-side host descriptor specialization, env opt-out, fallback, and non-mutating launch_metadata."""
+    """Exercise launcher-side host descriptor specialization, launch hooks, env opt-out and fallback."""
     native = importlib.import_module(f"{_backend_pkg()}.native")
-    from triton.compiler import ASTSource
-    from triton.compiler.compiler import LazyDict
+    # Cache the in-tree compile-cache key before faking an out-of-tree backend.
+    native.code_key()
+    monkeypatch.setattr(native, "in_libtriton", False)
 
-    @triton.jit
-    def copy_kernel(desc, out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
-        tile = desc.load([0, 0])
-        offs_m = tl.arange(0, BLOCK_M)[:, None]
-        offs_n = tl.arange(0, BLOCK_N)[None, :]
-        tl.store(out_ptr + offs_m * BLOCK_N + offs_n, tile)
-
-    M, N, BM, BN = 64, 64, 16, 32
-    src = torch.randn((M, N), device=device, dtype=torch.float16)
+    BM, BN = 16, 32
+    src = torch.randn((64, 64), device=device, dtype=torch.float16)
     desc = TensorDescriptor.from_tensor(src, [BM, BN])
     out = torch.empty((BM, BN), device=device, dtype=torch.float16)
 
-    def compile_unspecialized():
-        ast_src = ASTSource(
-            copy_kernel,
-            signature={"desc": f"tensordesc<fp16[{BM},{BN}]>", "out_ptr": "*fp16"},
-            constexprs={"BLOCK_M": BM, "BLOCK_N": BN},
-            attrs={},
-        )
-        return triton.compile(ast_src)
-
-    monkeypatch.setattr(native, "in_libtriton", False)
-
-    # 1. Variant compiles, gets 2D block I/O, and does not mutate caller's LazyDict in place.
-    k = compile_unspecialized()
+    # 1. A variant compiles, gets 2D block I/O, and the launch hooks see the variant.
+    k = _compile_unspecialized_copy(torch.float16, BM, BN)
     assert k.run.host_desc_variants is not None
-    drv = triton.runtime.driver.active
-    stream = drv.get_current_stream(drv.get_current_device())
-    orig_meta = LazyDict({"name": k.name, "function": k.function, "stream": stream})
     captured = []
-    k.run(1, 1, 1, stream, k.function, k.packed_metadata, orig_meta, lambda m: captured.append(m.get()), None, desc,
-          out)
+
+    def hook(launch_metadata):
+        captured.append(launch_metadata.get())
+
+    triton.knobs.runtime.launch_enter_hook.add(hook)
+    try:
+        k[(1, 1, 1)](desc, out)
+    finally:
+        triton.knobs.runtime.launch_enter_hook.remove(hook)
     variant = launched_kernel(k)
     assert variant is not k
-    assert orig_meta.data["function"] == k.function
-    assert captured and captured[0]["function"] == variant.function
+    assert len(captured) == 1
+    assert captured[0]["name"] == variant.name
+    assert captured[0]["function"] == variant.function
+    assert captured[0]["kernel_hash"] == variant.metadata.hash != k.metadata.hash
+    assert captured[0]["desc"] is desc
     torch.testing.assert_close(out, src[:BM, :BN], rtol=0, atol=0)
     llir = variant.asm["llir"]
     assert llir.count("spirv_Subgroup2DBlockLoad") + llir.count("GenISA.LSC2DBlockRead") > 0
 
-    # 2. TRITON_INTEL_HOST_DESC_VARIANTS=0 and TRITON_KERNEL_OVERRIDE disable variant specialization cleanly.
+    # 2. The same shape with another padding or rounding launches another variant of the same kernel.
+    src_oob = _oob_source(torch.float16, device, BN=BN)
+    variants = []
+    for padding in ("zero", "nan"):
+        out.fill_(1)
+        k[(1, 1, 1)](TensorDescriptor.from_tensor(src_oob, [BM, BN], padding=padding), out)
+        variants.append(launched_kernel(k))
+        _check_padded_copy(out, src_oob, padding)
+    assert variants[0] is not variants[1]
+
+    k32 = _compile_unspecialized_copy(torch.float32, BM, BN)
+    src32 = torch.full((BM, BN), 1.0 + 2.0**-20, device=device, dtype=torch.float32)
+    out32 = torch.empty_like(src32)
+    variants = []
+    for rnd in (False, True):
+        k32[(1, 1, 1)](TensorDescriptor.from_tensor(src32, [BM, BN], round_f32_to_tf32=rnd), out32)
+        variants.append(launched_kernel(k32))
+        torch.testing.assert_close(out32, torch.ones_like(src32) if rnd else src32, rtol=0, atol=0)
+    assert variants[0] is not variants[1]
+
+    # 3. TRITON_INTEL_HOST_DESC_VARIANTS=0 and TRITON_KERNEL_OVERRIDE disable variant specialization cleanly.
     monkeypatch.setenv("TRITON_INTEL_HOST_DESC_VARIANTS", "0")
-    k_disabled = compile_unspecialized()
+    k_disabled = _compile_unspecialized_copy(torch.float16, BM, BN)
     assert k_disabled.run.host_desc_variants is None
     out.zero_()
     k_disabled[(1, 1, 1)](desc, out)
@@ -757,11 +799,10 @@ def test_host_descriptor_launcher_variants(monkeypatch, device):
 
     with triton.knobs.compilation.scope():
         triton.knobs.compilation.override = True
-        k_override = compile_unspecialized()
-        assert k_override.run.host_desc_variants is None
+        assert _compile_unspecialized_copy(torch.float16, BM, BN).run.host_desc_variants is None
 
-    # 3. Compile failure warns once, caches None, and falls back to core's kernel (with runtime NaN padding).
-    k_fallback = compile_unspecialized()
+    # 4. Compile failure warns once, caches None, and falls back to core's kernel (with runtime NaN padding).
+    k_fallback = _compile_unspecialized_copy(torch.float16, BM, BN)
     attempts = []
 
     def boom(*args, **kwargs):
@@ -769,18 +810,13 @@ def test_host_descriptor_launcher_variants(monkeypatch, device):
         raise RuntimeError("synthetic variant failure")
 
     monkeypatch.setattr("triton.compiler.compile", boom)
-    M_oob, N_oob = 11, 20
-    src_oob = torch.randn((M_oob, BN), device=device, dtype=torch.float16)[:, :N_oob]
     desc_nan = TensorDescriptor.from_tensor(src_oob, [BM, BN], padding="nan")
     out.zero_()
     with pytest.warns(UserWarning, match="no host descriptor variant"):
         k_fallback[(1, 1, 1)](desc_nan, out)
     assert launched_kernel(k_fallback) is k_fallback
     assert len(attempts) == 1
-    torch.testing.assert_close(out[:M_oob, :N_oob], src_oob, rtol=0, atol=0)
-    oob = torch.ones((BM, BN), device=device, dtype=torch.bool)
-    oob[:M_oob, :N_oob] = False
-    assert torch.isnan(out[oob]).all()
+    _check_padded_copy(out, src_oob, "nan")
 
     # Second launch with the same key must not retry compilation.
     k_fallback[(1, 1, 1)](desc_nan, out)

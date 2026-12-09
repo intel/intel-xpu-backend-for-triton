@@ -1078,11 +1078,15 @@ struct RewriteReducePattern : OpConversionPattern<triton::DescriptorReduceOp> {
 };
 
 /// Check if a descriptor-typed function argument only feeds DescriptorLoadOp
-/// or DescriptorStoreOp (directly or through loops), and does NOT
+/// or DescriptorStoreOp (directly or through loops/conditionals), and does NOT
 /// feed DescriptorGatherOp, DescriptorScatterOp, or DescriptorReduceOp.
+/// With `requireSameDesc`, every collected load must read `descArg` itself:
+/// an scf.for slot must hold it on entry and on the back-edge, and an scf.if
+/// yield bails out.
 static bool
 descArgFeedsOnlyLoadStore(Value descArg,
-                          SmallVectorImpl<triton::DescriptorLoadOp> &loads) {
+                          SmallVectorImpl<triton::DescriptorLoadOp> &loads,
+                          bool requireSameDesc) {
   SmallVector<Value, 8> worklist;
   SmallPtrSet<Value, 8> visited;
   SmallVector<std::pair<scf::ForOp, unsigned>, 4> tracedForSlots;
@@ -1105,8 +1109,7 @@ descArgFeedsOnlyLoadStore(Value descArg,
       if (isa<triton::DescriptorGatherOp, triton::DescriptorScatterOp,
               triton::DescriptorReduceOp>(user))
         return false;
-      // Trace through loops only when the loop slot stays aliased to descArg
-      // across both entry (init_arg) and back-edge (yield).
+      // Trace through loops and conditionals.
       if (auto forOp = dyn_cast<scf::ForOp>(user)) {
         unsigned argIdx =
             use.getOperandNumber() - forOp.getNumControlOperands();
@@ -1117,6 +1120,11 @@ descArgFeedsOnlyLoadStore(Value descArg,
       }
       if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
         auto forOp = dyn_cast<scf::ForOp>(yieldOp->getParentOp());
+        if (!requireSameDesc) {
+          if (forOp)
+            worklist.push_back(forOp.getResult(use.getOperandNumber()));
+          continue;
+        }
         if (!forOp)
           return false;
         unsigned argIdx = use.getOperandNumber();
@@ -1129,10 +1137,12 @@ descArgFeedsOnlyLoadStore(Value descArg,
       return false;
     }
   }
-  for (auto [forOp, argIdx] : tracedForSlots) {
-    if (!visited.contains(forOp.getInitArgs()[argIdx]) ||
-        !visited.contains(forOp.getYieldedValues()[argIdx]))
-      return false;
+  if (requireSameDesc) {
+    for (auto [forOp, argIdx] : tracedForSlots) {
+      if (!visited.contains(forOp.getInitArgs()[argIdx]) ||
+          !visited.contains(forOp.getYieldedValues()[argIdx]))
+        return false;
+    }
   }
   return hasLoadOrStore;
 }
@@ -1184,8 +1194,59 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
       Type elemType = blockType.getElementType();
       Value descArg = entryBlock.getArgument(idx);
 
+      // Read attributes from the descriptor arg at its original position
+      // (idx), before the arg_attrs array is updated by expansion.
+      DictionaryAttr descArgAttrs = funcOp.getArgAttrDict(idx);
+      auto getIntAttr = [&](StringRef name) -> IntegerAttr {
+        return descArgAttrs
+                   ? dyn_cast_or_null<IntegerAttr>(descArgAttrs.get(name))
+                   : IntegerAttr();
+      };
+
+      // Collect shape divisibility from specialization.
+      SmallVector<std::pair<unsigned, unsigned>> shapeDivAttrs;
+      for (unsigned d = 0; d < rank; ++d)
+        if (auto attr =
+                getIntAttr("tt.shape." + std::to_string(d) + ".divisibility"))
+          shapeDivAttrs.push_back({d, attr.getValue().getZExtValue()});
+
+      // The backend's specialization key always sets every dimension's
+      // tt.shape.<d>.divisibility. Without a key (out-of-tree core without a
+      // specialization hook, or an explicit unspecialized ASTSource) padding
+      // and rounding are only known at run time unless pinned by an attribute.
+      bool keyed = shapeDivAttrs.size() == rank;
+
+      // Padding from tt.padding (set by the specialization system for
+      // NaN-padded host descriptors).
+      IntegerAttr padAttr = getIntAttr("tt.padding");
+      auto paddingOpt = padAttr && padAttr.getValue().getZExtValue() != 0
+                            ? triton::PaddingOption::PAD_NAN
+                            : triton::PaddingOption::PAD_ZERO;
+
+      // TF32 rounding from tt.round_f32_to_tf32 (set by the specialization
+      // system, like tt.padding above). Using the attribute rather than the
+      // runtime i1 argument keeps the flag a compile-time constant, so the
+      // non-rounding path costs nothing instead of paying for a select on
+      // every loaded element.
+      IntegerAttr roundAttr = getIntAttr("tt.round_f32_to_tf32");
+      bool roundF32 =
+          elemType.isF32() && roundAttr && roundAttr.getValue().getZExtValue();
+
+      // Without a key, the runtime flags decide what is not pinned by an
+      // attribute. The pointer lowering zero-fills E8M0 whatever the padding
+      // flag (generateOther), so NaN padding does not apply to it.
+      auto floatTy = dyn_cast<FloatType>(elemType);
+      bool nanCapable =
+          floatTy && !isa<Float8E8M0FNUType>(floatTy) &&
+          llvm::APFloat::semanticsHasNaN(floatTy.getFloatSemantics());
+      bool needPad = !keyed && !padAttr && nanCapable;
+      bool needRound = !keyed && !roundAttr && elemType.isF32();
+
+      // Ops attached to the loads below are right only for loads that read
+      // this argument, not a value merged with another descriptor.
       SmallVector<triton::DescriptorLoadOp> loads;
-      if (!descArgFeedsOnlyLoadStore(descArg, loads))
+      if (!descArgFeedsOnlyLoadStore(descArg, loads,
+                                     roundF32 || needPad || needRound))
         continue;
 
       // The frontend (tensor_descriptor_type._flatten_ir_types) places i32
@@ -1246,68 +1307,17 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
                                            builder.getI64IntegerAttr(1));
       strideArgs.back() = c1;
 
-      // Read attributes from descriptor arg at original position (idx), before
-      // arg_attrs array is updated by expansion.
-      DictionaryAttr descArgAttrs = funcOp.getArgAttrDict(idx);
-
-      // Collect shape divisibility from specialization.
-      SmallVector<std::pair<unsigned, unsigned>> shapeDivAttrs;
-      if (descArgAttrs) {
-        for (unsigned d = 0; d < rank; ++d) {
-          std::string attrName =
-              "tt.shape." + std::to_string(d) + ".divisibility";
-          if (auto attr =
-                  dyn_cast_or_null<IntegerAttr>(descArgAttrs.get(attrName))) {
-            shapeDivAttrs.push_back({d, attr.getValue().getZExtValue()});
-          }
-        }
-      }
-
-      // The backend's specialization key always sets every dimension's
-      // tt.shape.<d>.divisibility. Without a key (out-of-tree core without a
-      // specialization hook, or an explicit unspecialized ASTSource) padding
-      // and rounding are only known at run time unless pinned by an attribute.
-      bool keyed = shapeDivAttrs.size() == rank;
-
-      // Determine padding from the tt.padding attribute on the descriptor arg
-      // (set by the specialization system for NaN-padded host descriptors).
-      auto paddingOpt = triton::PaddingOption::PAD_ZERO;
-      bool hasPadAttr = false;
-      if (descArgAttrs) {
-        if (auto padAttr =
-                dyn_cast_or_null<IntegerAttr>(descArgAttrs.get("tt.padding"))) {
-          hasPadAttr = true;
-          if (padAttr.getValue().getZExtValue() != 0)
-            paddingOpt = triton::PaddingOption::PAD_NAN;
-        }
-      }
-      auto paddingAttr = triton::PaddingOptionAttr::get(ctx, paddingOpt);
-
       auto syntheticDesc = triton::MakeTensorDescOp::create(
           builder, loc, descType, basePtr, ValueRange(shapeArgs),
-          ValueRange(strideArgs), paddingAttr);
+          ValueRange(strideArgs),
+          triton::PaddingOptionAttr::get(ctx, paddingOpt));
 
       // Replace all uses of the old descriptor arg and erase it.
       oldDescArg.replaceAllUsesWith(syntheticDesc);
       entryBlock.eraseArgument(oldDescIdx);
 
-      // Determine TF32 rounding from the tt.round_f32_to_tf32 attribute on the
-      // descriptor arg (set by the specialization system, like tt.padding
-      // above). Using the attribute rather than the runtime i1 argument keeps
-      // the flag a compile-time constant, so the non-rounding path costs
-      // nothing instead of paying for a select on every loaded element.
-      bool roundF32 = false;
-      bool hasRoundAttr = false;
-      if (descArgAttrs) {
-        if (auto roundAttr = dyn_cast_or_null<IntegerAttr>(
-                descArgAttrs.get("tt.round_f32_to_tf32"))) {
-          hasRoundAttr = true;
-          roundF32 = roundAttr.getValue().getZExtValue() != 0;
-        }
-      }
-
       // MakeTensorDescOp has no TF32 flag, round the loaded values instead.
-      if (elemType.isF32() && roundF32) {
+      if (roundF32) {
         for (triton::DescriptorLoadOp load : loads) {
           Value x = load.getResult();
           SmallVector<OpOperand *> uses(llvm::make_pointer_range(x.getUses()));
@@ -1318,44 +1328,30 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
         }
       }
 
-      // Without a key, honour the runtime padding and rounding flags the
-      // launcher passes (the decomposed descriptor ABI), as core's pointer
-      // lowering does: a uniform branch per load, NaN fill of the
-      // out-of-bounds elements only when the flag is set.
-      if (!keyed) {
-        Value padFlag = entryBlock.getArgument(idx + 1 + 2 * rank);
-        Value roundFlag = entryBlock.getArgument(idx + 2 + 2 * rank);
-        Descriptor rt;
-        rt.base = basePtr;
-        rt.shape = ValueRange(entryBlock.getArguments().slice(idx + 1, rank));
-        rt.strides =
-            ValueRange(entryBlock.getArguments().slice(idx + 1 + rank, rank));
-        rt.paddingOption = padFlag;
-        rt.roundF32ToTF32 = roundFlag;
-        auto floatTy = dyn_cast<FloatType>(elemType);
-        bool nanCapable =
-            floatTy && !isa<Float8E8M0FNUType>(floatTy) &&
-            llvm::APFloat::semanticsHasNaN(floatTy.getFloatSemantics());
+      // Honour the runtime flags the launcher passes (the decomposed
+      // descriptor ABI) with a uniform scf.if per load, giving the pointer
+      // lowering's results: NaN out of bounds only when the padding flag is
+      // set, TF32 rounding only when the rounding flag is set.
+      if (needPad || needRound) {
+        Descriptor rt = unpackDescriptor(
+            descType, entryBlock.getArguments().slice(idx, 3 + 2 * rank));
         for (triton::DescriptorLoadOp load : loads) {
           Value x = load.getResult();
           auto resTy = cast<RankedTensorType>(x.getType());
-          bool sameShape = resTy.getShape() == blockType.getShape();
-          bool needPad = nanCapable && !hasPadAttr;
-          bool needRound = elemType.isF32() && !hasRoundAttr;
-          if (!needPad && !needRound)
-            continue;
           SmallVector<OpOperand *> uses(llvm::make_pointer_range(x.getUses()));
           Location lloc = load.getLoc();
           Value result = x;
           builder.setInsertionPointAfter(load);
           if (needPad) {
-            auto ifOp = scf::IfOp::create(builder, lloc, resTy, padFlag,
-                                          /*withElseRegion=*/true);
+            auto ifOp =
+                scf::IfOp::create(builder, lloc, resTy, rt.paddingOption,
+                                  /*withElseRegion=*/true);
             OpBuilder tb(ifOp.thenBlock(), ifOp.thenBlock()->begin());
             SmallVector<Value> offsets = castToI64(tb, load.getIndices());
             Value inBounds =
                 generateMask(tb, lloc, blockType.getShape(), rt, offsets);
-            if (!sameShape)
+            // A rank-reducing load drops leading unit dims of the block.
+            if (resTy.getShape() != blockType.getShape())
               inBounds = triton::ReshapeOp::create(tb, lloc, resTy.getShape(),
                                                    inBounds);
             Value nan = arith::ConstantOp::create(
@@ -1373,8 +1369,9 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
             builder.setInsertionPointAfter(ifOp);
           }
           if (needRound) {
-            auto ifOp = scf::IfOp::create(builder, lloc, resTy, roundFlag,
-                                          /*withElseRegion=*/true);
+            auto ifOp =
+                scf::IfOp::create(builder, lloc, resTy, rt.roundF32ToTF32,
+                                  /*withElseRegion=*/true);
             OpBuilder tb(ifOp.thenBlock(), ifOp.thenBlock()->begin());
             scf::YieldOp::create(tb, lloc, roundF32ToTF32(tb, lloc, result));
             OpBuilder eb(ifOp.elseBlock(), ifOp.elseBlock()->begin());

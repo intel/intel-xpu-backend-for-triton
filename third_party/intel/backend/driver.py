@@ -15,6 +15,7 @@ from pathlib import Path
 from functools import cached_property, lru_cache
 
 from triton import knobs
+from triton._C.libtriton import getenv_bool
 import triton
 from triton.runtime import _allocation
 from triton.runtime.build import platform_key, _load_module_from_path
@@ -822,6 +823,7 @@ def kernel_cache_dir(kernel_hash: str) -> str:
 
 
 _MISSING = object()
+_MAX_FACTS_CACHE = 4096  # bounds `by_facts`, which raw descriptor shapes would otherwise grow without limit
 
 
 class _HostDescriptorVariants:
@@ -855,7 +857,7 @@ class _HostDescriptorVariants:
             return []
         if getattr(src, "_intel_desc_variant", False) or knobs.compilation.override:
             return []
-        if os.environ.get("TRITON_INTEL_HOST_DESC_VARIANTS", "1").lower() in ("0", "false"):
+        if not getenv_bool("TRITON_INTEL_HOST_DESC_VARIANTS", True):
             return []
         arg_names = getattr(fn, "arg_names", ())
         name_to_fn_idx = {n: idx for idx, n in enumerate(arg_names)}
@@ -893,11 +895,11 @@ class _HostDescriptorVariants:
                     variant = self.by_key.get(key, _MISSING)
                     if variant is _MISSING:
                         variant = self.by_key[key] = self._compile(key)
-                    if len(self.by_facts) < 4096:
+                    if len(self.by_facts) < _MAX_FACTS_CACHE:
                         self.by_facts[facts] = variant
-            elif len(self.by_facts) < 4096:
+            elif len(self.by_facts) < _MAX_FACTS_CACHE:
                 with self.lock:
-                    if len(self.by_facts) < 4096:
+                    if len(self.by_facts) < _MAX_FACTS_CACHE:
                         self.by_facts[facts] = variant
         self._last.variant = variant
         return variant
@@ -1021,13 +1023,7 @@ class XPULauncher(object):
             variant = self.host_desc_variants.select(args)
             if variant is not None:
                 if launch_metadata is not None:
-                    v_meta = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)
-                    if v_meta is None and hasattr(launch_metadata, "data"):
-                        from triton.compiler.compiler import LazyDict
-                        v_meta = LazyDict({**launch_metadata.data, "function": variant.function})
-                        v_meta.extras = list(getattr(launch_metadata, "extras", ()))
-                    if v_meta is not None:
-                        launch_metadata = v_meta
+                    launch_metadata = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)
                 return variant.run(gridX, gridY, gridZ, stream, variant.function, variant.packed_metadata,
                                    launch_metadata, launch_enter_hook, launch_exit_hook, *args)
         launched_grf_modes = self._benchmark_state.launched_grf_modes
