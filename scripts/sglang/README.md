@@ -337,6 +337,11 @@ with `pip install --no-deps`. The wheel is cached in `/cache`, keyed by the
 `sgl-kernel-xpu` pin, AOT target, PyTorch cache key and `icpx` version, so it is
 only rebuilt when one of them changes.
 
+The BMG benchmarks (`sglang-benchmarks.yml`) set `install_sgl_kernel_xpu` too,
+with the same cache key, and the extended attention benchmark then also runs
+SYCL-TLA's `flash_attn_with_kvcache`, the kernel SGLang's `intel_xpu`
+attention backend calls. Without `sgl_kernel` it runs Triton only.
+
 ## Usage
 
 ```bash
