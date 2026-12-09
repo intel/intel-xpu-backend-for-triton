@@ -1,6 +1,7 @@
 #include "intel/include/Analysis/Range.h"
 #include "intel/include/Analysis/SymbolicBounds.h"
 #include "intel/include/Dialect/Triton/Transforms/Passes.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -1481,7 +1482,7 @@ public:
     // affect analysis-state validity.
     DEBUG_WITH_TYPE(CENSUS_DEBUG_TYPE, assignCensusIds(moduleOp));
 
-    if (tt::tools::getBoolEnv("TRITON_INTEL_SYMBOLIC_MASKS"))
+    if (mlir::triton::intel_env::getBoolEnv("TRITON_INTEL_SYMBOLIC_MASKS"))
       runSymbolic(moduleOp);
     else
       runLegacy(moduleOp);

@@ -2,6 +2,7 @@
 // copied-from: lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp
 // copied-from-sha256: 634dbc73b14b06f40af681b7e3893442e0dfbe162510b97e3e05b5a78d6c360b
 // clang-format on
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -1360,7 +1361,7 @@ void LayoutRematerialization::rewriteSlice(
     SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
     ttg::ConvertLayoutOp convertOp, IRMapping &mapping) {
-  bool enableForLoopSupport = mlir::triton::tools::getBoolEnv(
+  bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
   SetVector<Operation *> opsToRewrite;
@@ -1423,71 +1424,41 @@ void LayoutRematerialization::rewriteSlice(
   IRRewriter builder(convertOp.getContext());
   for (Operation *op : opsToRewrite) {
     if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+      // Each loop-carried index the slice touches gets one new slot, whose
+      // init is the remapped init operand.
+      SmallVector<std::pair<unsigned, bool>> carried;
       SmallVector<Value> newOperands;
-      if (enableForLoopSupport) {
-        // Construct the new initialization argument by adding yielded operands
-        // that have been remapped.
-        auto yieldOp = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
-        auto yieldOperands = llvm::to_vector(yieldOp.getOperands());
-        auto &operandsSet = yieldOperandsMap[yieldOp];
-        SmallVector<int> operandsToRewrite(operandsSet.begin(),
-                                           operandsSet.end());
-        std::sort(operandsToRewrite.begin(), operandsToRewrite.end());
-        for (int operandIdx : operandsToRewrite) {
-          Value yieldOperand = yieldOp.getOperand(operandIdx);
-          if (mapping.contains(yieldOperand))
-            newOperands.push_back(mapping.lookup(yieldOperand));
-        }
+      for (auto [i, arg] : llvm::enumerate(forOp.getRegionIterArgs())) {
+        bool argInSlice = slice.count(arg);
+        if (!argInSlice &&
+            !(enableForLoopSupport && slice.count(forOp.getResult(i))))
+          continue;
+        carried.emplace_back(i, argInSlice);
+        newOperands.push_back(mapping.lookup(forOp.getInitArgs()[i]));
       }
-
-      // Keep a mapping of the operands index to the new operands index.
-      SmallVector<std::pair<size_t, size_t>> argMapping;
-      for (auto arg : forOp.getRegionIterArgs()) {
-        if (slice.count(arg)) {
-          OpOperand &initVal = *forOp.getTiedLoopInit(arg);
-          argMapping.push_back(std::make_pair(
-              forOp.getTiedLoopResult(&initVal).getResultNumber(),
-              forOp.getInitArgs().size() + newOperands.size()));
-          newOperands.push_back(mapping.lookup(initVal.get()));
-        }
-      }
-      // Create a new for loop with the new operands.
       scf::ForOp newForOp = replaceForOpWithNewSignature(
           builder, forOp, newOperands, replacements);
-
-      if (enableForLoopSupport) {
-        // Add rematerializations for loop results in the slice.
-        unsigned oldIdx = 0;
-        unsigned newIdx = forOp.getNumResults();
-        for (auto res : forOp.getResults()) {
-          if (slice.count(res)) {
-            mapping.map(forOp.getResult(oldIdx), newForOp.getResult(newIdx));
-            addRematValue(forOp.getResult(oldIdx), layout[res],
-                          newForOp.getResult(newIdx));
-            ++newIdx;
-          }
-          ++oldIdx;
-        }
-      }
-
       deadOps.push_back(forOp.getOperation());
       Block &loopBody = *newForOp.getBody();
-      for (auto m : argMapping) {
-        mapping.map(forOp.getResult(m.first), newForOp.getResult(m.second));
-        int numIndVars = newForOp.getNumInductionVars();
-        mapping.map(loopBody.getArgument(m.first + numIndVars),
-                    loopBody.getArgument(m.second + numIndVars));
-        LLVM_DEBUG({
-          DBGS() << "mapping forOp "
-                 << loopBody.getArgument(m.first + numIndVars) << " to "
-                 << loopBody.getArgument(m.second + numIndVars) << '\n';
-        });
-        // The result is not in the layout/slice, the argument is.
-        Value oldArg = loopBody.getArgument(m.first + numIndVars);
-        addRematValue(newForOp.getResult(m.first), layout[oldArg],
-                      newForOp.getResult(m.second));
-        addRematValue(oldArg, layout[oldArg],
-                      loopBody.getArgument(m.second + numIndVars));
+      unsigned numIndVars = newForOp.getNumInductionVars();
+      for (auto [k, entry] : llvm::enumerate(carried)) {
+        auto [i, argInSlice] = entry;
+        unsigned newIdx = forOp.getNumResults() + k;
+        Value oldArg = loopBody.getArgument(i + numIndVars);
+        Value newArg = loopBody.getArgument(newIdx + numIndVars);
+        Attribute enc = layout.lookup(argInSlice ? oldArg : forOp.getResult(i));
+        // A result that reuses an existing remat keeps that mapping.
+        if (!valuesWithExistingRemat.contains(forOp.getResult(i)))
+          mapping.map(forOp.getResult(i), newForOp.getResult(newIdx));
+        if (argInSlice) {
+          mapping.map(oldArg, newArg);
+          LLVM_DEBUG({
+            DBGS() << "mapping forOp " << oldArg << " to " << newArg << '\n';
+          });
+        }
+        addRematValue(newForOp.getResult(i), enc, newForOp.getResult(newIdx));
+        if (argInSlice)
+          addRematValue(oldArg, enc, newArg);
       }
       continue;
     }

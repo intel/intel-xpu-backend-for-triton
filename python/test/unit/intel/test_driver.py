@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import threading
 import types
@@ -23,7 +24,6 @@ import pathlib
 
 from elftools.elf.elffile import ELFFile
 from triton import knobs
-from triton.runtime import build
 from triton.runtime.driver import driver
 from triton._internal_testing import xpu_properties
 from triton.backends.intel import driver as intel_driver
@@ -31,6 +31,7 @@ from triton.backends.intel import extension_utils
 from triton.backends.intel import sycl_runtime
 from triton.backends.intel.compiler import REBUILD_SPILL_BYTES_PER_THREAD
 from triton.backends.compiler import GPUTarget
+from triton.backends.intel import build as intel_build
 from triton.backends.intel import compiler as intel_compiler
 from triton.backends.intel.driver import (CompilationHelper, _grf_mode_of, find_sycl_icpx, has_bf16_fpext,
                                           has_spirv_2d_block_io)
@@ -222,6 +223,40 @@ def test_n_spills_zero_without_spills(device):
     y = torch.empty(1, dtype=torch.float32, device=device)
     kernel = _tiny[(1, )](x, y)
     assert kernel.n_spills == 0
+
+
+def test_build_impl_gets_upstream_arguments(monkeypatch, tmp_path: pathlib.Path):
+    """`knobs.build.impl` is called with upstream's six arguments, so an impl written for upstream works."""
+    calls = []
+    monkeypatch.setattr(triton.knobs.build, "impl", lambda *args: calls.append(args) or "impl.so")
+    args = ("mod", "mod.cpp", str(tmp_path), ["lib_dir"], ["include_dir"], ["lib"])
+    assert intel_build._build(*args, ["-DFLAG"]) == "impl.so"
+    assert calls == [args]
+
+
+def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
+    """`CXX` naming the SYCL compiler still gets `-fsycl`, the caller's `ccflags` are left alone, and torch isn't
+    imported."""
+    monkeypatch.setitem(sys.modules, "torch", None)
+    icpx = str(tmp_path / "icpx")
+    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: icpx if cmd in ("icpx", icpx) else None)
+    monkeypatch.setenv("CXX", icpx)
+    monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    cmds = []
+    monkeypatch.setattr(intel_build.subprocess, "run", lambda cmd, **kwargs: cmds.append(cmd))
+    ccflags = ["-DFLAG"]
+    intel_build._build("mod", "mod.cpp", str(tmp_path), [], [], [], ccflags)
+    assert cmds[0][0] == icpx and "-fsycl" in cmds[0], cmds
+    assert ccflags == ["-DFLAG"]
+
+
+def test_helper_loads_from_warm_cache_in_fresh_process(tmp_path: pathlib.Path):
+    """A helper loads in a process that hasn't imported torch, from a cold and then a warm cache. On Windows, with
+    `icpx` or `ONEAPI_ROOT`, only PyTorch makes the SYCL runtime DLL loadable, and a warm cache skips the build."""
+    code = f"import triton; from {extension_utils.__name__} import _get_extension_checker; _get_extension_checker()"
+    env = {**os.environ, "TRITON_CACHE_DIR": str(tmp_path)}
+    for _ in ("cold", "warm"):
+        subprocess.run([sys.executable, "-c", code], env=env, check=True)
 
 
 @pytest.fixture
@@ -965,8 +1000,6 @@ def test_helpers_built_without_icpx_for_pytorch_runtime(monkeypatch, request, tm
     request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("CXX", raising=False)
-    # The SYCL compiler is chosen only on XPU; do not depend on a device being present.
-    monkeypatch.setattr(build, "is_xpu", lambda: True)
 
     # The build fails with either compiler, so no fake runtime is ever loaded; what is checked is
     # which compiler ran.
@@ -985,7 +1018,6 @@ def test_helpers_explain_why_icpx_is_not_used(monkeypatch, request, tmp_path: pa
     request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("CXX", raising=False)
-    monkeypatch.setattr(build, "is_xpu", lambda: True)
     # Pick the SYCL to build against with `icpx` on `PATH`, then leave the build no compiler at all: only
     # a SYCL compiler that was passed over is worth explaining.
     assert intel_driver.COMPILATION_HELPER.use_sycl_compiler is not explains
@@ -1013,15 +1045,14 @@ def test_build_uses_host_compiler_when_asked(monkeypatch, tmp_path: pathlib.Path
 
     Also when `TRITON_INTEL_SYCL_COMPILER` names one: the caller has decided, and warned if it ignored it.
     """
-    compilers = {"gcc": shutil.which("gcc") or "/usr/bin/gcc"}  # what `_find_compiler` finds; never run here
+    compilers = {}
     for name in ("icpx", "g++"):
         compiler = tmp_path / "bin" / name
         compiler.parent.mkdir(exist_ok=True)
         compiler.write_text(f"#!/bin/sh\ntouch '{tmp_path / name}.ran'\nexit 1\n")
         compiler.chmod(0o755)
         compilers[name] = str(compiler)
-    monkeypatch.setattr(build.shutil, "which", lambda name, *a, **k: compilers.get(name))
-    monkeypatch.setattr(build, "is_xpu", lambda: True)
+    monkeypatch.setattr(intel_build.shutil, "which", lambda name, *a, **k: compilers.get(name))
     monkeypatch.delenv("CXX", raising=False)
     if sycl_compiler:
         monkeypatch.setenv("TRITON_INTEL_SYCL_COMPILER", sycl_compiler)
@@ -1031,7 +1062,7 @@ def test_build_uses_host_compiler_when_asked(monkeypatch, tmp_path: pathlib.Path
     source.write_text("")
 
     with pytest.raises(RuntimeError):  # both fake compilers fail
-        build._build("helper", str(source), str(tmp_path), [], [], [], [], use_sycl_compiler=use_sycl_compiler)
+        intel_build._build("helper", str(source), str(tmp_path), [], [], [], [], use_sycl_compiler=use_sycl_compiler)
 
     ran = {name for name in ("icpx", "g++") if (tmp_path / f"{name}.ran").exists()}
     assert ran == ({"icpx"} if use_sycl_compiler else {"g++"})
@@ -1756,17 +1787,56 @@ def test_benchmarker_restores_state_on_error(device):
     assert drv._benchmark_state.launched_grf_modes is None
 
 
-@pytest.mark.parametrize("hook", [None, lambda *args: None], ids=["none", "function"])
-def test_benchmarker_accepts_any_launch_hook_value(device, monkeypatch, hook):
-    # The hook knobs are hook chains by default, but code can also assign a function or None to them.
+def test_kernel_cache_dir_with_remote_cache_manager(tmp_path, fresh_knobs):
+    from triton.backends.intel.driver import kernel_cache_dir
+    from triton.runtime.cache import CacheManager, RemoteCacheManager, get_cache_manager
+
+    class DictRemoteCacheBackend:
+        data = {}
+
+        def __init__(self, key):
+            self.key = key
+
+        def get(self, filenames):
+            return {name: self.data[name] for name in filenames if name in self.data}
+
+        def put(self, filename, data):
+            self.data[filename] = data
 
     @triton.jit
-    def add_one(x_ptr, BLOCK: tl.constexpr):
-        offs = tl.arange(0, BLOCK)
-        tl.store(x_ptr + offs, tl.load(x_ptr + offs) + 1)
+    def noop_kernel(x_ptr):
+        tl.store(x_ptr, tl.load(x_ptr))
 
-    x = torch.zeros(1024, device=device)
-    add_one[(1, )](x, BLOCK=1024, grf_mode="256")
-    monkeypatch.setattr(knobs.runtime, "launch_enter_hook", hook)
-    monkeypatch.setattr(knobs.runtime, "launch_exit_hook", hook)
-    driver.active.get_benchmarker()(lambda: add_one[(1, )](x, BLOCK=1024, grf_mode="256"))
+    fresh_knobs.cache.dir = str(tmp_path)
+    fresh_knobs.cache.manager_class = RemoteCacheManager
+    fresh_knobs.cache.remote_manager_class = DictRemoteCacheBackend
+    DictRemoteCacheBackend.data = {}
+
+    compiled = triton.compile(triton.compiler.ASTSource(fn=noop_kernel, signature={"x_ptr": "*fp32"}))
+    assert not hasattr(compiled.metadata, "cache_dir")
+
+    resolved = kernel_cache_dir(compiled.metadata.hash)
+    assert resolved == get_cache_manager(compiled.metadata.hash)._file_cache_manager.cache_dir
+    assert os.path.isdir(resolved)
+    assert os.path.dirname(resolved) == str(tmp_path)
+
+    class NoLocalDirCacheManager(CacheManager):
+
+        def __init__(self, key):
+            pass
+
+        def get_file(self, filename):
+            return None
+
+        def put(self, data, filename, binary=True):
+            return filename
+
+        def get_group(self, filename):
+            return None
+
+        def put_group(self, filename, group):
+            pass
+
+    fresh_knobs.cache.manager_class = NoLocalDirCacheManager
+    with pytest.raises(RuntimeError, match=compiled.metadata.hash):
+        kernel_cache_dir(compiled.metadata.hash)

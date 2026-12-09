@@ -1,5 +1,5 @@
 diff --git a/tests/kernels/attention/test_triton_unified_attention.py b/tests/kernels/attention/test_triton_unified_attention.py
-index 26e80f09e7..a6aeeb1dc9 100644
+index 616817e1b0..dcd8310603 100644
 --- a/tests/kernels/attention/test_triton_unified_attention.py
 +++ b/tests/kernels/attention/test_triton_unified_attention.py
 @@ -206,6 +206,10 @@ def test_window_aware_segments_gate(
@@ -90,19 +90,18 @@ index 3eadb8e722..14de712d3d 100644
 +    L_new = tl.fma(L, alpha, l_j)
      return m_j, L_new, P, alpha
 diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
-index 50870957a4..92380da15f 100644
+index 4e53414c43..1c173a60e2 100644
 --- a/vllm/v1/attention/ops/triton_unified_attention.py
 +++ b/vllm/v1/attention/ops/triton_unified_attention.py
-@@ -7,8 +7,6 @@
- #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
+@@ -8,7 +8,6 @@
  #  - Thomas Parnell <tpa@zurich.ibm.com>
  
+ import math
 -from typing import Any
--
+ 
  import torch
  
- import vllm.envs as envs
-@@ -291,6 +289,64 @@ def _store_output_td(
+@@ -292,6 +291,64 @@ def _store_output_td(
      )
  
  
@@ -167,7 +166,7 @@ index 50870957a4..92380da15f 100644
  @triton.jit
  def kernel_unified_attention(
      # Output destination for the 2D path.  In 3D mode per-segment partials
-@@ -664,12 +720,23 @@ def kernel_unified_attention(
+@@ -681,12 +738,23 @@ def kernel_unified_attention(
  
          # S : (BLOCK_M, TILE_SIZE)
          S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
@@ -196,7 +195,7 @@ index 50870957a4..92380da15f 100644
  
          if USE_SOFTCAP:
              S = apply_softcap(S, softcap)
-@@ -689,27 +756,15 @@ def kernel_unified_attention(
+@@ -706,27 +774,15 @@ def kernel_unified_attention(
              )
  
          M, L, P, alpha = softmax_step(S, M, L)
@@ -230,7 +229,7 @@ index 50870957a4..92380da15f 100644
          else:
              # Keep softmax weights representable when the P @ V dot uses FP8
              # tensor cores. Undo the power-of-two scale after the dot.
-@@ -719,7 +774,10 @@ def kernel_unified_attention(
+@@ -736,7 +792,10 @@ def kernel_unified_attention(
                  p_scale = 128.0
              else:
                  p_scale = 1.0
@@ -242,7 +241,7 @@ index 50870957a4..92380da15f 100644
  
      # ---- Epilogue ---------------------------------------------------------
      if IS_3D:
-@@ -855,7 +913,7 @@ def reduce_segments(
+@@ -872,7 +931,7 @@ def reduce_segments(
          return
  
      seq_idx = find_seq_idx(
@@ -251,7 +250,7 @@ index 50870957a4..92380da15f 100644
      )
  
      # sequence len for this particular sequence
-@@ -1145,17 +1203,6 @@ def unified_attention(
+@@ -1180,17 +1239,6 @@ def unified_attention(
              BLOCK_M, rdna_prefill_tile, launch_num_warps, launch_num_stages = config
              BLOCK_Q = BLOCK_M // num_queries_per_kv
  
@@ -269,7 +268,7 @@ index 50870957a4..92380da15f 100644
      sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
  
      # Compute chunked block size from sliding window if needed.
-@@ -1166,12 +1213,17 @@ def unified_attention(
+@@ -1201,12 +1249,17 @@ def unified_attention(
      elif sliding_window_val <= 0:
          chunk_lookback = -1
  
@@ -293,7 +292,7 @@ index 50870957a4..92380da15f 100644
  
      # Only the 2D path (used when max_seqlen_q > 1) reads TILE_SIZE_PREFILL.
      if tuned_prefill_tile is not None:
-@@ -1262,6 +1314,8 @@ def unified_attention(
+@@ -1297,6 +1350,8 @@ def unified_attention(
          )
          or num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) > seq_threshold_3D
          or is_batch_invariant
@@ -302,7 +301,7 @@ index 50870957a4..92380da15f 100644
      )
      if use_3d and softmax_segm_max.shape[0] < q.shape[0]:
          logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
-@@ -1421,12 +1475,28 @@ def unified_attention(
+@@ -1456,12 +1511,28 @@ def unified_attention(
      segm_expsum_ptr = softmax_segm_expsum if use_3d else None
      num_segments = num_par_softmax_segments if use_3d else 1
  
@@ -334,7 +333,7 @@ index 50870957a4..92380da15f 100644
          tile_size = TILE_SIZE_DECODE
  
      launch_kwargs: dict[str, int] = {}
-@@ -1498,9 +1568,7 @@ def unified_attention(
+@@ -1537,9 +1608,7 @@ def unified_attention(
          stride_vs_slot=vs_slot,
          stride_vs_head=vs_head,
          query_start_len_ptr=cu_seqlens_q,
@@ -344,10 +343,10 @@ index 50870957a4..92380da15f 100644
          NUM_SEGMENTS_PER_SEQ=num_segments,
          USE_FP8=output_scale is not None,
          IS_3D=use_3d,
-@@ -1512,7 +1580,6 @@ def unified_attention(
-         USE_TD_QO=use_td_qo,
-         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
-         WINDOW_SEGMENTS=window_segments,
+@@ -1554,7 +1623,6 @@ def unified_attention(
+         v_cache_delta=v_cache_delta,
+         K_ALIGN=k_align,
+         V_ALIGN=v_align,
 -        **launch_kwargs,
      )
  

@@ -93,6 +93,12 @@ def _lowering(kernel):
     return stamped, block, scalar
 
 
+def _needs_alignment_compensation(kernel):
+    """Whether the compiler emits the runtime base-alignment compensation for this target."""
+    m = re.search(r"ttig\.2d_block_io_base_alignment = (\d+)", kernel.asm["ttgir"])
+    return m is None or int(m.group(1)) > 4
+
+
 def _stamped_today(case):
     """Whether MaterializeBlockPointer stamps `case` without the clamp: a mask constancy of 2 or more along both dims."""
     return case[1] % 2 == 0 and case[2] % (16 if "runtime_m" in case else 2) == 0
@@ -124,8 +130,10 @@ def _launch(device, case, arm):
     assert kernel.metadata.threads_per_warp == sg
     if arm == "assert" and (N % 16 or not _stamped_today(case)):
         llir = kernel.asm["llir"]
-        assert re.search(r"call [^\n]*@__devicelib_assert_fail\(", llir), "no 2D block assertion in the LLVM IR"
-        assert "(base width) should be" in llir
+        # Without base-alignment compensation the assert operands are constants and LLVM folds the asserts away.
+        if _needs_alignment_compensation(kernel):
+            assert re.search(r"call [^\n]*@__devicelib_assert_fail\(", llir), "no 2D block assertion in the LLVM IR"
+            assert "(base width) should be" in llir
         # The A/B block loads emit the same assertions; the store's own exist only if it is a block store.
         assert _lowering(kernel)[1], "no 2D block store: the assertions found belong to the loads alone"
     _gemm_store[(gm, gn)](*args, **kw)
@@ -217,8 +225,7 @@ def test_store_boundary_clamp_declines(N, M, stride, res, device, tmp_path, monk
     _set_env(monkeypatch, tmp_path, "clamp")
     kernel = _launch(device, ("float16", N, M, res, stride, 0, 16), "clamp")
     stamped, block, scalar = _lowering(kernel)
-    align = re.search(r"ttig\.2d_block_io_base_alignment = (\d+)", kernel.asm["ttgir"])
-    if align and int(align.group(1)) <= 4 and N % 2 == 0 and stride * 2 >= 256:
+    if not _needs_alignment_compensation(kernel) and N % 2 == 0 and stride * 2 >= 256:
         pytest.skip("no alignment compensation on this device, so a pitch of at least the 256 row bytes suffices")
     # An odd N or M has a constancy of 1, which MaterializeBlockPointer stamps only for a clamp.
     assert (stamped, block, scalar) == (N % 2 == 0 and M % 2 == 0, False, True)

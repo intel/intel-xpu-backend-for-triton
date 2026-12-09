@@ -1,7 +1,9 @@
 from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
+from . import native
 from .native import intel
-from .driver import compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts
+from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts,
+                     kernel_cache_dir)
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
@@ -633,6 +635,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         passes.ttir.add_convert_to_ttgpuir(pm, "xpu", opt.num_warps, opt.warp_size, opt.num_ctas)
         # optimize TTGIR
         passes.ttgpuir.add_coalesce(pm)
+        intel.passes.ttgpuir.add_share_descriptor_vector_width(pm)
         intel.passes.ttgpuir.add_rewrite_tensor_descriptor_gather_scatter(pm)
         if properties["has_256b_load_store"]:
             intel.passes.ttgpuir.add_widen_load_store_encoding(pm)
@@ -648,6 +651,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
         intel.passes.ttgpuir.add_accelerate_matmul(pm, opt.grf_mode, opt.fold_trans)
         intel.passes.ttgpuir.add_stage_large_fma_dots_via_slm(pm, properties["local_mem_size"] or 0, True)
+        intel.passes.ttgpuir.add_tail_unaligned_width_loads(pm)
         intel.passes.ttgpuir.add_materialize_block_pointer(pm, knobs.intel.descriptor_block_io_relayout)
         intel.passes.ttgpuir.add_remove_layout_conversions(pm)
         intel.passes.ttgpuir.add_fold_fp_to_fp(pm)
@@ -895,7 +899,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if knobs.intel.dump_shader_info:
             # The IGC (Intel Graphic Compiler) only parses the options at first time in JIT-ing the binary per process.
             # Have to use the `ocloc` to generate the binary in sub-process to work around the limitation.
-            shader_dump_opt = f" -igc_opts ',DumpToCustomDir={metadata['cache_dir']},ShaderDumpEnable=1'"
+            shader_dump_opt = f" -igc_opts ',DumpToCustomDir={kernel_cache_dir(metadata['hash'])},ShaderDumpEnable=1'"
 
         metadata["generate_native_code"] = options.generate_native_code
 
@@ -986,6 +990,18 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if knobs.runtime.add_stages_inspection_hook is not None:
             knobs.runtime.add_stages_inspection_hook(self, stages, options, language, None)
 
-    @functools.lru_cache()
+    @staticmethod
+    def get_cache_invalidating_env_vars():
+        if intel is None:
+            return {}
+        env_vars = intel.get_cache_invalidating_env_vars()
+        # knobs.intel.fast_math reads os.environ, which on Windows keeps a "" value the CRT drops.
+        if (fast_math := os.environ.get("TRITON_INTEL_FAST_MATH")) is not None:
+            env_vars["TRITON_INTEL_FAST_MATH"] = fast_math
+        return env_vars
+
     def hash(self):
-        return f'SPIR-V 1.5-{self.properties}'
+        # The backend's environment variables (intel/include/Utils/GetEnv.h) are not in core's
+        # CACHE_INVALIDATING_ENV_VARS: their values enter the compile and autotuning cache keys here.
+        env_vars = sorted(self.get_cache_invalidating_env_vars().items())
+        return f'SPIR-V 1.5-{self.properties}-{env_vars}{native.code_key()}'
