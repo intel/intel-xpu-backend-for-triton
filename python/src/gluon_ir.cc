@@ -371,6 +371,11 @@ void init_gluon_ir(py::module_ &m) {
       .value("MAX", ttng::TMEMLoadReduceModifier::MAX)
       .export_values();
 
+  py::enum_<ttng::MBarrierPhaseType>(m, "MBARRIER_PHASE_TYPE")
+      .value("PRIMARY", ttng::MBarrierPhaseType::PRIMARY)
+      .value("CONDITIONAL", ttng::MBarrierPhaseType::CONDITIONAL)
+      .export_values();
+
   py::class_<GluonOpBuilder, TritonOpBuilder>(m, "GluonOpBuilder",
                                               py::dynamic_attr())
       .def(py::init<MLIRContext *, std::string>(), py::arg("context"),
@@ -600,17 +605,6 @@ void init_gluon_ir(py::module_ &m) {
              auto cgaLayout = buildCgaLayoutAttr(ctx, cgaBases, rank);
              return ttg::AMDWmmaEncodingAttr::get(
                  ctx, version, ctaLayout, transposed, cgaLayout, instrShape);
-           })
-      .def("get_intel_dpas_layout",
-           [](GluonOpBuilder &self, unsigned repeatCount,
-              unsigned systolicDepth, unsigned executionSize,
-              unsigned opsPerChannel, std::vector<unsigned> &warpsPerCTA,
-              std::vector<unsigned> &repCluster,
-              unsigned threadsPerWarp) -> Attribute {
-             auto ctx = self.getContext();
-             return ttg::intel::DpasEncodingAttr::get(
-                 ctx, repeatCount, systolicDepth, executionSize, opsPerChannel,
-                 warpsPerCTA, repCluster, threadsPerWarp);
            })
       .def("get_padded_shared_layout",
            [](GluonOpBuilder &self, std::vector<unsigned> &intervals,
@@ -1122,10 +1116,23 @@ void init_gluon_ir(py::module_ &m) {
           },
           py::arg("memDesc"), py::arg("bytes"), py::arg("pred"),
           (py::arg("from_cta").none() = py::none()))
-      .def("create_mbarrier_wait",
-           [](GluonOpBuilder &self, Value memDesc, Value phase, Value pred,
-              std::vector<Value> &deps) {
-             self.create<ttng::WaitBarrierOp>(memDesc, phase, pred, deps);
+      .def(
+          "create_mbarrier_wait",
+          [](GluonOpBuilder &self, Value memDesc, Value phase, Value pred,
+             std::vector<Value> &deps, ttng::MBarrierPhaseType phaseType) {
+            self.create<ttng::WaitBarrierOp>(memDesc, phase, pred, phaseType,
+                                             deps);
+          },
+          py::arg("memDesc"), py::arg("phase"), py::arg("pred"),
+          py::arg("deps"),
+          py::arg("phase_type") = ttng::MBarrierPhaseType::PRIMARY)
+      .def("create_mbarrier_test_wait_report",
+           [](GluonOpBuilder &self, Value memDesc, Value phase,
+              Value pred) -> std::pair<Value, Value> {
+             auto op = self.create<ttng::BarrierTestWaitReportOp>(memDesc,
+                                                                  phase, pred);
+             return std::make_pair(op.getWaitComplete(),
+                                   op.getReportPredicate());
            })
       .def(
           "create_mbarrier_arrive",
@@ -1228,18 +1235,20 @@ void init_gluon_ir(py::module_ &m) {
           "create_async_tma_copy_global_to_local",
           [](GluonOpBuilder &self, Value descPtr, std::vector<Value> &coord,
              Value barrier, Value result, Value pred, bool multicast,
-             std::optional<std::vector<Value>> offsets, Attribute cachePolicy) {
+             std::optional<std::vector<Value>> offsets, Attribute cachePolicy,
+             triton::ReportValidity reportValidity) {
             multicast &=
                 ttng::hasCGABroadcast(cast<ttg::MemDescType>(result.getType()));
             ValueRange offsetsRange =
                 offsets.has_value() ? ValueRange(*offsets) : ValueRange{};
             self.create<ttng::AsyncTMACopyGlobalToLocalOp>(
                 descPtr, coord, offsetsRange, barrier, result, pred, multicast,
-                cachePolicy, false);
+                cachePolicy, false, reportValidity);
           },
           py::arg("descPtr"), py::arg("coord"), py::arg("barrier"),
           py::arg("result"), py::arg("pred"), py::arg("multicast"),
-          py::arg("offsets").none(), py::arg("cachePolicy") = Attribute())
+          py::arg("offsets").none(), py::arg("cachePolicy") = Attribute(),
+          py::arg("report_validity") = triton::ReportValidity::NONE)
       .def(
           "create_async_tma_copy_local_to_global",
           [](GluonOpBuilder &self, Value descPtr, std::vector<Value> &coord,
@@ -1282,6 +1291,10 @@ void init_gluon_ir(py::module_ &m) {
           },
           py::arg("descPtr"), py::arg("xOffsets"), py::arg("yOffset"),
           py::arg("src"), py::arg("cachePolicy") = Attribute())
+      .def("create_fence_async_global",
+           [](GluonOpBuilder &self) -> OpState {
+             return self.create<ttng::FenceAsyncGlobalOp>();
+           })
       .def("create_fence_async_shared",
            [](GluonOpBuilder &self, bool bCluster) -> OpState {
              return self.create<ttng::FenceAsyncSharedOp>(bCluster);
@@ -1404,10 +1417,18 @@ void init_gluon_ir(py::module_ &m) {
       .def("create_buffer_atomic_rmw",
            [](GluonOpBuilder &self, tt::RMWOp op, Value ptr, Value offsets,
               Value value, tt::MemSemantic sem, tt::MemSyncScope scope,
-              Value mask) -> Value {
+              Value mask, Value soffset) -> Value {
              return self.create<ttag::BufferAtomicRMWOp>(
                  value.getType(), op, ptr, offsets, value, Value() /*stride*/,
-                 sem, scope, mask, /*soffset=*/Value());
+                 sem, scope, mask, soffset);
+           })
+      .def("create_buffer_atomic_cas",
+           [](GluonOpBuilder &self, Value ptr, Value offsets, Value cmp,
+              Value val, tt::MemSemantic sem, tt::MemSyncScope scope,
+              Value soffset) -> Value {
+             return self.create<ttag::BufferAtomicCASOp>(
+                 val.getType(), ptr, offsets, cmp, val, Value() /*stride*/, sem,
+                 scope, soffset);
            })
       .def(
           "create_buffer_desc_load_to_local",

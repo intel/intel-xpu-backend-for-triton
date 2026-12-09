@@ -5,6 +5,7 @@
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Dialect/Triton/Transforms/Passes.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -1428,10 +1429,10 @@ static bool isDotFedScatterSource(Value src) {
 static llvm::SmallSetVector<triton::MakeTensorDescOp, 4>
 collectCandidateMakeTensorDescOps(Operation *op, int numWarps,
                                   bool nativeGatherClasses) {
-  const bool keepNativeGathers =
-      !tools::getBoolEnv("TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER");
-  const bool keepNativeScatters =
-      !tools::getBoolEnv("TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_SCATTER");
+  const bool keepNativeGathers = !mlir::triton::intel_env::getBoolEnv(
+      "TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER");
+  const bool keepNativeScatters = !mlir::triton::intel_env::getBoolEnv(
+      "TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_SCATTER");
   // Built on the IR as it is now (after the greedy pre-rewrites), and only if
   // a gather or a scatter may stay native.
   std::optional<intel::ModuleAxisInfoAnalysis> axisInfo;
@@ -1676,7 +1677,7 @@ public:
     // extracting store slices with tt.gather).
     // Enabled by default. Set
     // TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_SCATTER_REWRITE=1 to disable.
-    if (!tools::getBoolEnv(
+    if (!mlir::triton::intel_env::getBoolEnv(
             "TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_SCATTER_REWRITE")) {
       auto moduleOp = cast<ModuleOp>(op);
       intel::ModuleAxisInfoAnalysis axisInfoAnalysis(moduleOp);

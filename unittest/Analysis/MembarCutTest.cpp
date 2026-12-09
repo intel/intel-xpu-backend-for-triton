@@ -1,4 +1,10 @@
+#include "mlir/Analysis/DataFlowFramework.h"
+#include "mlir/Parser/Parser.h"
+#include "triton/Analysis/BufferRegion.h"
+#include "triton/Analysis/Membar/AsyncFenceModel.h"
+#include "triton/Analysis/Membar/CFGBuilder.h"
 #include "triton/Analysis/Membar/Solver.h"
+#include "triton/Dialect/Triton/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "gtest/gtest.h"
@@ -9,6 +15,94 @@
 using namespace mlir::triton::membar;
 
 namespace {
+
+// Read one normalized cost per block in IR order, followed by the callees.
+void checkBlockCosts(llvm::StringRef source,
+                     llvm::ArrayRef<unsigned> expected) {
+  mlir::MLIRContext context;
+  context.loadDialect<mlir::triton::TritonDialect>();
+  auto module = mlir::parseSourceString<mlir::ModuleOp>(source, &context);
+  ASSERT_TRUE(module);
+  auto kernel = module->lookupSymbol<mlir::triton::FuncOp>("kernel");
+  ASSERT_TRUE(kernel);
+  // These scalar CFGs have no memory footprints to analyze.
+  mlir::DataFlowSolver solver;
+  AsyncFenceModel model(*solver.load<mlir::triton::BufferRegionAnalysis>());
+  MembarCFGBuilder builder(model, *module);
+  auto cfg = builder.build(kernel.getBody(), /*expandWarpRoles=*/false);
+  llvm::SmallVector<unsigned> costs;
+  for (const auto &node : cfg.nodes)
+    if (node.op->hasTrait<mlir::OpTrait::IsTerminator>())
+      costs.push_back(node.insertionCost);
+  EXPECT_EQ(llvm::ArrayRef<unsigned>(costs), expected);
+}
+
+TEST(MembarCFG, NestedLoopTests) {
+  // Each inner loop is entered twice. The header test runs 2 * 5 times
+  // and the bottom test runs 2 * 4 times. Both paths reach the outer latch.
+  // The two header tests call the same helper 5 + 10 times.
+  checkBlockCosts(R"mlir(
+    tt.func @kernel(%n: i32, %m: i32, %take: i1) {
+      %zero = arith.constant 0 : i32
+      %one = arith.constant 1 : i32
+      cf.br ^header(%zero : i32)
+    ^header(%i: i32):
+      %more = tt.call @less(%i, %n) : (i32, i32) -> i1
+      cf.cond_br %more, ^body, ^exit
+    ^body:
+      cf.cond_br %take, ^inner(%zero : i32), ^bottom(%zero : i32)
+    ^inner(%j: i32):
+      %again = tt.call @less(%j, %m) : (i32, i32) -> i1
+      cf.cond_br %again, ^step, ^latch
+    ^step:
+      %next = arith.addi %j, %one : i32
+      cf.br ^inner(%next : i32)
+    ^bottom(%k: i32):
+      %advance = arith.addi %k, %one : i32
+      %repeat = arith.cmpi slt, %advance, %m : i32
+      cf.cond_br %repeat, ^bottom(%advance : i32), ^latch
+    ^latch:
+      %inc = arith.addi %i, %one : i32
+      cf.br ^header(%inc : i32)
+    ^exit:
+      tt.return
+    }
+    tt.func private @less(%a: i32, %b: i32) -> i1 attributes {noinline = true} {
+      %result = arith.cmpi slt, %a, %b : i32
+      tt.return %result : i1
+    }
+  )mlir",
+                  {1, 5, 4, 10, 8, 8, 4, 1, 15});
+}
+
+TEST(MembarCFG, MutuallyExclusiveLatches) {
+  // Each latch runs twice and sends half a visit to its exit. Normalization
+  // doubles all costs, including the single visit to the common return.
+  checkBlockCosts(R"mlir(
+    tt.func @kernel(%split: i32, %n: i32, %m: i32) {
+      %zero = arith.constant 0 : i32
+      %one = arith.constant 1 : i32
+      cf.br ^body(%zero : i32)
+    ^body(%i: i32):
+      %next = arith.addi %i, %one : i32
+      %left = arith.cmpi slt, %i, %split : i32
+      cf.cond_br %left, ^first, ^second
+    ^first:
+      %a = arith.cmpi slt, %next, %n : i32
+      cf.cond_br %a, ^body(%next : i32), ^exit_a
+    ^second:
+      %b = arith.cmpi slt, %next, %m : i32
+      cf.cond_br %b, ^body(%next : i32), ^exit_b
+    ^exit_a:
+      cf.br ^join
+    ^exit_b:
+      cf.br ^join
+    ^join:
+      tt.return
+    }
+  )mlir",
+                  {2, 8, 4, 4, 1, 1, 2});
+}
 
 constexpr unsigned site(unsigned insertionPointId, SyncKind action) {
   return insertionPointId * ACTIONS.size() + unsigned(action);
@@ -104,19 +198,23 @@ TEST(MembarCut, ShareLoopBarrierWithExit) {
   EXPECT_EQ(solution->lowerBound, 4u);
 }
 
-TEST(MembarCut, CertifyIntegralOptimum) {
-  // Each demand visits two of the three sites around the loop. A fractional
-  // cover pays for half of each site, but an integer cover must buy two.
+TEST(MembarCut, CertifyIntegralOptimumPerLoop) {
+  // Each pair of sites in a loop needs a barrier. Any two sites suffice,
+  // independent of the choices in the other loops.
+  constexpr unsigned loops = 32;
   constexpr unsigned cost = std::numeric_limits<unsigned>::max();
-  auto cfg = linearCFG({0, cost, cost, cost});
-  cfg.nodes[3].next.push_back({1, true});
-  const Demand demands[] = {{1, 3, SyncKind::RegionBarrier},
-                            {2, 1, SyncKind::RegionBarrier},
-                            {3, 2, SyncKind::RegionBarrier}};
+  auto cfg = linearCFG(llvm::SmallVector<unsigned>(1 + 3 * loops, cost));
+  llvm::SmallVector<Demand> demands;
+  for (unsigned i = 1; i < cfg.nodes.size(); i += 3) {
+    cfg.nodes[i + 2].next.push_back({i, true});
+    demands.push_back({i, i + 2, SyncKind::RegionBarrier});
+    demands.push_back({i + 1, i, SyncKind::RegionBarrier});
+    demands.push_back({i + 2, i + 1, SyncKind::RegionBarrier});
+  }
   auto solution = solveMembarCut(cfg, demands);
   ASSERT_TRUE(solution);
-  EXPECT_EQ(solution->sites.count(), 2u);
-  EXPECT_EQ(solution->cost, uint64_t{2} * cost);
+  EXPECT_EQ(solution->sites.count(), 2 * loops);
+  EXPECT_EQ(solution->cost, uint64_t{2} * loops * cost);
   EXPECT_EQ(solution->lowerBound, solution->cost);
 }
 
@@ -202,12 +300,12 @@ TEST(MembarCut, EqualCostPrefersLowerRegionBarrierWeight) {
   EXPECT_TRUE(cut->sites.test(site(2, SyncKind::RegionBarrier)));
   EXPECT_TRUE(cut->sites.test(site(4, SyncKind::WarpBarrier)));
 
-  // For one warp, both scores tie. Keep the later barrier at the join.
+  // For one warp, a single warp barrier at the join covers both paths.
   cfg.multiWarp = false;
   cut = solveMembarCut(cfg, demands);
   ASSERT_TRUE(cut);
   EXPECT_EQ(cut->sites.count(), 1u);
-  EXPECT_TRUE(cut->sites.test(site(5, SyncKind::RegionBarrier)));
+  EXPECT_TRUE(cut->sites.test(site(5, SyncKind::WarpBarrier)));
 }
 
 TEST(MembarCut, MoveRegionBarrierToCheaperSite) {
@@ -224,6 +322,49 @@ TEST(MembarCut, MoveRegionBarrierToCheaperSite) {
   EXPECT_TRUE(cut->sites.test(site(3, SyncKind::WarpBarrier)));
   EXPECT_TRUE(cut->sites.test(site(1, SyncKind::RegionBarrier)) ||
               cut->sites.test(site(2, SyncKind::RegionBarrier)));
+}
+
+TEST(MembarCut, HandoffJoinsWaitAndBarrierGroups) {
+  // Solving the initial rows separately puts a region barrier at 1 and
+  // a wait at 2. The uncovered handoff requires a wait at 1 or a region
+  // barrier at 2. The latter lets 1 use a warp barrier.
+  auto cfg = linearCFG({0, 2, 1});
+  auto cut =
+      solveMembarCut(cfg, {{0, 1, SyncKind::WarpBarrier},
+                           {0, 2, SyncKind::WaitLoad, Path::WaitThenOrder}});
+  ASSERT_TRUE(cut);
+  EXPECT_EQ(cut->cost, 4u);
+  EXPECT_EQ(cut->lowerBound, cut->cost);
+  EXPECT_TRUE(cut->sites.test(site(1, SyncKind::WarpBarrier)));
+  EXPECT_TRUE(cut->sites.test(site(2, SyncKind::WaitLoad)));
+  EXPECT_TRUE(cut->sites.test(site(2, SyncKind::RegionBarrier)));
+}
+
+TEST(MembarCut, PruneEquivalentSitesAfterDiscoveringPaths) {
+  constexpr unsigned pairs = 32, start = 6 * pairs;
+  llvm::SmallVector<unsigned> costs(start + 5, 2);
+  costs.append(2, 1);
+  auto cfg = linearCFG(costs);
+  llvm::SmallVector<Demand> demands;
+  for (unsigned i = 0; i < start; i += 6) {
+    // Wait for the conditional store on its own arm and share the barrier
+    // at the join (cost 3). The load then has three placements of cost 4.
+    cfg.nodes[i + 1].next.push_back({i + 4});
+    cfg.nodes[i + 2].insertionCost = cfg.nodes[i + 3].insertionCost = 1;
+    demands.push_back({i, i + 4, SyncKind::RegionBarrier});
+    demands.push_back({i + 2, i + 4, SyncKind::WaitStore, Path::WaitThenOrder});
+    demands.push_back({i + 4, i + 6, SyncKind::WaitLoad, Path::WaitThenOrder});
+  }
+  // A wait before the first barrier costs as much as a late wait and a
+  // second barrier. A path discovered during refinement distinguishes them.
+  demands.push_back({start, start + 4, SyncKind::RegionBarrier});
+  demands.push_back(
+      {start + 2, start + 6, SyncKind::WaitLoad, Path::WaitThenOrder});
+  auto cut = solveMembarCut(cfg, demands);
+  ASSERT_TRUE(cut);
+  EXPECT_EQ(cut->cost, 7 * pairs + 4);
+  EXPECT_EQ(cut->lowerBound, cut->cost);
+  EXPECT_EQ(cut->sites.count(), 4 * pairs + 2);
 }
 
 TEST(MembarCut, ReportEachUncoveredOptionalSinkOnce) {
@@ -362,6 +503,21 @@ TEST(MembarCut, OrderedWaitAndBarrier) {
   });
 }
 
+TEST(MembarCut, SingleWarpPublicationAfterWait) {
+  // A wait inserted at 1 precedes the fixed warp barrier. A wait at 2 is
+  // too late to use it for publication.
+  auto cfg = linearCFG({0, 1, 1});
+  cfg.multiWarp = false;
+  cfg.nodes[1].fixed.after = warpBarrier;
+  Demand publish{0, 2, SyncKind::WaitStore, Path::WaitThenOrder};
+  checkPlacements(cfg, publish, [](const llvm::BitVector &s) {
+    return s[site(1, SyncKind::WaitStore)] ||
+           (s[site(2, SyncKind::WaitStore)] &&
+            (s[site(2, SyncKind::WarpBarrier)] ||
+             s[site(2, SyncKind::RegionBarrier)]));
+  });
+}
+
 TEST(MembarCut, CTAFenceAfterClusterAcquire) {
   // Peer store -> CTA fence -> cluster rendezvous -> local TMA reader.
   // A fence inserted before the rendezvous is still on the writer's side.
@@ -413,16 +569,16 @@ TEST(MembarCut, WorkerFencesFollowTheirIssuerThroughTheJoin) {
   // Two launches in sequence. Each default fences before its join.
   MembarCFG<OpModel> cfg;
   addPoints(cfg, 7);
-  cfg.nodes[0].next = {{1}, {2, false, WarpEdge::EnterWorker}};
+  cfg.nodes[0].next = {{1}, {2}};
   cfg.nodes[1].fixed.after = coverage(SyncKind::RegionBarrier);
   cfg.nodes[1].next = {{3}};
   cfg.nodes[2].inWorker = true;
-  cfg.nodes[2].next = {{3, false, WarpEdge::ExitWorker}};
-  cfg.nodes[3].next = {{4}, {5, false, WarpEdge::EnterWorker}};
+  cfg.nodes[2].next = {{.to = 3, .exitsWorker = true}};
+  cfg.nodes[3].next = {{4}, {5}};
   cfg.nodes[4].fixed.after = coverage(SyncKind::RegionBarrier);
   cfg.nodes[4].next = {{6}};
   cfg.nodes[5].inWorker = true;
-  cfg.nodes[5].next = {{6, false, WarpEdge::ExitWorker}};
+  cfg.nodes[5].next = {{.to = 6, .exitsWorker = true}};
 
   const SyncKind fences[] = {SyncKind::RegionBarrier};
   // With no legal insertion points, all demands must already be covered.
@@ -440,7 +596,7 @@ TEST(MembarCut, WorkerFencesFollowTheirIssuerThroughTheJoin) {
 TEST(MembarCut, SharedCalleeFenceIsChargedOnce) {
   MembarCFG<OpModel> cfg;
   addPoints(cfg, 3);
-  cfg.nodes[0].next = {{1}, {2, false, WarpEdge::EnterWorker}};
+  cfg.nodes[0].next = {{1}, {2}};
   cfg.nodes[2].inWorker = true;
   // Both role contexts execute the same physical instruction.
   cfg.nodes[2].insertionPointId = cfg.nodes[1].insertionPointId;

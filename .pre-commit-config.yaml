@@ -85,6 +85,29 @@ repos:
       # Tests the per-arch table itself, whose input is the name.
       exclude: ^python/test/unit/intel/test_target_properties\.py$
 
+    # The backend's environment variables are in its own list (third_party/intel/include/Utils/GetEnv.h) and are read
+    # through `intel_env::`: core's `tools::get*Env` triggers an assert on a name missing from core's list.
+    - id: no-intel-env-vars-in-core
+      name: No Intel environment variables through core's GetEnv.h
+      language: pygrep
+      entry: '\btools::get(?:Bool|Str|Int)Env\(\s*"(?:TRITON_(?:INTEL|XPU)_|TRITON_USE_SPIRV_BACKEND"|TORCHINDUCTOR_USE_FAST_MATH")'
+      args: [--multiline]
+      files: \.(c|cc|cpp|h|hpp|inc)$
+      exclude: ^third_party/intel/include/Utils/GetEnv\.h$
+    - id: no-intel-env-vars-in-core-list
+      name: No Intel environment variables in core's GetEnv.h
+      language: pygrep
+      entry: '^\s*"(?:TRITON_(?:INTEL|XPU)_\w*|TRITON_USE_SPIRV_BACKEND|TORCHINDUCTOR_USE_FAST_MATH)",'
+      files: ^include/triton/Tools/Sys/GetEnv\.h$
+
+    # The backend's C++ module is `libtriton.intel` only in tree; `triton.backends.intel.native` finds it in both
+    # builds. `third_party/proton` is intentionally outside `files` (its instrumentation hook is in-tree-only, #8552).
+    - id: no-libtriton-intel-imports
+      name: Import the Intel C++ module through triton.backends.intel.native
+      language: pygrep
+      entry: '\b_C\.libtriton\.intel\b|\bfrom\s+triton\._C\.libtriton\s+import\s+[^#\n]*\bintel\b'
+      files: ^(python|third_party/intel|benchmarks|scripts|utils)/.*\.py$
+
   - repo: https://github.com/pycqa/pylint
     rev: v3.3.6
     hooks:

@@ -2,7 +2,6 @@
 #include "triton/Analysis/Membar/CFGBuilder.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
@@ -15,8 +14,7 @@
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/TypeSwitch.h"
+#include "llvm/ADT/SetVector.h"
 
 namespace ttng = mlir::triton::nvidia_gpu;
 
@@ -26,18 +24,12 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
   using namespace nvidia_gpu;
   // Init, inval and wait execute on the CTA that owns the mbarrier.
   if (gpu::lookupNumCTAs(op) == 1 ||
-      isa<InitBarrierOp, InvalBarrierOp, WaitBarrierOp, CLCLoadResultOp,
-          gpu::AsyncCopyGlobalToLocalOp>(op))
+      isa<InitBarrierOp, InvalBarrierOp, WaitBarrierOp>(op))
     return false;
   if (access.isShared(gpu::SharedKind::Barrier))
     return hasCrossCTAMBarrierUse(cast<gpu::MBarrierOpInterface>(op)) ||
            hasCGABroadcast(cast<gpu::MemDescType>(access.value.getType()));
-  if (access.isShared(gpu::SharedKind::Async))
-    return hasCrossCTAAsyncSharedAccess(op);
-  if (auto store = dyn_cast<AsyncSharedStoreOp>(op))
-    return isCrossCTALoadStore(store.getDst().getType(),
-                               store.getSrc().getType());
-  return hasCrossCTASharedAccess(op).value_or(true);
+  return mayHaveCrossCTAAccess(op);
 }
 
 void SMemData::merge(const SMemData &other) {
@@ -45,18 +37,35 @@ void SMemData::merge(const SMemData &other) {
   threads.merge(other.threads);
 }
 
-Conflict SMemData::conflict(const SMemData &sink, const MembarFilterFn &filter,
-                            Allocation &allocation) const {
-  auto result = Conflict::None;
-  for (const SMemAccess &before : accesses)
-    for (const SMemAccess &after : sink.accesses) {
-      auto pair = before.conflict(after, filter, allocation);
-      if (pair == Conflict::Always)
-        return pair;
-      if (pair == Conflict::AfterRebind)
-        result = pair;
-    }
-  return result;
+bool SMemAccess::sameWarp(const SMemAccess &sink, bool rebound) const {
+  if (!warpLayout || !sink.warpLayout ||
+      warpLayout->descriptor != sink.warpLayout->descriptor ||
+      warpLayout->elementToWarp != sink.warpLayout->elementToWarp)
+    return false;
+  // Equal layouts and origins map each common byte to the same element.
+  // Padding can map several offsets to that element, all with the same owner.
+  // Two uses of the same SSA binding select the same origin even when the
+  // footprint lists several possible views.
+  return (!rebound && footprint && footprint == sink.footprint) ||
+         !mayOverlap(
+             footprint, sink.footprint,
+             [](const auto &a, const auto &b) { return !a.hasSameOrigin(b); });
+}
+
+const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op) {
+  auto transfer = gpu::LocalLoadStore::create(op);
+  if (!transfer)
+    return nullptr;
+  auto [it, inserted] = warpLayouts.try_emplace(*transfer);
+  if (!inserted)
+    return it->second.get();
+  // Within each issuing CTA, routing to peer storage preserves the warp
+  // that owns the element. Matrix instructions only permute within a warp.
+  auto owners = getWarpOwners(gpu::toLinearLayout(transfer->regTy));
+  if (owners)
+    it->second =
+        std::make_unique<SMemWarpLayout>(transfer->memTy, std::move(*owners));
+  return it->second.get();
 }
 
 SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
@@ -69,23 +78,18 @@ SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
           .relative = relative};
 }
 
-bool SMemAccess::hasStorageHazard(const SMemAccess &sink,
-                                  AllocationOrigin origin,
+bool SMemAccess::hasStorageHazard(const SMemAccess &sink, ViewFilter filter,
                                   Operation *sourceAllocation) const {
   return exit != None && (exit == Write || sink.entry == Write) &&
-         mayOverlap(footprint, sink.footprint, origin, sourceAllocation);
+         mayOverlap(footprint, sink.footprint, filter, sourceAllocation);
 }
 
-Conflict SMemAccess::conflict(const SMemAccess &sink,
-                              const MembarFilterFn &filter,
-                              Allocation &allocation) const {
-  if (!hasStorageHazard(sink, AllocationOrigin::Any) ||
-      (filter && issuer && sink.issuer && filter(*this, sink, allocation)))
-    return Conflict::None;
+bool SMemAccess::conflicts(const SMemAccess &sink, const MembarFilterFn &filter,
+                           Allocation &allocation, bool rebound) const {
   // Only relative disjointness can expire on a backedge or call entry.
-  if (relative.disjoint(sink.relative))
-    return Conflict::AfterRebind;
-  return Conflict::Always;
+  return hasStorageHazard(sink) &&
+         (rebound || !relative.disjoint(sink.relative)) &&
+         !(filter && issuer && sink.issuer && filter(*this, sink, allocation));
 }
 
 namespace {
@@ -122,26 +126,35 @@ uint8_t publicationIssuer(Operation *op) {
 
 } // namespace
 
-// Follow views and selects within this region. For calls, record which results
-// carry each descriptor argument back to the caller.
+// Follow a descriptor through its uses in this region. For calls, record
+// which results carry each descriptor argument back to the caller.
 static bool
 usesStayLocal(Value root,
               DenseMap<Value, SmallVector<unsigned>> &calleeReturns) {
-  SmallVector<Value> worklist{root};
-  llvm::SmallPtrSet<Value, 8> seen;
-  while (!worklist.empty()) {
-    Value value = worklist.pop_back_val();
-    if (!seen.insert(value).second)
-      continue;
+  llvm::SmallSetVector<Value, 8> worklist;
+  worklist.insert(root);
+  for (unsigned i = 0; i < worklist.size(); ++i) {
+    Value value = worklist[i];
     for (OpOperand &use : value.getUses()) {
       Operation *user = use.getOwner();
       if (user->hasTrait<OpTrait::MemDescViewTrait>() ||
           isa<arith::SelectOp>(user)) {
-        llvm::append_range(worklist, user->getResults());
+        worklist.insert(user->result_begin(), user->result_end());
         continue;
       }
       if (user->getParentRegion() != root.getParentRegion())
         return false;
+      if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(user)) {
+        worklist.insert(wait.getResult(use.getOperandNumber()));
+        continue;
+      }
+      if (auto branch = dyn_cast<BranchOpInterface>(user)) {
+        auto arg = branch.getSuccessorBlockArgument(use.getOperandNumber());
+        if (!arg)
+          return false;
+        worklist.insert(*arg);
+        continue;
+      }
       if (auto call = dyn_cast<triton::CallOp>(user)) {
         auto callee = cast<triton::FuncOp>(call.resolveCallable());
         BlockArgument arg = callee.getArgument(use.getOperandNumber());
@@ -149,17 +162,13 @@ usesStayLocal(Value root,
             !usesStayLocal(arg, calleeReturns))
           return false;
         for (unsigned index : calleeReturns.at(arg))
-          worklist.push_back(call.getResult(index));
+          worklist.insert(call.getResult(index));
         continue;
       }
       if (isa<BlockArgument>(root) && isa<triton::ReturnOp>(user)) {
         calleeReturns.at(root).push_back(use.getOperandNumber());
         continue;
       }
-      // TMEM loads and stores only access the issuing CTA's tensor memory.
-      if (isa<triton::gpu::LocalDeallocOp, ttng::TMEMLoadOp, ttng::TMEMStoreOp>(
-              user))
-        continue;
       // Wait dependencies only keep allocations live.
       if (auto wait = dyn_cast<ttng::WaitBarrierOp>(user);
           wait && wait.getAlloc() != value)
@@ -172,7 +181,7 @@ usesStayLocal(Value root,
           return false;
         continue;
       }
-      if (ttng::hasCrossCTASharedAccess(user).value_or(true))
+      if (ttng::mayHaveCrossCTAAccess(user))
         return false;
     }
   }
@@ -180,7 +189,7 @@ usesStayLocal(Value root,
 }
 
 bool hasRegionLocalUses(Value root) {
-  if (ttng::hasCrossCTASharedAccess(root.getDefiningOp()).value_or(false))
+  if (ttng::mayHaveCrossCTAAccess(root.getDefiningOp()))
     return false;
   DenseMap<Value, SmallVector<unsigned>> calleeReturns;
   return usesStayLocal(root, calleeReturns);
@@ -199,29 +208,30 @@ bool SMemModel::isRegionLocal(Value value) {
          });
 }
 
-bool SMemModel::mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses) {
-  namespace tt = triton;
-  namespace ttg = triton::gpu;
-  namespace tti = triton::instrument;
+// Impure assembly and externs can hide a wait or a notification to a peer.
+bool isOpaqueCall(Operation *op) {
+  return isa<ElementwiseInlineAsmOp, gpu::InlineAsmOp, ExternElementwiseOp>(
+             op) &&
+         !isMemoryEffectFree(op);
+}
 
-  // We may just notify a different WS partition with barriers or global atomics
-  return llvm::TypeSwitch<Operation *, bool>(op)
-      // Atomic loads and polls model a write to prevent elimination.
-      .Case<tt::AtomicLoadOp, tt::AtomicPollOp,
-            tti::ExperimentalGSanAtomicLoadOp>([](auto) { return false; })
-      // Pure inline assembly and extern calls have no payload to publish.
-      .Case<tt::AtomicOpInterface, tt::GridDependencyLaunchDependentsOp,
-            tt::ElementwiseInlineAsmOp, ttg::InlineAsmOp,
-            tt::ExternElementwiseOp>([](auto) { return true; })
-      .Case<ttg::LocalAtomicScatterRMWOp>(
-          [&](auto atomic) { return !isRegionLocal(atomic.getDst()); })
-      .Case<ttg::MBarrierOpInterface>([&](auto) {
-        return llvm::any_of(accesses, [&](const MemoryAccess &access) {
-          return access.isShared(ttg::SharedKind::Barrier) &&
-                 !isRegionLocal(access.value);
-        });
-      })
-      .Default(false);
+// A peer can advance the phase of a counter we are still waiting on.
+// Even a notification through a different counter or a global atomic can
+// tell the peer to proceed.
+bool SMemModel::mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses) {
+  // Atomic loads and polls model a write to prevent elimination.
+  if (isa<AtomicLoadOp, AtomicPollOp, instrument::ExperimentalGSanAtomicLoadOp>(
+          op))
+    return false;
+  if (auto atomic = dyn_cast<gpu::LocalAtomicScatterRMWOp>(op))
+    return !isRegionLocal(atomic.getDst());
+  if (isa<AtomicOpInterface, GridDependencyLaunchDependentsOp>(op) ||
+      isOpaqueCall(op))
+    return true;
+  return llvm::any_of(accesses, [&](const MemoryAccess &access) {
+    return access.isShared(gpu::SharedKind::Barrier) &&
+           !isRegionLocal(access.value);
+  });
 }
 
 static bool scratchBufferUsesWarpSync(Operation *op) {
@@ -257,7 +267,7 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
   }
 
   if (auto atomic = dyn_cast<triton::AtomicOpInterface>(op)) {
-    if (op->getParentOfType<triton::gpu::ThreadScopeOp>())
+    if (op->getParentOfType<triton::gpu::WarpScopeOp>())
       return stages;
     // Atomic result broadcast uses a scratch write, rendezvous, and read for
     // every memory semantic, including relaxed.
@@ -279,8 +289,7 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
   return stages;
 }
 
-// Classify the operation's own payload. A full completion must precede
-// even an independent global read. A shared completion may overlap it.
+// Join pending completions in the memory spaces the operation can observe.
 static uint8_t joinedCompletions(Operation *op) {
   // Region children contribute their own effects. A thread handoff only
   // accesses private scratch, which is accounted for separately. Cluster
@@ -290,7 +299,7 @@ static uint8_t joinedCompletions(Operation *op) {
     return 0;
   // Bulk prefetch has opaque effects but only reads global memory.
   if (isa<ttng::PrefetchBulkOp>(op))
-    return ThreadEffects::FullCompletion;
+    return ThreadEffects::GlobalCompletion;
   auto effects = getEffectsRecursively(op);
   if (!effects)
     return ThreadEffects::Completions;
@@ -302,11 +311,16 @@ static uint8_t joinedCompletions(Operation *op) {
     if (isa<ttng::TensorMemory>(resource) ||
         isa<MemoryEffects::Allocate, MemoryEffects::Free>(effect.getEffect()))
       continue;
-    // A global write can overwrite the source of an asynchronous copy.
-    if (!isa<triton::GlobalMemory>(resource) ||
-        !isa<MemoryEffects::Read>(effect.getEffect()))
+    if (isa<gpu::SharedMemory>(resource)) {
+      joins |= ThreadEffects::SharedCompletion;
+    } else if (isa<GlobalMemory>(resource) &&
+               isa<MemoryEffects::Read>(effect.getEffect())) {
+      joins |= ThreadEffects::GlobalCompletion;
+    } else {
+      // Opaque effects can touch either space. A global write can overwrite
+      // the source of a pending global-to-shared copy.
       return ThreadEffects::Completions;
-    joins = ThreadEffects::FullCompletion;
+    }
   }
   return joins;
 }
@@ -332,17 +346,20 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
     return threads;
   }
   if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(op)) {
-    // WGMMA waits only synchronize the issuing warp group.
+    // WGMMA waits only synchronize the issuing warp group. Independent
+    // global reads can overlap other groups finishing their shared reads.
     if (!wait.getWarpGroupLocal() && gpu::lookupNumWarps(op) > 4)
-      threads.pending |= ThreadEffects::Completions;
+      threads.pending |= ThreadEffects::SharedCompletion;
     return threads;
   }
   if (mode == Mode::Cluster)
     return {};
   if (isa<ttng::FenceAsyncSharedOp>(op))
     return threads;
-  if (isa<ttng::TensormapFenceproxyAcquireOp>(op))
-    return {.pending = ThreadEffects::AnyIssuer | ThreadEffects::Completions};
+  if (isa<ttng::TensormapFenceproxyAcquireOp>(op)) {
+    threads.pending |= ThreadEffects::GlobalCompletion;
+    return threads;
+  }
 
   threads = {};
   if (auto issuer = publicationIssuer(op)) {
@@ -354,14 +371,15 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
     return threads;
   }
 
-  threads.joins =
-      hasScratch ? ThreadEffects::Completions : joinedCompletions(op);
+  threads.joins = joinedCompletions(op);
+  if (hasScratch)
+    threads.joins |= ThreadEffects::SharedCompletion;
   // Diagnostics consume completions without leaving payload to publish.
   if (!threads.joins || isa<triton::PrintOp, triton::AssertOp>(op))
     return threads;
   threads.pending = payloadIssuer(op);
   if (mayNotifyPeer(op, accesses))
-    threads.joins |= ThreadEffects::PeerWait;
+    threads.joins |= ThreadEffects::PeerWait | ThreadEffects::GlobalCompletion;
   return threads;
 }
 
@@ -406,10 +424,21 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   }
 
   bool hasScratch = allocation.getBufferId(op) != Allocation::InvalidBufferId;
-  fixed = cluster ? FixedSync::fromStages(ttng::getClusterBarrierStages(op),
-                                          coverage(SyncKind::ClusterBarrier))
-                  : FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
-                                          fullBarrier);
+  if (cluster) {
+    // Only explicit strong phases drain native TMEM transfers before joining.
+    auto kind = isa<ttng::ClusterBarrierOp>(op) ? SyncKind::ClusterTMemBarrier
+                                                : SyncKind::ClusterBarrier;
+    fixed = FixedSync::fromStages(ttng::getClusterBarrierStages(op),
+                                  coverage(kind));
+  } else {
+    fixed = FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
+                                  fullBarrier);
+    // Multi-warp queries finish with a partition-scoped completion reduction,
+    // even though their result transport does not use shared scratch.
+    if (isa<ttng::BarrierTestWaitReportOp>(op) &&
+        triton::gpu::lookupNumWarps(op) > 1)
+      fixed.after = fullBarrier;
+  }
   if (mode == Mode::SynchronizationOnly)
     return {};
 
@@ -440,6 +469,8 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
       access.exitCrossCTA = access.entryCrossCTA || paired;
       if (access.isMBarrier && !isRegionLocal(effect.value))
         data.threads.joins |= ThreadEffects::PeerInit;
+    } else {
+      access.warpLayout = getWarpLayout(op);
     }
     data.accesses.push_back(access);
   }

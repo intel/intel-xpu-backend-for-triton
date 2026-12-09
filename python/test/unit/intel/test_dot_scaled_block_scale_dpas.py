@@ -66,8 +66,11 @@ def _cri_target(fp8_dpas):
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("fp8_dpas", [True, False])
-def test_fp8_dot_scaled_lowers_to_block_scale_dpas(fp8_dpas):
+def test_fp8_dot_scaled_lowers_to_block_scale_dpas(fp8_dpas, fresh_knobs):
     # Block scale DPAS takes fp8 operands whether or not the target also reports fp8 DPAS (#8986).
+    # Stop at SPIR-V (`fresh_knobs` also drops CI's TRITON_XPU_GEN_NATIVE_CODE): the checks below only read
+    # TTGIR and LLVM IR, and an `ocloc` that does not know CRI (the LTS driver's) cannot build a zebin for it.
+    fresh_knobs.intel.gen_native_code = False
     sig = {
         "A": "*fp8e4nv", "B": "*fp8e4nv", "A_scale": "*u8", "B_scale": "*u8", "C": "*bf16", "M": "i32", "N": "i32", "K":
         "i32", "BM": "constexpr", "BN": "constexpr", "BK": "constexpr"

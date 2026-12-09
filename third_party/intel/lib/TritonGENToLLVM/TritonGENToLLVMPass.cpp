@@ -10,6 +10,7 @@
 #include "Utils/LLVMIntr.h"
 #include "Utils/LibCallEmitter.h"
 #include "Utils/Mangling.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
@@ -590,7 +591,7 @@ static void
 create2DBlockAsserts(OpTy op, mlir::ConversionPatternRewriter &rewriter,
                      const mlir::triton::gpu::intel::LibCallEmitter &emitter) {
 
-  if (!triton::tools::getBoolEnv("TRITON_INTEL_2DBLOCK_ASSERT")) {
+  if (!mlir::triton::intel_env::getBoolEnv("TRITON_INTEL_2DBLOCK_ASSERT")) {
     return;
   }
 

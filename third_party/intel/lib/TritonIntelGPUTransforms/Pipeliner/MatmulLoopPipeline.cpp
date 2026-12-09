@@ -393,9 +393,8 @@ collectPrefetchCandidates(scf::ForOp forOp, int numStages,
 ///      operands -- see collectPrefetchCandidates.
 static bool annotationsAreUsable(scf::ForOp forOp,
                                  ArrayRef<PrefetchCandidate> candidates) {
-  // (1) Env-var gate. Read with std::getenv to match compiler.py's
-  // `os.environ.get(...) == "1"` semantics and avoid the assertIsRecognized
-  // allowlist in mlir::triton::tools::getBoolEnv.
+  // (1) Env-var gate. Exactly "1", as compiler.py's
+  // `os.environ.get(...) == "1"`.
   const char *envVal = std::getenv("TRITON_INTEL_ANNOTATE_LATENCIES");
   if (!envVal || std::strcmp(envVal, "1") != 0) {
     LDBG(
