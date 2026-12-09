@@ -3,7 +3,8 @@ from datetime import date, timedelta
 
 import pytest
 
-from benchmark_monitor import SeriesKey, Status, Thresholds, Verdict
+from benchmark_monitor import Point, Series, SeriesKey, Status, Thresholds, Verdict, load_catalog
+from benchmark_monitor.gate import evaluate
 from benchmark_monitor.suppress import ConfirmedFamily, SuppressConfig, SuppressionResult, apply, is_flip_flop
 
 D0 = date(2026, 11, 1)
@@ -346,3 +347,159 @@ def test_series_own_missing_night_does_not_break_its_episode():
 def test_confirm_nights_below_one_is_clamped():
     res = run([verdict(10)], 10, SuppressConfig(confirm_nights=0))
     assert len(res.confirmed) == 1
+
+
+# --- review round 5 ---
+
+
+def gate_history(step_at, level, nights=36):
+    """Verdicts of the REAL gate (default catalog) for a flat tflops series that steps to *level* at *step_at*."""
+    key = SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", '{"case":"c1"}')
+    points = tuple(Point(n(i), level if i >= step_at else 100.0, 1, ()) for i in range(nights))
+    series, th = Series(key, points), load_catalog().resolve(key)
+    return {n(i): [evaluate(series, th, n(i))] for i in range(nights)}
+
+
+def gate_run(level, i):
+    h = gate_history(30, level)
+    return apply({d: v for d, v in h.items() if d <= n(i)}, SuppressConfig(), n(i)), h[n(i)][0].status
+
+
+def test_a_large_step_ends_in_noisy_and_is_never_confirmed_but_a_moderate_one_is():
+    """Pins the gate's behaviour: the regressed point enters the CV window, so a -70% step reads noisy."""
+    big = [gate_run(30.0, i) for i in range(30, 36)]
+    assert [st for _, st in big][:2] == [Status.REGRESSION, Status.NOISY]
+    assert len(big[0][0].new) == 1
+    assert all(not r.confirmed and not r.sustained and r.item_count == 0 for r, _ in big[1:])
+    mid = [gate_run(60.0, i) for i in (30, 31, 32)]
+    assert [st for _, st in mid] == [Status.REGRESSION] * 3
+    assert [len(r.confirmed) for r, _ in mid] == [0, 1, 0]
+
+
+def test_only_a_regression_continues_an_episode_and_only_missing_bridges_it():
+    R = Status.REGRESSION
+    for ending in (Status.OK, Status.NOISY, Status.IMPROVEMENT, Status.INSUFFICIENT_HISTORY):
+        h = missing_history({3: R, 4: ending, 5: R}, 5)
+        assert len(apply(h, SuppressConfig(), n(5)).new) == 1  # a fresh episode, not a continuation
+    h = missing_history({3: R, 4: Status.MISSING, 5: R}, 5)
+    assert not apply(h, SuppressConfig(), n(5)).new
+    absent = missing_history({3: R, 5: R}, 5)  # no verdict at all on night 4 (source ran, series absent)
+    absent[n(4)] = absent[n(4)][1:]
+    assert len(apply(absent, SuppressConfig(), n(5)).new) == 1
+
+
+def trimmed(h, tonight, keep):
+    return {d: v for d, v in h.items() if n(tonight - keep) < d <= n(tonight)}
+
+
+def test_replay_needs_a_history_that_reaches_back_far_enough():
+    """A weekend gap (nights 38-39) with earlier episodes near the edge of a 30-night history."""
+    scen = {
+        "repeat": (10, 11, 20, 21, 30, 36, 37, 40, 41),
+        "lost": (10, 20, 30, 31, 36, 37, 40, 41),
+    }
+    for name, nights in scen.items():
+        flags = [verdict(i) for i in nights]
+        full = history(flags, 41, skip=(38, 39))
+        once = [len(apply(trimmed(full, i, 60), SuppressConfig(), n(i)).confirmed) for i in (37, 40)]
+        short = [len(apply(trimmed(full, i, 30), SuppressConfig(), n(i)).confirmed) for i in (37, 40)]
+        assert sum(once) == 1, name  # with a long history: exactly once
+        assert short != once, name  # with 30 nights it drifts: a repeat or a loss
+
+
+def test_storm_membership_is_the_folded_keys_not_the_family_name():
+    """A muted flip-flop case that starts its episode on a storm night is not in the digest, so it confirms."""
+    flip = [verdict(i, "flaky") for i in (0, 2, 4, 5, 6, 7, *range(9, 20))]
+    storm = [verdict(i, f"s{j}") for i in (9, 10) for j in range(10)]
+    cfg = SuppressConfig()
+    plain = [i for i in range(9, 20) if run(flip, i, cfg).confirmed]
+    both = [i for i in range(9, 20) if run(flip + storm, i, cfg).confirmed]
+    assert plain == [11]  # without the storm the case is confirmed on night 11
+    assert both == plain  # the storm elsewhere in the family does not swallow it
+    assert run(flip + storm, 9, cfg).muted and len(run(flip + storm, 9, cfg).storms) == 1
+    assert [k.params for k in run(flip + storm, 10, cfg).confirmed_families[0].keys
+            ] == [f'{{"case":"s{j}"}}' for j in range(10)]
+
+
+def test_a_held_flag_does_not_become_a_family_confirmation_for_a_storm_elsewhere():
+    storm = [verdict(i, f"s{j}") for i in (9, 10) for j in range(10)]
+    held = [verdict(i, "h", "gemm", "third_party") for i in (9, 10)]
+    h = {d: list(v) for d, v in history(storm, 10).items()}
+    for d, v in history(held, 10, override={9: 20}, source="third_party", checked=100).items():
+        h[d] = h[d] + v
+    res10 = apply(h, SuppressConfig(), n(10))
+    assert res10.confirmed_families and all(f.source == "micro" for f in res10.confirmed_families)
+    assert [c.key.source for c in res10.confirmed] == ["third_party"]  # an ordinary case confirmation
+
+
+def test_storms_are_counted_per_source_and_family():
+    flags = [verdict(10, f"a{j}", "gemm", "micro") for j in range(6)]
+    flags += [verdict(10, f"b{j}", "gemm", "third_party") for j in range(6)]
+    h = {d: list(v) for d, v in history(flags, 10, source="micro").items()}
+    for d, v in history([], 10, source="third_party").items():
+        h[d] = h[d] + v
+    res = apply(h, SuppressConfig(), n(10))
+    assert not res.storms and len(res.new) == 12  # 12 gemm flags in all, but only 6 per source
+    both = run([verdict(10, f"a{j}", "gemm", "micro") for j in range(10)], 10)
+    assert [(d.source, d.family, d.count) for d in both.storms] == [("micro", "gemm", 10)]
+
+
+def test_family_keys_are_not_also_sustained_on_the_confirming_night():
+    res = run_nights(gemm_flags((9, 10), cases=10), (10, ))[10]
+    assert len(res.confirmed_families[0].keys) == 10
+    assert res.sustained == () and res.item_count == 1
+
+
+def test_ties_in_the_drop_are_broken_on_the_full_key():
+
+    def flag(platform, source, compiler):
+        key = SeriesKey(source, platform, "client", "gemm", compiler, "tflops", "{}")
+        return Verdict(key, n(10), Status.REGRESSION, 10.0, -4.0, 10.0, 0.1, 20, TH)
+
+    vs = [flag("max1550", "micro", "triton"), flag("b580", "micro", "triton"), flag("b580", "micro", "torch")]
+    vs.append(flag("b580", "artifact", "torch"))
+    hist = {n(10): vs}
+    a = apply(hist, SuppressConfig(), n(10)).new
+    b = apply({n(10): vs[::-1]}, SuppressConfig(), n(10)).new
+    assert a == b and len(a) == 4
+
+
+def test_count_knobs_must_be_integers():
+    for bad in ({"confirm_nights": 1.5}, {"coverage_history": 2.5}, {"storm_threshold":
+                                                                     "10"}, {"max_gap_days":
+                                                                             2.0}, {"flip_episodes":
+                                                                                    True}, {"flip_days": 28.5}):
+        with pytest.raises(ValueError, match="integer"):
+            SuppressConfig(**bad)
+
+
+def test_a_storm_night_does_not_confirm_its_own_family_even_when_one_night_is_enough():
+    res = run_nights(gemm_flags((9, 10)), (9, 10), SuppressConfig(confirm_nights=1))
+    assert [len(r.confirmed_families) for r in res.values()] == [0, 1]
+    assert all(r.confirmed == () for r in res.values())
+
+
+def test_a_muted_case_is_not_listed_in_the_family_confirmation():
+    """The case is not muted when its episode starts in the storm, but is muted by the time the family confirms."""
+    old = [verdict(i, "x") for i in (3, 4, 6, 7, 9, 12, 13)]
+    mates = [verdict(i, f"m{j}") for i in (12, 13) for j in range(2)]
+    cfg = SuppressConfig(storm_threshold=3, flip_days=10)
+    res = {i: run(old + mates, i, cfg) for i in (12, 13)}
+    assert res[12].storms and res[13].muted and [m.key.params for m in res[13].muted] == ['{"case":"x"}']
+    assert [k.params for k in res[13].confirmed_families[0].keys] == ['{"case":"m0"}', '{"case":"m1"}']
+
+
+def test_nights_after_tonight_are_ignored():
+    flags = gemm_flags((9, )) + [verdict(12, f"z{j}", "softmax") for j in range(10)]
+    full = history(flags, 12)
+    cut = {d: v for d, v in full.items() if d <= n(9)}
+    a, b = apply(full, SuppressConfig(), n(9)), apply(cut, SuppressConfig(), n(9))
+    assert a == b and a.storm_nights == {n(9)}
+
+
+def test_held_counts_new_flags_only_not_sustained_ones():
+    flags = [verdict(9, "old"), verdict(10, "old"), verdict(10, "fresh")]
+    res = run(flags, 10, override={10: 40})
+    assert res.held == {"micro": 1}
+    assert apply(history([verdict(9, "old"), verdict(10, "old")], 10, override={10: 40}), SuppressConfig(),
+                 n(10)).held == {}
