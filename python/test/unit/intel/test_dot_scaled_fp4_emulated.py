@@ -116,7 +116,8 @@ def mixed_fp4_dot_scaled_kernel(a_ptr, b_ptr, b_scale_ptr, c_ptr, M: tl.constexp
     rn = tl.arange(0, N)
     rk = tl.arange(0, K)
     a = tl.load(a_ptr + rm[:, None] * K + rk[None, :])
-    b = tl.load(b_ptr + tl.arange(0, K // 2)[:, None] * N + rn[None, :])
+    # From a tensor descriptor: with B loaded from pointers, the tile has too few rows per warp to be emulated.
+    b = tl.make_tensor_descriptor(b_ptr, [K // 2, N], [N, 1], [K // 2, N]).load([0, 0])
     b_scale = tl.load(b_scale_ptr + rn[:, None] * (K // 32) + tl.arange(0, K // 32)[None, :])
     acc = tl.dot_scaled(a, None, A_FORMAT, b, b_scale, "e2m1", tl.zeros((M, N), dtype=tl.float32))
     tl.store(c_ptr + rm[:, None] * N + rn[None, :], acc)

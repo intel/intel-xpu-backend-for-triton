@@ -261,3 +261,37 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
     tt.return %q : tensor<64x64xf32, #blocked>
   }
 }
+
+// -----
+
+// COM: B loaded from a tensor of pointers: each warp loads and decodes its B columns, so a decoded B operand must feed
+// COM: at least 4 DPAS along M (32 rows per warp). A 128x32 tile with 16 warps has warps [8, 2], 16 rows per warp: it
+// COM: keeps the decomposition with B loaded from pointers, and is emulated with B loaded from a tensor descriptor.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 16], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [16, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 4], order = [1, 0]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_2d_block_io, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // CHECK-LABEL: tt.func @tall_b_from_pointers(
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot %
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: tt.return
+  tt.func @tall_b_from_pointers(%a: tensor<128x128xbf16, #blocked2>, %b_ptrs: tensor<64x32x!tt.ptr<i8>, #blocked>, %scale_b: tensor<32x4xi8, #blocked1>) -> tensor<128x32xf32, #blocked> {
+    %b = tt.load %b_ptrs : tensor<64x32x!tt.ptr<i8>, #blocked>
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x32xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x128xbf16, #blocked2> * tensor<64x32xi8, #blocked>, tensor<32x4xi8, #blocked1> -> tensor<128x32xf32, #blocked>
+    tt.return %result : tensor<128x32xf32, #blocked>
+  }
+
+  // CHECK-LABEL: tt.func @tall_b_from_descriptor(
+  // CHECK: tt.dot_scaled {{%.*}}, {{%.*}} scale {{%.*}}, {{%.*}} lhs = bf16 rhs = e2m1 {fastMath = false} : {{.*}} -> tensor<128x32xf32, #mma{{[0-9]*}}>
+  // CHECK: tt.return
+  tt.func @tall_b_from_descriptor(%a: tensor<128x128xbf16, #blocked2>, %b_desc: !tt.tensordesc<64x32xi8>, %scale_b: tensor<32x4xi8, #blocked1>) -> tensor<128x32xf32, #blocked> {
+    %c0_i32 = arith.constant 0 : i32
+    %b = tt.descriptor_load %b_desc[%c0_i32, %c0_i32] : !tt.tensordesc<64x32xi8> -> tensor<64x32xi8, #blocked>
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x32xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x128xbf16, #blocked2> * tensor<64x32xi8, #blocked>, tensor<32x4xi8, #blocked1> -> tensor<128x32xf32, #blocked>
+    tt.return %result : tensor<128x32xf32, #blocked>
+  }
+}

@@ -275,12 +275,29 @@ static unsigned getMaxGRFEntries(ModuleOp mod, StringRef grfMode,
   return 256;
 }
 
+// Whether \p v is loaded from a tensor of pointers, through layout
+// conversions.
+static bool isLoadedFromPointers(Value v) {
+  while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>())
+    v = cvt.getSrc();
+  auto load = v.getDefiningOp<tt::LoadOp>();
+  return load && isa<RankedTensorType>(load.getPtr().getType());
+}
+
 // Whether the 16-bit A operand and the accumulator of a warp of an emulated
 // mixed dot (see isEmulatedMixedFp4ScaledDot) leave enough registers for the
 // decode of B, which needs temporaries while both stay in registers. On BMG
 // the emulated dot is faster than the decomposed one when they take at most
 // three quarters of the registers and the accumulator at most a quarter, and
 // no faster or slower otherwise (the decode spills in the K loop).
+//
+// Every warp along M loads and decodes all of its B columns, and a decoded B
+// operand is reused only for the rows of its warp, while the decomposition
+// loads and decodes B once per work-group and shares it through shared memory.
+// With 2D block loads of B (a tensor descriptor) this costs less than the
+// emulation gains. With a load of B from a tensor of pointers the emulated dot
+// is up to 1.4x slower on BMG unless each decoded B operand feeds at least 4
+// DPAS along M.
 // \p warps: the warps per tile of the DPAS layout of \p op.
 static bool emulatedMixedFp4FitsRegisters(tt::DotScaledOp op, ModuleOp mod,
                                           ArrayRef<unsigned> warps,
@@ -299,6 +316,9 @@ static bool emulatedMixedFp4FitsRegisters(tt::DotScaledOp op, ModuleOp mod,
       std::max<int64_t>(llvm::divideCeil(m, warps[0]), dpasCap->repeatCount);
   int64_t cols =
       std::max<int64_t>(llvm::divideCeil(n, warps[1]), dpasCap->executionSize);
+  if (isLoadedFromPointers(op.getB()) &&
+      rows < 4 * int64_t(dpasCap->repeatCount))
+    return false;
   int64_t laneBytes = ttg::TritonGPUDialect::getThreadsPerWarp(mod) * 4;
   int64_t aRegs = llvm::divideCeil(rows * k * 2, laneBytes);
   int64_t cRegs = llvm::divideCeil(rows * cols * 4, laneBytes);

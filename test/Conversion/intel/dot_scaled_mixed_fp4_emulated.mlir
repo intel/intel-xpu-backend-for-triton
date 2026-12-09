@@ -65,3 +65,38 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, ttg.tar
     tt.return %d : tensor<128x128xf32, #mma>
   }
 }
+
+// -----
+
+// COM: bf16 x fp4 without scales: each decoded value goes to its DPAS without a scale multiply, so the only
+// COM: multiply of a value is the one by 2^126 of the decode, and no scale factor is built.
+#linear = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [0, 16], [8, 0], [16, 0]], lane = [[0, 1], [0, 2], [0, 4], [0, 8]], warp = [[0, 32], [0, 64], [0, 0], [0, 0], [0, 0]], block = []}>
+#mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 4], repCluster = [2, 2], A = [16, 16], B = [16, 32], C = [16, 32]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @emulated_bf16_fp4_dot_scaled_no_scale(
+  // CHECK: [[C126:%.*]] = llvm.mlir.constant(8.50705917E+37 : f32) : f32
+  // CHECK: [[SHR:%.*]] = llvm.ashr {{%.*}}, {{%.*}} : i32
+  // CHECK-NEXT: [[BITS:%.*]] = llvm.and [[SHR]], {{%.*}} : i32
+  // CHECK-NEXT: [[TINY:%.*]] = llvm.bitcast [[BITS]] : i32 to f32
+  // CHECK-NEXT: [[VAL:%.*]] = llvm.fmul [[TINY]], [[C126]] {triton_gen.keep_fp_math} : f32
+  // CHECK-NEXT: [[VI:%.*]] = llvm.bitcast [[VAL]] : f32 to i32
+  // CHECK: [[HI:%.*]] = llvm.lshr [[VI]], {{%.*}} : i32
+  // CHECK: llvm.trunc [[HI]] : i32 to i16
+  // COM: One multiply per decoded value (2 x 4 B operands of 16 values per lane), half as many as with scales.
+  // NEG-LABEL: llvm.func spir_kernelcc @emulated_bf16_fp4_dot_scaled_no_scale(
+  // NEG-NOT: llvm.intr.umax
+  // NEG-NOT: llvm.select
+  // NEG-COUNT-128: llvm.fmul {{%.*}}, {{%.*}} {triton_gen.keep_fp_math} : f32
+  // NEG-NOT: llvm.fmul
+  // NEG-NOT: llvm.intr.umax
+  // NEG-NOT: llvm.select
+  // NEG: llvm.return
+  // DPAS-LABEL: llvm.func spir_kernelcc @emulated_bf16_fp4_dot_scaled_no_scale(
+  // DPAS-COUNT-16: triton_gen.dpas {{.*}} {pa = bf16, pb = bf16, rc = 8} : (vector<8xf32>, vector<8xi16>, vector<8xi32>) -> vector<8xf32>
+  // DPAS-NOT: triton_gen.dpas
+  // DPAS: llvm.return
+  tt.func public @emulated_bf16_fp4_dot_scaled_no_scale(%a: tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>, %b: tensor<32x128xi8, #linear>, %c: tensor<128x128xf32, #mma>) -> tensor<128x128xf32, #mma> {
+    %d = tt.dot_scaled %a, %b, %c lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<32x128xi8, #linear> -> tensor<128x128xf32, #mma>
+    tt.return %d : tensor<128x128xf32, #mma>
+  }
+}
