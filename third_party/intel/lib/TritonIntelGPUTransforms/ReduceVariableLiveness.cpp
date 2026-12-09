@@ -47,6 +47,25 @@ bool isLiveIn2DTensor(Value v,
          analysis.isLiveIn(loopBody, v);
 }
 
+/// The tt.trans that is the only user of \p loadOp, in its block: a transposed
+/// dot operand is loaded in the block shape and transposed after, and the two
+/// move together.
+tt::TransOp getTransUser(tt::DescriptorLoadOp loadOp) {
+  if (!loadOp->hasOneUse())
+    return {};
+  auto transOp = dyn_cast<tt::TransOp>(*loadOp->getUsers().begin());
+  return transOp && transOp->getBlock() == loadOp->getBlock() ? transOp
+                                                              : tt::TransOp();
+}
+
+/// The value \p loadOp provides to its users: its result, or the result of the
+/// tt.trans returned by getTransUser.
+Value getTile(tt::DescriptorLoadOp loadOp) {
+  if (tt::TransOp transOp = getTransUser(loadOp))
+    return transOp.getResult();
+  return loadOp.getResult();
+}
+
 /// Return true if the \p loadOp is suitable to be moved.
 /// \p expectedElementType is the element type expected for the load to be a
 /// candidate,
@@ -70,8 +89,9 @@ bool isLoadCandidate(tt::DescriptorLoadOp loadOp, Type expectedElementType,
   // Only loadOp out of the for loop body are considered to be moved
   if (loadOp->getParentOp() == forOp)
     return false;
+  Value tile = getTile(loadOp);
   // Multiple users
-  if (any_of(loadOp->getUsers(), [&](Operation *user) {
+  if (any_of(tile.getUsers(), [&](Operation *user) {
         return ((user->getBlock() == forOp->getBlock()) &&
                 user->isBeforeInBlock(forOp));
       }))
@@ -82,7 +102,7 @@ bool isLoadCandidate(tt::DescriptorLoadOp loadOp, Type expectedElementType,
   // it either. Such a use keeps the original load live across the whole loop,
   // so sinking would add a redundant load and a prefetch while relieving no
   // register pressure at all.
-  if (any_of(loadOp->getUsers(), [&](Operation *user) {
+  if (any_of(tile.getUsers(), [&](Operation *user) {
         return user->getParentOp() != forOp && forOp->isAncestor(user);
       }))
     return false;
@@ -143,6 +163,61 @@ bool movedLoadCrossesAliasingWrite(tt::DescriptorLoadOp loadOp,
       [](Operation &op) { return mayWriteGlobalMemory(&op); });
 }
 
+/// The first use in its loop body that \p loadOp is sunk to, or null when it
+/// stays (see `sinkInLoopDotOperandLoads`).
+Operation *
+getSinkTargetInLoopBody(tt::DescriptorLoadOp loadOp,
+                        const ttg::intel::RegisterPressureAnalysis &analysis,
+                        unsigned perLaneGRFBudget) {
+  Block *loop = loadOp->getBlock();
+  tt::TransOp transOp = getTransUser(loadOp);
+  Value tile = getTile(loadOp);
+  auto tensorType = dyn_cast<RankedTensorType>(tile.getType());
+  if (!tensorType || tensorType.getRank() != 2)
+    return nullptr;
+  if (!isa<ttg::DotOperandEncodingAttr>(tensorType.getEncoding()))
+    return nullptr;
+
+  // The earliest user, as seen from the loop body block. A user with no
+  // ancestor there lives in an unrelated region: bail rather than guess.
+  Operation *firstUse = nullptr;
+  for (Operation *user : tile.getUsers()) {
+    Operation *ancestor = loop->findAncestorOpInBlock(*user);
+    if (!ancestor)
+      return nullptr;
+    if (!firstUse || ancestor->isBeforeInBlock(firstUse))
+      firstUse = ancestor;
+  }
+  Operation *last = transOp ? transOp.getOperation() : loadOp.getOperation();
+  if (!firstUse || (firstUse == last->getNextNode() &&
+                    (!transOp || loadOp->getNextNode() == transOp)))
+    return nullptr;
+  if (crossesAliasingWrite(loadOp, firstUse))
+    return nullptr;
+
+  // Highest pressure over the live range this sink would remove, nested
+  // regions included: the load stays live through them.
+  ttg::intel::RegisterPressureAnalysis::QueryCache queryCache;
+  unsigned rangePressure = 0;
+  for (Operation *op = loadOp; op && op != firstUse; op = op->getNextNode())
+    op->walk([&](Operation *nested) {
+      rangePressure =
+          std::max(rangePressure, analysis.pressureAt(nested, queryCache));
+    });
+  if (rangePressure < perLaneGRFBudget) {
+    LDBG("Keeping in-loop dot operand load in place: its live range peaks at "
+         << rangePressure << " B/lane, within the " << perLaneGRFBudget
+         << " B/lane GRF budget: " << *loadOp);
+    return nullptr;
+  }
+
+  LDBG("Sinking in-loop dot operand load to its first use (live range peaks "
+       "at "
+       << rangePressure << " B/lane, at or above the " << perLaneGRFBudget
+       << " B/lane GRF budget): " << *loadOp);
+  return firstUse;
+}
+
 /// Sink 2D dot-operand loads that already sit in \p forOp's body down to just
 /// before the first operation that uses them. Returns `true` if any load moved.
 ///
@@ -185,55 +260,29 @@ bool sinkInLoopDotOperandLoads(
       loads.push_back(loadOp);
 
   for (tt::DescriptorLoadOp loadOp : loads) {
-    auto tensorType = dyn_cast<RankedTensorType>(loadOp.getResult().getType());
-    if (!tensorType || tensorType.getRank() != 2)
-      continue;
-    if (!isa<ttg::DotOperandEncodingAttr>(tensorType.getEncoding()))
-      continue;
-
-    // The earliest user, as seen from the loop body block. A user with no
-    // ancestor there lives in an unrelated region: bail rather than guess.
-    Operation *firstUse = nullptr;
-    bool hasOutOfBlockUser = false;
-    for (Operation *user : loadOp->getUsers()) {
-      Operation *ancestor = loop->findAncestorOpInBlock(*user);
-      if (!ancestor) {
-        hasOutOfBlockUser = true;
-        break;
-      }
-      if (!firstUse || ancestor->isBeforeInBlock(firstUse))
-        firstUse = ancestor;
+    if (Operation *firstUse =
+            getSinkTargetInLoopBody(loadOp, analysis, perLaneGRFBudget)) {
+      tt::TransOp transOp = getTransUser(loadOp);
+      loadOp->moveBefore(firstUse);
+      if (transOp)
+        transOp->moveBefore(firstUse);
+      changed = true;
     }
-    if (hasOutOfBlockUser || !firstUse || firstUse == loadOp->getNextNode())
-      continue;
-    if (crossesAliasingWrite(loadOp, firstUse))
-      continue;
-
-    // Highest pressure over the live range this sink would remove, nested
-    // regions included: the load stays live through them.
-    ttg::intel::RegisterPressureAnalysis::QueryCache queryCache;
-    unsigned rangePressure = 0;
-    for (Operation *op = loadOp; op && op != firstUse; op = op->getNextNode())
-      op->walk([&](Operation *nested) {
-        rangePressure =
-            std::max(rangePressure, analysis.pressureAt(nested, queryCache));
-      });
-    if (rangePressure < perLaneGRFBudget) {
-      LDBG("Keeping in-loop dot operand load in place: its live range peaks at "
-           << rangePressure << " B/lane, within the " << perLaneGRFBudget
-           << " B/lane GRF budget: " << *loadOp);
-      continue;
-    }
-
-    LDBG("Sinking in-loop dot operand load to its first use (live range peaks "
-         "at "
-         << rangePressure << " B/lane, at or above the " << perLaneGRFBudget
-         << " B/lane GRF budget): " << *loadOp);
-    loadOp->moveBefore(firstUse);
-    changed = true;
   }
 
   return changed;
+}
+
+/// True if `optimizeDotOperands` gets past its loop checks for \p loop: it has
+/// a tt.dot and every one is DPAS-encoded.
+bool admitsDotOperandSinks(Block *loop) {
+  bool hasDot = false;
+  for (auto dotOp : loop->getOps<tt::DotOp>()) {
+    if (!ttgi::hasDpasEncoding(dotOp.getResult().getType()))
+      return false;
+    hasDot = true;
+  }
+  return hasDot;
 }
 
 /// Identifies the tile a descriptor load reads: the descriptor together with
@@ -276,12 +325,17 @@ bool optimizeDotOperands(scf::ForOp forOp,
   Block *loop = forOp.getBody();
 
   // Returns the DescriptorLoadOp that produces the value v, walking back
-  // through ConvertLayoutOps. Returns nullptr if no DescriptorLoadOp is found.
+  // through ConvertLayoutOps and the tt.trans of getTransUser. Returns nullptr
+  // if no DescriptorLoadOp is found.
   auto getLoad = [](Value v) -> tt::DescriptorLoadOp {
     Operation *op = v.getDefiningOp();
     while (op) {
       if (auto load = dyn_cast<tt::DescriptorLoadOp>(op))
         return load;
+      if (auto transOp = dyn_cast<tt::TransOp>(op)) {
+        auto load = transOp.getSrc().getDefiningOp<tt::DescriptorLoadOp>();
+        return load && getTransUser(load) == transOp ? load : nullptr;
+      }
       if (!isa<ttg::ConvertLayoutOp>(op))
         break;
       op = op->getOperand(0).getDefiningOp();
@@ -311,7 +365,7 @@ bool optimizeDotOperands(scf::ForOp forOp,
       // op feeding this operand.
       if (getLoad(tensorV).getOperation() == sunkLoad)
         return;
-      Value operand = sunkLoad->getResult(0);
+      Value operand = getTile(cast<tt::DescriptorLoadOp>(sunkLoad));
       if (operand.getType() != tensorType)
         operand = ttg::ConvertLayoutOp::create(b, tensorV.getLoc(), tensorType,
                                                operand)
@@ -320,10 +374,12 @@ bool optimizeDotOperands(scf::ForOp forOp,
       return;
     }
 
+    tt::TransOp transOp = getTransUser(loadOp);
+    Value tile = getTile(loadOp);
     Operation *insertBeforeOp = dotOp;
     SmallVector<Operation *> usesInSameLoop;
     // Other use(s) in the same loop
-    for (Operation *user : loadOp->getUsers()) {
+    for (Operation *user : tile.getUsers()) {
       if (user == dotOp)
         continue;
       if (user->getParentOp() == dotOp->getParentOp()) {
@@ -338,16 +394,24 @@ bool optimizeDotOperands(scf::ForOp forOp,
       createPrefetchOp(loadOp);
       prefetchedTiles.push_back(prefetchKey);
     }
+    // Clones the load, and its tt.trans if any, returning the copied tile.
+    auto cloneTile = [&]() {
+      IRMapping mapping;
+      Operation *copy = b.clone(*loadOp, mapping);
+      if (transOp)
+        b.clone(*transOp, mapping);
+      return std::make_pair(copy, mapping.lookup(tile));
+    };
     b.setInsertionPoint(insertBeforeOp);
-    auto *newLoad = b.clone(*loadOp);
+    auto [newLoad, newTile] = cloneTile();
     sunkLoads.try_emplace(loadOp, newLoad);
-    auto newCvt = ttg::ConvertLayoutOp::create(b, tensorV.getLoc(), tensorType,
-                                               newLoad->getResult(0));
+    auto newCvt =
+        ttg::ConvertLayoutOp::create(b, tensorV.getLoc(), tensorType, newTile);
     dotOp.setOperand(opId, newCvt.getResult());
 
     // Update other user in the same loop if any
     for (Operation *user : usesInSameLoop)
-      user->replaceUsesOfWith(loadOp->getResult(0), newLoad->getResult(0));
+      user->replaceUsesOfWith(tile, newTile);
 
     // Multiple users: rematerialize the load after the loop for the users that
     // such a copy would dominate, so that the original load dies before the
@@ -359,7 +423,7 @@ bool optimizeDotOperands(scf::ForOp forOp,
     // not dominated by a definition placed after this loop, and must keep using
     // the original load. `isLoadCandidate` only rejects users sitting directly
     // in the loop's own block before the loop, so nested users reach here.
-    if (!loadOp->use_empty()) {
+    if (!tile.use_empty()) {
       Operation *loopOp = dotOp->getParentOp();
       Block *loopBlock = loopOp->getBlock();
       // A use is dominated by the copy iff its ancestor in the loop's block
@@ -369,13 +433,14 @@ bool optimizeDotOperands(scf::ForOp forOp,
         Operation *ancestor = loopBlock->findAncestorOpInBlock(*use.getOwner());
         return ancestor && loopOp->isBeforeInBlock(ancestor);
       };
-      if (any_of(loadOp->getResult(0).getUses(), dominatedByCopy)) {
+      if (any_of(tile.getUses(), dominatedByCopy)) {
         b.setInsertionPointAfter(loopOp);
-        auto *copyLoad = b.clone(*loadOp);
-        loadOp->getResult(0).replaceUsesWithIf(copyLoad->getResult(0),
-                                               dominatedByCopy);
+        tile.replaceUsesWithIf(cloneTile().second, dominatedByCopy);
       }
     }
+    // A dead tt.trans keeps the original load alive.
+    if (transOp && transOp->use_empty())
+      transOp->erase();
   };
 
   // One entry per dot operand that could take its value from an in-loop copy of
@@ -396,7 +461,7 @@ bool optimizeDotOperands(scf::ForOp forOp,
     // Check liveness on the load's result, not on the dot operand: the operand
     // may be a ConvertLayoutOp result defined inside the loop, while the load
     // result is the value that is actually live across the whole loop.
-    if (!isLiveIn2DTensor(loadOp.getResult(), analysis, loop))
+    if (!isLiveIn2DTensor(getTile(loadOp), analysis, loop))
       return;
     auto tensorType = cast<RankedTensorType>(operand.getType());
     if (!isLoadCandidate(loadOp, tensorType.getElementType(), forOp))
@@ -404,20 +469,12 @@ bool optimizeDotOperands(scf::ForOp forOp,
     candidates.push_back({opId, dot, loadOp});
   };
 
-  SmallVector<tt::DotOp> dotsInFor;
-  for (Operation &op : *loop)
-    if (auto dotOp = dyn_cast<tt::DotOp>(op)) {
-      // Only accepts dotOps encoded as DPAS MMA
-      if (!ttgi::hasDpasEncoding(dotOp.getResult().getType()))
-        // Don't rewrite if any other type is found.
-        return false;
-      dotsInFor.push_back(dotOp);
-    }
-
-  if (dotsInFor.empty())
+  // Only accepts dotOps encoded as DPAS MMA; don't rewrite if any other type
+  // is found.
+  if (!admitsDotOperandSinks(loop))
     return false;
 
-  for (tt::DotOp dot : dotsInFor) {
+  for (tt::DotOp dot : loop->getOps<tt::DotOp>()) {
     collectOperand(0, dot, dot.getA());
     collectOperand(1, dot, dot.getB());
   }
@@ -502,13 +559,11 @@ public:
 
     Operation *rootOperation = getOperation();
     ModuleOp mod = getOperation();
-    // Sinking is gated on the budget as a *threshold* to act, not a ceiling,
-    // so an unknown ("default"/"auto") GRF size must assume the largest the
-    // device supports -- see UnknownGRFSizeAssumption's documentation.
+    // "default"/"auto" get the 128-register budget: sinking against a larger
+    // one leaves the pressure that would push the build to a larger mode.
     unsigned perLaneGRFBudget =
-        ttgi::RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes(
-            grfMode, mod,
-            ttgi::RegisterPressureAnalysis::UnknownGRFSizeAssumption::Largest);
+        ttgi::RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes(grfMode,
+                                                                   mod);
     ttg::intel::RegisterPressureAnalysis analysis(rootOperation);
     // TODO: extend the pass to handle `while` loops.
     rootOperation->walk([&](scf::ForOp forOp) {
@@ -526,3 +581,19 @@ public:
 };
 
 } // namespace
+
+namespace mlir::triton::gpu::intel {
+
+/// The loop peak gate of `optimizeDotOperands` is not repeated: the live range
+/// checked here lies in the loop, so a range at or above the budget puts the
+/// loop there too.
+Operation *getInLoopSinkTarget(tt::DescriptorLoadOp loadOp,
+                               const RegisterPressureAnalysis &analysis,
+                               unsigned perLaneGRFBudget) {
+  if (!isa_and_nonnull<scf::ForOp>(loadOp->getParentOp()) ||
+      !admitsDotOperandSinks(loadOp->getBlock()))
+    return nullptr;
+  return getSinkTargetInLoopBody(loadOp, analysis, perLaneGRFBudget);
+}
+
+} // namespace mlir::triton::gpu::intel

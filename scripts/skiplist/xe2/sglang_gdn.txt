@@ -2,6 +2,7 @@
 registered/kernels/ops/attention/test_gdn_mis_output.py::TestGDNMISOutput::test_graph_tables_and_mapped_output_forward_through_dispatcher
 registered/kernels/ops/attention/test_gdn_mis_output.py::TestGDNMISOutput::test_mapped_chunk_output_preserves_unmapped_positions_and_state
 registered/kernels/ops/attention/test_gdn_mis_output.py::TestGDNMISOutput::test_mis_norm_composition_preserves_output_and_state
+registered/kernels/ops/attention/test_gdn_mis_output.py::TestGDNMISOutput::test_mis_mapped_gating_preserves_output_and_state
 # gdn_backend.py builds the prefill conv block table only when is_cuda(): https://github.com/intel/intel-xpu-backend-for-triton/issues/9105
 registered/attention/test_gdn_prefill_layout.py::TestGdnPrefillLayout::test_compact_prefill_conv_matches_rectangular_output_and_cache
 # One fp16 element rounds the other way (1 ULP, an exact tie) in fused_qkv_split_gdn_prefill(normalize_qk=True) than in l2norm_fwd; the test wants them bit-identical: https://github.com/intel/intel-xpu-backend-for-triton/issues/9105

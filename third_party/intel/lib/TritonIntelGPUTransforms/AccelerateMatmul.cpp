@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: lib/Dialect/TritonGPU/Transforms/AccelerateMatmul.cpp
+// copied-from-sha256: 60ca5f06db386c45dfd46e1447d9ff92bc5c376183c92ac21f9125f85d00fee2
+// clang-format on
 #include "Dialect/TritonIntelGPU/IR/Attributes.h"
 #include "Dialect/TritonIntelGPU/Transforms/DecomposeScaledBlocked.h"
 #include "Dialect/TritonIntelGPU/Transforms/Utility.h"
@@ -15,12 +19,12 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 
 #include "Dialect/TritonIntelGPU/IR/LinearLayoutConversions.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Tools/LayoutUtils.h"
-#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
@@ -66,13 +70,13 @@ static void setAttrOnBOperand(Operation *op, StringRef attrName,
     descLoadOp->setAttr(attrName, attr);
 }
 
-unsigned getOpsPerChannel(Type elemType, ModuleOp m) {
+/// \p supportsFP8 is whether the DPAS instruction the dot lowers to takes fp8
+/// operands as they are (DPASCapability::supportsFP8).
+unsigned getOpsPerChannel(Type elemType, bool supportsFP8) {
   assert((elemType.isIntOrFloat() || isa<tt::PackedFloat4E2M1Type>(elemType)) &&
          "unsupported type for DpasEncodingAttr");
 
   unsigned dpasElemBitWidths = getIntOrFloatOrPtrBitWidth(elemType);
-  bool supportsFP8 =
-      m->hasAttr(ttgi::TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
   if (!supportsFP8 && llvm::isa<Float8E5M2Type, Float8E4M3FNType>(elemType))
     dpasElemBitWidths *= 2; // We are upcasting FP8 to FP16.
 
@@ -308,7 +312,7 @@ static bool hasBlockScaleDPASScales(tt::DotScaledOp op) {
 // as they are and never take a decoded bf16 copy through registers or shared
 // memory; otherwise the dot is decomposed into an upcast and a bf16 tt.dot.
 static bool isEmulatedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
-  if (tt::tools::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
+  if (tt::intel_env::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
     return false;
   // A target with bf8 DPAS lowers its DPAS as Xe3P, which does not emulate.
   if (mod->hasAttr(
@@ -420,6 +424,16 @@ public:
         ttgi::DpasEncodingAttr::getDPASCapability(mod);
     if (!dpasCap.has_value())
       return failure();
+    // This pattern only handles tt.dot_scaled on targets with block scale
+    // DPAS, which takes fp8 operands as they are even where the non-scaled
+    // DPAS does not (#8986).
+    if constexpr (std::is_same_v<OpTy, tt::DotScaledOp>) {
+      if (!dpasCap->supportsFP8) {
+        // emplace destroys the current value before it constructs the new one.
+        unsigned executionSize = dpasCap->executionSize;
+        dpasCap.emplace(executionSize, /*dpasSupportsFP8=*/true);
+      }
+    }
 
     // Create a DPAS encoding for the requested number of warps.
     ArrayRef<int64_t> retShape = oldRetType.getShape();
@@ -431,7 +445,7 @@ public:
     auto oldBType = cast<RankedTensorType>(b.getType());
 
     Type elemType = oldAType.getElementType();
-    unsigned opsPerChan = getOpsPerChannel(elemType, mod);
+    unsigned opsPerChan = getOpsPerChannel(elemType, dpasCap->supportsFP8);
 
     // Verify shape for DPAS dot. Does not apply to tt::DotScaledOp.
     if constexpr (std::is_same_v<OpTy, tt::DotOp>) {
@@ -1224,11 +1238,11 @@ static void transposeDotScaledOp(ModuleOp m) {
 // used outside it. It ends at leaves that are cheap to transpose: splats and
 // splat constants, expand_dims of a rank-1 value (the axis swaps), tt.trans
 // (it cancels), descriptor loads (when RemoveLayoutConversions later gives each
-// use its own load, OptimizeDotOperands makes trans(load) a column-major load;
-// otherwise the transpose stays), select conditions (one tt.trans of the mask)
-// and values defined outside the block (transposed once there). Every new value
-// takes the type tt.trans infers for the old one, so the types seen by the
-// users of the transposes do not change.
+// use its own load, LowerTo2DBlockLoad folds trans(load) into a transposed 2D
+// block load; otherwise the transpose stays), select conditions (one tt.trans
+// of the mask) and values defined outside the block (transposed once there).
+// Every new value takes the type tt.trans infers for the old one, so the types
+// seen by the users of the transposes do not change.
 namespace {
 
 constexpr std::array<int32_t, 2> transposeOrder = {1, 0};
@@ -1279,11 +1293,11 @@ tt::DotOp getDotFedAsA(tt::TransOp trans) {
 
 // The shape check of BlockedToDPAS for `dot` with result shape `shape`.
 bool fitsDPASShape(tt::DotOp dot, ArrayRef<int64_t> shape,
-                   const ttgi::DpasEncodingAttr::DPASCapability &dpasCap,
-                   ModuleOp mod) {
+                   const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
   RankedTensorType aType = dot.getA().getType();
-  return isDPASDotShape(shape, aType.getShape().back(), dpasCap,
-                        getOpsPerChannel(aType.getElementType(), mod));
+  return isDPASDotShape(
+      shape, aType.getShape().back(), dpasCap,
+      getOpsPerChannel(aType.getElementType(), dpasCap.supportsFP8));
 }
 
 bool isFreeLeaf(Operation *def) {
@@ -1366,8 +1380,7 @@ struct TransposeRegion {
 
 std::optional<TransposeRegion>
 collectRegion(ArrayRef<tt::TransOp> roots,
-              const ttgi::DpasEncodingAttr::DPASCapability &dpasCap,
-              ModuleOp mod) {
+              const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
   Block *block = roots.front()->getBlock();
   TransposeRegion region;
   region.roots.assign(roots.begin(), roots.end());
@@ -1421,8 +1434,8 @@ collectRegion(ArrayRef<tt::TransOp> roots,
     if (!dot)
       continue;
     ArrayRef<int64_t> shape = dot.getType().getShape();
-    if (fitsDPASShape(dot, shape, dpasCap, mod) &&
-        !fitsDPASShape(dot, {shape[1], shape[0]}, dpasCap, mod))
+    if (fitsDPASShape(dot, shape, dpasCap) &&
+        !fitsDPASShape(dot, {shape[1], shape[0]}, dpasCap))
       return std::nullopt;
   }
 
@@ -1631,13 +1644,12 @@ void foldTransposeIntoProducers(ModuleOp mod) {
           !isa<tt::FuncOp, scf::ForOp>(trans->getParentOp()))
         return;
       tt::DotOp dot = getDotFedAsA(trans);
-      if (dot && fitsDPASShape(dot, dot.getType().getShape(), *dpasCap, mod) &&
+      if (dot && fitsDPASShape(dot, dot.getType().getShape(), *dpasCap) &&
           sliceHasDot(trans))
         rootsPerBlock[trans->getBlock()].push_back(trans);
     });
     for (auto &[block, roots] : rootsPerBlock) {
-      std::optional<TransposeRegion> region =
-          collectRegion(roots, *dpasCap, mod);
+      std::optional<TransposeRegion> region = collectRegion(roots, *dpasCap);
       if (!region) {
         LDBG("fold-trans: region rejected in block of " << *roots.front());
         continue;

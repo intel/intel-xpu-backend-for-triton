@@ -123,10 +123,22 @@ using DPASEngineTypeVariant =
 // Factory class used to create a concrete DPAS analysis.
 class DPASAnalysisFactory {
 public:
+  /// Whether some DPAS on the target of \p mod takes fp8 operands as they are:
+  /// the fp8 DPAS or the block scale DPAS. This capability selects the engine
+  /// types with the fp8 and block scale entries (DPASEngineTypeXe3P). A target
+  /// can report block scale DPAS without fp8 DPAS; its fp8 tt.dot_scaled must
+  /// still lower to the block scale DPAS, which the other engine types cannot
+  /// express (#8986). Whether a plain tt.dot uses fp8 DPAS is decided from the
+  /// fp8 DPAS capability itself.
+  static bool hasFP8OperandDPAS(ModuleOp mod) {
+    return mod->hasAttr(
+               TritonIntelGPUDialect::getSupportDPASWithBF8AttrName()) ||
+           mod->hasAttr(
+               TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName());
+  }
+
   static DPASAnalysisVariant createDPASAnalysis(ModuleOp mod) {
-    bool supportDPASWithBF8 =
-        mod->hasAttr(TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
-    if (!supportDPASWithBF8)
+    if (!hasFP8OperandDPAS(mod))
       return DPASAnalysisV1(mod);
     return DPASAnalysisV2(mod);
   }

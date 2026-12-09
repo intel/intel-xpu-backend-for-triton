@@ -1,5 +1,6 @@
 #include "../TritonGPUToLLVMBase.h"
 #include "Dialect/TritonIntelGPU/IR/Attributes.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/IR/BuiltinTypes.h"
 
 #include "intel/include/Analysis/DPAS.h"
@@ -257,8 +258,8 @@ public:
 
     // Use the smaller of the two dimensions as the outer loop for better DPAS
     // operands locality.
-    bool aggressiveReusing =
-        triton::tools::getBoolEnv("TRITON_INTEL_AGGRESSIVE_DPAS_REUSE");
+    bool aggressiveReusing = mlir::triton::intel_env::getBoolEnv(
+        "TRITON_INTEL_AGGRESSIVE_DPAS_REUSE");
     unsigned repNumM = repM * repCluster[rank - 2];
     unsigned repNumN = repN * repCluster[rank - 1];
     unsigned repOuter = repNumM > repNumN ? repNumN : repNumM;
@@ -1101,7 +1102,8 @@ private:
 namespace mlir::triton::intel {
 
 bool isDPASOperandConvertedByDot(FpToFpOp op) {
-  if (tools::getBoolEnv("TRITON_INTEL_DISABLE_LAZY_FP8_DPAS_OPERANDS"))
+  if (mlir::triton::intel_env::getBoolEnv(
+          "TRITON_INTEL_DISABLE_LAZY_FP8_DPAS_OPERANDS"))
     return false;
   // A scalar conversion (e.g. of a loaded scalar) is never a dot operand.
   auto srcTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
@@ -1221,10 +1223,8 @@ LogicalResult convertDPAS(OpTy op, typename OpTy::Adaptor adaptor,
   DotOpDPASConversionHelper helper(dpasLayout, rewriter, typeConverter,
                                    op.getLoc());
 
-  bool supportDPASWithBF8 = mod->hasAttr(
-      ttgi::TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
-
-  if (!supportDPASWithBF8)
+  // Same choice as createDPASAnalysis, whose canUseDPAS accepted this dot.
+  if (!ttgi::DPASAnalysisFactory::hasFP8OperandDPAS(mod))
     return helper.convertDot<OpTy, ttgi::DPASEngineTypeXe2>(op, adaptor);
 
   return helper.convertDot<OpTy, ttgi::DPASEngineTypeXe3P>(op, adaptor);

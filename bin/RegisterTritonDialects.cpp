@@ -1,14 +1,6 @@
 #include "RegisterTritonDialects.h"
 
-#include "intel/include/Dialect/Triton/Transforms/Passes.h"
-#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
-#include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
-#include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
-#include "intel/include/GPUToTritonGEN/Passes.h"
-#include "intel/include/TritonAnnotateModule/Passes.h"
-#include "intel/include/TritonGENToLLVM/Passes.h"
-#include "intel/include/TritonGENToSPIRV/Passes.h"
-#include "intel/include/TritonIntelGPUToLLVM/Passes.h"
+#include "intel/include/RegisterIntelDialects.h"
 
 #include "amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "amd/include/TritonAMDGPUTransforms/Passes.h"
@@ -53,7 +45,6 @@
 #include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/SPIRV/IR/SPIRVDialect.h"
 #include "mlir/InitAllPasses.h"
 
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
@@ -67,24 +58,15 @@
 
 namespace mlir {
 namespace test {
-namespace intel {
-void registerTestAxisInfoPass();
-void registerTestRangeAnalysisPass();
-void registerTestSymbolicBoundsPass();
-void registerTestStrideInfoPass();
-} // namespace intel
-
 void registerTestAliasPass();
 void registerTestAlignmentPass();
 void registerAMDTestAlignmentPass();
 void registerTestAllocationPass();
 void registerTestBufferRegionPass();
-void registerTestLivenessPass();
 void registerTestMembarPass();
 void registerTestAMDGPUMembarPass();
 void registerTestTritonAMDGPURangeAnalysis();
 void registerTestLoopPeelingPass();
-void registerTestRegisterPressurePass();
 namespace proton {
 void registerTestScopeIdAllocationPass();
 } // namespace proton
@@ -92,6 +74,7 @@ void registerTestScopeIdAllocationPass();
 } // namespace mlir
 
 void registerTritonDialects(mlir::DialectRegistry &registry) {
+  mlir::triton::intel::registerIntelDialectsAndPasses(registry);
   mlir::triton::NVIDIA::registerTargetInfo();
   mlir::triton::AMD::registerTargetInfo();
   mlir::registerAllPasses();
@@ -99,10 +82,6 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::gpu::registerTritonGPUPasses();
   mlir::triton::nvidia_gpu::registerTritonNvidiaGPUPasses();
   mlir::triton::nvidia_gpu::registerConSanNVIDIAHooks();
-  mlir::test::intel::registerTestAxisInfoPass();
-  mlir::test::intel::registerTestRangeAnalysisPass();
-  mlir::test::intel::registerTestSymbolicBoundsPass();
-  mlir::test::intel::registerTestStrideInfoPass();
   mlir::triton::instrument::registerTritonInstrumentPasses();
   mlir::triton::gluon::registerGluonPasses();
   mlir::test::registerTestAliasPass();
@@ -110,24 +89,11 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::test::registerAMDTestAlignmentPass();
   mlir::test::registerTestAllocationPass();
   mlir::test::registerTestBufferRegionPass();
-  mlir::test::registerTestLivenessPass();
   mlir::test::registerTestMembarPass();
   mlir::test::registerTestLoopPeelingPass();
   mlir::test::registerTestAMDGPUMembarPass();
   mlir::test::registerTestTritonAMDGPURangeAnalysis();
-  mlir::test::registerTestRegisterPressurePass();
   mlir::triton::registerConvertTritonToTritonGPUPass();
-  mlir::triton::intel::registerTritonIntelDescriptorVersioning();
-  mlir::triton::intel::registerTritonIntelFuseReshape();
-  mlir::triton::intel::registerTritonIntelRemoveMasks();
-  mlir::triton::intel::registerTritonIntelStrideVersioning();
-  mlir::triton::intel::registerTritonIntelSimplifySignedArithmetic();
-  mlir::triton::intel::registerTritonRewriteTensorDescriptorToPointer();
-  mlir::triton::intel::registerTritonIntelGPUFoldTrueCmpI();
-  mlir::triton::intel::registerTritonIntelGPUPrepareIfCombining();
-  mlir::triton::intel::registerTritonIntelReassociateDotScale();
-  mlir::triton::intel::registerTritonIntelOptimizeLoadMasks();
-  mlir::triton::intel::registerTritonIntelLoopInvariantCodeMotion();
   mlir::triton::registerRelayoutTritonGPUPass();
   mlir::triton::gpu::registerAllocateSharedMemoryPass();
   mlir::triton::gpu::registerTritonGPUAllocateWarpGroups();
@@ -140,13 +106,6 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::registerConvertNVGPUToLLVMPass();
   mlir::triton::registerAllocateSharedMemoryNvPass();
   mlir::registerLLVMDIScope();
-  mlir::triton::gpu::intel::registerTritonAnnotateModulePass();
-  mlir::triton::gpu::intel::registerTritonIntelGPUPasses();
-  mlir::triton::gpu::intel::registerTritonIntelGPUToLLVMPasses();
-  mlir::triton::registerConvertGPUToTritonGEN();
-  mlir::triton::registerConvertTritonGENToLLVM();
-  mlir::triton::registerTritonGENToLLVMPasses();
-  mlir::triton::registerTritonGENToSPIRVPasses();
   mlir::LLVM::registerInlinerInterface(registry);
   mlir::registerLLVMDILocalVariable();
 
@@ -223,8 +182,5 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
                   mlir::triton::proton::ProtonDialect,
                   mlir::triton::proton::gpu::ProtonGPUDialect>();
   mlir::triton::AMD::registerROCDLDialect(registry);
-  registry.insert<mlir::triton::gpu::intel::TritonIntelGPUDialect,
-                  mlir::triton::TritonGEN::TritonGENDialect,
-                  mlir::spirv::SPIRVDialect>();
   registry.insert<mlir::triton::gluon::GluonDialect>();
 }

@@ -168,11 +168,6 @@ tests/kernels/moe/test_moe_layer.py::test_moe_layer_no_parallel[True-False-True-
 tests/kernels/moe/test_moe_layer.py::test_moe_layer_no_parallel[True-False-True-fp8_blocked-6-64-1-128-256]
 tests/kernels/moe/test_moe_layer.py::test_moe_layer_no_parallel[True-False-True-fp8_blocked-6-64-32-512-512]
 
-# NCCL/expert parallel load balancing unsupported: https://github.com/intel/intel-xpu-backend-for-triton/issues/8179
-tests/kernels/moe/test_moe_layer.py::test_moe_layer[False-allgather_reducescatter-1-2-False]
-tests/kernels/moe/test_moe_layer.py::test_moe_layer[False-allgather_reducescatter-2-1-True]
-tests/kernels/moe/test_moe_layer.py::test_moe_layer[True-allgather_reducescatter-2-1-True]
-
 # Zero-expert MoE test copies w13 weights between layers with different XPU layouts: https://github.com/intel/intel-xpu-backend-for-triton/issues/8356
 tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition[1]
 tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition[32]
@@ -185,7 +180,3 @@ tests/kernels/moe/test_gemma4router.py::test_gemma4_routing_kernel_triton[dtype1
 
 # silu_and_mul_with_clamp _C op is missing in vllm-xpu-kernels: https://github.com/intel/intel-xpu-backend-for-triton/issues/8351
 tests/kernels/moe/test_triton_moe_no_act_mul.py::test_supported_apply_moe_activation_executes[MoEActivation.SWIGLUOAI_UNINTERLEAVE]
-
-# Wrong results on B60 for the two largest-M test_fused_moe cases: https://github.com/intel/intel-xpu-backend-for-triton/issues/8811
-tests/kernels/moe/test_moe.py::test_fused_moe[False-True-dtype0-1-6-8-32768-2048-511]
-tests/kernels/moe/test_moe.py::test_fused_moe[False-True-dtype0-1-6-8-40000-1024-1024]

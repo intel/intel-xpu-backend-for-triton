@@ -16,9 +16,26 @@ endfunction()
 
 parse_sycl_compiler_version(SYCL_COMPILER_VERSION)
 
+# BMG-G31 needs both a new enough compiler and an `ocloc` that knows the device. The `ocloc` is the one from
+# the installed driver stack (e.g. an older LTS driver), not the one shipped with the compiler, so check it.
+set(SYCL_TLA_ENABLE_BMG_G31 OFF)
+if (SYCL_COMPILER_VERSION GREATER_EQUAL 20251010)
+  find_program(OCLOC_EXECUTABLE ocloc)
+  if (OCLOC_EXECUTABLE)
+    execute_process(COMMAND ${OCLOC_EXECUTABLE} compile --help
+      OUTPUT_VARIABLE OCLOC_HELP ERROR_QUIET)
+    if (OCLOC_HELP MATCHES "bmg-g31")
+      set(SYCL_TLA_ENABLE_BMG_G31 ON)
+    endif()
+  endif()
+  if (NOT SYCL_TLA_ENABLE_BMG_G31)
+    message(WARNING "ocloc does not support bmg-g31, building sycl_tla_kernel without it")
+  endif()
+endif()
+
 set(SYCL_GPU_TARGETS "intel_gpu_pvc,intel_gpu_bmg_g21")
 
-if (SYCL_COMPILER_VERSION GREATER_EQUAL 20251010)
+if (SYCL_TLA_ENABLE_BMG_G31)
   string(APPEND SYCL_GPU_TARGETS ",intel_gpu_bmg_g31")
 endif()
 
@@ -36,7 +53,7 @@ set(SYCL_TLA_KERNEL_FLAGS ${SYCL_TLA_KERNEL_FLAGS}
   "SHELL:-Xspirv-translator=intel_gpu_bmg_g21 --spirv-ext=${SPIRV_EXTENSIONS}"
 )
 
-if (SYCL_COMPILER_VERSION GREATER_EQUAL 20251010)
+if (SYCL_TLA_ENABLE_BMG_G31)
   list(APPEND SYCL_TLA_KERNEL_FLAGS
     "SHELL:-Xspirv-translator=intel_gpu_bmg_g31 --spirv-ext=${SPIRV_EXTENSIONS}")
 endif()
