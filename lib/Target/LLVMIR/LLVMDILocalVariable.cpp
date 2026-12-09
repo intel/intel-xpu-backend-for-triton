@@ -90,16 +90,25 @@ struct LLVMDILocalVariablePass
     }
     if (!elem)
       return LLVM::ExtractValueOp::create(builder, loc, value, idx);
+    return elem;
+  }
 
-    while (auto bitcast = elem.getDefiningOp<LLVM::BitcastOp>()) {
+  // Binds `var` to `elem`. A same-size bitcast's source is bound first, then
+  // the bitcast itself, and the later binding wins wherever both survive.
+  void bindElement(OpBuilder &builder, Location loc, Value elem,
+                   LLVM::DILocalVariableAttr var, LLVM::DIExpressionAttr expr) {
+    SmallVector<Value> values{elem};
+    while (auto bitcast = values.back().getDefiningOp<LLVM::BitcastOp>()) {
       Type srcTy = bitcast.getArg().getType();
-      Type dstTy = elem.getType();
+      Type dstTy = bitcast.getType();
       if (!srcTy.isIntOrFloat() || !dstTy.isIntOrFloat() ||
           srcTy.getIntOrFloatBitWidth() != dstTy.getIntOrFloatBitWidth())
         break;
-      elem = bitcast.getArg();
+      values.push_back(bitcast.getArg());
     }
-    return elem;
+    for (Value value : llvm::reverse(values))
+      LLVM::DbgValueOp::create(builder, loc, widenBool(builder, loc, value),
+                               var, expr);
   }
 
   // Describe it as an array and bind each element to its own
@@ -124,9 +133,8 @@ struct LLVMDILocalVariablePass
     if (numElems == 1) {
       auto var = LLVM::DILocalVariableAttr::get(
           context, scope, name, file, 0, 0, 0, elemDIType, LLVM::DIFlags::Zero);
-      Value elem = widenBool(builder, loc, getElement(builder, loc, value, 0));
-      LLVM::DbgValueOp::create(builder, loc, elem, var,
-                               LLVM::DIExpressionAttr::get(context));
+      bindElement(builder, loc, getElement(builder, loc, value, 0), var,
+                  LLVM::DIExpressionAttr::get(context));
       return;
     }
 
@@ -144,13 +152,11 @@ struct LLVMDILocalVariablePass
         context, scope, name, file, 0, 0, 0, arrayType, LLVM::DIFlags::Zero);
 
     for (unsigned idx = 0; idx < numElems; ++idx) {
-      Value elem =
-          widenBool(builder, loc, getElement(builder, loc, value, idx));
       auto fragment = LLVM::DIExpressionElemAttr::get(
           context, llvm::dwarf::DW_OP_LLVM_fragment,
           {idx * *elemBits, *elemBits});
-      LLVM::DbgValueOp::create(builder, loc, elem, var,
-                               LLVM::DIExpressionAttr::get(context, fragment));
+      bindElement(builder, loc, getElement(builder, loc, value, idx), var,
+                  LLVM::DIExpressionAttr::get(context, fragment));
     }
   }
 

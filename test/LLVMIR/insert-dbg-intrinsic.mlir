@@ -143,3 +143,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     llvm.return
   } loc(#loc)
 }
+
+// -----
+
+// COM: An element produced by a same-size bitcast is bound to the bitcast's
+// COM: source first and then to the bitcast: IGC gives the bitcast no location,
+// COM: and LLVM's optimizations can leave the source as poison.
+#loc = loc("bitcast.py":1:0)
+#loc1 = loc("bitcast.py":2:0)
+#loc2 = loc("x"(#loc1))
+// CHECK: llvm.func @bitcast_kernel
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @bitcast_kernel(%arg0: i32, %arg1: i32) {
+    %0 = llvm.bitcast %arg0 : i32 to f32
+    %1 = llvm.bitcast %arg1 : i32 to f32
+    // CHECK: llvm.intr.dbg.value #[[X:di_local_variable[0-9]*]] #llvm.di_expression<[DW_OP_LLVM_fragment(0, 32)]> = %arg0 : i32
+    // CHECK-NEXT: llvm.intr.dbg.value #[[X]] #llvm.di_expression<[DW_OP_LLVM_fragment(0, 32)]> = %{{.*}} : f32
+    // CHECK-NEXT: llvm.intr.dbg.value #[[X]] #llvm.di_expression<[DW_OP_LLVM_fragment(32, 32)]> = %arg1 : i32
+    // CHECK-NEXT: llvm.intr.dbg.value #[[X]] #llvm.di_expression<[DW_OP_LLVM_fragment(32, 32)]> = %{{.*}} : f32
+    %2 = llvm.mlir.undef : !llvm.struct<(f32, f32)> loc(#loc2)
+    %3 = llvm.insertvalue %0, %2[0] : !llvm.struct<(f32, f32)> loc(#loc2)
+    %4 = llvm.insertvalue %1, %3[1] : !llvm.struct<(f32, f32)> loc(#loc2)
+    llvm.return
+  } loc(#loc)
+}
