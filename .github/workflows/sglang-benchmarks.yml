@@ -15,6 +15,10 @@ on:
         description: SGLang pin (commit hash), keep empty for default
         type: string
         default: ""
+      install_sgl_kernel_xpu:
+        description: Build and install sgl-kernel-xpu for the SYCL-TLA provider (BMG/Xe2 runners only, long build)
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       runner_label:
@@ -30,6 +34,10 @@ on:
         description: SGLang pin (commit hash), keep empty for default
         type: string
         default: ""
+      install_sgl_kernel_xpu:
+        description: Build and install sgl-kernel-xpu for the SYCL-TLA provider (BMG/Xe2 runners only, long build)
+        type: boolean
+        default: false
 
 permissions: read-all
 
@@ -120,6 +128,43 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           github-token: ${{ github.token }}
+
+      - name: Identify sgl-kernel-xpu cache key
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        run: |
+          SGL_KERNEL_XPU_KEY=$(echo "$(<scripts/sglang/sgl-kernel-xpu-pin.txt)" "${DPCPP_SYCL_TARGET:-bmg}" \
+            "${{ steps.setup-pytorch.outputs.pytorch_cache_key }}" "$(icpx --version | sed -n 1p)" | sha256sum - | cut -d\  -f1)
+          echo "SGL_KERNEL_XPU_KEY=sgl-kernel-xpu-$SGL_KERNEL_XPU_KEY" | tee -a "$GITHUB_ENV"
+
+      - name: Load sgl-kernel-xpu wheel cache
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        id: sgl-kernel-xpu-cache
+        uses: ./.github/actions/load
+        with:
+          path: sgl-kernel-xpu-wheel
+          key: ${{ env.SGL_KERNEL_XPU_KEY }}
+          symlink: "false"
+
+      - name: Build sgl-kernel-xpu wheel
+        if: ${{ inputs.install_sgl_kernel_xpu && steps.sgl-kernel-xpu-cache.outputs.status == 'miss' }}
+        run: |
+          scripts/sglang/install-sgl-kernel-xpu.sh --force-reinstall --skip-install
+          mkdir -p sgl-kernel-xpu-wheel
+          cp sgl-kernel-xpu/dist/*.whl sgl-kernel-xpu-wheel/
+
+      - name: Save sgl-kernel-xpu wheel cache
+        if: ${{ inputs.install_sgl_kernel_xpu && steps.sgl-kernel-xpu-cache.outputs.status == 'miss' }}
+        uses: ./.github/actions/save
+        with:
+          path: ${{ steps.sgl-kernel-xpu-cache.outputs.path }}
+          dest: ${{ steps.sgl-kernel-xpu-cache.outputs.dest }}
+
+      # Provides sgl_kernel, which the SYCL-TLA provider of the extended attention benchmark calls.
+      - name: Install sgl-kernel-xpu
+        if: ${{ inputs.install_sgl_kernel_xpu }}
+        run: |
+          pip install --no-deps sgl-kernel-xpu-wheel/*.whl
+          python -c 'import sgl_kernel; print(sgl_kernel.__file__)'
 
       - name: Install SGLang
         id: install-sglang

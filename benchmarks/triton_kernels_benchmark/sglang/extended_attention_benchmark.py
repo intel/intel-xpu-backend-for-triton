@@ -8,11 +8,20 @@ from triton_kernels_benchmark.sglang.attention_utils import repeat_kv_heads
 from sglang.kernels.ops.attention.extend_attention import (
     extend_attention_fwd, )
 
+try:
+    # SYCL-TLA's attention, as SGLang's intel_xpu attention backend runs it. sgl-kernel-xpu builds only for BMG/Xe2.
+    from sgl_kernel.flash_attn import flash_attn_with_kvcache
+except ImportError:
+    flash_attn_with_kvcache = None
+
 VALIDATION_ATOL = 3e-2
 VALIDATION_RTOL = 3e-2
 VALIDATION_MAX_B = 2
 VALIDATION_MAX_EXTEND_LEN = 32
 VALIDATION_MAX_PREFIX_LEN = 128
+# The paged SYCL-TLA kernel takes pages of 64 or 128 tokens, so its validation shapes are whole pages.
+SYCL_TLA_PAGE_SIZE = 64
+SYCL_TLA_VALIDATION_MAX_EXTEND_LEN = 64
 
 
 def gen_args(B, EXTEND_LEN, PREFIX_LEN, H_Q, H_KV, D, dtype, device):
@@ -96,6 +105,24 @@ def _extended_attention_torch_ref(q_extend, k_extend, v_extend, k_buffer, v_buff
     return output
 
 
+def _sycl_tla_fn(q_extend, k_buffer, v_buffer, qo_indptr, B, EXTEND_LEN, PREFIX_LEN):
+    """SYCL-TLA attention of the extend tokens over the paged KV cache.
+
+    gen_args puts each sequence's prefix tokens and then its extend tokens contiguously in k_buffer and v_buffer, so the
+    buffers are the KV cache with the extend tokens already written, as in SGLang's intel_xpu backend.
+    """
+    seq_len = PREFIX_LEN + EXTEND_LEN
+    pages = seq_len // SYCL_TLA_PAGE_SIZE
+    h_kv, d = k_buffer.shape[1], k_buffer.shape[2]
+    k_cache = k_buffer.view(B * pages, SYCL_TLA_PAGE_SIZE, h_kv, d)
+    v_cache = v_buffer.view(B * pages, SYCL_TLA_PAGE_SIZE, h_kv, d)
+    page_table = torch.arange(B * pages, dtype=torch.int32, device=k_buffer.device).view(B, pages)
+    cache_seqlens = torch.full((B, ), seq_len, dtype=torch.int32, device=k_buffer.device)
+    return lambda: flash_attn_with_kvcache(q=q_extend, k_cache=k_cache, v_cache=v_cache, page_table=page_table,
+                                           cache_seqlens=cache_seqlens, cu_seqlens_q=qo_indptr, cu_seqlens_k_new=None,
+                                           max_seqlen_q=EXTEND_LEN, softmax_scale=d**-0.5, causal=True)
+
+
 def get_dtype(dtype_str: str):
     if dtype_str == 'bfloat16':
         return torch.bfloat16
@@ -113,6 +140,11 @@ X_VALS = [[bs, *sizes, mode, dtype]
           for bs in [1, 16, 32, 64, 128]
           for mode in ['fwd']
           for dtype in ['bfloat16']]
+# Prefill with no prefix, as in https://github.com/intel/intel-xpu-backend-for-triton/issues/8803: the heads and head dim
+# of Qwen2.5-1.5B, Qwen3-8B and Qwen3.5-4B.
+X_VALS += [[bs, *sizes, 'fwd', 'bfloat16'] for sizes in [(1024, 0, 12, 2, 128),  #
+                                                         (1024, 0, 32, 8, 128),  #
+                                                         (1024, 0, 16, 4, 256)] for bs in [1, 16]]
 
 
 def get_benchmark(providers_filter: Optional[list[str]] = None):
@@ -120,6 +152,8 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
     supported_providers = {
         'triton': 'triton',
     }
+    if flash_attn_with_kvcache is not None:
+        supported_providers['sycl-tla'] = 'sycl-tla'
     providers = benchmark_suite.filter_providers(supported_providers, providers_filter)
 
     # pylint: disable=unused-argument
@@ -175,6 +209,27 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
             benchmark_suite.assert_close(triton_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
                                          err_msg='extended_attention')
             _, min_ms, max_ms, mean, cv = benchmark_suite.do_bench(triton_fn, n_warmup=10, n_repeat=10,
+                                                                   quantiles=quantiles)
+
+        elif provider == 'sycl-tla' and MODE == 'fwd':
+            if (PREFIX_LEN + EXTEND_LEN) % SYCL_TLA_PAGE_SIZE != 0:
+                return (float('nan'), ) * 3, (float('nan'), ) * 3, float('nan')
+            sycl_tla_fn = _sycl_tla_fn(q_extend, k_buffer, v_buffer, qo_indptr, B, EXTEND_LEN, PREFIX_LEN)
+            B_val = min(B, VALIDATION_MAX_B)
+            EXTEND_LEN_val = min(EXTEND_LEN, SYCL_TLA_VALIDATION_MAX_EXTEND_LEN)
+            PREFIX_LEN_val = min(PREFIX_LEN, VALIDATION_MAX_PREFIX_LEN)
+            params_ref = gen_args(B_val, EXTEND_LEN_val, PREFIX_LEN_val, H_Q, H_KV, D, dtype, 'xpu')
+            q_extend_ref, k_extend_ref, v_extend_ref, _ = params_ref[0]
+            k_buffer_ref, v_buffer_ref = params_ref[1]
+            qo_indptr_ref, kv_indptr_ref, kv_indices_ref, _ = params_ref[2]
+            sycl_tla_ref_fn = _sycl_tla_fn(q_extend_ref, k_buffer_ref, v_buffer_ref, qo_indptr_ref, B_val,
+                                           EXTEND_LEN_val, PREFIX_LEN_val)
+            torch_ref_fn = lambda: _extended_attention_torch_ref(q_extend_ref, k_extend_ref, v_extend_ref, k_buffer_ref,
+                                                                 v_buffer_ref, qo_indptr_ref, kv_indptr_ref,
+                                                                 kv_indices_ref)
+            benchmark_suite.assert_close(sycl_tla_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
+                                         err_msg='extended_attention sycl-tla')
+            _, min_ms, max_ms, mean, cv = benchmark_suite.do_bench(sycl_tla_fn, n_warmup=10, n_repeat=10,
                                                                    quantiles=quantiles)
 
         else:
