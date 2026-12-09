@@ -85,7 +85,7 @@ def test_auto_large_grf(device, tmp_path):
     # The auto-GRF upgrade targets the kernel's own max_grf_mode (see the
     # retry_grf_mode_list branch in the Intel backend compiler).
     large_grf_flag = f"-cl-intel-{k.metadata.max_grf_mode}-GRF-per-thread"
-    if large_grf_flag in k.metadata.build_flags:
+    if large_grf_flag in k.metadata.zebin_build_flags:
         return  # the rebuild fired, which is the whole assertion
 
     # Read the outcome before the predicate: `make_zebin` keeps the *adopted*

@@ -296,18 +296,49 @@ class ArchParser:
                 ctypes.windll.kernel32.FreeLibrary(handle)
 
 
+# The compile metadata of the kernels whose launcher was created on this thread and whose binary is not loaded yet, by
+# kernel name. Core's CompiledKernel._init_handles creates the launcher from the metadata, then calls
+# load_binary(name, kernel, shared, device), which lacks the build flags, the binary kind and the GRF mode the loader
+# needs (see SpirvUtils.load_binary). A launcher made without a load (core raised in between, or retried a failed load
+# hook on a loaded kernel) leaves its record until the next launcher of that name replaces it.
+class _LauncherMetadata(threading.local):
+
+    def __init__(self):
+        self.pending = {}
+
+
+_launcher_metadata = _LauncherMetadata()
+
+
+def _load_binary_args(args):
+    """Return the loader's (name, kernel, shared, build_flags, is_spv, device, max_grf_mode). Core's four-argument call
+    is completed from the metadata this thread's launcher recorded; other forms pass through."""
+    pending = _launcher_metadata.pending
+    if len(args) != 4:
+        pending.pop(args[0] if args else None, None)
+        return args
+    name, kernel, shared, device = args
+    metadata = pending.pop(name, None)
+    if metadata is None:
+        raise RuntimeError(f"load_binary('{name}'): no compile metadata recorded on this thread; create the kernel's "
+                           "launcher (driver.active.launcher_cls) first")
+    max_grf_mode = getattr(metadata, "max_grf_mode", None)
+    # `make_zebin` records its own GRF retry there; cache entries from before it have the result in `build_flags`.
+    build_flags = getattr(metadata, "zebin_build_flags", metadata.build_flags)
+    return name, kernel, shared, build_flags, not metadata.generate_native_code, device, max_grf_mode
+
+
 class SpirvUtils:
 
     def __init__(self, cache_path: str):
         self.shared_library = ctypes.PyDLL(cache_path)
         methods = ("init_devices", "load_binary", "wait_on_sycl_queue", "sycl_queue_memset", "launch",
-                   "build_signature_metadata")
+                   "build_signature_metadata", "get_build_flags")
         for method in methods:
             getattr(self.shared_library, method).restype = ctypes.py_object
             getattr(self.shared_library, method).argtypes = (ctypes.py_object, )
         self.shared_library.get_device_properties.restype = ctypes.py_object
         self.shared_library.get_device_properties.argtypes = (ctypes.c_int, )
-        self.shared_library.get_last_selected_build_flags.restype = ctypes.py_object
 
         self.shared_library.build_signature_metadata.restype = ctypes.py_object
         self.shared_library.build_signature_metadata.argtypes = (ctypes.py_object, )
@@ -320,8 +351,8 @@ class SpirvUtils:
         self.shared_library.set_intel_gpu_error_class(IntelGPUError)
 
     def __getattribute__(self, name):
-        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "get_last_selected_build_flags",
-                    "sycl_queue_memset", "build_signature_metadata", "init_PyKernelArgType"):
+        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "sycl_queue_memset",
+                    "build_signature_metadata", "init_PyKernelArgType", "get_build_flags"):
             shared_library = super().__getattribute__("shared_library")
             return getattr(shared_library, name)
 
@@ -332,19 +363,14 @@ class SpirvUtils:
         return self.shared_library.launch(args)
 
     def load_binary(self, *args):
-        # if we don't use parameter passing in this way,
-        # we will need to rewrite the line in the general part of the code:
-        # driver.active.utils.load_binary(
-        #     self.name, self.kernel, self.metadata.shared,
-        #     self.metadata.build_flags, is_spv, device, max_grf_mode) ->
-        # driver.active.utils.load_binary(
-        #     (self.name, self.kernel, self.metadata.shared,
-        #      self.metadata.build_flags, is_spv, device, max_grf_mode))
+        # Core passes 4 arguments; `_load_binary_args` completes them into the 7-tuple `driver.c` expects
+        # from the compile metadata recorded by `XPULauncher`.
         # PTSS-overflow detection happens at the C level (driver.c
         # tryRaisePTSSOutOfResources): when zeModuleCreate fails and the
         # IGC build log carries a PTSS marker, OutOfResources is raised
         # directly so triton.runtime.autotuner can skip the offending tile.
         # No per-launch overhead on the success path.
+        args = _load_binary_args(args)
         try:
             return self.shared_library.load_binary(args)
         except Exception as e:
@@ -628,8 +654,8 @@ class XPUUtils(object):
         self._dram = {}
         self.device_count = mod.init_devices(self.get_sycl_queue())
         self.wait_on_sycl_queue = mod.wait_on_sycl_queue
-        self.get_last_selected_build_flags = mod.get_last_selected_build_flags
         self.sycl_queue_memset = mod.sycl_queue_memset
+        self.get_build_flags = mod.get_build_flags
         self.unload_module = lambda module: None
         self.launch = mod.launch
         self.build_signature_metadata = mod.build_signature_metadata
@@ -724,7 +750,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
     return wrap_handle_tensordesc_impl(launcher, signature, tensordesc_meta, _make_intel_tensordesc_arg)
 
 
-def serialize_args(args, constants, signature, dir_path):
+def serialize_args(args, constants, signature, dir_path, build_flags):
     import torch
     import numbers
     os.makedirs(dir_path, exist_ok=True)
@@ -738,7 +764,7 @@ def serialize_args(args, constants, signature, dir_path):
         binary_ext = "zebin" if is_native_binary else "spv"
         args_dict['binary_name'] = f"{arg.name}.{binary_ext}"
         args_dict['is_native_binary'] = is_native_binary
-        args_dict['build_flags'] = arg.build_flags
+        args_dict['build_flags'] = build_flags
 
     cnt = 0
     args_dict = {"gridX": int(args[cnt]), "gridY": int(args[cnt + 1]), "gridZ": int(args[cnt + 2])}
@@ -825,6 +851,8 @@ class XPULauncher(object):
         self.profile_scratch_align = metadata.profile_scratch_align
         self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
         self._benchmark_state = triton.runtime.driver.active._benchmark_state
+        # Last, so that a launcher whose construction fails leaves no record.
+        _launcher_metadata.pending[metadata.name] = metadata
 
     def _resolve_dump_dir(self, cache_dir):
         dump_dir_root = knobs.intel.dump_kernel_args_dir
@@ -876,7 +904,7 @@ class XPULauncher(object):
                  launch_exit_hook, *args):
         launched_grf_modes = self._benchmark_state.launched_grf_modes
         if launched_grf_modes is not None:
-            launched_grf_modes.append(_grf_mode_of(kernel_metadata))
+            launched_grf_modes.append(_grf_mode_of(kernel_metadata.grf_mode, _build_flags_of(function)))
         global_scratch = None
         profile_scratch = None
         # Most kernels need no scratch memory; skip the allocator setup on the launch hot path for them.
@@ -911,7 +939,8 @@ class XPULauncher(object):
                     f"Triton kernel dump info: kernel_name={kernel_metadata.name}, cache_dir={self.cache_dir}, dump_dir={self.dump_dir}"
                 )
             serialize_args((gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
-                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir)
+                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir,
+                           _build_flags_of(function))
 
         if self.dump_launch_params:
             # This function does not cover all cases, for example when the arguments are tuple,
@@ -937,14 +966,20 @@ def _zero_fill_kernel():
     return _zero_fill
 
 
-def _grf_mode_of(metadata):
+def _build_flags_of(function):
+    """Flags of the build `load_binary` kept for a loaded kernel: a spilling kernel may have been rebuilt with more
+    GRFs, at compile time (zebin) or at load time (SPIR-V)."""
+    return triton.runtime.driver.active.utils.get_build_flags(function)
+
+
+def _grf_mode_of(grf_mode, build_flags):
     """GRF mode a kernel runs in, as a `grf_mode` launch option."""
-    if metadata.grf_mode == "auto":
+    if grf_mode == "auto":
         return "default"  # IGC picks the mode, which is not visible here
-    if metadata.grf_mode != "default":
-        return metadata.grf_mode  # explicit: 128, 160, 192, 256 or 512
+    if grf_mode != "default":
+        return grf_mode  # explicit: 128, 160, 192, 256 or 512
     # The mode of a `default` kernel can still be raised by the large-GRF retry, which sets a build flag.
-    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", metadata.build_flags)
+    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", build_flags)
     return match.group(1) if match else "default"
 
 
