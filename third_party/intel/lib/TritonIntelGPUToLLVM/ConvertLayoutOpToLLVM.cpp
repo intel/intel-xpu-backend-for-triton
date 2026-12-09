@@ -437,7 +437,9 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
                 LLVM::GEPNoWrapFlags::inbounds);
     }
     // Lanes read rows other lanes wrote; keep a later store from reusing the
-    // buffer before every lane has loaded its rows.
+    // buffer before every lane has loaded its rows. This barrier is also what
+    // lets `areSafeToOverlapSubGroupTransposeOps` (Analysis/Membar.cpp) drop
+    // the workgroup barrier between back-to-back transposes at one offset.
     if (!useBlockWrite)
       subGroupBarrier();
     return unwrapFromVectors(loc, transposedVecs, rewriter);
