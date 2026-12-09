@@ -141,7 +141,6 @@ struct SMemAccess {
 
 struct SMemData {
   // Shared bytes the operation reads or writes, including implicit scratch.
-  // A guard or a call summary can include accesses from several operations.
   SmallVector<SMemAccess, 0> accesses;
   // What the issuing threads leave pending and what earlier work they need
   // to observe.
@@ -152,13 +151,15 @@ struct SMemData {
   // GSan publishes the matching counter's global shadow.
   const BufferRegionFootprint *shadowCounter = nullptr;
 
-  void merge(const SMemData &other);
   bool operator==(const SMemData &) const = default;
 };
 
 bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
 bool isOpaqueCall(Operation *op);
+
+/// Completion decrements the transaction count in bytes.
+bool completesTransactions(Operation *op);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {
