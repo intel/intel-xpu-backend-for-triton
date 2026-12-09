@@ -2323,6 +2323,34 @@ struct Bf16ClampFOpConversion
   }
 };
 
+// W/A for the SPIR-V translator (#9201), which lowers `llvm.exp2.bf16` only
+// after another bf16 operation has added the BFloat16ArithmeticINTEL
+// capability: lower a bf16 `math.exp2` in f32. Other types fall through to the
+// upstream pattern.
+struct Bf16Exp2OpConversion
+    : ElementwiseOpConversionBase<math::Exp2Op, Bf16Exp2OpConversion> {
+  using Base = ElementwiseOpConversionBase<math::Exp2Op, Bf16Exp2OpConversion>;
+  using Base::Base;
+  using Adaptor = typename Base::OpAdaptor;
+
+  LogicalResult
+  matchAndRewrite(math::Exp2Op op, Adaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!isa<BFloat16Type>(getElementTypeOrSelf(op.getType())))
+      return failure();
+    return Base::matchAndRewrite(op, adaptor, rewriter);
+  }
+
+  SmallVector<Value> createDestOps(math::Exp2Op op, Adaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    Value x = intel::convertBf16ToFp32(loc, rewriter, operands[0][0]);
+    Value res = LLVM::Exp2Op::create(rewriter, loc, f32_ty, x);
+    return {intel::convertFp32ToBf16(loc, rewriter, res, RoundingMode::RTNE)};
+  }
+};
+
 struct PreciseSqrtOpConversion
     : ElementwiseOpConversionBase<PreciseSqrtOp, PreciseSqrtOpConversion> {
   using Base =
@@ -2634,6 +2662,8 @@ void populateElementwiseOpToLLVMPatterns(
       /*hwNanPropagationSupported=*/false, benefitForPropNan);
   patterns.add<Bf16ClampFOpConversion>(typeConverter, axisInfoAnalysis,
                                        benefit.getBenefit() + 1);
+  patterns.add<Bf16Exp2OpConversion>(typeConverter, axisInfoAnalysis,
+                                     benefit.getBenefit() + 1);
   mlir::triton::populateClampFOpToLLVMPattern(
       typeConverter, patterns, axisInfoAnalysis, targetInfo, benefit);
 }

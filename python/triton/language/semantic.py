@@ -1014,6 +1014,23 @@ class TritonSemantic(Generic[TensorTy]):
                 raise ValueError(f"Eviction policy {eviction_policy} not supported")
         return eviction
 
+    def _str_to_report_validity(self, report_validity, dtype):
+        if report_validity == "none":
+            return ir.REPORT_VALIDITY.NONE
+        if report_validity == "full":
+            return ir.REPORT_VALIDITY.PER_ELEM_1B
+        if report_validity != "auto":
+            raise ValueError(f'Unsupported report_validity {report_validity!r}; expected "none", "auto", or "full"')
+        if dtype == tl.float4e2m1x2:
+            return ir.REPORT_VALIDITY.PER_16B_FP4
+        if dtype.is_fp8() and dtype != tl.float8e8m0fnu:
+            return ir.REPORT_VALIDITY.PER_16B_FP8
+        if dtype.is_fp16() or dtype.is_bf16():
+            return ir.REPORT_VALIDITY.PER_16B_FP16
+        if dtype.is_fp32():
+            return ir.REPORT_VALIDITY.PER_16B_FP32
+        raise ValueError(f'report_validity="auto" does not support descriptor dtype {dtype}')
+
     def _str_to_padding_option(self, padding_option):
         padding = None  # default
         if padding_option:
