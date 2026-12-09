@@ -62,6 +62,37 @@ Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
   return arith::MulIOp::create(builder, loc, strideI32, elemSizeV);
 }
 
+Value materializeRuntimePitchCheck(OpBuilder &builder, Location loc,
+                                   Value stride, unsigned elemSizeInBytes) {
+  Type i64Ty = builder.getI64Type();
+  Value strideI64 = stride;
+  if (stride.getType().isIndex()) {
+    strideI64 = arith::IndexCastOp::create(builder, loc, i64Ty, stride);
+  } else if (auto intTy = dyn_cast<IntegerType>(stride.getType())) {
+    if (intTy.getWidth() < 64)
+      strideI64 = arith::ExtSIOp::create(builder, loc, i64Ty, stride);
+    else if (intTy.getWidth() > 64)
+      return {};
+  } else {
+    return {};
+  }
+  auto cst = [&](int64_t v) {
+    return arith::ConstantOp::create(builder, loc,
+                                     builder.getI64IntegerAttr(v));
+  };
+  Value pitch =
+      arith::MulIOp::create(builder, loc, strideI64, cst(elemSizeInBytes));
+  Value geMin = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sge,
+                                      pitch, cst(64));
+  Value leMax = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sle,
+                                      pitch, cst(int64_t(1) << 24));
+  Value aligned = arith::CmpIOp::create(
+      builder, loc, arith::CmpIPredicate::eq,
+      arith::AndIOp::create(builder, loc, pitch, cst(15)), cst(0));
+  return arith::AndIOp::create(
+      builder, loc, arith::AndIOp::create(builder, loc, geMin, leMax), aligned);
+}
+
 template <typename T> static T product(const std::vector<T> &vec) {
   return std::accumulate(vec.begin(), vec.end(), static_cast<T>(1),
                          std::multiplies<T>());

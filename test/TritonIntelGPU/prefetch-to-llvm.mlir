@@ -157,8 +157,20 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %8 = arith.addi %6, %7 : tensor<64x32xi32, #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>>
     %9 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<64x32x!tt.ptr<f16>, #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>>
     %tp = tt.addptr %9, %8 : tensor<64x32x!tt.ptr<f16>, #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>>, tensor<64x32xi32, #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>>
+    // COM: The pitch is checked when the kernel runs; an invalid one is
+    // COM: replaced by a valid dummy and every message pushed out of bounds.
+    // CHECK: %[[PB:.*]] = llvm.mul %{{.*}}, %{{.*}} : i64
+    // CHECK: llvm.icmp "sge" %[[PB]]
+    // CHECK: llvm.icmp "sle" %[[PB]]
+    // CHECK: llvm.and %[[PB]]
+    // CHECK: llvm.and %{{.*}}, %{{.*}} : i1
+    // CHECK-NEXT: %[[OK:.*]] = llvm.and %{{.*}}, %{{.*}} : i1
     // CHECK: %[[PITCH:.*]] = llvm.mul %arg1, %{{.*}} : i32
-    // CHECK: triton_gen.2Dblockprefetch %{{.*}}, %{{.*}}, %{{.*}}, %[[PITCH]],
+    // CHECK: %[[DUMMY:.*]] = llvm.mlir.constant(16777216 : i32) : i32
+    // CHECK: %[[SAFE:.*]] = llvm.select %[[OK]], %[[PITCH]], %[[DUMMY]] : i1, i32
+    // CHECK: %[[H:.*]] = llvm.mlir.constant(8 : i32) : i32
+    // CHECK: %[[Y:.*]] = llvm.select %[[OK]], %{{.*}}, %[[H]] : i1, i32
+    // CHECK: triton_gen.2Dblockprefetch %{{.*}}, %{{.*}}, %[[H]], %[[SAFE]], %{{.*}}, %[[Y]]
     ttig.prefetch %tp {cache = 1 : i32, evict = 1 : i32, isVolatile = false, ttig.block_io = "row_major"} : tensor<64x32x!tt.ptr<f16>, #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>>
     tt.return
   }
@@ -377,8 +389,8 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32}
     %guardb = tt.splat %guard : i1 -> tensor<64x32xi1, #dot0>
     %mask = arith.andi %rowlimit, %guardb : tensor<64x32xi1, #dot0>
 
-    // CHECK: %[[BOUND64:.*]] = llvm.sext %{{.*}} : i32 to i64
-    // CHECK: %[[BASE64:.*]] = llvm.sext %{{.*}} : i32 to i64
+    // CHECK: %[[BOUND64:.*]] = llvm.sext %arg3 : i32 to i64
+    // CHECK: %[[BASE64:.*]] = llvm.sext %arg2 : i32 to i64
     // CHECK: %[[DIFF64:.*]] = llvm.sub %[[BOUND64]], %[[BASE64]] : i64
     // CHECK: %[[MAX64:.*]] = llvm.intr.smax(%[[DIFF64]], %{{.*}}) : (i64, i64) -> i64
     // CHECK: %[[CLAMP64:.*]] = llvm.intr.smin(%[[MAX64]], %{{.*}}) : (i64, i64) -> i64
@@ -386,7 +398,9 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32}
     // CHECK: %[[LOCAL:.*]] = llvm.sub %[[H]], %{{.*}} : i32
     // CHECK: %[[VALID:.*]] = llvm.icmp "sgt" %[[LOCAL]], %{{.*}} : i32
     // CHECK: %[[PRED:.*]] = llvm.and %[[VALID]], %{{.*}} : i1
-    // CHECK: llvm.select %[[PRED]]
+    // COM: The runtime-pitch check (lda) gates the message too.
+    // CHECK: %[[GATED:.*]] = llvm.and %[[PRED]], %{{.*}} : i1
+    // CHECK: llvm.select %[[GATED]]
     // CHECK: triton_gen.2Dblockprefetch
     ttig.prefetch %ptrs, %mask {cache = 1 : i32, evict = 1 : i32, isVolatile = false, ttig.block_io = "row_major"} : tensor<64x32x!tt.ptr<f16>, #dot0>
     tt.return
@@ -396,8 +410,9 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: A bare prefetch row-limit mask with no extra conjunct. Height must
-// COM: still be computed, and the select must gate directly on the
-// COM: row-limit validity predicate with no extraGuard AND involved.
+// COM: still be computed, and the select must gate on the row-limit
+// COM: validity predicate with no extraGuard AND involved, only the
+// COM: runtime-pitch check.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
@@ -420,15 +435,16 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32}
     %9 = arith.cmpi slt, %6, %8 : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
     %10 = tt.expand_dims %9 {axis = 1 : i32} : tensor<64xi1, #ttg.slice<{dim = 1, parent = #dot0}>> -> tensor<64x1xi1, #dot0>
     %mask = tt.broadcast %10 : tensor<64x1xi1, #dot0> -> tensor<64x32xi1, #dot0>
-    // CHECK: %[[BOUND64:.*]] = llvm.sext %{{.*}} : i32 to i64
-    // CHECK: %[[BASE64:.*]] = llvm.sext %{{.*}} : i32 to i64
+    // CHECK: %[[BOUND64:.*]] = llvm.sext %arg3 : i32 to i64
+    // CHECK: %[[BASE64:.*]] = llvm.sext %arg2 : i32 to i64
     // CHECK: %[[DIFF64:.*]] = llvm.sub %[[BOUND64]], %[[BASE64]] : i64
     // CHECK: %[[MAX64:.*]] = llvm.intr.smax(%[[DIFF64]], %{{.*}}) : (i64, i64) -> i64
     // CHECK: %[[CLAMP64:.*]] = llvm.intr.smin(%[[MAX64]], %{{.*}}) : (i64, i64) -> i64
     // CHECK: %[[H:.*]] = llvm.trunc %[[CLAMP64]] : i64 to i32
     // CHECK: %[[LOCAL:.*]] = llvm.sub %[[H]], %{{.*}} : i32
     // CHECK: %[[VALID:.*]] = llvm.icmp "sgt" %[[LOCAL]], %{{.*}} : i32
-    // CHECK: llvm.select %[[VALID]]
+    // CHECK: %[[GATED:.*]] = llvm.and %[[VALID]], %{{.*}} : i1
+    // CHECK: llvm.select %[[GATED]]
     // CHECK: triton_gen.2Dblockprefetch
     ttig.prefetch %ptrs, %mask {cache = 1 : i32, evict = 1 : i32, isVolatile = false, ttig.block_io = "row_major"} : tensor<64x32x!tt.ptr<f16>, #dot0>
     tt.return
@@ -473,7 +489,8 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32}
     // CHECK: %[[H:.*]] = llvm.trunc %[[SEL64]] : i64 to i32
     // CHECK: %[[LOCAL:.*]] = llvm.sub %[[H]], %{{.*}} : i32
     // CHECK: %[[VALID:.*]] = llvm.icmp "sgt" %[[LOCAL]], %{{.*}} : i32
-    // CHECK: llvm.select %[[VALID]]
+    // CHECK: %[[GATED:.*]] = llvm.and %[[VALID]], %{{.*}} : i1
+    // CHECK: llvm.select %[[GATED]]
     // CHECK: triton_gen.2Dblockprefetch
     ttig.prefetch %ptrs, %mask {cache = 1 : i32, evict = 1 : i32, isVolatile = false, ttig.block_io = "row_major"} : tensor<64x32x!tt.ptr<f16>, #dot0>
     tt.return

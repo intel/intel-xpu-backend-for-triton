@@ -12,6 +12,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/Visitors.h"
@@ -19,7 +20,10 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/Debug.h"
 #include <optional>
 
@@ -292,6 +296,8 @@ public:
 
     tt::intel::ModuleAxisInfoAnalysis axisInfoAnalysis(mod);
     tt::intel::ModuleStrideAnalysis strideAnalysis(mod, axisInfoAnalysis);
+    // Last, once the analyses above are no longer needed.
+    auto versionLoops = llvm::scope_exit([&] { versionLoopsOnRuntimePitch(); });
     mod.walk([&](tt::LoadOp op) {
       visit(op, axisInfoAnalysis, strideAnalysis, context);
     });
@@ -541,9 +547,15 @@ private:
 
     // Determine if LoadOp is row-major or column-major.
     tt::intel::StrideInfo *strideInfo = strideAnalysis.getStrideInfo(ptr);
-    auto isMajor = [rank, &strideInfo](RankedTensorType tensorTy,
-                                       unsigned fastChangeDim,
-                                       const tt::AxisInfo &axisInfo) {
+    // A runtime stride is only taken for a dot operand: elsewhere block IO
+    // gains nothing over a coalesced load, while the loop versioning the
+    // runtime pitch needs still duplicates the loop.
+    const bool isDotOperand = feedsDotOperand(op.getOperation());
+    // On success, `runtimeStride` is set to the stride whose pitch is only
+    // checked when the kernel runs (see versionLoopsOnRuntimePitch).
+    auto isMajor = [rank, &strideInfo, &axisInfoAnalysis, isDotOperand](
+                       RankedTensorType tensorTy, unsigned fastChangeDim,
+                       const tt::AxisInfo &axisInfo, Value &runtimeStride) {
       assert((fastChangeDim == rank - 1 || fastChangeDim == rank - 2) &&
              "fastChangeDim is expected to be rank - 1 or rank - 2");
       const unsigned otherDim =
@@ -562,11 +574,18 @@ private:
       Type elemTy =
           cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
       unsigned elemSizeInBytes = getIntOrFloatOrPtrBitWidth(elemTy) / 8;
+      Value checkedStride;
       if (otherDimStride >= 0) {
         if ((otherDimStride * elemSizeInBytes) % 16 != 0) {
           LDBG("Non 16-byte aligned stride: " << otherDimStride);
           return false;
         }
+      } else if (isDotOperand &&
+                 isRuntimeStridePitchAligned<OpType>(
+                     strideInfo, otherDim, elemSizeInBytes,
+                     tensorTy.getDimSize(fastChangeDim), axisInfoAnalysis)) {
+        LDBG("Runtime stride along dim " << otherDim << " is 16-byte aligned");
+        checkedStride = strideInfo->getStrideValue(otherDim);
       } else if (axisInfo.getDivisibility(otherDim) % 16 != 0) {
         LDBG("Runtime stride: divisibility "
              << axisInfo.getDivisibility(otherDim) << " < 16 bytes");
@@ -580,15 +599,17 @@ private:
         return false;
       }
 
+      runtimeStride = checkedStride;
       return true;
     };
 
     // Needed before the mask gate: maskPermitsBlockTile's row-limit bypass
     // checks the mask is bounded along the complementary (pitch) dim.
-    const bool isRowMajor =
-        isMajor(tensorTy, rank - 1 /*fastChangeDim*/, *axisInfo);
-    const bool isColMajor =
-        isMajor(tensorTy, rank - 2 /*fastChangeDim*/, *axisInfo);
+    Value rowMajorStride, colMajorStride;
+    const bool isRowMajor = isMajor(tensorTy, rank - 1 /*fastChangeDim*/,
+                                    *axisInfo, rowMajorStride);
+    const bool isColMajor = isMajor(tensorTy, rank - 2 /*fastChangeDim*/,
+                                    *axisInfo, colMajorStride);
     std::optional<unsigned> contiguousDim;
     if (isRowMajor)
       contiguousDim = rank - 1;
@@ -599,8 +620,39 @@ private:
                               contiguousDim))
       return;
 
+    // A runtime pitch is checked before the outermost loop it does not change
+    // in, which is versioned on the check. In a loop that changes it, keep
+    // the load as is: a check per iteration would need the original load as a
+    // fallback inside the loop, and keep the whole pointer tensor live there.
+    Value runtimeStride = isColMajor ? colMajorStride : rowMajorStride;
+    scf::ForOp pitchLoop;
+    if (runtimeStride) {
+      for (auto loop = op->template getParentOfType<scf::ForOp>(); loop;
+           loop = loop->template getParentOfType<scf::ForOp>()) {
+        if (!loop.isDefinedOutsideOfLoop(runtimeStride))
+          break;
+        pitchLoop = loop;
+      }
+      if (!pitchLoop && op->template getParentOfType<scf::ForOp>()) {
+        LDBG("Runtime stride changes in the innermost loop: " << *op);
+        return;
+      }
+    }
+
     const StringRef blockIOAttrName =
         ttgi::TritonIntelGPUDialect::getBlockIOAttrName();
+    if (pitchLoop) {
+      unsigned pitchDim = isColMajor ? rank - 1 : rank - 2;
+      Type elemTy =
+          cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
+      RuntimePitchLoop &info = runtimePitchLoops[pitchLoop];
+      info.strides.insert(
+          {runtimeStride, getIntOrFloatOrPtrBitWidth(elemTy) / 8});
+      info.loads.push_back(op);
+      op->setAttr(
+          ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName(),
+          IntegerAttr::get(IntegerType::get(op.getContext(), 32), pitchDim));
+    }
     if (isRowMajor)
       op->setAttr(blockIOAttrName,
                   StringAttr::get(
@@ -611,6 +663,148 @@ private:
                   StringAttr::get(op.getContext(),
                                   ttgi::stringifyBlockIOMode(
                                       ttgi::BlockIOMode::ColumnMajor)));
+  }
+
+  /// A loop with loads whose runtime pitch is checked before it: the strides
+  /// (with their element sizes) and the loads.
+  struct RuntimePitchLoop {
+    llvm::SetVector<std::pair<Value, unsigned>> strides;
+    SmallVector<Operation *> loads;
+  };
+  mutable llvm::MapVector<Operation *, RuntimePitchLoop> runtimePitchLoops;
+
+  /// Divisibility cannot rule out a runtime stride of 0 (e.g. from `expand`),
+  /// a negative one or one past the 24-bit pitch field. Version each loop in
+  /// `runtimePitchLoops` on the check of its pitches:
+  /// `scf.if (all valid) { loop } else { copy of the loop without
+  /// ttig.block_io on those loads }`. The copy is a separate loop, so its
+  /// loads keep the layout they would have without the attribute.
+  void versionLoopsOnRuntimePitch() {
+    auto depth = [](Operation *op) {
+      unsigned d = 0;
+      for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+        d += isa<scf::ForOp>(p);
+      return d;
+    };
+    // Innermost first, so an outer loop's copy holds the versioned inner one.
+    auto loops = runtimePitchLoops.takeVector();
+    llvm::stable_sort(loops, [&](auto &a, auto &b) {
+      return depth(a.first) > depth(b.first);
+    });
+    // Build every check before versioning any loop: a stride may be the
+    // result of another versioned loop, and replacing that loop's uses then
+    // updates the check, where a saved stride value would not be.
+    SmallVector<Value> conds;
+    for (auto &[loopOp, info] : loops) {
+      OpBuilder builder(loopOp);
+      Value cond;
+      for (auto [stride, elemBytes] : info.strides) {
+        Value check = ttgi::materializeRuntimePitchCheck(
+            builder, loopOp->getLoc(), stride, elemBytes);
+        cond =
+            cond ? arith::AndIOp::create(builder, loopOp->getLoc(), cond, check)
+                 : check;
+      }
+      conds.push_back(cond);
+    }
+    for (auto [idx, entry] : llvm::enumerate(loops)) {
+      auto loop = cast<scf::ForOp>(entry.first);
+      RuntimePitchLoop &info = entry.second;
+      Location loc = loop.getLoc();
+      OpBuilder builder(loop);
+      auto ifOp =
+          scf::IfOp::create(builder, loc, loop.getResultTypes(), conds[idx],
+                            /*withElseRegion=*/true);
+      if (loop.getNumResults())
+        builder.setInsertionPointToStart(ifOp.elseBlock());
+      else
+        builder.setInsertionPoint(ifOp.elseBlock()->getTerminator());
+      IRMapping mapping;
+      Operation *copy = builder.clone(*loop, mapping);
+      if (loop.getNumResults())
+        scf::YieldOp::create(builder, loc, copy->getResults());
+      for (Operation *load : info.loads) {
+        Operation *copyLoad = mapping.lookup(load);
+        copyLoad->removeAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
+        copyLoad->removeAttr(
+            ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName());
+      }
+      // The copy also holds loads whose pitch an enclosing loop checks: that
+      // loop's copy must drop the attributes from these copies too.
+      for (auto &outer : llvm::drop_begin(loops, idx + 1)) {
+        SmallVector<Operation *> &outerLoads = outer.second.loads;
+        for (unsigned i = 0, e = outerLoads.size(); i < e; ++i)
+          if (Operation *copyLoad = mapping.lookupOrNull(outerLoads[i]))
+            outerLoads.push_back(copyLoad);
+      }
+      loop->replaceAllUsesWith(ifOp.getResults());
+      if (loop.getNumResults()) {
+        loop->moveBefore(ifOp.thenBlock(), ifOp.thenBlock()->end());
+        builder.setInsertionPointToEnd(ifOp.thenBlock());
+        scf::YieldOp::create(builder, loc, loop.getResults());
+      } else {
+        loop->moveBefore(ifOp.thenBlock()->getTerminator());
+      }
+      LDBG("Versioned loop on runtime pitch: " << ifOp);
+    }
+  }
+
+  /// Whether the result of \p op reaches an A or B operand of a `tt.dot` or
+  /// `tt.dot_scaled` through layout converts, `tt.fp_to_fp`, `tt.trans` and
+  /// elementwise ops.
+  static bool feedsDotOperand(Operation *op) {
+    SmallVector<Value> worklist(op->getResults());
+    SmallPtrSet<Operation *, 8> visited;
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      for (OpOperand &use : value.getUses()) {
+        Operation *user = use.getOwner();
+        if (isa<tt::DotOp, tt::DotScaledOp>(user)) {
+          if (use.getOperandNumber() < 2)
+            return true;
+          continue;
+        }
+        if (!isa<ttg::ConvertLayoutOp, tt::FpToFpOp, tt::TransOp>(user) &&
+            !user->hasTrait<OpTrait::Elementwise>())
+          continue;
+        if (visited.insert(user).second)
+          llvm::append_range(worklist, user->getResults());
+      }
+    }
+    return false;
+  }
+
+  /// Whether the runtime stride along \p dim, as `StrideInfo` names it, gives
+  /// a 16-byte aligned pitch that LowerTo2DBlockLoad will accept.
+  ///
+  /// The pointer's own divisibility along the pitch dim cannot prove this: it
+  /// covers every element of the tile, column offsets included, so for a
+  /// pointer `base + row * stride + col` it is the element size however
+  /// aligned `stride` is. The stride value itself carries the alignment, e.g.
+  /// `tt.divisibility = 16` on a kernel argument. Divisibility cannot rule
+  /// out a zero (e.g. from `expand`), negative or too large stride, so the
+  /// pitch is also checked when the kernel runs: for a load in a loop, this
+  /// pass versions the outermost loop the stride is invariant in on the check
+  /// (versionLoopsOnRuntimePitch); otherwise LowerTo2DBlockLoad guards the
+  /// load. The prefetch lowering drops prefetches with an invalid pitch.
+  ///
+  /// Loads only: the 2D block store lowering needs a constant pitch.
+  template <typename OpType>
+  static bool
+  isRuntimeStridePitchAligned(tt::intel::StrideInfo *strideInfo, unsigned dim,
+                              unsigned elemSizeInBytes, int64_t rowElems,
+                              tt::intel::ModuleAxisInfoAnalysis &axisInfo) {
+    if constexpr (!std::is_same_v<OpType, tt::LoadOp>)
+      return false;
+    Value stride = strideInfo ? strideInfo->getStrideValue(dim) : Value();
+    if (!stride || !stride.getType().isIntOrIndex())
+      return false;
+    const tt::AxisInfo *strideAxisInfo = axisInfo.getAxisInfo(stride);
+    if (!strideAxisInfo ||
+        (strideAxisInfo->getDivisibility(0) * elemSizeInBytes) % 16 != 0)
+      return false;
+    return ttgi::isBlockPitchSupported(std::nullopt, /*hasRuntimeStride=*/true,
+                                       rowElems * elemSizeInBytes);
   }
 
   /// A 2D block message carries a single predicate for the whole tile, so

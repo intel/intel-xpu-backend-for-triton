@@ -73,7 +73,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK: scf.for {{.*}} iter_args({{.*}} = %[[POISON]]
     // CHECK: %[[C2:.*]] = arith.constant 2 : i32
     // CHECK: %[[PITCH:.*]] = arith.muli %[[LDA]], %[[C2]] : i32
-    // CHECK: ttig.2d_block_load_from_ptr %{{.*}}, %[[PITCH]], %{{.*}}, %{{.*}} {row_major}
+    // CHECK: %[[LD:.*]] = scf.if %{{.*}} -> (tensor<64x32xf16
+    // CHECK-NEXT: %[[BLK:.*]] = ttig.2d_block_load_from_ptr %{{.*}}, %[[PITCH]], %{{.*}}, %{{.*}} {row_major}
+    // CHECK-NEXT: scf.yield %[[BLK]]
+    // CHECK-NEXT: } else {
+    // CHECK-NEXT: %[[FB:.*]] = tt.load {{[^{]*}} : tensor
+    // CHECK-NEXT: scf.yield %[[FB]]
+    // CHECK: %[[ACC:.*]] = arith.addf %{{.*}}, %[[LD]]
+    // CHECK: tt.store %{{.*}}, %[[ACC]]
     scf.for %t = %c0_i32 to %ntiles step %c1_i32 : i32 {
       %m = arith.muli %t, %c64_i32 : i32
       %ms = tt.splat %m : i32 -> tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>

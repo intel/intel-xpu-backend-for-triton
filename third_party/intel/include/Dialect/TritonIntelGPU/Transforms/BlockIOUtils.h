@@ -193,6 +193,13 @@ Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
                            bool hasRuntimeStride, int64_t fullRowBytes);
 
+/// Build an i1 that is true when the runtime pitch `stride * elemSizeInBytes`
+/// meets the same rules as a constant one (see isBlockPitchSupported): at
+/// least 64 bytes, a multiple of 16 and within 24 bits. Computed in i64, so a
+/// stride that would wrap in i32 fails. Null for a non-integer stride.
+Value materializeRuntimePitchCheck(OpBuilder &builder, Location loc,
+                                   Value stride, unsigned elemSizeInBytes);
+
 /// Build `stride * elemSizeInBytes` as an i32; null for non-integer stride.
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
                             unsigned elemSizeInBytes);
