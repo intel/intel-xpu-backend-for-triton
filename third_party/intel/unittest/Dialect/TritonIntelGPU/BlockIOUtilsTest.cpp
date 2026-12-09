@@ -1810,9 +1810,9 @@ TEST(IsBlockPitchSupportedTest, RuntimePitch) {
 }
 
 // The v_blocks limit shared by getBlockIOLoadTileSize and the
-// triton_gen.2Dblockload verifier. The 64-byte row limit is not reachable from
-// lit: getBlockIOTileSize keeps the tile within 64 bytes per row, and the
-// verifier checks the row width before it.
+// triton_gen.2Dblockload verifier. The verifier cannot reach the 64-byte row
+// limit, as it checks the row width of all blocks before it calls the helper;
+// block-load-v-blocks-elem-size.mlir reaches it through the lowering.
 TEST(Max2DBlockLoadVBlocksTest, Limits) {
   // A row of all blocks holds at most 64 bytes.
   EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(8, 32), 2u);

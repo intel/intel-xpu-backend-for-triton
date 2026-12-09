@@ -26,10 +26,16 @@ namespace ttgi = mlir::triton::gpu::intel;
 
 #define CEIL(A, B) (((A) + (B) - 1) / (B))
 
+// A row of a 2D block load or store holds at most 64 bytes over all its blocks
+// (a prefetch at most 256 bytes with ttig.support_prefetch_256b), and a 2D
+// block message holds at most 4 blocks.
+constexpr unsigned kMax2DBlockBytesPerRow = 64;
+constexpr unsigned kMax2DBlockVBlocks = 4;
+
 unsigned tt::TritonGEN::getMax2DBlockLoadVBlocks(unsigned elemSizeInBits,
                                                  unsigned tileWidth) {
-  constexpr unsigned maxBitsPerRow = 64 * 8;
-  unsigned maxVBlocks = 4;
+  constexpr unsigned maxBitsPerRow = kMax2DBlockBytesPerRow * 8;
+  unsigned maxVBlocks = kMax2DBlockVBlocks;
   if (unsigned bitsPerBlockRow = elemSizeInBits * tileWidth)
     maxVBlocks = std::min(maxVBlocks, maxBitsPerRow / bitsPerBlockRow);
   if (elemSizeInBits == 32)
@@ -107,8 +113,9 @@ static LogicalResult verify2DBlockAddressPayloadRestriction(OpTy op) {
                            std::to_string(maxTileWidth));
   if (tileHeight > 32)
     return op->emitOpError("expecting tile_height to be between 1 and 32");
-  if (vBlocks > 4)
-    return op->emitOpError("expecting v_blocks to be between 1 and 4");
+  if (vBlocks > kMax2DBlockVBlocks)
+    return op->emitOpError("expecting v_blocks to be between 1 and " +
+                           std::to_string(kMax2DBlockVBlocks));
 
   return success();
 }
@@ -143,7 +150,7 @@ static LogicalResult verify2DBlockHWRestriction(OpTy op) {
       (std::is_same_v<OpTy, tt::TritonGEN::Matrix2DBlockPrefetchOp> &&
        isPrefetch256BSupported)
           ? (256 * 8)
-          : (64 * 8);
+          : (kMax2DBlockBytesPerRow * 8);
 
   if (elemSizeInBits * tileWidth * vBlocks > maxBitsPerOpPerRow)
     return op->emitOpError(
@@ -514,7 +521,8 @@ LogicalResult tt::TritonGEN::Matrix2DBlockPrefetchOp::verify() {
   auto m = this->getOperation()->getParentOfType<ModuleOp>();
   bool isPrefetch256BSupported =
       m->hasAttr(ttgi::TritonIntelGPUDialect::getSupportPrefetch256BAttrName());
-  unsigned maxBitsPerOpPerRow = isPrefetch256BSupported ? (256 * 8) : (64 * 8);
+  unsigned maxBitsPerOpPerRow =
+      isPrefetch256BSupported ? (256 * 8) : (kMax2DBlockBytesPerRow * 8);
 
   unsigned tileWidth = getTileWidth();
   unsigned vBlocks = getVBlocks();
