@@ -1,6 +1,7 @@
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=NEG
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=DPAS
+// RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=NOSCALE
 
 // COM: bf16 x mxfp4 tt.dot_scaled on a target without block-scaled DPAS, with the operand and scale layouts that
 // COM: AccelerateMatmul gives it: A has the bf16 DPAS operand layout, B the layout of the bf16 B operand with each pair
@@ -84,13 +85,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, ttg.tar
   // CHECK: llvm.trunc [[HI]] : i32 to i16
   // COM: One multiply per decoded value (2 x 4 B operands of 16 values per lane), half as many as with scales.
   // NEG-LABEL: llvm.func spir_kernelcc @emulated_bf16_fp4_dot_scaled_no_scale(
-  // NEG-NOT: llvm.intr.umax
-  // NEG-NOT: llvm.select
   // NEG-COUNT-128: llvm.fmul {{%.*}}, {{%.*}} {triton_gen.keep_fp_math} : f32
   // NEG-NOT: llvm.fmul
-  // NEG-NOT: llvm.intr.umax
-  // NEG-NOT: llvm.select
   // NEG: llvm.return
+  // COM: No scale factor anywhere in the function, including between the multiplies counted above.
+  // NOSCALE-LABEL: llvm.func spir_kernelcc @emulated_bf16_fp4_dot_scaled_no_scale(
+  // NOSCALE-NOT: llvm.intr.umax
+  // NOSCALE-NOT: llvm.select
+  // NOSCALE: llvm.return
   // DPAS-LABEL: llvm.func spir_kernelcc @emulated_bf16_fp4_dot_scaled_no_scale(
   // DPAS-COUNT-16: triton_gen.dpas {{.*}} {pa = bf16, pb = bf16, rc = 8} : (vector<8xf32>, vector<8xi16>, vector<8xi32>) -> vector<8xf32>
   // DPAS-NOT: triton_gen.dpas
