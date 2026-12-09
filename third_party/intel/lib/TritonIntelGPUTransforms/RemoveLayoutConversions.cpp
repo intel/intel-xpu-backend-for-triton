@@ -1627,13 +1627,23 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // Rewriting a user whose other operands are not available in `layout`
     // converts each of them, so propagating into it trades the user's convert
     // for one per operand and leaves the rest of its slice in both layouts.
+    // An operand is available if it is propagated to `layout`, has a remat in
+    // it, or is a value whose convert canonicalization folds away: a splat, a
+    // make_range or a splat constant. A remat that does not dominate the user
+    // is a convert that survived its own remat; getValueAs converts the operand
+    // again and CSE merges the two converts.
     // Still propagate through a user whose results already have a remat in
-    // `layout`: forwardPropagateRemat does not rewrite it, and its users can
-    // reuse that remat.
+    // `layout`: forwardPropagateRemat does not rewrite it, so its users are
+    // still propagated.
     auto isAvailable = [&](Value operand) {
-      return !isa<RankedTensorType>(operand.getType()) ||
-             values.contains(operand) || getRematValue(operand, layout) ||
-             isa_and_nonnull<arith::ConstantOp>(operand.getDefiningOp());
+      if (!isa<RankedTensorType>(operand.getType()) ||
+          values.lookup(operand) == layout || getRematValue(operand, layout))
+        return true;
+      Operation *def = operand.getDefiningOp();
+      if (isa_and_nonnull<tt::SplatOp, tt::MakeRangeOp>(def))
+        return true;
+      auto cst = dyn_cast_or_null<arith::ConstantOp>(def);
+      return cst && isa<SplatElementsAttr>(cst.getValue());
     };
     auto hasRemat = [&](Value result) {
       return static_cast<bool>(getRematValue(result, layout));

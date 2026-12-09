@@ -318,3 +318,81 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// COM: As @select_with_scalar_condition, but the bound is a runtime scalar, as Inductor emits under dynamic shapes
+// COM: (`tmp < ks0`). The splat's convert folds into a splat, so the compare follows the index into the load's
+// COM: layout.
+// CHECK-LABEL: tt.func public @splat_bound
+// CHECK-COUNT-1: tt.make_range
+// CHECK-NOT:     tt.make_range
+// CHECK:         tt.return
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 16], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 32], warpsPerCTA = [2, 8], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @splat_bound(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %n: i32) {
+    %bound = tt.splat %n : i32 -> tensor<1x2048xi32, #blocked>
+    %0 = tt.make_range {end = 2048 : i32, start = 0 : i32} : tensor<2048xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<2048xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x2048xi32, #blocked>
+    %2 = arith.cmpi slt, %1, %bound : tensor<1x2048xi32, #blocked>
+    tt.assert %2, "oob" : tensor<1x2048xi1, #blocked>
+    %3 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x2048x!tt.ptr<f16>, #blocked>
+    %4 = tt.addptr %3, %1 : tensor<1x2048x!tt.ptr<f16>, #blocked>, tensor<1x2048xi32, #blocked>
+    %5 = ttg.convert_layout %4 : tensor<1x2048x!tt.ptr<f16>, #blocked> -> tensor<1x2048x!tt.ptr<f16>, #blocked1>
+    %6 = tt.load %5 : tensor<1x2048x!tt.ptr<f16>, #blocked1>
+    tt.print " " {hex = false, isSigned = array<i32: 0>} : %6 : tensor<1x2048xf16, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: The compare's other operand is a tt.make_range, whose convert folds into a make_range: the compare follows the
+// COM: index into the load's layout, and only the index and the bound are made.
+// CHECK-LABEL: tt.func public @make_range_bound
+// CHECK-COUNT-2: tt.make_range
+// CHECK-NOT:     tt.make_range
+// CHECK:         tt.return
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [16], order = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [16], order = [0]}>
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @make_range_bound(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    %0 = tt.make_range {end = 2048 : i32, start = 0 : i32} : tensor<2048xi32, #blocked>
+    %bound = tt.make_range {end = 2049 : i32, start = 1 : i32} : tensor<2048xi32, #blocked>
+    %1 = arith.cmpi slt, %0, %bound : tensor<2048xi32, #blocked>
+    tt.assert %1, "oob" : tensor<2048xi1, #blocked>
+    %2 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<2048x!tt.ptr<f16>, #blocked>
+    %3 = tt.addptr %2, %0 : tensor<2048x!tt.ptr<f16>, #blocked>, tensor<2048xi32, #blocked>
+    %4 = ttg.convert_layout %3 : tensor<2048x!tt.ptr<f16>, #blocked> -> tensor<2048x!tt.ptr<f16>, #blocked1>
+    %5 = tt.load %4 : tensor<2048x!tt.ptr<f16>, #blocked1>
+    tt.print " " {hex = false, isSigned = array<i32: 0>} : %5 : tensor<2048xf16, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: The bound is a constant that is not a splat. Its convert does not fold, so the compare stays in the assert's
+// COM: layout and the index is computed in both layouts, with no convert.
+// CHECK-LABEL: tt.func public @non_splat_constant_bound
+// CHECK-COUNT-2: tt.make_range
+// CHECK-NOT:     tt.make_range
+// CHECK:         tt.return
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [2, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @non_splat_constant_bound(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    %bound = arith.constant dense<[[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]]> : tensor<1x32xi32, #blocked>
+    %0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x32xi32, #blocked>
+    %2 = arith.cmpi slt, %1, %bound : tensor<1x32xi32, #blocked>
+    tt.assert %2, "oob" : tensor<1x32xi1, #blocked>
+    %3 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x32x!tt.ptr<f16>, #blocked>
+    %4 = tt.addptr %3, %1 : tensor<1x32x!tt.ptr<f16>, #blocked>, tensor<1x32xi32, #blocked>
+    %5 = ttg.convert_layout %4 : tensor<1x32x!tt.ptr<f16>, #blocked> -> tensor<1x32x!tt.ptr<f16>, #blocked1>
+    %6 = tt.load %5 : tensor<1x32x!tt.ptr<f16>, #blocked1>
+    tt.print " " {hex = false, isSigned = array<i32: 0>} : %6 : tensor<1x32xf16, #blocked1>
+    tt.return
+  }
+}
