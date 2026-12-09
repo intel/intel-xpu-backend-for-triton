@@ -210,13 +210,23 @@ jobs:
           submodules: recursive
           path: benchmark
 
+      # actions/checkout clones only inside the checkout. Keep the tree out of it, like the PyTorch tree: a process
+      # left behind with a file of it open would block the next job's checkout. Next to PyTorch, the tree is also
+      # where benchmarks/dynamo/torchbench.py looks for it (../benchmark).
+      - name: Move pytorch benchmark to the workspace
+        if: inputs.suite == 'all' || inputs.suite == 'torchbench'
+        shell: bash
+        run: |
+          rm -rf ${{ env.NEW_WORKSPACE_BASH }}/benchmark
+          mv -T benchmark ${{ env.NEW_WORKSPACE_BASH }}/benchmark
+
       - name: Install pytorch benchmark
         if: inputs.suite == 'all' || inputs.suite == 'torchbench'
         run: |
           ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           bash -c '
-          cd benchmark
+          cd ${{ env.NEW_WORKSPACE_BASH }}/benchmark
           if [[ "${{ inputs.only_one_model }}" ]]; then
             python install.py "${{ inputs.only_one_model }}"
           else
