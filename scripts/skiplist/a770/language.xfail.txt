@@ -44,3 +44,4 @@ python/test/unit/language/test_core.py::test_indirect_load[float64]
 python/test/unit/language/test_core.py::test_indirect_store[float64]
 python/test/unit/language/test_core.py::test_strided_load[float64]
 python/test/unit/language/test_core.py::test_strided_store[float64]
+python/test/unit/language/test_annotations.py::test_float_annotation[r"dtype1[2-5]-"]@regexp
