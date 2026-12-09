@@ -11,6 +11,8 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Intrinsics.h"
 #include <map>
+#include <type_traits>
+#include <utility>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -390,6 +392,33 @@ static void declareConvergentMma(Operation *mma, llvm::Intrinsic::ID intrinsic,
   func.setConvergent(true);
 }
 
+// TODO (akhilgoe): LLVM added an optional `kind` attribute to nvvm.mma.sync and
+// a matching getIntrinsicID parameter. This is similar to
+// 499fef53942f7b879700e3e8e4518cb2d77aaadc. Drop this fallback in the next
+// update. Keeping this now to avoid breaking current and future builds with
+// different LLVM versions.
+template <typename OpT, typename = void> struct HasMmaKind : std::false_type {};
+template <typename OpT>
+struct HasMmaKind<OpT, std::void_t<decltype(std::declval<OpT &>().getKind())>>
+    : std::true_type {};
+
+template <typename OpT>
+static llvm::Intrinsic::ID getMmaIntrinsicID(OpT mma, ArrayRef<int64_t> shape) {
+  if constexpr (HasMmaKind<OpT>::value)
+    return OpT::getIntrinsicID(shape[0], shape[1], shape[2], mma.getB1Op(),
+                               mma.getIntOverflowBehavior(), mma.getKind(),
+                               mma.getLayoutA(), mma.getLayoutB(),
+                               *mma.getMultiplicandAPtxType(),
+                               *mma.getMultiplicandBPtxType(),
+                               mma.accumPtxType(), mma.resultPtxType());
+  else
+    return OpT::getIntrinsicID(shape[0], shape[1], shape[2], mma.getB1Op(),
+                               mma.getIntOverflowBehavior(), mma.getLayoutA(),
+                               mma.getLayoutB(), *mma.getMultiplicandAPtxType(),
+                               *mma.getMultiplicandBPtxType(),
+                               mma.accumPtxType(), mma.resultPtxType());
+}
+
 using EmitMmaCallback = std::function<Value(
     int b, int m, int n, int k, unsigned numMmaRets, unsigned colsPerThread,
     unsigned batchOffset, ValueTableV2 &ha, ValueTableV2 &hb,
@@ -544,11 +573,7 @@ LogicalResult convertMMAWithType(DotOpInterface op, Value llvmA, Value llvmB,
     auto mma = NVVM::MmaOp::create(rewriter, op.getLoc(), resultTy, aOperands,
                                    bOperands, cOperands, shape, std::nullopt,
                                    intOverflow, ptxTypes, std::nullopt);
-    auto intrinsic = NVVM::MmaOp::getIntrinsicID(
-        shape[0], shape[1], shape[2], mma.getB1Op(),
-        mma.getIntOverflowBehavior(), mma.getLayoutA(), mma.getLayoutB(),
-        *mma.getMultiplicandAPtxType(), *mma.getMultiplicandBPtxType(),
-        mma.accumPtxType(), mma.resultPtxType());
+    auto intrinsic = getMmaIntrinsicID(mma, shape);
     declareConvergentMma(mma, intrinsic, rewriter);
     return mma.getResult();
   };
