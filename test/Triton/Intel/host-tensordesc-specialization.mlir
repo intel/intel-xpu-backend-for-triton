@@ -32,6 +32,7 @@ module {
 // CHECK-SAME: %[[ORIG_STRIDE1:[^:]*]]: i64
 // CHECK: %[[C1:.*]] = arith.constant 1 : i64
 // CHECK: tt.make_tensor_descriptor %[[PTR]], [%[[ORIG_SHAPE0]], %[[ORIG_SHAPE1]]], [%[[ORIG_STRIDE0]], %[[C1]]]
+// CHECK-NOT: scf.if
 
 // -----
 
@@ -49,6 +50,7 @@ module {
 
 // CHECK-LABEL: @padding
 // CHECK: tt.make_tensor_descriptor %{{.*}}, [%{{.*}}, %{{.*}}], [%{{.*}}, %{{.*}}] {padding = 2 : i32}
+// CHECK-NOT: scf.if
 
 // -----
 
@@ -103,3 +105,133 @@ module {
 
 // CHECK-LABEL: @host_desc_fp4x2_rank1
 // CHECK-SAME: %{{[^:]*}}: !tt.ptr<!tt.fp4e2m1x2> {tt.divisibility = 16 : i32}
+
+// -----
+
+// Test that without a specialization key the padding and TF32 rounding come
+// from the runtime i1 arguments.
+module {
+  tt.func public @runtime_flags(
+      %arg0: !tt.tensordesc<128x64xf32>,
+      %arg1: i32, %arg2: i32,
+      %arg3: i64, %arg4: i64) -> tensor<128x64xf32> {
+    %c0 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %arg0[%c0, %c0] : !tt.tensordesc<128x64xf32> -> tensor<128x64xf32>
+    tt.return %0 : tensor<128x64xf32>
+  }
+}
+
+// CHECK-LABEL: @runtime_flags
+// CHECK-SAME: %{{[^:]*}}: !tt.ptr<f32> {tt.divisibility = 16 : i32}
+// CHECK-SAME: %[[SH0:[^:]*]]: i64, %[[SH1:[^:]*]]: i64, %{{[^:]*}}: i64, %{{[^:]*}}: i64,
+// CHECK-SAME: %[[PAD:[^:]*]]: i1, %[[ROUND:[^:]*]]: i1
+// CHECK-DAG: %[[NAN:.*]] = arith.constant dense<0x7FC00000> : tensor<128x64xf32>
+// CHECK: %[[LOAD:.*]] = tt.descriptor_load
+// CHECK: %[[PADDED:.*]] = scf.if %[[PAD]]
+// CHECK: tt.splat %[[SH0]]
+// CHECK: tt.splat %[[SH1]]
+// CHECK: arith.select %{{.*}}, %[[LOAD]], %[[NAN]]
+// CHECK: } else {
+// CHECK-NEXT: scf.yield %[[LOAD]]
+// CHECK: %[[ROUNDED:.*]] = scf.if %[[ROUND]]
+// CHECK: tt.bitcast %[[PADDED]]
+// CHECK: } else {
+// CHECK-NEXT: scf.yield %[[PADDED]]
+// CHECK: tt.return %[[ROUNDED]]
+
+// -----
+
+// Test that unspecialized FP8 descriptors honour runtime NaN padding (no TF32 branch).
+module {
+  tt.func public @runtime_flags_fp8(
+      %arg0: !tt.tensordesc<128x64xf8E5M2>,
+      %arg1: i32, %arg2: i32,
+      %arg3: i64, %arg4: i64) -> tensor<128x64xf8E5M2> {
+    %c0 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %arg0[%c0, %c0] : !tt.tensordesc<128x64xf8E5M2> -> tensor<128x64xf8E5M2>
+    tt.return %0 : tensor<128x64xf8E5M2>
+  }
+}
+
+// CHECK-LABEL: @runtime_flags_fp8
+// CHECK-SAME: %[[PAD:[^:]*]]: i1, %{{[^:]*}}: i1
+// CHECK-DAG: %[[NAN:.*]] = arith.constant dense<0x7E> : tensor<128x64xf8E5M2>
+// CHECK: %[[LOAD:.*]] = tt.descriptor_load
+// CHECK: %[[PADDED:.*]] = scf.if %[[PAD]]
+// CHECK: arith.select %{{.*}}, %[[LOAD]], %[[NAN]] : tensor<128x64xi1>, tensor<128x64xf8E5M2>
+// CHECK: } else {
+// CHECK-NEXT: scf.yield %[[LOAD]]
+// CHECK-NOT: scf.if
+// CHECK: tt.return %[[PADDED]]
+
+// -----
+
+// Test that unspecialized integer descriptors emit neither NaN padding nor TF32 branches.
+module {
+  tt.func public @runtime_flags_int(
+      %arg0: !tt.tensordesc<128x64xi32>,
+      %arg1: i32, %arg2: i32,
+      %arg3: i64, %arg4: i64) -> tensor<128x64xi32> {
+    %c0 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %arg0[%c0, %c0] : !tt.tensordesc<128x64xi32> -> tensor<128x64xi32>
+    tt.return %0 : tensor<128x64xi32>
+  }
+}
+
+// CHECK-LABEL: @runtime_flags_int
+// CHECK: %[[LOAD:.*]] = tt.descriptor_load
+// CHECK-NOT: scf.if
+// CHECK: tt.return %[[LOAD]]
+
+
+// -----
+
+// Test that an unspecialized rank-reducing descriptor_load honours both runtime
+// NaN padding (reshaped mask) and TF32 rounding.
+module {
+  tt.func public @runtime_flags_rank_reducing(
+      %arg0: !tt.tensordesc<1x16x32xf32>,
+      %arg1: i32, %arg2: i32, %arg3: i32,
+      %arg4: i64, %arg5: i64, %arg6: i64) -> tensor<16x32xf32> {
+    %c0 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %arg0[%c0, %c0, %c0] : !tt.tensordesc<1x16x32xf32> -> tensor<16x32xf32>
+    tt.return %0 : tensor<16x32xf32>
+  }
+}
+
+// CHECK-LABEL: @runtime_flags_rank_reducing
+// CHECK-SAME: %[[PAD:[^:]*]]: i1, %[[ROUND:[^:]*]]: i1
+// CHECK: %[[LOAD:.*]] = tt.descriptor_load {{.*}} -> tensor<16x32xf32>
+// CHECK: %[[PADDED:.*]] = scf.if %[[PAD]] -> (tensor<16x32xf32>)
+// CHECK: tt.reshape {{.*}} : tensor<1x16x32xi1> -> tensor<16x32xi1>
+// CHECK: arith.select
+// CHECK: %[[ROUNDED:.*]] = scf.if %[[ROUND]] -> (tensor<16x32xf32>)
+// CHECK: tt.bitcast %[[PADDED]]
+// CHECK: tt.return %[[ROUNDED]]
+
+// -----
+
+// Test that a loop swapping between two host descriptors does not synthesize
+// a single MakeTensorDescOp (falls back to pointer lowering instead).
+module {
+  tt.func public @for_swapped_descriptor(
+      %d0: !tt.tensordesc<16x32xf16>,
+      %s00: i32, %s01: i32, %t00: i64, %t01: i64,
+      %d1: !tt.tensordesc<16x32xf16>,
+      %s10: i32, %s11: i32, %t10: i64, %t11: i64,
+      %n: i32) -> tensor<16x32xf16> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %init = arith.constant dense<0.0> : tensor<16x32xf16>
+    %res:2 = scf.for %i = %c0 to %n step %c1 iter_args(%cur = %d0, %acc = %init)
+        -> (!tt.tensordesc<16x32xf16>, tensor<16x32xf16>) : i32 {
+      %v = tt.descriptor_load %cur[%c0, %c0] : !tt.tensordesc<16x32xf16> -> tensor<16x32xf16>
+      scf.yield %d1, %v : !tt.tensordesc<16x32xf16>, tensor<16x32xf16>
+    }
+    tt.return %res#1 : tensor<16x32xf16>
+  }
+}
+
+// CHECK-LABEL: @for_swapped_descriptor
+// CHECK-NOT: tt.make_tensor_descriptor
+// CHECK-NOT: tt.descriptor_load

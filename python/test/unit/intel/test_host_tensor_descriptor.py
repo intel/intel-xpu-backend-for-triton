@@ -603,3 +603,85 @@ def test_host_descriptor_bool_copy(device):
     ttgir = kernel.asm["ttgir"]
     assert "tt.descriptor_load" in ttgir and "tt.descriptor_store" in ttgir, "expected descriptor-native ops"
     assert "ttig.block_io" not in ttgir, "expected the generic descriptor path"
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32, torch.float8_e5m2, torch.float8_e4m3fn])
+@pytest.mark.parametrize("padding", ["zero", "nan"])
+def test_unspecialized_host_descriptor_runtime_padding(dtype, padding, monkeypatch, device):
+    """Unspecialized host descriptors (attrs={}) must honour runtime padding on GPU, including FP8 NaN."""
+    from triton.compiler import ASTSource
+
+    # Keep launcher variant specialization off so this exercises the unspecialized kernel out of tree too.
+    monkeypatch.setenv("TRITON_INTEL_HOST_DESC_VARIANTS", "0")
+
+    @triton.jit
+    def copy_kernel(desc, out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+        tile = desc.load([0, 0])
+        offs_m = tl.arange(0, BLOCK_M)[:, None]
+        offs_n = tl.arange(0, BLOCK_N)[None, :]
+        tl.store(out_ptr + offs_m * BLOCK_N + offs_n, tile)
+
+    M, N, BM, BN = 11, 20, 16, 32
+    # Allocate a 16-byte-aligned row stride (BN=32) and slice columns to N so OOB elements exist.
+    src = torch.arange(M * BN, device=device, dtype=torch.float32).reshape(M, BN).to(dtype)[:, :N]
+    desc = TensorDescriptor.from_tensor(src, [BM, BN], padding=padding)
+    out = torch.empty((BM, BN), device=device, dtype=dtype)
+
+    type_name = {
+        torch.float16: "fp16",
+        torch.float32: "fp32",
+        torch.float8_e5m2: "fp8e5",
+        torch.float8_e4m3fn: "fp8e4nv",
+    }[dtype]
+    ast_src = ASTSource(
+        copy_kernel,
+        signature={"desc": f"tensordesc<{type_name}[{BM},{BN}]>", "out_ptr": f"*{type_name}"},
+        constexprs={"BLOCK_M": BM, "BLOCK_N": BN},
+        attrs={},
+    )
+    k = triton.compile(ast_src)
+    k[(1, 1, 1)](desc, out)
+
+    out_f = out.to(torch.float32)
+    torch.testing.assert_close(out_f[:M, :N], src.to(torch.float32), rtol=0, atol=0)
+    oob = torch.ones((BM, BN), device=device, dtype=torch.bool)
+    oob[:M, :N] = False
+    if padding == "nan":
+        assert torch.isnan(out_f[oob]).all()
+    else:
+        assert (out_f[oob] == 0).all()
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.parametrize("round_f32_to_tf32", [False, True])
+def test_unspecialized_host_descriptor_runtime_tf32(round_f32_to_tf32, monkeypatch, device):
+    """Unspecialized host descriptors (attrs={}) must honour runtime round_f32_to_tf32 on GPU."""
+    from triton.compiler import ASTSource
+
+    monkeypatch.setenv("TRITON_INTEL_HOST_DESC_VARIANTS", "0")
+
+    @triton.jit
+    def copy_kernel(desc, out_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+        tile = desc.load([0, 0])
+        offs_m = tl.arange(0, BLOCK_M)[:, None]
+        offs_n = tl.arange(0, BLOCK_N)[None, :]
+        tl.store(out_ptr + offs_m * BLOCK_N + offs_n, tile)
+
+    BM, BN = 16, 32
+    # 1.0 + 2^-20 differs from its TF32 rounding (1.0).
+    src = torch.full((BM, BN), 1.0 + 2.0**-20, device=device, dtype=torch.float32)
+    desc = TensorDescriptor.from_tensor(src, [BM, BN], round_f32_to_tf32=round_f32_to_tf32)
+    out = torch.empty((BM, BN), device=device, dtype=torch.float32)
+
+    ast_src = ASTSource(
+        copy_kernel,
+        signature={"desc": f"tensordesc<fp32[{BM},{BN}]>", "out_ptr": "*fp32"},
+        constexprs={"BLOCK_M": BM, "BLOCK_N": BN},
+        attrs={},
+    )
+    k = triton.compile(ast_src)
+    k[(1, 1, 1)](desc, out)
+
+    expected = torch.ones_like(src) if round_f32_to_tf32 else src
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
