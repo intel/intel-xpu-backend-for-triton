@@ -1,4 +1,3 @@
-import ast
 import binascii
 import hashlib
 import importlib.util
@@ -9,7 +8,6 @@ from pathlib import Path
 from typing import List
 
 import triton
-from triton._internal_testing import is_xpu
 import triton.backends
 
 
@@ -22,11 +20,8 @@ class CompileArgs:
     kernel_name: str = ''
     signature: str = ''
     grid: str = ''
-    grf_mode: str = ''
-    generate_native_code: bool = False
     target: str | None = None
     num_warps: int = 1
-    threads_per_warp: int = 32
     num_stages: int = 3
     out_name: str | None = None
     out_path: Path | None = None
@@ -71,27 +66,15 @@ def main():
         help="The target to compile towards, in format of '<backend>:<arch>:<warp-size>'; "
         "e.g., 'cuda:80:32', 'hip:gfx942:64'. Default to None, which means using current machine's GPU target")
     parser.add_argument("--num-warps", "-w", type=int, default=1, help="Number of warps to launch the kernel")
-    parser.add_argument("--threads-per-warp", "-tpw", type=int, default=32, help="Number of threads per warp")
     parser.add_argument("--num-stages", "-ns", type=int, default=3,
                         help="Number of stages (meta-parameter of the kernel)")
     parser.add_argument("--out-name", "-on", type=str, default=None, help="Out name for the compiled kernel")
     parser.add_argument("--out-path", "-o", type=Path, default=None, help="Out filename")
     parser.add_argument("--signature", "-s", type=str, help="Signature of the kernel", required=True)
     parser.add_argument("--grid", "-g", type=str, help="Launch grid of the kernel", required=True)
-    parser.add_argument("--grf-mode", "-gm", type=str, default="256", help="Determine spv build flags")
-    parser.add_argument("--generate-native-code", "-gnc", action="store_true",
-                        help="Generate native binary instead of SPV for XPU")
     cli_args = parser.parse_args()
     args = CompileArgs(**vars(cli_args))  # A sanity check to ensure class CompileArgs is updated as well.
     compile_kernel(args)
-
-
-def parse_target(target: str) -> triton.backends.compiler.GPUTarget:
-    # An XPU arch is a property dict whose repr contains ':', so rejoin the middle fields.
-    backend, *arch, warp_size = target.split(":")
-    arch = ":".join(arch)
-    return triton.backends.compiler.GPUTarget(backend,
-                                              ast.literal_eval(arch) if arch[0] == "{" else arch, int(warp_size))
 
 
 def compile_kernel(args: CompileArgs):
@@ -151,17 +134,12 @@ def compile_kernel(args: CompileArgs):
     attrs = {k: [["tt.divisibility", 16]] for k, v in hints.items() if v == 16}
     kernel.create_binder()
     src = kernel.ASTSource(fn=kernel, constexprs=constants, signature=signature, attrs=attrs)
-    target = parse_target(args.target) if args.target else triton.runtime.driver.active.get_current_target()
+    target = triton.backends.compiler.GPUTarget(*args.target.split(":")) \
+        if args.target else triton.runtime.driver.active.get_current_target()
     backend = triton.compiler.make_backend(target)
     kwargs = {"num_warps": args.num_warps, "num_stages": args.num_stages}
-    if is_xpu():
-        kwargs = {
-            "num_warps": args.num_warps, "num_stages": args.num_stages, "threads_per_warp": args.threads_per_warp,
-            "grf_mode": args.grf_mode, "generate_native_code": args.generate_native_code
-        }
     options = backend.parse_options(kwargs)
     ccinfo = triton.compile(src, target=target, options=options.__dict__)
-    args.threads_per_warp = ccinfo.metadata.threads_per_warp
 
     if getattr(ccinfo.metadata, "global_scratch_size", 0) > 0:
         raise RuntimeError("AOT compiling kernels with global scratch requirements is not yet implemented")
@@ -190,16 +168,12 @@ def compile_kernel(args: CompileArgs):
         if hints.get((i, ), None) == 16:
             suffix += f'{i}d'
     func_name = '_'.join([out_name, sig_hash, suffix])
-    binary_ext = getattr(ccinfo.metadata, "binary_ext", backend.binary_ext)
-    asm = ccinfo.asm[binary_ext]  # store binary data once
+    asm = ccinfo.asm[backend.binary_ext]  # store binary data once
 
     hex_ = str(binascii.hexlify(asm))[2:-1]
 
     ty_to_cpp = triton.runtime.driver.active.map_python_to_cpp_type
     backend_name = target.backend
-    if is_xpu():
-        # instead of "xpu"
-        backend_name = "intel"
 
     params = {
         "kernel_name": func_name,
@@ -221,23 +195,6 @@ def compile_kernel(args: CompileArgs):
         "warp_size": target.warp_size,
         "backend_name": backend_name,
     }
-    if is_xpu():
-        if args.generate_native_code:
-            format_name = "native"
-        else:
-            format_name = "spirv"
-        # Eventless kernel submission requires a rolling (non-LTS) driver; the AOT
-        # stub is generated for this specific target, so bake the decision in now
-        # rather than deferring to a runtime check in the generated C++.
-        is_lts = backend.properties["is_lts"]
-        params |= {
-            "arg_types": ", ".join(ty_to_cpp(arg) for arg in arg_types_not_1),
-            "grf_mode": args.grf_mode,
-            "build_flags": ccinfo.metadata.build_flags,
-            "threads_per_warp": args.threads_per_warp,
-            "format_name": format_name,
-            "eventless_submit_define": "" if is_lts else "#define ENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT",
-        }
     output_files = []
     template_dir = Path(__file__).parent / "extra" / backend_name
     for template_path in template_dir.glob('compile.*'):

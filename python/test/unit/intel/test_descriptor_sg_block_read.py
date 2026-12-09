@@ -134,7 +134,7 @@ declare spir_func i32 @_Z29intel_sub_group_block_read_uiPU3AS1j(ptr addrspace(1)
 
 
 def test_cache_control_decorates_block_read_pointer():
-    from triton._C.libtriton import intel
+    from triton.backends.intel.native import intel
     spirv, _ = intel.translate_to_spirv(_BLOCK_READ_CACHE_CONTROL_IR, False, {})
     words = struct.unpack(f"<{len(spirv) // 4}I", spirv)
     decorated, read_ptrs = set(), []

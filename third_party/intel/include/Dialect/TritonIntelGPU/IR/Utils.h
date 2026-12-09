@@ -11,6 +11,7 @@
 
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Operation.h"
@@ -67,7 +68,8 @@ inline LLVM::cconv::CConv getRequiredCConv(CallOpInterface callOp) {
 
 /// Whether to lower `tt.scan` to the hardware sub-group scan builtin.
 inline bool isSubgroupScanEnabled() {
-  return tools::isEnvValueBool(tools::getStrEnv("TRITON_INTEL_SUBGROUP_SCAN"))
+  return tools::isEnvValueBool(
+             mlir::triton::intel_env::getStrEnv("TRITON_INTEL_SUBGROUP_SCAN"))
       .value_or(true);
 }
 

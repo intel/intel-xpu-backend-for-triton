@@ -82,6 +82,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // COM: that sequence gets the barrier too.
 #mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot1 = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_2d_block_io, ttig.target_arch = "spir64", ttig.fast_math} {
   // CHECK-LABEL: @fp8_upcast_from_block_load_times_scale_fast_math
   tt.func public @fp8_upcast_from_block_load_times_scale_fast_math(%arg0: !tt.ptr<f8E4M3FN>, %arg1: i32 {tt.divisibility = 64 : i32}, %arg2: i32 {tt.divisibility = 64 : i32}, %s: f16) -> tensor<64x16xf16, #dot1> {
@@ -90,7 +91,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     %c64_i32 = arith.constant 64 : i32
     %desc = tt.make_tensor_descriptor %arg0, [%c64_i32, %c64_i32], [%c64_i64, %c1_i64] : <f8E4M3FN>, <16x64xf8E4M3FN>
     // CHECK: triton_gen.2Dblockload {{.*}} {elem_size_in_bits = 32, {{.*}} transpose = true
-    %x = tt.descriptor_load %desc[%arg1, %arg2] {ttig.block_io = "column_major"} : !tt.tensordesc<16x64xf8E4M3FN> -> tensor<64x16xf8E4M3FN, #dot1>
+    %bt1 = tt.descriptor_load %desc[%arg1, %arg2] {ttig.block_io = "row_major"} : !tt.tensordesc<16x64xf8E4M3FN> -> tensor<16x64xf8E4M3FN, #linear_t0>
+    %x = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<16x64xf8E4M3FN, #linear_t0> -> tensor<64x16xf8E4M3FN, #dot1>
     // CHECK: [[T:%.*]] = llvm.trunc {{%.*}} : i32 to i16
     // CHECK: [[M:%.*]] = llvm.fmul {{%.*}} : f16
     // CHECK-NEXT: [[MI:%.*]] = llvm.bitcast [[M]] : f16 to i16

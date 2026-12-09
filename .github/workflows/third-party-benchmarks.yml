@@ -8,6 +8,8 @@ on:
       - .github/workflows/third-party-benchmarks.yml
       - scripts/sglang/sglang-pin.txt
       - benchmarks/third_party/liger/liger-pin.txt
+      - benchmarks/third_party/liger/liger-fix.patch
+      - benchmarks/third_party/liger/run_benchmarks.sh
   workflow_dispatch:
     inputs:
       runner_label:
@@ -59,7 +61,7 @@ jobs:
     runs-on:
       - linux
       - gpu
-      - ${{ inputs.runner_label || 'max1550' }}
+      - ${{ inputs.runner_label || 'b60' }}
     timeout-minutes: 720
     defaults:
       run:
@@ -127,7 +129,7 @@ jobs:
       - name: Install benchmark dependencies
         id: install
         run: |
-          pip install transformers 'pandas<3.0' pytest
+          pip install 'transformers<5.25' 'pandas<3.0' pytest
 
       - name: Install benchmarks
         id: install-benchmarks

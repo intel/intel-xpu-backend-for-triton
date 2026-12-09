@@ -1,5 +1,6 @@
 // RUN: triton-opt %s -split-input-file -test-register-pressure | FileCheck %s
 // RUN: triton-opt %s -split-input-file -test-register-pressure=per-op | FileCheck %s --check-prefix=PEROP
+// RUN: triton-opt %s -split-input-file -test-register-pressure=model-allocation | FileCheck %s --check-prefix=ALLOC
 
 // The test pass prints the bare function name, then the analysis report, then
 // the IR. Anchor CHECK-LABEL on the pass's bare-name line so the report checks
@@ -80,8 +81,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32}
 // COM: report cannot name one. All values here are i32 = 4 bytes, so the figures
 // COM: are checkable by hand -- and they have to be checked, because the
 // COM: whole-function peak gate in HoistLayoutConversions prices an insertion
-// COM: point with this primitive and would silently mis-price it if it regressed
-// COM: to `pressureAt`.
+// COM: point with `pressureBeforeWith`, which `pressureBefore` calls with no
+// COM: extra value, and would silently mis-price it if it regressed to
+// COM: `pressureAt`.
 // COM: Each figure is the pressure across the program point the named operation
 // COM: follows, so the sequence also pins where values die.
 // PEROP-LABEL: scalar_only_block
@@ -326,6 +328,13 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // COM: %v is the loop init and is also read after the loop, so it stays
 // COM: charged through the body.
+// COM: ALLOC: %x takes the registers of %acc, which dies at it, so the body
+// COM: peak is {%acc or %x, %v} = 1024 instead of {%acc, %x, %v} = 1536.
+// ALLOC-LABEL: loop_init_read_after_loop
+// ALLOC-NEXT: Register Pressure Analysis (per-thread bytes):
+// ALLOC-NEXT: Peak over all blocks in tt.func: 1024 bytes
+// ALLOC-NEXT: Block {{.*}} in scf.for: peak = 1024 bytes, live-in = 0 bytes
+// ALLOC-NEXT: Block {{.*}} in tt.func: peak = 1024 bytes, live-in = 0 bytes
 #blocked9 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: loop_init_read_after_loop
@@ -437,5 +446,83 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32}
       scf.yield %dot : tensor<256x16xf32, #dpasnospan>
     }
     tt.return %result : tensor<256x16xf32, #dpasnospan>
+  }
+}
+
+// -----
+
+// COM: Views share their root's registers. %0 and %1 cost %arg0 (32 B), also
+// COM: where %arg0 itself is dead. Default peak at the addf: {%1, %arg1, %2} =
+// COM: 1536. ALLOC: reading {%arg0 via %1, %arg1} = 544, leaving {%2} = 512.
+// COM: No value here is lane-uniform.
+// CHECK-LABEL: views_share_root
+// CHECK-NEXT: Register Pressure Analysis (per-thread bytes):
+// CHECK-NEXT: Peak over all blocks in tt.func: 1536 bytes
+// ALLOC-LABEL: views_share_root
+// ALLOC-NEXT: Register Pressure Analysis (per-thread bytes):
+// ALLOC-NEXT: Peak over all blocks in tt.func: 544 bytes
+#blockedv = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func @views_share_root(%arg0: tensor<128xf32, #ttg.slice<{dim = 0, parent = #blockedv}>>, %arg1: tensor<64x128xf32, #blockedv>) -> tensor<64x128xf32, #blockedv> {
+    %0 = tt.expand_dims %arg0 {axis = 0 : i32} : tensor<128xf32, #ttg.slice<{dim = 0, parent = #blockedv}>> -> tensor<1x128xf32, #blockedv>
+    %1 = tt.broadcast %0 : tensor<1x128xf32, #blockedv> -> tensor<64x128xf32, #blockedv>
+    %2 = arith.addf %1, %arg1 : tensor<64x128xf32, #blockedv>
+    tt.return %2 : tensor<64x128xf32, #blockedv>
+  }
+}
+
+// -----
+
+// COM: Lane-uniform values. Slicing dim 1 removes every lane of #blockedu, so
+// COM: %arg0 and %0 (64 B/lane) cost 64 / 16 = 4; the dim 0 slices %arg1 and
+// COM: %1 keep distinct lanes (32 B). Default peak at the first addf
+// COM: {%arg0, %arg1, %0} = 160. ALLOC: 36 at every op ({4 + 32} on each side).
+// CHECK-LABEL: lane_uniform_row_vector
+// CHECK-NEXT: Register Pressure Analysis (per-thread bytes):
+// CHECK-NEXT: Peak over all blocks in tt.func: 160 bytes
+// ALLOC-LABEL: lane_uniform_row_vector
+// ALLOC-NEXT: Register Pressure Analysis (per-thread bytes):
+// ALLOC-NEXT: Peak over all blocks in tt.func: 36 bytes
+#blockedu = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func @lane_uniform_row_vector(%arg0: tensor<64xf32, #ttg.slice<{dim = 1, parent = #blockedu}>>, %arg1: tensor<128xf32, #ttg.slice<{dim = 0, parent = #blockedu}>>) -> (tensor<64xf32, #ttg.slice<{dim = 1, parent = #blockedu}>>, tensor<128xf32, #ttg.slice<{dim = 0, parent = #blockedu}>>) {
+    %0 = arith.addf %arg0, %arg0 : tensor<64xf32, #ttg.slice<{dim = 1, parent = #blockedu}>>
+    %1 = arith.addf %arg1, %arg1 : tensor<128xf32, #ttg.slice<{dim = 0, parent = #blockedu}>>
+    tt.return %0, %1 : tensor<64xf32, #ttg.slice<{dim = 1, parent = #blockedu}>>, tensor<128xf32, #ttg.slice<{dim = 0, parent = #blockedu}>>
+  }
+}
+
+// -----
+
+// A tt.trans moves no registers, so a descriptor load whose only user is a
+// tt.trans counts once with the tt.trans result: 32 bytes. With a second user
+// the load is not replaced by the tt.trans, and both count.
+#blk = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
+#blkT = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [0, 1]}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: trans_of_descriptor_load
+  // CHECK-NEXT: Register Pressure Analysis (per-thread bytes):
+  // CHECK-NEXT: Peak over all blocks in tt.func: 32 bytes
+  // ALLOC-LABEL: trans_of_descriptor_load
+  // ALLOC-NEXT: Register Pressure Analysis (per-thread bytes):
+  // ALLOC-NEXT: Peak over all blocks in tt.func: 32 bytes
+  tt.func @trans_of_descriptor_load(%desc: !tt.tensordesc<16x16xf16>) -> tensor<16x16xf16, #blkT> {
+    %c0_i32 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf16> -> tensor<16x16xf16, #blk>
+    %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<16x16xf16, #blk> -> tensor<16x16xf16, #blkT>
+    tt.return %1 : tensor<16x16xf16, #blkT>
+  }
+
+  // CHECK-LABEL: trans_of_descriptor_load_other_use
+  // CHECK-NEXT: Register Pressure Analysis (per-thread bytes):
+  // CHECK-NEXT: Peak over all blocks in tt.func: 64 bytes
+  // ALLOC-LABEL: trans_of_descriptor_load_other_use
+  // ALLOC-NEXT: Register Pressure Analysis (per-thread bytes):
+  // ALLOC-NEXT: Peak over all blocks in tt.func: 64 bytes
+  tt.func @trans_of_descriptor_load_other_use(%desc: !tt.tensordesc<16x16xf16>) -> (tensor<16x16xf16, #blkT>, tensor<16x16xf16, #blk>) {
+    %c0_i32 = arith.constant 0 : i32
+    %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf16> -> tensor<16x16xf16, #blk>
+    %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<16x16xf16, #blk> -> tensor<16x16xf16, #blkT>
+    tt.return %1, %0 : tensor<16x16xf16, #blkT>, tensor<16x16xf16, #blk>
   }
 }

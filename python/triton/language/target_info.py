@@ -58,17 +58,3 @@ def is_hip_cdna4():
 def is_hip_cdna5():
     target = current_target()
     return target is not None and target.backend == "hip" and target.arch.startswith("gfx1250")
-
-
-@constexpr_function
-def is_xpu():
-    target = current_target()
-    return target is not None and target.backend == "xpu"
-
-
-# Arch-name check on the driver-only 'arch' key: prefer the backend's properties or the compiled kernel's
-# attributes (#8904). Kept for triton_kernels and out-of-tree callers.
-@constexpr_function
-def is_xpu_cri():
-    target = current_target()
-    return target is not None and target.backend == 'xpu' and target.arch["arch"] == 'cri'

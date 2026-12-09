@@ -1,5 +1,6 @@
 #include "Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -99,7 +100,8 @@ static bool hasEpilogueMath(Value storedVal) {
 static bool allowStoreColumnBlockFold(Operation *op, Value storedVal) {
   auto mod = op->getParentOfType<ModuleOp>();
   return !mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName()) &&
-         !tools::getBoolEnv("TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE") &&
+         !mlir::triton::intel_env::getBoolEnv(
+             "TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE") &&
          !hasEpilogueMath(storedVal);
 }
 
@@ -247,56 +249,6 @@ matchSubGroupBlockRead(RankedTensorType type, unsigned subGroupSize) {
   return std::nullopt;
 }
 
-/// Verify that a rank-reducing tensor descriptor load/store is
-/// shape-compatible.
-///
-/// For rank-reducing ops, the result/source tensor shape must exactly match the
-/// inner dimensions of the descriptor block type after stripping the leading
-/// (outer) dimensions:
-///   desc_shape[i] == 1                        for all i in [0, rankDelta)
-///   desc_shape[rankDelta + i] == tensor_shape[i]   for all i in [0, rank)
-///
-/// This is not checked by the upstream verifier (which only checks total
-/// element count), so we assert it here before relying on the mapping in
-/// lowering.
-static void assertDescriptorInnerShapeCompatible(
-    Operation *op, ArrayRef<int64_t> descBlockShape,
-    ArrayRef<int64_t> tensorShape, bool permuteInnerDims = false) {
-  const size_t descRank = descBlockShape.size();
-  const size_t rank = tensorShape.size();
-  assert(descRank >= rank && "descriptor rank must be >= tensor rank");
-  const size_t rankDelta = descRank - rank;
-  for (size_t i = 0; i < rankDelta; ++i) {
-    if (descBlockShape[i] != 1) {
-      op->emitError()
-          << "rank-reducing descriptor op only supports dropping leading "
-             "dimensions of size 1, but descriptor dim["
-          << i << "] = " << descBlockShape[i];
-      llvm_unreachable("rank-reducing descriptor dropped dim mismatch");
-    }
-  }
-
-  for (size_t i = 0; i < rank; ++i) {
-    size_t descDim = rankDelta + i;
-    if (permuteInnerDims && rank >= 2) {
-      if (i == rank - 2)
-        descDim = descRank - 1;
-      else if (i == rank - 1)
-        descDim = descRank - 2;
-    }
-
-    if (descBlockShape[descDim] != tensorShape[i]) {
-      op->emitError()
-          << "rank-reducing descriptor op requires that the result/source "
-             "tensor shape matches the inner dimensions of the descriptor "
-             "block type, but descriptor inner dim["
-          << i << "] = " << descBlockShape[descDim] << " != tensor dim[" << i
-          << "] = " << tensorShape[i];
-      llvm_unreachable("rank-reducing descriptor inner shape mismatch");
-    }
-  }
-}
-
 /// Compute the 2D prefetch shape for each warp given an input 2D tensor.
 /// Because a cache line is 64 bytes, and we want to prefetch one cache line a
 /// time (per thread), the maximum number of bytes per column is 64. We know
@@ -401,8 +353,7 @@ struct LoadStoreConversionBase {
   /// getVectorSize queries the pointer operand's AxisInfo for LoadOp).
   unsigned getDescriptorVecSize(bool support256bLoadStore, Value desc,
                                 ValueRange indices, RankedTensorType resultType,
-                                Type valueElemTy,
-                                StringAttr blockIOAttr) const {
+                                Type valueElemTy) const {
     unsigned rank = resultType.getRank();
     if (rank == 0)
       return 1;
@@ -420,24 +371,10 @@ struct LoadStoreConversionBase {
     SmallVector<unsigned> order = linAttr.getOrder();
     SmallVector<unsigned> contigPerThread = linAttr.getContigPerThread();
 
-    // Map result layout's fast dimension to the corresponding descriptor
-    // dimension. Column-major descriptor loads transpose the inner 2
-    // dimensions: the result layout's fast dim (order[0]) maps to the other of
-    // the two innermost descriptor dimensions.
-    unsigned descDim = order[0];
-    if (blockIOAttr) {
-      auto mode = symbolizeBlockIOMode(blockIOAttr.getValue());
-      if (mode && *mode == BlockIOMode::ColumnMajor && rank >= 2 &&
-          order[0] >= rank - 2) {
-        descDim = (order[0] == rank - 2) ? rank - 1 : rank - 2;
-      }
-    }
-    descDim += rankDelta;
+    unsigned descDim = order[0] + rankDelta;
 
     unsigned pointeeBitWidth = valueElemTy.getIntOrFloatBitWidth();
     unsigned maxVec = getMaxVecWidth(support256bLoadStore, pointeeBitWidth);
-    // threadContig is in result-layout space (order[0]); descDim is the same
-    // logical dim in descriptor space (remapped for column-major).
     unsigned threadContig = contigPerThread[order[0]];
     unsigned vec = std::min(maxVec, threadContig);
     assert(vec > 0 && "vec must be positive for Log2_32");
@@ -696,10 +633,10 @@ struct LoadStoreConversionBase {
     // bypass this path entirely). Predicating them costs IGC's folding of the
     // uniformly-true predicates that the control-flow form exposes; that trade
     // measured favorable on Xe2, see issue #7090.
-    static const std::optional<bool> usePredicatedLoad =
-        tools::isEnvValueBool(tools::getStrEnv("TRITON_INTEL_PREDICATED_LOAD"));
+    static const std::optional<bool> usePredicatedLoad = tools::isEnvValueBool(
+        mlir::triton::intel_env::getStrEnv("TRITON_INTEL_PREDICATED_LOAD"));
     static const std::optional<bool> usePredicatedStore = tools::isEnvValueBool(
-        tools::getStrEnv("TRITON_INTEL_PREDICATED_STORE"));
+        mlir::triton::intel_env::getStrEnv("TRITON_INTEL_PREDICATED_STORE"));
 
     // SPIRV predicated load/store does not support volatile qualifier.
     if constexpr (std::is_same_v<OpType, LoadOp>) {
@@ -943,7 +880,7 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
       return false;
 
     std::optional<bool> enableBlockIOForAllLayout =
-        mlir::triton::tools::isEnvValueBool(mlir::triton::tools::getStrEnv(
+        mlir::triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
             "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
 
     // Only lower operation with dpas layout encoding.
@@ -1002,7 +939,7 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
       return false;
 
     std::optional<bool> enableBlockIOForAllLayout =
-        mlir::triton::tools::isEnvValueBool(mlir::triton::tools::getStrEnv(
+        mlir::triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
             "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
     if (enableBlockIOForAllLayout.has_value() &&
         !enableBlockIOForAllLayout.value() && !hasDpasEncoding(tensorTy) &&
@@ -1260,8 +1197,9 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
           numDPASOperandsPerLoad(dpasLayout.getDPASInstShapeC());
       // Block 2D loads multiple Cs.
       if (cfg.numElemsPerLoad >= elemsPerLanePerDPASInst) {
-        static const bool multipleCPerLoad = triton::tools::getBoolEnv(
-            "TRITON_INTEL_2DBLOCK_MULTIPLE_C_MATRICES_PER_LOAD");
+        static const bool multipleCPerLoad =
+            mlir::triton::intel_env::getBoolEnv(
+                "TRITON_INTEL_2DBLOCK_MULTIPLE_C_MATRICES_PER_LOAD");
         // Use the C instruction shape only when the clamped tile holds it.
         if (!isTransposeRequired && !multipleCPerLoad && numDPASOperands) {
           assert(numPackedVals == 1 &&
@@ -2464,7 +2402,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
     if (!type || op.getIsVolatile() || valueElemTy.isInteger(1) ||
         cast<PointerType>(getElementTypeOrSelf(op.getPtr().getType()))
                 .getAddressSpace() != PtrAddrSpace::Global ||
-        tools::getBoolEnv("TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
+        mlir::triton::intel_env::getBoolEnv(
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
       return std::nullopt;
     std::optional<SubGroupBlockRead> read = matchSubGroupBlockRead(
         type,
@@ -3038,9 +2977,8 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
                                        RankedTensorType tensorTy,
                                        Type valueElemTy) const {
     SmallVector<Value> fastDimIndex{yOffset, yOffset};
-    unsigned vec =
-        getDescriptorVecSize(hasSupport256bLoadStore(op), desc, fastDimIndex,
-                             tensorTy, valueElemTy, nullptr);
+    unsigned vec = getDescriptorVecSize(hasSupport256bLoadStore(op), desc,
+                                        fastDimIndex, tensorTy, valueElemTy);
     if (triton::gpu::toGenericLinearEncoding(tensorTy).getOrder()[0] != 1)
       vec = 1;
     unsigned elemBits = std::max(8u, valueElemTy.getIntOrFloatBitWidth());
@@ -3657,7 +3595,8 @@ struct DescriptorLoadOpConversion
                            RankedTensorType resultType, Type valueElemTy,
                            unsigned descRank, ArrayRef<int32_t> blockLevelDims,
                            PaddingOption padding) const {
-    if (tools::getBoolEnv("TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
+    if (mlir::triton::intel_env::getBoolEnv(
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
       return std::nullopt;
     std::optional<SubGroupBlockRead> read = matchSubGroupBlockRead(
         resultType,
@@ -3774,13 +3713,6 @@ struct DescriptorLoadOpConversion
     auto descType = cast<triton::TensorDescType>(op.getDesc().getType());
     RankedTensorType descTensorType = descType.getBlockType();
     size_t descRank = descTensorType.getRank();
-    auto blockIOAttr = op->getAttrOfType<StringAttr>(
-        TritonIntelGPUDialect::getBlockIOAttrName());
-    bool permuteDescDim =
-        blockIOAttr && symbolizeBlockIOMode(blockIOAttr.getValue()) ==
-                           BlockIOMode::ColumnMajor;
-    assertDescriptorInnerShapeCompatible(op, descTensorType.getShape(),
-                                         resultType.getShape(), permuteDescDim);
 
     // Resolve the out-of-bounds fill value. Provenance is validated *before*
     // the `ttig.desc_padding` attribute is trusted: the attribute is only
@@ -3869,7 +3801,7 @@ struct DescriptorLoadOpConversion
       }
     }
 
-    if (perElementDims.empty() && !permuteDescDim && !isBool) {
+    if (perElementDims.empty() && !isBool) {
       if (std::optional<SmallVector<Value>> vals = lowerToSubGroupBlockRead(
               op, adaptor, rewriter, resultType, valueElemTy, descRank,
               blockLevelDims, padding)) {
@@ -3879,74 +3811,17 @@ struct DescriptorLoadOpConversion
       }
     }
 
-    // Reuse the shared gather/scatter operand computation.
-    // For column_major descriptor loads the result type has its inner 2
-    // dimensions transposed relative to the descriptor's natural order. For
-    // example, a rank-2 descriptor [N, K] produces result [K, N], and a rank-3
-    // descriptor [Batch, N, K] produces result [Batch, K, N]. emitIndices uses
-    // the result type's dimension space, but the descriptor struct encodes
-    // shapes/strides in descriptor space. Swap the inner 2 dimensions of
-    // shapes, strides, and offsets so that they align with the result type's
-    // dimension order. Outer (batch) dimensions are preserved unchanged.
     SmallVector<Value> ptrElems, maskElems, otherElems;
-    if (permuteDescDim) {
-      DescriptorFields desc = unpackDescriptor(llDesc, descRank, loc, rewriter);
-      SmallVector<Value> permShapes(descRank), permStrides(descRank),
-          permOffsets(descRank);
-      for (unsigned i = 0; i < descRank; ++i) {
-        permShapes[i] = desc.shapes[i];
-        permStrides[i] = desc.strides[i];
-        permOffsets[i] = indices[i];
-      }
-      // Swap only the inner 2 dimensions (2D block I/O constraint).
-      assert(descRank >= 2 &&
-             "column_major descriptor load requires rank >= 2");
-      std::swap(permShapes[descRank - 2], permShapes[descRank - 1]);
-      std::swap(permStrides[descRank - 2], permStrides[descRank - 1]);
-      std::swap(permOffsets[descRank - 2], permOffsets[descRank - 1]);
-      SmallVector<Value> mappedShapes(descRank), mappedStrides(descRank),
-          mappedOffsets(descRank);
-      for (size_t i = 0; i < descRank; ++i) {
-        mappedShapes[i] = permShapes[i];
-        mappedStrides[i] = permStrides[i];
-        mappedOffsets[i] = permOffsets[i];
-      }
-      // The shapes/offsets above have had their inner two dimensions swapped,
-      // so the dimension indices in perElementDims/blockLevelDims (which were
-      // built in descriptor space) must be permuted to match the new order.
-      // Outer (batch) dimensions are unaffected; only the innermost two swap.
-      auto permDimIdx = [&](int32_t dim) -> int32_t {
-        int32_t last = static_cast<int32_t>(descRank) - 1;
-        int32_t secondLast = last - 1;
-        if (dim == secondLast)
-          return last;
-        if (dim == last)
-          return secondLast;
-        return dim;
-      };
-      SmallVector<int32_t> permPerElementDims, permBlockLevelDims;
-      for (int32_t d : perElementDims)
-        permPerElementDims.push_back(permDimIdx(d));
-      for (int32_t d : blockLevelDims)
-        permBlockLevelDims.push_back(permDimIdx(d));
-      std::tie(ptrElems, maskElems, otherElems) = computeGatherScatterOperands(
-          loc, desc.base, mappedOffsets, mappedShapes, mappedStrides,
-          resultType, valueElemTy, rewriter, permPerElementDims,
-          permBlockLevelDims, padding);
-    } else {
-      std::tie(ptrElems, maskElems, otherElems) =
-          convertTensorDescriptorToTensorOfPtr(
-              loc, llDesc, indices, resultType, descRank, valueElemTy, rewriter,
-              perElementDims, blockLevelDims, padding);
-    }
+    std::tie(ptrElems, maskElems, otherElems) =
+        convertTensorDescriptorToTensorOfPtr(
+            loc, llDesc, indices, resultType, descRank, valueElemTy, rewriter,
+            perElementDims, blockLevelDims, padding);
 
     // Determine vectorization by querying the descriptor's address-level
     // AxisInfo, analogous to how LoadOp queries getVectorSize(ptr).
     unsigned vec =
         getDescriptorVecSize(hasSupport256bLoadStore(op), op.getDesc(),
-                             op.getIndices(), resultType, valueElemTy,
-                             op->getAttrOfType<StringAttr>(
-                                 TritonIntelGPUDialect::getBlockIOAttrName()));
+                             op.getIndices(), resultType, valueElemTy);
 
     // vectorized iteration through all pointer elements
     const int valueElemNBits =
@@ -4105,8 +3980,6 @@ struct DescriptorStoreOpConversion
     auto descType = cast<triton::TensorDescType>(op.getDesc().getType());
     RankedTensorType descTensorType = descType.getBlockType();
     size_t descRank = descTensorType.getRank();
-    assertDescriptorInnerShapeCompatible(op, descTensorType.getShape(),
-                                         valueTy.getShape());
 
     // Build the boundary-check dimension lists (same logic as load).
     ArrayRef<int64_t> blockShape = descTensorType.getShape();
@@ -4149,8 +4022,7 @@ struct DescriptorStoreOpConversion
     // AxisInfo, analogous to how StoreOp queries getVectorSize(ptr).
     unsigned vec =
         getDescriptorVecSize(hasSupport256bLoadStore(op), op.getDesc(),
-                             op.getIndices(), valueTy, valueElemTy,
-                             /*blockIOAttr=*/nullptr);
+                             op.getIndices(), valueTy, valueElemTy);
 
     const size_t dtsize =
         std::max<int>(1, valueElemTy.getIntOrFloatBitWidth() / 8);
@@ -4357,8 +4229,6 @@ struct DescriptorStoreOpToBlockIOConversion
     assert(descRank >= rank &&
            "descriptor rank must be >= source rank for descriptor store");
     unsigned rankDelta = descRank - rank;
-    assertDescriptorInnerShapeCompatible(op, descType.getBlockType().getShape(),
-                                         tensorType.getShape());
     auto mapSrcDimToDescDim = [rankDelta](unsigned dim) {
       return dim + rankDelta;
     };
