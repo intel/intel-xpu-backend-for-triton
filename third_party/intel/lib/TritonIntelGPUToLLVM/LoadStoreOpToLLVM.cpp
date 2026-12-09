@@ -2781,6 +2781,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     StringAttr kBlock = StringAttr::get(ctx, "block");
     StringAttr dim0Attr = StringAttr::get(ctx, "dim0");
     StringAttr dim1Attr = StringAttr::get(ctx, "dim1");
+    StringAttr rowSelectorAttr = StringAttr::get(ctx, "row_selector");
 
     auto subLayout = llEncoding.sublayout(
         llvm::to_vector(llEncoding.getInDimNames()), {dim0Attr});
@@ -2797,7 +2798,10 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
 
     auto offsetYLayout = llEncoding.sublayout(kRegister, {dim1Attr});
     if (!llvm::isPowerOf2_32(numPtrsPerLoad) ||
-        !llvm::isPowerOf2_32(ptrsPerRow))
+        !llvm::isPowerOf2_32(ptrsPerRow) || ptrsPerRow > numPtrsPerLoad)
+      return failure();
+    unsigned rowsPerLoad = numPtrsPerLoad / ptrsPerRow;
+    if (rowsPerLoad > offsetsXLLEncoding.getOutDimSize(dim0Attr))
       return failure();
 
     std::vector<std::vector<int>> ptrBases;
@@ -2819,11 +2823,15 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       offsetMapBases.push_back({offsetXBase[0], offsetYBase[0]});
     }
 
-    auto inDimSize = offsetsXLLEncoding.getInDimSize(kRegister);
-    return LinearLayout(
-        {{kRegister, offsetMapBases}, {kLane, ptrBases}},
-        {{dim0Attr, inDimSize}, {dim1Attr, llEncoding.getOutDimSize(dim1Attr)}},
-        /*requireSurjective=*/false);
+    // Register bases index the original offsets, while lane bases describe
+    // rows in the address tile; the intermediate domain must fit both.
+    int32_t rowSelectorSize =
+        std::max(offsetsXLLEncoding.getInDimSize(kRegister),
+                 static_cast<int32_t>(rowsPerLoad));
+    return LinearLayout({{kRegister, offsetMapBases}, {kLane, ptrBases}},
+                        {{rowSelectorAttr, rowSelectorSize},
+                         {dim1Attr, llEncoding.getOutDimSize(dim1Attr)}},
+                        /*requireSurjective=*/false);
   }
 
   struct GatherAddressAndPred {
@@ -2964,12 +2972,13 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       return failure();
 
     StringAttr kDim0 = S("dim0");
+    StringAttr kRowSelector = S("row_selector");
     GatherLayoutConfig layout;
     layout.needsSubgroupBitcastShuffle = true;
     layout.numElemsPerLoad = loadConfig->numElemsPerLoad;
     LinearLayout offsetMapping = std::move(loadConfig->offsetMapping);
 
-    auto ptrToOffX = offsetMapping.sublayout({kLane}, {kDim0});
+    auto ptrToOffX = offsetMapping.sublayout({kLane}, {kRowSelector});
     auto ptrToOffY = offsetMapping.sublayout({kLane}, {kDim1});
     unsigned numPtrToOffY =
         ptrToOffY.removeZeroBasesAlongDim(kLane).getInDimSize(kLane);
@@ -2981,13 +2990,14 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     LinearLayout::BasesT rowBases;
     unsigned laneRowMask = 0;
     for (unsigned i = 0; i < offsetMapping.getInDimSizeLog2(kLane); ++i)
-      laneRowMask |= offsetMapping.getBasis(kLane, i, kDim0);
+      laneRowMask |= offsetMapping.getBasis(kLane, i, kRowSelector);
     for (StringAttr dim : offsetsXLLEncoding.getInDimNames()) {
       std::vector<std::vector<int>> bases;
       if (dim == kRegister) {
         for (unsigned i = 0; i < offsetMapping.getInDimSizeLog2(kRegister);
              ++i) {
-          unsigned offsetReg = offsetMapping.getBasis(kRegister, i, kDim0);
+          unsigned offsetReg =
+              offsetMapping.getBasis(kRegister, i, kRowSelector);
           int row = offsetsXLLEncoding
                         .apply({{kRegister, offsetReg},
                                 {kLane, 0},
@@ -2999,7 +3009,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         }
       } else if (dim == kLane) {
         for (unsigned i = 0; i < offsetMapping.getInDimSizeLog2(kLane); ++i)
-          bases.push_back({offsetMapping.getBasis(kLane, i, kDim0)});
+          bases.push_back({offsetMapping.getBasis(kLane, i, kRowSelector)});
       } else {
         bases = getInputDimBasesOrCrash(offsetsXLLEncoding, dim.getValue());
       }
@@ -3007,7 +3017,9 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     }
     layout.offsetXLayout = LinearLayout(
         std::move(rowBases), {{kDim0, offsetsXLLEncoding.getOutDimSize(kDim0)}},
-        /*requireSurjective=*/true);
+        /*requireSurjective=*/false);
+    if (!layout.offsetXLayout.isSurjective())
+      return failure();
     if (loadConfig->numPtrsPerLoad > threadsPerWarp) {
       // Keep the excess address bits in the low register bits.
       auto splitAddressLanes = [&](const LinearLayout &mapping) {

@@ -62,6 +62,30 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32,
 
 // -----
 
+// SG32 DPAS A: offset X is the dim-1 slice of the gather result. Each warp
+// owns eight rows, while its lanes initially select only two of those rows.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+#rows = #ttg.slice<{dim = 1, parent = #dot}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg32_dpas_slice_rows
+  // CHECK: llvm.call spir_funccc @_Z17sub_group_shuffleij
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi64>
+  // CHECK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<1xi64> -> vector<4xi16>
+  // CHECK: llvm.return
+  tt.func public @gather_sg32_dpas_slice_rows(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #rows>) -> tensor<32x64xf16, #dot> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i64
+    %c1 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <f16>, <1x64xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xf16>, tensor<32xi32, #rows>, i32) -> tensor<32x64xf16, #dot>
+    tt.return %result : tensor<32x64xf16, #dot>
+  }
+}
+
+// -----
+
 // SG16 keeps the second address in registers. Mask alignment must cover all
 // four bf16 elements of each address, not just the first column.
 #mask_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [4, 2], A = [32, 16], B = [16, 32], C = [32, 32]}>
