@@ -1,5 +1,5 @@
-name: UA offline tuning with cold graph replay
-run-name: UA CI-input tuning (${{ github.ref_name }})
+name: UA heads-per-program offline tuning with cold graph replay
+run-name: UA heads-per-program tuning (${{ github.ref_name }})
 
 on:
   workflow_dispatch:
