@@ -3,7 +3,12 @@ from typing import Optional
 import torch
 
 import triton_kernels_benchmark as benchmark_suite
-from triton_kernels_benchmark.sglang.attention_utils import repeat_kv_heads
+from triton_kernels_benchmark.sglang.attention_utils import (
+    DENSE_HEAD_CONFIGS,
+    MLA_HEAD_CONFIG,
+    get_v_dim,
+    repeat_kv_heads,
+)
 
 from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
 
@@ -15,6 +20,7 @@ VALIDATION_MAX_N_CTX = 128
 
 def gen_args(B, N_CTX, H_Q, H_KV, D, dtype, device):
 
+    DV = get_v_dim(D)
     total_tokens = B * N_CTX
     sm_scale = 1.0 / (D**0.5)
     max_kv_splits = 8
@@ -25,10 +31,10 @@ def gen_args(B, N_CTX, H_Q, H_KV, D, dtype, device):
 
     # k_buffer and v_buffer represent all previous tokens
     k_buffer = torch.randn(total_tokens, H_KV, D, dtype=dtype, device=device)
-    v_buffer = torch.randn(total_tokens, H_KV, D, dtype=dtype, device=device)
+    v_buffer = torch.randn(total_tokens, H_KV, DV, dtype=dtype, device=device)
 
-    # o will have the same shape as q
-    o = torch.zeros(B, H_Q, D, dtype=dtype, device=device)
+    # o has the shape of q, with the value head dim (differs from D only for MLA)
+    o = torch.zeros(B, H_Q, DV, dtype=dtype, device=device)
 
     b_seq_len = torch.full((B, ), N_CTX, dtype=torch.int32, device=device)
 
@@ -37,7 +43,7 @@ def gen_args(B, N_CTX, H_Q, H_KV, D, dtype, device):
     kv_indices = torch.arange(total_tokens, device=device)
 
     attn_logits = torch.empty(
-        (B, H_Q, max_kv_splits, D),
+        (B, H_Q, max_kv_splits, DV),
         dtype=torch.float32,
         device=device,
     )
@@ -52,7 +58,7 @@ def gen_args(B, N_CTX, H_Q, H_KV, D, dtype, device):
 
 
 def _decode_attention_torch_ref(q, k_buffer, v_buffer, kv_indptr, sm_scale):
-    output = torch.empty_like(q)
+    output = torch.empty((*q.shape[:2], v_buffer.shape[-1]), dtype=q.dtype, device=q.device)
     for b in range(q.shape[0]):
         kv_start = int(kv_indptr[b].item())
         kv_end = int(kv_indptr[b + 1].item())
@@ -76,7 +82,8 @@ def get_dtype(dtype_str: str):
 
 
 X_VALS = [[bs, *sizes, mode, dtype]
-          for sizes in [(1024 + 64, 32, 8, 128), (1024 + 64, 32, 32, 96), (1024 + 64, 28, 4, 128)]
+          for sizes in [(1024 + 64, *heads)
+                        for heads in [*DENSE_HEAD_CONFIGS, MLA_HEAD_CONFIG]]
           for bs in [1, 16, 32, 64, 128]
           for mode in ['fwd']
           for dtype in ['bfloat16']]
@@ -140,9 +147,10 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
         else:
             raise NotImplementedError(f'Unsupported provider {provider} and mode {MODE}')
 
-        # Decode attends a single query token over N_CTX keys: Q@K^T + Attn@V.
-        tflops = lambda ms: 2 * 2 * B * H_Q * N_CTX * D * (1e-12) / (ms * 1e-3)
-        gbps = lambda ms: B * (H_Q + 2 * N_CTX * H_KV) * D * 2 * (1e-9) / (ms * 1e-3)
+        # Decode attends a single query token over N_CTX keys: Q@K^T (D wide) + Attn@V (DV wide).
+        DV = get_v_dim(D)
+        tflops = lambda ms: 2 * B * H_Q * N_CTX * (D + DV) * (1e-12) / (ms * 1e-3)
+        gbps = lambda ms: B * (H_Q * D + N_CTX * H_KV * (D + DV)) * 2 * (1e-9) / (ms * 1e-3)
 
         return (gbps(mean), gbps(max_ms), gbps(min_ms)), (tflops(mean), tflops(max_ms), tflops(min_ms)), cv
 
