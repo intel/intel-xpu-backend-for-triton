@@ -1,0 +1,88 @@
+name: Build benchmarks wheel on Windows
+
+on:
+  workflow_dispatch:
+
+  pull_request:
+    branches:
+      - main
+    paths:
+      - benchmarks/CMakeLists.txt
+      - benchmarks/setup.py
+      - benchmarks/cmake/**
+      - benchmarks/*_kernel/**
+      - python/requirements.txt
+      - .gitattributes
+      - .github/workflows/build-benchmarks-windows.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Keep dependency build paths short and out of range of build-windows.yml's C:\gh* cleanup.
+  NEW_WORKSPACE: C:\bb${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  build:
+    runs-on: [windows, b580]
+    timeout-minutes: 150
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Prepare short workspace and venv
+        run: |
+          # Sweep only workspaces older than a job can be, in case a runner stopped before cleanup.
+          Get-ChildItem -LiteralPath C:\ -Directory |
+            Where-Object { $_.Name -match '^bb\d+-\d+$' -and $_.LastWriteTime -lt (Get-Date).AddHours(-6) } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -Recurse -ErrorAction Continue }
+          Copy-Item -Path $env:GITHUB_WORKSPACE -Destination $env:NEW_WORKSPACE -Recurse
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:NEW_WORKSPACE\.venv\Scripts", "$env:NEW_WORKSPACE\.venv\Library\bin"
+          python -m venv "$env:NEW_WORKSPACE\.venv"
+
+      - name: Install build dependencies
+        run: python -m pip install -r "$env:NEW_WORKSPACE\python\requirements.txt"
+
+      - name: Install PyTorch (wheels)
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/nightly/xpu
+
+      - name: Build benchmarks wheel
+        run: |
+          # setvars.bat sets up oneAPI and MSVC for this process only, and puts oneAPI ahead of the venv on PATH.
+          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          $env:PATH = "$env:NEW_WORKSPACE\.venv\Library\bin;$env:NEW_WORKSPACE\.venv\Scripts;$env:PATH"
+          $env:MAX_JOBS = $env:NUMBER_OF_PROCESSORS
+          cd $env:NEW_WORKSPACE\benchmarks
+          python -m build --wheel --no-isolation
+
+      - name: Install benchmarks wheel
+        run: python -m pip install --no-deps (Get-Item -Path "$env:NEW_WORKSPACE\benchmarks\dist\*.whl").FullName
+
+      # Load the extensions by file to avoid triton_kernels_benchmark/__init__.py, which imports triton.
+      - name: Import extensions
+        run: |
+          @'
+          import importlib.util, os, sysconfig
+          import torch  # Preloads DLLs that the extensions need.
+
+          pkg_dir = importlib.util.find_spec("triton_kernels_benchmark").submodule_search_locations[0]
+          for name in ("sycl_tla_kernel", "onednn_kernel"):
+              path = os.path.join(pkg_dir, name + sysconfig.get_config_var("EXT_SUFFIX"))
+              spec = importlib.util.spec_from_file_location(name, path)
+              spec.loader.exec_module(importlib.util.module_from_spec(spec))
+          '@ | python -
+
+      - name: Clean
+        if: ${{ always() }}
+        run: Remove-Item -LiteralPath $env:NEW_WORKSPACE -Force -Recurse -ErrorAction Ignore
