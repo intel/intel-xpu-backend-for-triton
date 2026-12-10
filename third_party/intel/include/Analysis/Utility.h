@@ -42,6 +42,16 @@ bool isValidElementTypeForSubGroupTranspose(Type type);
 unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
                                        unsigned bytesPerElement);
 
+/// Return the width in bytes of one GRF register on the device, read from
+/// `mod`'s `ttig.grf_register_size` attribute (stamped from the backend's
+/// `properties['grf_register_size']`), or 32 if the attribute is missing or
+/// invalid (e.g. a hand-written test module that never went through
+/// TritonAnnotateModule).
+unsigned getGRFRegisterSizeBytes(ModuleOp mod);
+/// Return whether sub-group block reads and writes can be emitted for `mod`.
+/// IGC rejects them in SIMD32 unless the GRF register is 64 bytes wide.
+bool supportsSubGroupBlockIO(ModuleOp mod);
+
 // The following four queries used to live on core's `ReduceOpHelper`, but the
 // Intel backend is their only consumer: core's own reduction lowering computes
 // its scratch space from linear layouts instead. They are kept here so the

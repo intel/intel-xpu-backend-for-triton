@@ -1495,9 +1495,11 @@ collectCandidateMakeTensorDescOps(Operation *op, int numWarps,
                 .insert(d);
         })
         .Case<triton::DescriptorScatterOp>([&](triton::DescriptorScatterOp op) {
-          // A scatter stays native (lowered as ttig.descriptor_scatter) where
-          // that lowering should take its block-write arm:
-          // isDotFedScatterSource and isAlignedNativeScatter.
+          // With native scatter enabled, a dot-fed, aligned scatter
+          // (isDotFedScatterSource, isAlignedNativeScatter) is a candidate to
+          // stay native (lowered as ttig.descriptor_scatter). The lowering
+          // takes its block-write arm only where supportsSubGroupBlockIO
+          // allows it; at SIMD32 on 32-byte GRF targets it stores per lane.
           bool keepNative = keepNativeScatters &&
                             isDotFedScatterSource(op.getSrc()) &&
                             isAlignedNativeScatter(op, *axisInfo);

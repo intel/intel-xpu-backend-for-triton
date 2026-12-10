@@ -394,8 +394,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Width in bytes of one GRF register on this target; see
         # `grf_register_size_for`. A driver- or out-of-tree arch-module-supplied
         # override wins, as for `max_grf_mode`, and is validated here for the
-        # same reason: `RegisterPressureAnalysis` silently falls back to 32 for
-        # anything other than 32 or 64.
+        # same reason: `RegisterPressureAnalysis` and `supportsSubGroupBlockIO`
+        # silently fall back to 32 for anything other than 32 or 64.
         if (grf_register_size := tgt_prop.get('grf_register_size')) is None:
             grf_register_size = grf_register_size_for(dev_prop['sub_group_sizes'])
         dev_prop['grf_register_size'] = grf_register_size
@@ -708,6 +708,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
     def gluon_to_ttgir(self, src, metadata, options):
         mod = src
+        intel.set_grf_register_size(mod, options.grf_register_size)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
@@ -743,6 +744,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if options.is_lts:
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
+        intel.set_grf_register_size(mod, options.grf_register_size)
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)

@@ -539,6 +539,14 @@ void init_triton_intel(py::module_ &m) {
       mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
   });
 
+  // Overwrites: an `.ttgir` saved on one device must not keep that device's
+  // size.
+  m.def("set_grf_register_size", [](mlir::ModuleOp &mod, int size) {
+    using namespace mlir::triton::gpu::intel;
+    mod->setAttr(TritonIntelGPUDialect::getGRFRegisterSizeAttrName(),
+                 mlir::Builder(mod.getContext()).getI32IntegerAttr(size));
+  });
+
   m.def("set_is_lts", [](mlir::ModuleOp &mod) {
     using namespace mlir::triton::gpu::intel;
     if (!mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName())) {
