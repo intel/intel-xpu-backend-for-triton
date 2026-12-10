@@ -43,6 +43,9 @@ jobs:
       fail-fast: false
     env:
       PYTHON_VERSION: ${{ matrix.python }}
+      # One directory per job: jobs of the matrix can run on the same runner one after the other
+      NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python }}
+      NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -55,16 +58,19 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
-          rm -rf /c/gh*
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
+          rm -rf /c/gh* || echo "::warning::Could not remove all old workspaces in C:\\gh*, see the errors above"
 
       - name: Create venv
         run:
-          python -m venv .venv
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
-          workspace: /c/gh${{ github.run_id }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
           # setup-pytorch finds the wheel by this name
           upload_artifact: pytorch-windows-py${{ matrix.python }}
 
@@ -72,4 +78,4 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf /c/gh${{ github.run_id }} || true
+          rm -rf ${{ env.NEW_WORKSPACE_BASH }} || true

@@ -33,7 +33,7 @@ permissions: read-all
 
 env:
   PYTHONIOENCODING: utf-8
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}
+  NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
   PYTEST_MAX_PROCESSES: 8
   SKIPLIST: --skip-list scripts/skiplist/${{ inputs.skip_list || 'a770' }}
   TRITON_TEST_CMD: bash -x scripts/test-triton.sh --skip-pytorch-install --skip-pip-install --skip-list scripts/skiplist/${{ inputs.skip_list || 'a770' }} --reports-dir reports --ignore-errors
@@ -56,7 +56,9 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
-          rm -rf /c/gh*
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
+          rm -rf /c/gh* || echo "::warning::Could not remove all old workspaces in C:\\gh*, see the errors above"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -65,11 +67,11 @@ jobs:
 
       - name: Create venv
         run:
-          python -m venv .venv --upgrade-deps
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv --upgrade-deps
 
       - name: Install PyTorch (wheels)
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           pip install torch --index-url https://download.pytorch.org/whl/nightly/xpu
 
       # Since pytorch/pytorch#202206 (first in torch 2.16.0.dev20261104) `import torch` fails with "DLL load
@@ -77,12 +79,12 @@ jobs:
       # install their DLLs into is on PATH; registering it with os.add_dll_directory is not enough.
       - name: Add the Intel runtime DLLs to PATH
         run: |
-          $bin = (Resolve-Path .venv\Library\bin).Path
+          $bin = (Resolve-Path ${{ env.NEW_WORKSPACE }}\.venv\Library\bin).Path
           Add-Content -Path $env:GITHUB_PATH -Value $bin
 
       - name: PyTorch version
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           python -c 'import torch;print(torch.__version__)'
 
       - name: Clean up Triton cache
@@ -95,7 +97,7 @@ jobs:
       # runner.
       - name: Setup Triton
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           pip install -r python\requirements.txt
@@ -108,51 +110,51 @@ jobs:
 
       - name: Triton version
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           python -c 'import triton; print(triton.__version__)'
 
       - name: Install test dependencies
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           pip install -r scripts\requirements-test.txt
           pip uninstall pytest_forked -y
 
       - name: Show installed pip packages
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           pip list -v
 
       - name: Run unit tests
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --unit
 
       - name: Run core tests
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --core
 
       - name: Run interpreter tests
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --interpreter
 
       - name: Run triton kernels tests
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --triton-kernels
 
       - name: Run tutorials
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           # Disable interactive plot window
           $env:MPLBACKEND = "Agg"
@@ -161,14 +163,14 @@ jobs:
 
       - name: Run instrumentation tests
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --instrumentation
 
       - name: Pass rate
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           pip install ./scripts/triton_utils
           cd ${{ env.NEW_WORKSPACE }}
           bash -c "\
@@ -195,4 +197,4 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf rm -rf /tmp/triton-* /tmp/tmp*
+          rm -rf /tmp/triton-* /tmp/tmp*

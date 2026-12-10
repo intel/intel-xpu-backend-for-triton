@@ -19,6 +19,9 @@ inputs:
   workspace:
     description: Workspace directory
     default: ""
+  venv:
+    description: Python virtual environment to activate on Windows, as a Windows path; Windows callers whose venv is not .venv in the checkout must pass it
+    default: .venv
 runs:
   using: "composite"
   steps:
@@ -33,8 +36,12 @@ runs:
     - name: Identify Python version
       shell: bash
       run: |
-        if [[ -f .venv/Scripts/activate ]]; then
-          source .venv/Scripts/activate
+        venv='${{ inputs.venv }}'
+        if [[ $RUNNER_OS == Windows ]]; then
+          venv=$(cygpath -u "$venv")
+        fi
+        if [[ -f $venv/Scripts/activate ]]; then
+          source "$venv/Scripts/activate"
         fi
         if [[ -z "$PYTHON_VERSION" ]]; then
           PYTHON_VERSION="$(python -c 'import sys; print(f"{sys.version_info[0]}.{ sys.version_info[1]}")')"
@@ -96,7 +103,7 @@ runs:
       if: runner.os == 'Windows' && steps.cache-load.outputs.status == 'miss'
       shell: pwsh
       run: |
-        .venv\Scripts\activate.ps1
+        ${{ inputs.venv }}\Scripts\activate.ps1
         Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
 
         bash -c "
@@ -125,7 +132,7 @@ runs:
       if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        .venv\Scripts\activate.ps1
+        ${{ inputs.venv }}\Scripts\activate.ps1
         Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
 
         bash -c "

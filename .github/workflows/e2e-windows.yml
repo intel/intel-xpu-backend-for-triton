@@ -69,7 +69,8 @@ permissions: read-all
 
 env:
   PYTHONIOENCODING: utf-8
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}
+  NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
+  NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
   TRITON_DISABLE_LINE_INFO: 1
   PYTHON_VERSION: "3.11"
   BENCHMARK_REPO: pytorch/benchmark
@@ -102,8 +103,10 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
           # /c/pytorch: the PyTorch tree of the flow before setup-pytorch, unused now
-          rm -rf /c/gh* /c/pytorch
+          rm -rf /c/gh* /c/pytorch || echo "::warning::Could not remove all old workspaces in C:\\gh* and C:\\pytorch, see the errors above"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -112,12 +115,13 @@ jobs:
 
       - name: Create venv
         run:
-          python -m venv .venv
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
-          workspace: /c/gh${{ github.run_id }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Clean up Triton cache
         shell: bash
@@ -129,7 +133,7 @@ jobs:
       # runner.
       - name: Setup Triton
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           pip install -U pybind11 cmake
@@ -138,7 +142,7 @@ jobs:
 
       - name: Triton version
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           python -c 'import triton; print(triton.__version__)'
 
@@ -153,15 +157,14 @@ jobs:
 
       - name: Install python test dependencies
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           pip install pyyaml 'pandas<3.0' scipy 'numpy==1.26.4' psutil pyre_extensions torchrec
 
       - name: Install transformers package
         if: inputs.suite == 'all' || inputs.suite == 'huggingface'
-        shell: bash
         run: |
-          cd "$PYTORCH_PATH"
-          pip install -r .ci/docker/ci_commit_pins/huggingface-requirements.txt
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
+          bash -c 'cd "$PYTORCH_PATH" && pip install -r .ci/docker/ci_commit_pins/huggingface-requirements.txt'
 
       - name: Install torchvision package
         if: inputs.suite == 'all' || inputs.suite == 'timm_models' || inputs.suite == 'torchbench'
@@ -173,7 +176,8 @@ jobs:
           repository: pytorch/vision
           ref: ${{ env.TORCHVISION_COMMIT_ID }}
           extra-cache-key: ${{ env.PYTORCH_VERSION }}
-          workspace: /c/gh${{ github.run_id }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Install torchaudio package
         if: inputs.suite == 'all' || inputs.suite == 'torchbench'
@@ -183,7 +187,8 @@ jobs:
           repository: pytorch/audio
           ref: ${{ env.TORCHAUDIO_COMMIT_ID }}
           extra-cache-key: ${{ env.PYTORCH_VERSION }}
-          workspace: /c/gh${{ github.run_id }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Install timm package
         if: inputs.suite == 'all' || inputs.suite == 'timm_models' || inputs.suite == 'torchbench'
@@ -193,7 +198,8 @@ jobs:
           repository: huggingface/pytorch-image-models
           ref: ${{ env.TIMM_COMMIT_ID }}
           extra-cache-key: ${{ env.PYTORCH_VERSION }}
-          workspace: /c/gh${{ github.run_id }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Clone pytorch benchmark
         if: inputs.suite == 'all' || inputs.suite == 'torchbench'
@@ -204,13 +210,23 @@ jobs:
           submodules: recursive
           path: benchmark
 
+      # actions/checkout clones only inside the checkout. Keep the tree out of it, like the PyTorch tree: a process
+      # left behind with a file of it open would block the next job's checkout. Next to PyTorch, the tree is also
+      # where benchmarks/dynamo/torchbench.py looks for it (../benchmark).
+      - name: Move pytorch benchmark to the workspace
+        if: inputs.suite == 'all' || inputs.suite == 'torchbench'
+        shell: bash
+        run: |
+          rm -rf ${{ env.NEW_WORKSPACE_BASH }}/benchmark
+          mv -T benchmark ${{ env.NEW_WORKSPACE_BASH }}/benchmark
+
       - name: Install pytorch benchmark
         if: inputs.suite == 'all' || inputs.suite == 'torchbench'
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           bash -c '
-          cd benchmark
+          cd ${{ env.NEW_WORKSPACE_BASH }}/benchmark
           if [[ "${{ inputs.only_one_model }}" ]]; then
             python install.py "${{ inputs.only_one_model }}"
           else
@@ -230,8 +246,8 @@ jobs:
       - name: Report environment details
         shell: bash
         run: |
-          mkdir -p /c/gh${{ github.run_id }}/inductor_log
-          cat <<EOF | tee /c/gh${{ github.run_id }}/inductor_log/e2e.env
+          mkdir -p ${{ env.NEW_WORKSPACE_BASH }}/inductor_log
+          cat <<EOF | tee ${{ env.NEW_WORKSPACE_BASH }}/inductor_log/e2e.env
           TIMESTAMP=$(date '+%Y%m%d%H%M%S')
           JOB_NAME=${{ join(inputs.*, '-') }}
           GITHUB_RUN_ID=$GITHUB_RUN_ID
@@ -243,7 +259,7 @@ jobs:
           E2E_DTYPE=${{ inputs.dtype }}
           PYTHON_VERSION=$PYTHON_VERSION
           PYTORCH_REPO=pytorch/pytorch
-          PYTORCH_COMMIT_ID=$(<.github/pins/pytorch.txt)"
+          PYTORCH_COMMIT_ID=$PYTORCH_COMMIT_ID
           PYTORCH_VERSION=$PYTORCH_VERSION
           BENCHMARK_REPO=$BENCHMARK_REPO
           BENCHMARK_COMMIT_ID=$BENCHMARK_COMMIT_ID
@@ -264,13 +280,13 @@ jobs:
         env:
           HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
 
           bash -c '
           cd "$PYTORCH_PATH"
 
-          export WORKSPACE="/c/gh${{ github.run_id }}"
+          export WORKSPACE="${{ env.NEW_WORKSPACE_BASH }}"
 
           if [[ "${{ inputs.TORCH_COMPILE_DEBUG }}" = "1" ]] ; then
             export TORCH_COMPILE_DEBUG="1"
@@ -345,4 +361,4 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf rm -rf /tmp/triton-* /tmp/tmp*
+          rm -rf /tmp/triton-* /tmp/tmp*

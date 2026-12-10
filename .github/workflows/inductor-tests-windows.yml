@@ -30,7 +30,8 @@ permissions: read-all
 env:
   PYTHONIOENCODING: utf-8
   PYTHON_VERSION: "${{ inputs.python_version || '3.11' }}"
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}
+  NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
+  NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   build:
@@ -59,7 +60,9 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
-          rm -rf /c/gh*
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
+          rm -rf /c/gh* || echo "::warning::Could not remove all old workspaces in C:\\gh*, see the errors above"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -68,13 +71,14 @@ jobs:
 
       - name: Create venv
         run:
-          python -m venv .venv
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
           ref: ${{ inputs.pytorch_ref || '' }}
-          workspace: /c/gh${{ github.run_id }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Clean up Triton cache
         shell: bash
@@ -86,7 +90,7 @@ jobs:
       # runner.
       - name: Setup Triton
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           pip install -U pybind11 cmake
@@ -95,19 +99,19 @@ jobs:
 
       - name: Triton version
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           python -c 'import triton; print(triton.__version__)'
 
       - name: Install test dependencies
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           pip install 'pandas<3.0' scipy tqdm
 
       - name: Run inductor tests
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
 
@@ -139,4 +143,4 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf rm -rf /tmp/triton-* /tmp/tmp*
+          rm -rf /tmp/triton-* /tmp/tmp*
