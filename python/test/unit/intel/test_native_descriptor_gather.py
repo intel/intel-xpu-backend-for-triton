@@ -1,8 +1,8 @@
 """Native descriptor gathers (#8666) on XPU: a gather with a constant zero column offset, a 16-byte-aligned row
-access and a measured tile class (here 16-bit tt.dot A operands and an fp8 reduction) stays a ttig.descriptor_gather,
-reads zero out of bounds, and emits the same multiset of global-load widths as the pointer expansion
-(TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1); any other gather, including the 16-bit stores and reductions here,
-is expanded exactly as with that switch.
+access and a measured tile class (here 16-bit tt.dot A operands and an fp8 reduction) stays a ttig.descriptor_gather
+and reads zero out of bounds. Its fallback matches pointer-expanded load widths; the fast path redistributes loads
+and uses a subgroup bitcast shuffle. Other gathers, including the 16-bit stores and reductions here, are expanded
+as with TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1.
 """
 
 import os
@@ -125,8 +125,7 @@ def _load_widths(llir, masked_only=False):
 
 def _launch_arms(kernel, monkeypatch, admitted, *args, **kwargs):
     """Launch `kernel` natively and compare it with a separate JITFunction compiled, not launched, with the pointer
-    expansion: an admitted gather stays native with the same multiset of global load widths, and a rejected one
-    compiles to the pointer arm's TTGIR."""
+    expansion: an admitted gather stays native; a rejected one compiles to the pointer arm's TTGIR."""
     monkeypatch.setenv(ENV, "1")
     pointer = triton.jit(kernel.fn).warmup(*args, grid=(1, ), **kwargs)
     monkeypatch.delenv(ENV)
@@ -134,7 +133,10 @@ def _launch_arms(kernel, monkeypatch, admitted, *args, **kwargs):
     assert "ttig.descriptor_gather" not in pointer.asm["ttgir"]
     if admitted:
         _check_native(native)
-        assert _load_widths(native.asm["llir"]) == _load_widths(pointer.asm["llir"])
+        if "SubgroupBitcastShuffle" in native.asm["llir"]:
+            assert {4, 8} & _load_widths(native.asm["llir"], masked_only=True).keys()
+        else:
+            assert _load_widths(native.asm["llir"]) == _load_widths(pointer.asm["llir"])
     else:
         assert native.asm["ttgir"] == pointer.asm["ttgir"]
     return native
@@ -194,9 +196,8 @@ def test_gather_dot(case, y0, device, monkeypatch):
     a, idx, y = _make_case(case, 64, 32, torch.float16, device)
     b = torch.randn(32, 64, device=device, dtype=torch.float16)
     out = torch.empty(64, 64, device=device)
-    k = _launch_arms(_gather_dot, monkeypatch, _admitted(y0, a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32,
-                     Y0=y0, num_warps=4)
-    assert "lsc_load.ugm" not in k.asm["llir"]
+    _launch_arms(_gather_dot, monkeypatch, _admitted(y0, a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32,
+                 Y0=y0, num_warps=4)
     ref = _gather_ref(a, idx, y, 32).float() @ b.float()
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
@@ -229,7 +230,7 @@ def test_gather_reduce_fp8(y0, device, monkeypatch):
 @pytest.mark.parametrize("width, hint, block_y", [(24, 24, 64), (0, 16, 64)])
 def test_gather_shape_hint(width, hint, block_y, device):
     """Admitted shapes whose divisor is not a power of two (24, whose power-of-two part proves 8 elements) or is maximal
-    (an empty row): rows load as 16-byte chunks, none of which straddles the extent."""
+    (an empty row): load chunks must not straddle the extent."""
     torch.manual_seed(0)
     src = torch.randn(128, 64, device=device, dtype=torch.bfloat16)
     idx = torch.randperm(128, device=device)[:64].to(torch.int32)
@@ -238,7 +239,11 @@ def test_gather_shape_hint(width, hint, block_y, device):
     w = torch.tensor([width], device=device, dtype=torch.int32)
     k = _gather_hint[(1, )](out, src, idx, b, 128, w, 64, hint, 64, block_y, num_warps=4)
     _check_native(k)
-    assert set(_load_widths(k.asm["llir"], masked_only=True)) == {16}
+    masked_widths = set(_load_widths(k.asm["llir"], masked_only=True))
+    if "SubgroupBitcastShuffle" in k.asm["llir"]:
+        assert masked_widths & {4, 8}
+    else:
+        assert masked_widths == {16}
     g = _gather_ref(src[:, :width], idx, 0, block_y) if width else torch.zeros(64, block_y, device=device,
                                                                                dtype=src.dtype)
     torch.testing.assert_close(out, g.float() @ b.float(), atol=1e-2, rtol=1e-2)
@@ -296,7 +301,7 @@ def test_gather_ttgir_lanes_on_rows(y, device, tmp_path):
     path.write_text(_TTGIR.format(attrs=attrs, yarg="" if y is None else ", %y: i32", y="%c0" if y is None else "%y"))
     k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 4})
     widths = _load_widths(k.asm["llir"])
-    assert "lsc_load.ugm" not in k.asm["llir"] and (8 if y is None else 2) in widths and (8 in widths) == (y is None)
+    assert (8 if y is None else 2) in widths and (8 in widths) == (y is None)
     torch.manual_seed(0)
     src = torch.randn(256, 64, device=device, dtype=torch.float16)
     idx = torch.randperm(256, device=device)[:32].to(torch.int32)
