@@ -400,3 +400,41 @@ def test_gather_blocked_address_reordering(warp_size, device, tmp_path):
     out = torch.full((64, 64), 7.0, device=device, dtype=torch.float16)
     k[(1, 1, 1)](src, idx, out)
     assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, 0, 64).view(torch.int16))
+
+
+@pytest.mark.parametrize("cols", [64, 256])
+@pytest.mark.parametrize(
+    "size_per_thread, warps_per_cta, packed",
+    [([1, 2], [1, 4], True), ([2, 2], [1, 4], True), ([2, 2], [4, 1], True), ([2, 1], [4, 1], False)],
+    ids=["packed-columns", "packed-rows-and-columns", "packed-rows-and-columns-row-warps", "two-byte-address"],
+)
+def test_gather_issue_9129_9130(size_per_thread, warps_per_cta, packed, cols, device, tmp_path):
+    if 16 not in xpu_properties()["sub_group_sizes"]:
+        pytest.skip("SG16 is not supported")
+    x = torch.zeros(16, device=device)
+    attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 16', attrs)
+    attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 4', attrs)
+    ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
+    ttgir = ttgir.replace(
+        "sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [1, 4]",
+        f"sizePerThread = {size_per_thread}, threadsPerWarp = [1, 16], warpsPerCTA = {warps_per_cta}",
+    )
+    ttgir = (ttgir.replace("64x", f"{cols}x").replace("dense<64>", f"dense<{cols}>").replace(
+        "constant 64 : i32", f"constant {cols} : i32").replace("constant 64 : i64", f"constant {cols} : i64").replace(
+            "end = 64 : i32", f"end = {cols} : i32").replace("32x", "64x").replace("end = 32 : i32", "end = 64 : i32"))
+    path = tmp_path / "gather_issue_9129_9130.ttgir"
+    path.write_text(ttgir)
+    k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 4})
+    assert k.metadata.threads_per_warp == 16
+    if packed:
+        assert "SubgroupBitcastShuffle" not in k.asm["llir"]
+
+    torch.manual_seed(0)
+    src = torch.randn(256, cols, device=device, dtype=torch.float16)
+    idx = torch.randperm(256, device=device)[:64].to(torch.int32)
+    idx[1::4] = 256
+    idx[3::4] = -1
+    out = torch.full((64, cols), -1.0, device=device, dtype=torch.float16)
+    k[(1, 1, 1)](src, idx, out)
+    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, 0, cols).view(torch.int16))

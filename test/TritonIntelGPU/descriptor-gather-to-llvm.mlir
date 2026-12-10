@@ -172,7 +172,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // Two contiguous f16 values per lane form a packed block-I/O value. Even with
 // an aligned descriptor and y = 0, gather uses the per-lane fallback.
-#packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
 #packed_rows = #ttg.slice<{dim = 1, parent = #packed}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
   tt.func public @gather_packed_fallback(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #packed_rows>) -> tensor<64x64xf16, #packed> {
@@ -192,6 +192,43 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 // PACK-LABEL: llvm.func spir_kernelcc @gather_packed_fallback
 // PACK-NOT: triton_gen.sub_group_bitcast_shuffle
 // PACK: llvm.return
+
+// -----
+
+// The issue 9130 layout uses 4-byte chunks rather than the old 2-byte
+// subgroup gather addresses, for both reported tile widths.
+#issue9130 = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#issue9130_rows = #ttg.slice<{dim = 1, parent = #issue9130}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_issue9130_64
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi32>
+  // CHECK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<1xi32> -> vector<2xi16>
+  // CHECK: llvm.return
+  tt.func public @gather_issue9130_64(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #issue9130_rows>) -> tensor<64x64xf16, #issue9130> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i32
+    %c64_i64 = arith.constant 64 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c64], [%c64_i64, %c1_i64] : <f16>, <1x64xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xf16>, tensor<64xi32, #issue9130_rows>, i32) -> tensor<64x64xf16, #issue9130>
+    tt.return %result : tensor<64x64xf16, #issue9130>
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_issue9130_256
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi32>
+  // CHECK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<1xi32> -> vector<2xi16>
+  // CHECK: llvm.return
+  tt.func public @gather_issue9130_256(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #issue9130_rows>) -> tensor<64x256xf16, #issue9130> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c256_i64 = arith.constant 256 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c256_i64, %c1_i64] : <f16>, <1x256xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x256xf16>, tensor<64xi32, #issue9130_rows>, i32) -> tensor<64x256xf16, #issue9130>
+    tt.return %result : tensor<64x256xf16, #issue9130>
+  }
+}
 
 // -----
 
