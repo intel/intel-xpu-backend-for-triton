@@ -172,6 +172,47 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
+// SG16 4x16 blocked layout from the zero-length-vector review. Aligned y=0
+// uses one i64 address per lane; y=2 forces two i32 addresses per lane.
+#small_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
+#small_blocked_rows = #ttg.slice<{dim = 1, parent = #small_blocked}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg16_blocked_4x16
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi64>
+  // CHECK-NOT: triton_gen.predicated_load
+  // CHECK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<1xi64> -> vector<4xi16>
+  // CHECK: llvm.return
+  tt.func public @gather_sg16_blocked_4x16(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<4xi32, #small_blocked_rows>) -> tensor<4x16xf16, #small_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c16 = arith.constant 16 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c16], [%c16_i64, %c1_i64] : <f16>, <1x16xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x16xf16>, tensor<4xi32, #small_blocked_rows>, i32) -> tensor<4x16xf16, #small_blocked>
+    tt.return %result : tensor<4x16xf16, #small_blocked>
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg16_blocked_4x16_i32
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi32>
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi32>
+  // CHECK-NOT: triton_gen.predicated_load
+  // CHECK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<2xi32> -> vector<4xi16>
+  // CHECK: llvm.return
+  tt.func public @gather_sg16_blocked_4x16_i32(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<4xi32, #small_blocked_rows>) -> tensor<4x16xf16, #small_blocked> {
+    %c2 = arith.constant 2 : i32
+    %c256 = arith.constant 256 : i32
+    %c16 = arith.constant 16 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c16], [%c16_i64, %c1_i64] : <f16>, <1x16xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c2] : (!tt.tensordesc<1x16xf16>, tensor<4xi32, #small_blocked_rows>, i32) -> tensor<4x16xf16, #small_blocked>
+    tt.return %result : tensor<4x16xf16, #small_blocked>
+  }
+}
+
+// -----
+
 // SG16 blocked layout from the two-address zero-length-vector regression.
 #blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #rows = #ttg.slice<{dim = 1, parent = #blocked}>
