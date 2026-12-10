@@ -42,7 +42,7 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     if (llvm::is_contained(dims, kLane)) {
       // If the operation is a supported sub-group shuffle, perform via shuffle
       // operations.
-      if (intel::cvtIsSubGroupShuffle(srcTy, dstTy)) {
+      if (intel::cvtIsSubGroupShuffle(srcTy, dstTy, intel::isLTS(op))) {
         performSubGroupShuffle(op, srcLayout, dstLayout, adaptor, rewriter);
         return success();
       }
@@ -83,7 +83,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
   void performSubGroupShuffle(ConvertLayoutOp op, const LinearLayout &srcLayout,
                               const LinearLayout &dstLayout, OpAdaptor adaptor,
                               ConversionPatternRewriter &rewriter) const {
-    assert(intel::cvtIsSubGroupShuffle(op.getSrc().getType(), op.getType()) &&
+    assert(intel::cvtIsSubGroupShuffle(op.getSrc().getType(), op.getType(),
+                                       intel::isLTS(op)) &&
            "Expecting sub-group shuffle");
 
     MLIRContext *ctx = op->getContext();
@@ -637,7 +638,7 @@ struct ConvertLayoutOpGuard : public ConvertOpToLLVMPattern<ConvertLayoutOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto srcTy = op.getSrc().getType();
     auto dstTy = op.getType();
-    assert(!intel::cvtIsSubGroupShuffle(srcTy, dstTy) &&
+    assert(!intel::cvtIsSubGroupShuffle(srcTy, dstTy, intel::isLTS(op)) &&
            "Failed to lower layout conversion through sub-group shuffles");
     assert((op.getForceWarpShuffle() ||
             !intel::cvtIsSubGroupTranspose(srcTy, dstTy)) &&

@@ -150,7 +150,15 @@ buildSubGroupTransposeLaneBases(int32_t laneSize) {
 
 } // namespace
 
-bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy) {
+bool isLTS(Operation *op) {
+  auto mod = dyn_cast<ModuleOp>(op);
+  if (!mod)
+    mod = op->getParentOfType<ModuleOp>();
+  return mod && mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName());
+}
+
+bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy,
+                          bool isLTS) {
   MLIRContext *ctx = srcTy.getContext();
   StringAttr kRegister = str_attr("register");
   StringAttr kLane = str_attr("lane");
@@ -216,9 +224,9 @@ bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy) {
   int32_t registerInDimSize = conversion->getInDimSize(kRegister);
   int32_t laneOutDimSize = conversion->getOutDimSize(kLane);
   // Both patterns assume N >= M. With fewer registers than lanes (e.g. 16x1
-  // with sub-group size 32) the shuffle is miscompiled by IGC on LTS drivers
-  // (IGC 2.11.43); use shared memory instead.
-  if (registerInDimSize < laneOutDimSize)
+  // with sub-group size 32) the shuffle is miscompiled by the LTS IGC
+  // (2.11.43); use shared memory there. Newer drivers are not affected.
+  if (isLTS && registerInDimSize < laneOutDimSize)
     return false;
   return conversion->sublayoutIsZero({kLane}, {kRegister, kLane}) &&
          (conversion->getBases().lookup(kRegister) ==

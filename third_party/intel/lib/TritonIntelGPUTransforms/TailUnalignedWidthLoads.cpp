@@ -31,7 +31,8 @@ namespace mlir::triton::gpu::intel {
 namespace {
 
 // Spread the rows over the lanes, else each lane loads every row.
-static Attribute getLaneDistributedEncoding(RankedTensorType sliceTy) {
+static Attribute getLaneDistributedEncoding(RankedTensorType sliceTy,
+                                            bool isLTS) {
   MLIRContext *ctx = sliceTy.getContext();
   tt::LinearLayout ll = ttg::toLinearLayout(sliceTy);
   StringAttr kLane = StringAttr::get(ctx, "lane");
@@ -48,7 +49,8 @@ static Attribute getLaneDistributedEncoding(RankedTensorType sliceTy) {
   if (!distributed)
     return {};
   Attribute enc = ttg::LinearEncodingAttr::get(ctx, std::move(*distributed));
-  if (!ttgi::cvtIsSubGroupShuffle(sliceTy.cloneWithEncoding(enc), sliceTy))
+  if (!ttgi::cvtIsSubGroupShuffle(sliceTy.cloneWithEncoding(enc), sliceTy,
+                                  isLTS))
     return {};
   return enc;
 }
@@ -368,7 +370,7 @@ static void mergeDroppedColumns(UnalignedWidthLoad l, bool guarded) {
   Value inBounds, rowOffsets;
   auto prepare = [&] {
     if (feedsDpas)
-      loadEnc = getLaneDistributedEncoding(colTy);
+      loadEnc = getLaneDistributedEncoding(colTy, ttgi::isLTS(op));
     rowsTy = (loadEnc ? colTy.cloneWithEncoding(loadEnc) : colTy).clone(i32Ty);
     Value rows = range(rowsTy, row);
     Value rowBound = splat(rowsTy, l.make.getShape()[0]);
