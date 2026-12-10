@@ -1,5 +1,6 @@
-"""mxfp4 x mxfp4 tt.dot_scaled on targets without block-scaled DPAS, which emulate it with bf16 DPAS that decode the
-packed operands (see isEmulatedFp4ScaledDot in AccelerateMatmul)."""
+"""mxfp4 x mxfp4 and bf16/fp16 x mxfp4 tt.dot_scaled on targets without block-scaled DPAS, which emulate them with
+bf16 or fp16 DPAS that decode the packed operands (see isEmulatedFp4ScaledDot and isEmulatedMixedFp4ScaledDot in
+AccelerateMatmul)."""
 import pytest
 import torch
 
@@ -135,8 +136,9 @@ def test_emulated_mixed_fp4_dot_scaled_boundary_scales(a_format, device, monkeyp
     b = torch.randint(0, 256, (K // 2, N), dtype=torch.uint8)
     scale_bytes = torch.tensor([101, 102, 103, 127, 142, 143], dtype=torch.uint8)[torch.arange(N) % 6]
     b_scale = scale_bytes[:, None].repeat(1, K // 32).contiguous()
-    # From byte 142 on, only 0 and +-0.5 stay finite in fp16 (0.5 * 2^16 = 32768): an infinite product would make
-    # its whole row NaN through the zeros of the identity.
+    # At byte 143 (2^16) only 0 and +-0.5 stay finite in fp16 (0.5 * 2^16 = 32768), and at byte 142 the values up
+    # to 1.5 do; the mask keeps 0 and +-0.5 for both. An infinite product would make its whole row NaN through
+    # the zeros of the identity.
     b = torch.where((scale_bytes >= 142)[None, :], b & 0x99, b)
     exact = (_decode(b, 0) * torch.exp2(scale_bytes.double() - 127)[None, :]).to(dtype).double()
     monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "0")
@@ -145,3 +147,24 @@ def test_emulated_mixed_fp4_dot_scaled_boundary_scales(a_format, device, monkeyp
     h = kernel[(1, )](a.to(device), b.to(device), b_scale.to(device), c, M, N, K, a_format, num_warps=8)
     assert "tt.dot_scaled" in h.asm["ttgir"] and "ttg.fp4_to_fp" not in h.asm["ttgir"]
     torch.testing.assert_close(c.cpu(), (a.double() @ exact).float(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("a_format", ["bf16", "fp16"])
+@pytest.mark.parametrize("M, N, K, num_warps", [(64, 128, 64, 8), (64, 64, 128, 8), (16, 256, 64, 4)])
+def test_emulated_mixed_fp4_dot_scaled_dense(a_format, M, N, K, num_warps, device, monkeypatch):
+    # A dense A and a scale per K block and column, so that every value of B, with its nibble, its K position and
+    # the scale of its block, reaches the result. The shapes have more DPAS along M than along N in a warp, as
+    # many, and fewer.
+    dtype = torch.float16 if a_format == "fp16" else torch.bfloat16
+    torch.manual_seed(0)
+    a = torch.randn(M, K).to(dtype)
+    b = torch.randint(0, 256, (K // 2, N), dtype=torch.uint8)
+    b_scale = torch.randint(120, 135, (N, K // 32), dtype=torch.uint8)
+    scale = torch.exp2(b_scale.double() - 127).repeat_interleave(32, dim=1).T
+    ref = a.double() @ (_decode(b, 0) * scale).to(dtype).double()
+    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "0")
+    kernel = triton.jit(mixed_fp4_dot_scaled_kernel.fn)
+    c = torch.empty(M, N, dtype=torch.float32, device=device)
+    h = kernel[(1, )](a.to(device), b.to(device), b_scale.to(device), c, M, N, K, a_format, num_warps=num_warps)
+    assert "tt.dot_scaled" in h.asm["ttgir"] and "ttg.fp4_to_fp" not in h.asm["ttgir"]
+    torch.testing.assert_close(c.cpu().double(), ref, rtol=1e-5, atol=1e-5 * ref.abs().max().item())

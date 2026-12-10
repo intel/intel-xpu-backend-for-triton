@@ -276,10 +276,16 @@ static unsigned getMaxGRFEntries(ModuleOp mod, StringRef grfMode,
 }
 
 // Whether \p v is loaded from a tensor of pointers, through layout
-// conversions.
+// conversions and transposes.
 static bool isLoadedFromPointers(Value v) {
-  while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>())
-    v = cvt.getSrc();
+  while (true) {
+    if (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>())
+      v = cvt.getSrc();
+    else if (auto trans = v.getDefiningOp<tt::TransOp>())
+      v = trans.getSrc();
+    else
+      break;
+  }
   auto load = v.getDefiningOp<tt::LoadOp>();
   return load && isa<RankedTensorType>(load.getPtr().getType());
 }
@@ -290,40 +296,49 @@ static bool isLoadedFromPointers(Value v) {
 // the emulated dot is faster than the decomposed one when they take at most
 // three quarters of the registers and the accumulator at most a quarter, and
 // no faster or slower otherwise (the decode spills in the K loop).
-//
-// Every warp along M loads and decodes all of its B columns, and a decoded B
-// operand is reused only for the rows of its warp, while the decomposition
-// loads and decodes B once per work-group and shares it through shared memory.
-// With 2D block loads of B (a tensor descriptor) this costs less than the
-// emulation gains. With a load of B from a tensor of pointers the emulated dot
-// is up to 1.4x slower on BMG unless each decoded B operand feeds at least 4
-// DPAS along M.
-// \p warps: the warps per tile of the DPAS layout of \p op.
+// \p rows, \p cols: the rows and columns of the result that a warp holds (see
+// getEmulatedMixedFp4WarpTile).
 static bool emulatedMixedFp4FitsRegisters(tt::DotScaledOp op, ModuleOp mod,
-                                          ArrayRef<unsigned> warps,
+                                          int64_t rows, int64_t cols,
                                           unsigned grfEntries) {
-  ArrayRef<int64_t> shape = op.getType().getShape();
-  int64_t m = shape[0], n = shape[1];
   int64_t k = op.getA().getType().getShape()[1];
-  std::optional<ttgi::DpasEncodingAttr::DPASCapability> dpasCap =
-      ttgi::DpasEncodingAttr::getDPASCapability(mod);
-  if (!dpasCap)
-    return false;
-  // Rounded up, so that the estimate is never below the registers taken, and at
-  // least a DPAS tile: a warp that the shape does not fill (more warps than
-  // tiles along a dimension) still holds a whole one.
-  int64_t rows =
-      std::max<int64_t>(llvm::divideCeil(m, warps[0]), dpasCap->repeatCount);
-  int64_t cols =
-      std::max<int64_t>(llvm::divideCeil(n, warps[1]), dpasCap->executionSize);
-  if (isLoadedFromPointers(op.getB()) &&
-      rows < 4 * int64_t(dpasCap->repeatCount))
-    return false;
-  int64_t laneBytes = ttg::TritonGPUDialect::getThreadsPerWarp(mod) * 4;
-  int64_t aRegs = llvm::divideCeil(rows * k * 2, laneBytes);
-  int64_t cRegs = llvm::divideCeil(rows * cols * 4, laneBytes);
+  // The bytes of a register: 4 for each lane of the sub-group.
+  int64_t grfRegBytes = ttg::TritonGPUDialect::getThreadsPerWarp(mod) * 4;
+  int64_t aRegs = llvm::divideCeil(rows * k * 2, grfRegBytes);
+  int64_t cRegs = llvm::divideCeil(rows * cols * 4, grfRegBytes);
   return 4 * (aRegs + cRegs) <= 3 * int64_t(grfEntries) &&
          4 * cRegs <= int64_t(grfEntries);
+}
+
+// Whether the decode of B of an emulated mixed dot (see
+// isEmulatedMixedFp4ScaledDot) is reused enough. Every warp along M loads and
+// decodes all of its B columns, and a decoded B operand is reused only for the
+// rows of its warp, while the decomposition loads and decodes B once per
+// work-group and shares it through shared memory. With 2D block loads of B (a
+// tensor descriptor) this costs less than the emulation gains. With a load of B
+// from a tensor of pointers the emulated dot is up to 1.4x slower on BMG unless
+// each decoded B operand feeds at least 4 DPAS along M.
+// \p rows: the rows of the result that a warp holds.
+static bool emulatedMixedFp4ReusesDecode(
+    tt::DotScaledOp op, int64_t rows,
+    const ttgi::DpasEncodingAttr::DPASCapability &cap) {
+  return !isLoadedFromPointers(op.getB()) ||
+         rows >= 4 * int64_t(cap.repeatCount);
+}
+
+// The rows and columns of the result of \p op that a warp of the DPAS layout
+// with \p warps per tile holds. Rounded up, so that an estimate from them is
+// never below the registers taken, and at least a DPAS tile: a warp that the
+// shape does not fill (more warps than tiles along a dimension) still holds a
+// whole one.
+static std::pair<int64_t, int64_t>
+getEmulatedMixedFp4WarpTile(tt::DotScaledOp op, ArrayRef<unsigned> warps,
+                            const ttgi::DpasEncodingAttr::DPASCapability &cap) {
+  ArrayRef<int64_t> shape = op.getType().getShape();
+  return {
+      std::max<int64_t>(llvm::divideCeil(shape[0], warps[0]), cap.repeatCount),
+      std::max<int64_t>(llvm::divideCeil(shape[1], warps[1]),
+                        cap.executionSize)};
 }
 
 /// Whether a tt.dot with result shape `retShape` and reduction size `k` fits
@@ -435,24 +450,9 @@ static bool isEmulatedMixedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
     return false;
   // The scales are mx ones, e8m0 with one byte per 32 fp4 values along K.
   // Unlike for isEmulatedFp4ScaledDot this is checked here:
-  // transposeDotScaledOp calls this without checking the scales first.
+  // transposeDotScaledOps and markEmulatedMixedFp4Dots call this without
+  // checking the scales first.
   return hasBlockScaleDPASScales(op);
-}
-
-// The layout of the packed mxfp4 B operand of an emulated mixed dot (see
-// isEmulatedMixedFp4ScaledDot): that of the 16-bit B operand \p dotEnc of the
-// unpacked shape, whose two values of a byte (consecutive along K) are
-// consecutive registers of a lane, with that register bit divided out.
-static std::optional<tt::LinearLayout>
-getEmulatedMixedFp4OperandLayout(ArrayRef<int64_t> packedShape,
-                                 ttg::DotOperandEncodingAttr dotEnc) {
-  SmallVector<int64_t> shape(packedShape);
-  shape[0] *= 2;
-  tt::LinearLayout ll = ttg::toLinearLayout(shape, dotEnc);
-  auto outDims = llvm::to_vector(ll.getOutDimNames());
-  tt::LinearLayout split = tt::LinearLayout::identity1D(
-      2, StringAttr::get(dotEnc.getContext(), "register"), outDims[0]);
-  return divideLeft(ll, split);
 }
 
 // The layout of a scale of an emulated mxfp4 dot (see isEmulatedFp4ScaledDot)
@@ -622,7 +622,8 @@ public:
     RankedTensorType newBType = oldBType.cloneWithEncoding(newBEncoding);
     if (emulatedMixed) {
       std::optional<tt::LinearLayout> packedLayout =
-          getEmulatedMixedFp4OperandLayout(oldBType.getShape(), newBEncoding);
+          ttgi::getEmulatedMixedFp4OperandLayout(oldBType.getShape(),
+                                                 newBEncoding);
       if (!packedLayout)
         return rewriter.notifyMatchFailure(
             op, "the fp4 operand cannot take the 16-bit operand layout");
@@ -1336,8 +1337,9 @@ static tt::TransOp transposeDotScaledOp(tt::DotScaledOp dotOp) {
 }
 
 // Whether \p dotOp, an emulated mixed dot candidate (see
-// isEmulatedMixedFp4ScaledDot), fits its registers (see
-// emulatedMixedFp4FitsRegisters) with the warps BlockedToDPAS chooses for its
+// isEmulatedMixedFp4ScaledDot), is emulated: it fits its registers (see
+// emulatedMixedFp4FitsRegisters) and reuses its decoded B operands (see
+// emulatedMixedFp4ReusesDecode) with the warps BlockedToDPAS chooses for its
 // chained-dot kind in the current IR.
 static bool emulatedMixedFp4Fits(tt::DotScaledOp dotOp, ModuleOp m,
                                  StringRef grfMode,
@@ -1352,7 +1354,9 @@ static bool emulatedMixedFp4Fits(tt::DotScaledOp dotOp, ModuleOp m,
   SmallVector<unsigned> warps = BlockedToDPAS<tt::DotScaledOp>::distributeWarps(
       dotOp, computeChainedDotKind(dotOp, chainedDotKinds), *dpasCap,
       dotOp.getType().getShape(), numWarps, grfEntries);
-  return emulatedMixedFp4FitsRegisters(dotOp, m, warps, grfEntries);
+  auto [rows, cols] = getEmulatedMixedFp4WarpTile(dotOp, warps, *dpasCap);
+  return emulatedMixedFp4FitsRegisters(dotOp, m, rows, cols, grfEntries) &&
+         emulatedMixedFp4ReusesDecode(dotOp, rows, *dpasCap);
 }
 
 static bool hasScaleOnBOnly(tt::DotScaledOp dotOp) {
@@ -1361,21 +1365,7 @@ static bool hasScaleOnBOnly(tt::DotScaledOp dotOp) {
          dotOp.getBScale();
 }
 
-// Transposes the dots with a scale on B only, so that the decomposition has it
-// on A, except the emulated mixed (bf16 or fp16 x mxfp4) dots, which take their
-// mxfp4 operand as B, and marks those for BlockedToDPAS (see
-// getEmulatedMixedFp4AttrName). A dot that is not emulated keeps the
-// orientation of the decomposition. An mxfp4 x bf16 or fp16 dot is not
-// emulated: transposing it makes the 2D block loads of both operands transposed
-// ones, which costs more than the emulation gains.
-//
-// Whether a candidate fits its registers depends on its warps, which depend on
-// its chained-dot kind, which transposing other dots can change (a dot feeding
-// A of a transposed dot then feeds B), and so can foldTransposeIntoProducers.
-// So the other dots are transposed first (transposeDotScaledOps), then
-// the transposes are folded, and then markEmulatedMixedFp4Dots transposes the
-// candidates that do not fit, until every remaining candidate fits in the IR
-// BlockedToDPAS sees.
+// Transposes \p dotOps, so that the decomposition has their scale on A.
 static void transposeDotScaledOps(ArrayRef<tt::DotScaledOp> dotOps) {
   SmallVector<tt::TransOp> transposes;
   for (tt::DotScaledOp dotOp : dotOps)
@@ -1384,6 +1374,21 @@ static void transposeDotScaledOps(ArrayRef<tt::DotScaledOp> dotOps) {
     sinkTransposeOp(transpose);
 }
 
+// Transposes the dots with a scale on B only, so that the decomposition has it
+// on A, except the candidates for emulation (bf16 or fp16 x mxfp4, see
+// isEmulatedMixedFp4ScaledDot), which take their mxfp4 operand as B. A dot that
+// is not emulated keeps the orientation of the decomposition. An mxfp4 x bf16
+// or fp16 dot is not emulated: transposing it makes the 2D block loads of both
+// operands transposed ones, which costs more than the emulation gains.
+//
+// Whether a candidate is emulated depends on its warps, which depend on its
+// chained-dot kind, which transposing other dots can change (a dot feeding A of
+// a transposed dot then feeds B), and so can foldTransposeIntoProducers. So the
+// other dots are transposed first (here), then the candidates in a region that
+// the fold rewrites (transposeFoldedEmulationCandidates), then the transposes
+// are folded, and then markEmulatedMixedFp4Dots transposes the candidates that
+// do not fit, until every remaining candidate fits in the IR BlockedToDPAS
+// sees, and marks those for BlockedToDPAS (see getEmulatedMixedFp4AttrName).
 static void transposeDotScaledOps(ModuleOp m) {
   SmallVector<tt::DotScaledOp> toTranspose;
   m.walk([&](tt::DotScaledOp dotOp) {
@@ -1581,10 +1586,14 @@ struct TransposeRegion {
   SmallVector<Operation *> operandCvts;
 };
 
+// \p candidates: if set, a tt.dot_scaled with a scale on B only (a candidate
+// for emulation, see transposeFoldedEmulationCandidates) is a leaf instead of
+// rejecting the region, and is added to it.
 std::optional<TransposeRegion>
 collectRegion(ArrayRef<tt::TransOp> roots,
               const ttgi::DpasEncodingAttr::DPASCapability &dpasCap,
-              ModuleOp mod) {
+              ModuleOp mod,
+              SmallVectorImpl<tt::DotScaledOp> *candidates = nullptr) {
   Block *block = roots.front()->getBlock();
   TransposeRegion region;
   region.roots.assign(roots.begin(), roots.end());
@@ -1616,8 +1625,14 @@ collectRegion(ArrayRef<tt::TransOp> roots,
       region.leaves.insert(value);
       continue;
     }
-    if (!isInterior(def))
-      return std::nullopt;
+    if (!isInterior(def)) {
+      auto scaledDot = dyn_cast<tt::DotScaledOp>(def);
+      if (!candidates || !scaledDot || !hasScaleOnBOnly(scaledDot))
+        return std::nullopt;
+      if (region.leaves.insert(value))
+        candidates->push_back(scaledDot);
+      continue;
+    }
     if (!ops.insert(def))
       continue;
     if (ops.size() > maxRegionOps)
@@ -1821,7 +1836,13 @@ void rewriteRegion(TransposeRegion &region) {
     op->erase();
 }
 
-void foldTransposeIntoProducers(ModuleOp mod) {
+// Calls \p fn with the transposes of each block that
+// foldTransposeIntoProducers folds together, if their region is accepted.
+void forEachFoldRoots(
+    ModuleOp mod,
+    function_ref<void(ArrayRef<tt::TransOp>,
+                      const ttgi::DpasEncodingAttr::DPASCapability &)>
+        fn) {
   // A descriptor load leaf is cheap only as a column-major 2D block load.
   if (!mod->hasAttr(ttgi::TritonIntelGPUDialect::getSupport2DBlockIOAttrName()))
     return;
@@ -1852,18 +1873,48 @@ void foldTransposeIntoProducers(ModuleOp mod) {
           sliceHasDot(trans))
         rootsPerBlock[trans->getBlock()].push_back(trans);
     });
-    for (auto &[block, roots] : rootsPerBlock) {
-      std::optional<TransposeRegion> region =
-          collectRegion(roots, *dpasCap, mod);
-      if (!region) {
-        LDBG("fold-trans: region rejected in block of " << *roots.front());
-        continue;
-      }
-      LDBG("fold-trans: rewriting " << region->ops.size() << " ops for "
-                                    << region->roots.size() << " transposes");
-      rewriteRegion(*region);
-    }
+    for (auto &[block, roots] : rootsPerBlock)
+      fn(roots, *dpasCap);
   });
+}
+
+void foldTransposeIntoProducers(ModuleOp mod) {
+  forEachFoldRoots(
+      mod, [&](ArrayRef<tt::TransOp> roots,
+               const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
+        std::optional<TransposeRegion> region =
+            collectRegion(roots, dpasCap, mod);
+        if (!region) {
+          LDBG("fold-trans: region rejected in block of " << *roots.front());
+          return;
+        }
+        LDBG("fold-trans: rewriting " << region->ops.size() << " ops for "
+                                      << region->roots.size() << " transposes");
+        rewriteRegion(*region);
+      });
+}
+
+// A candidate for emulation (see isEmulatedMixedFp4ScaledDot) is not
+// transposed, so inside a region that foldTransposeIntoProducers would rewrite
+// it stops the fold, which a transposed dot does not: its transpose is a leaf.
+// Transposes those candidates, so that the region is folded as without the
+// emulation; they are decomposed.
+void transposeFoldedEmulationCandidates(ModuleOp mod) {
+  // Transposing a candidate can bring another one into a region; the bound
+  // only guards the compile time.
+  for (unsigned round = 0; round < 4; ++round) {
+    SmallVector<tt::DotScaledOp> candidates;
+    forEachFoldRoots(
+        mod, [&](ArrayRef<tt::TransOp> roots,
+                 const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
+          SmallVector<tt::DotScaledOp> inRegion;
+          if (collectRegion(roots, dpasCap, mod, &inRegion))
+            llvm::append_range(candidates, inRegion);
+        });
+    if (candidates.empty())
+      return;
+    transposeDotScaledOps(candidates);
+  }
 }
 
 } // namespace
@@ -1878,7 +1929,8 @@ public:
   void runOnOperation() override {
     ModuleOp mod = getOperation();
 
-    // Transpose dot scale operations that have a scale on the RHS.
+    // Transpose the dot scale operations that have a scale on the RHS, except
+    // the candidates for emulation (see transposeDotScaledOps).
     bool supportBlockScaleDPAS = mod->hasAttr(
         ttgi::TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName());
     if (!supportBlockScaleDPAS)
@@ -1886,8 +1938,11 @@ public:
 
     // Before the chained-dot analysis and the DPAS layout choice, so that the
     // warps are chosen for the rewritten dots.
-    if (foldTrans)
+    if (foldTrans) {
+      if (!supportBlockScaleDPAS)
+        transposeFoldedEmulationCandidates(mod);
       foldTransposeIntoProducers(mod);
+    }
 
     // After the fold, which can change the chained-dot kinds and so the warps
     // of the emulated mixed dots.

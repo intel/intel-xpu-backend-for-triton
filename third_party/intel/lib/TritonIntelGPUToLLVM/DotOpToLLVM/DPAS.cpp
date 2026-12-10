@@ -437,6 +437,19 @@ public:
         op.getAScale())
       llvm::report_fatal_error("unexpected tt.dot_scaled without block-scaled "
                                "DPAS: expected an emulated mixed mxfp4 dot");
+    // The decode below takes the bytes in the order of the layout that
+    // AccelerateMatmul gave the packed operand.
+    auto bEncoding =
+        dyn_cast<triton::gpu::LinearEncodingAttr>(BTensorTy.getEncoding());
+    std::optional<LinearLayout> packedLayout =
+        ttgi::getEmulatedMixedFp4OperandLayout(
+            BTensorTy.getShape(),
+            DotOperandEncodingAttr::get(ctx, 1, dpasEncoding,
+                                        dpasEncoding.getOpsPerChannel()));
+    if (!bEncoding || !packedLayout ||
+        bEncoding.getLinearLayout() != *packedLayout)
+      llvm::report_fatal_error("emulated mixed mxfp4 dot: the B operand does "
+                               "not have the packed 16-bit operand layout");
 
     SmallVector<int64_t> bShape(BTensorTy.getShape());
     bShape[0] *= 2;

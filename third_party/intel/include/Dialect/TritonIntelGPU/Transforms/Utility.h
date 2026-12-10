@@ -12,6 +12,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
+#include "triton/Tools/LinearLayout.h"
 
 #include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
 
@@ -162,6 +163,15 @@ bool mayWriteMemory(Operation *op, bool ignoreSharedMemory = false);
 Operation *getInLoopSinkTarget(triton::DescriptorLoadOp loadOp,
                                const RegisterPressureAnalysis &analysis,
                                unsigned perLaneGRFBudget);
+
+// The layout of the packed mxfp4 B operand of a bf16 or fp16 x mxfp4
+// tt.dot_scaled emulated with DPAS of the 16-bit type: that of the 16-bit B
+// operand \p dotEnc of the unpacked shape, whose two values of a byte
+// (consecutive along K) are consecutive registers of a lane, with that register
+// bit divided out. \p packedShape: the shape of the packed operand, [K / 2, N].
+std::optional<LinearLayout>
+getEmulatedMixedFp4OperandLayout(ArrayRef<int64_t> packedShape,
+                                 DotOperandEncodingAttr dotEnc);
 
 } // namespace mlir::triton::gpu::intel
 

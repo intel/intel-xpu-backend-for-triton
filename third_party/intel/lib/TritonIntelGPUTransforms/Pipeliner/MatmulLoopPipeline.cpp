@@ -476,8 +476,8 @@ static Attribute getDotLayoutFromUser(Operation *user, bool viaLinear) {
 static Attribute allTransitiveUsesHaveDotLayout(Value val, bool viaLinear) {
   Attribute attr;
   LDBG("Checking users of " << val);
+  Attribute encoding = cast<RankedTensorType>(val.getType()).getEncoding();
   for (Operation *user : val.getUsers()) {
-    Attribute encoding = cast<RankedTensorType>(val.getType()).getEncoding();
     Attribute dotAttr;
     if (isa<triton::DotOp>(user)) {
       if (!viaLinear)
