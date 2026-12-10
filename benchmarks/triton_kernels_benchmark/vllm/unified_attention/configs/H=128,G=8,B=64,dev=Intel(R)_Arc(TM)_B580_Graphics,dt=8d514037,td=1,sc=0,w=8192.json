@@ -4,7 +4,7 @@
     {
       "config": {
         "block_m": 128,
-        "grf_mode": "256",
+        "grf_mode": "default",
         "num_stages": 1,
         "num_warps": 8,
         "tile_size": 32
@@ -22,7 +22,7 @@
         "block_m": 16,
         "grf_mode": "256",
         "num_stages": 2,
-        "num_warps": 8,
+        "num_warps": 4,
         "tile_size": 64
       },
       "key": {
@@ -37,8 +37,8 @@
       "config": {
         "block_m": 16,
         "grf_mode": "256",
-        "num_stages": 2,
-        "num_warps": 8,
+        "num_stages": 1,
+        "num_warps": 4,
         "tile_size": 64
       },
       "key": {
@@ -52,8 +52,8 @@
     {
       "config": {
         "block_m": 128,
-        "grf_mode": "default",
-        "num_stages": 2,
+        "grf_mode": "256",
+        "num_stages": 1,
         "num_warps": 8,
         "tile_size": 32
       },
@@ -68,10 +68,10 @@
     {
       "config": {
         "block_m": 16,
-        "grf_mode": "default",
+        "grf_mode": "256",
         "num_stages": 2,
-        "num_warps": 8,
-        "tile_size": 64
+        "num_warps": 4,
+        "tile_size": 32
       },
       "key": {
         "is_3d": false,
@@ -96,5 +96,5 @@
     "use_softcap": false,
     "use_td": true
   },
-  "triton_version": "3.9.0"
+  "triton_version": "3.9.1"
 }

@@ -4,7 +4,7 @@
     {
       "config": {
         "block_m": 128,
-        "grf_mode": "256",
+        "grf_mode": "default",
         "num_stages": 2,
         "num_warps": 16,
         "tile_size": 16
@@ -64,5 +64,5 @@
     "use_softcap": false,
     "use_td": true
   },
-  "triton_version": "3.9.0"
+  "triton_version": "3.9.1"
 }
