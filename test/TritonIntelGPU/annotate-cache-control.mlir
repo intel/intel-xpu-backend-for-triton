@@ -639,7 +639,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: Test x — two read-only loads of the same arg at different offsets:
-// COM: they alias each other (per AliasAnalysisTest TwoLoadsSameArgDifferentOffsets)
+// COM: they are cache-hint peers of each other (one pointer root)
 // COM: but no peer has a write effect, so `aliasesWritingPeer` returns false
 // COM: for both. Both loads get .cg.
 

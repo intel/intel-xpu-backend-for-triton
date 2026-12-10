@@ -1,7 +1,7 @@
 // RUN: triton-opt %s -split-input-file -triton-intel-licm | FileCheck %s
 
 // A loop-invariant tt.load leaves its loop unless an op in the loop may
-// clobber it (AliasAnalysis::mayClobber).
+// clobber it (mayClobberGlobalRead).
 
 // CHECK-LABEL: @licm_prefetch_in_loop
 // CHECK: %[[CMP:.*]] = arith.cmpi slt
@@ -118,7 +118,7 @@ tt.func @licm_split_barrier_in_loop(%arg0: tensor<1024x!tt.ptr<f32>>, %arg3: i32
 
 // -----
 
-// COM: mayClobber looks into nested regions: a store in an scf.if keeps the load.
+// COM: mayClobberGlobalRead looks into nested regions: a store in an scf.if keeps the load.
 // CHECK-LABEL: @licm_store_in_if_in_loop
 // CHECK-NOT: tt.load
 // CHECK: scf.for

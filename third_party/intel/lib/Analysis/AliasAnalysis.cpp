@@ -79,7 +79,7 @@ static bool hasReadOrWriteEffect(Operation *op) {
 /// asm, impure extern_elementwise, tt.print. Such an op may access any global
 /// memory, whatever pointer `getMemOpPointer` binds it to. The value-less
 /// Write of a volatile tt.load only orders it and writes nothing, so it does
-/// not count; mayClobber still counts it.
+/// not count; mayClobberGlobalRead still counts it.
 static bool declaresUnboundGlobalAccess(Operation *op) {
   auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
   if (!memEffects)
@@ -139,7 +139,7 @@ static bool writesGlobalMemory(Operation *op) {
 /// Write effect, returns the first pointer-like operand (per
 /// `isPointerLike`). Returns a null Value if the op has no pointer-like
 /// operand, or if it is a tt.call; the caller (ctor) still tracks such ops
-/// so they act as universal MayAlias peers.
+/// so they are cache-hint peers of every op.
 ///
 /// Returns a null Value for ops that are neither modeled nor interface-
 /// tracked.
@@ -188,8 +188,8 @@ static Value getMemOpPointer(Operation *op) {
 /// resolve to. Three states:
 ///   - Bottom (⊥): default-constructed, uninitialized. No information yet.
 ///   - Known: a concrete, possibly multi-element set of root SSA values.
-///   - Unknown (⊤): the pointer has an unresolved/opaque origin and must be
-///     assumed to MayAlias any other pointer.
+///   - Unknown (⊤): the pointer has an unresolved/opaque origin; it shares
+///     roots with every pointer.
 ///
 /// Lattice order: ⊥ ⊑ Known ⊑ ⊤. `join` is set union for two Known states;
 /// joining with ⊤ yields ⊤; ⊥ is the identity under join.
@@ -250,7 +250,7 @@ private:
 //===----------------------------------------------------------------------===//
 
 /// Sparse forward dataflow analysis that propagates `AliasInfo` through the
-/// pointer-producing op set enumerated in the plan. SCF forwarding (iter_args,
+/// passthrough ops in `visitOperation`. SCF forwarding (iter_args,
 /// yields, while-region plumbing) is handled by the framework via
 /// `RegionBranchOpInterface`.
 class AliasDataflow : public dataflow::SparseForwardDataFlowAnalysis<
@@ -275,7 +275,7 @@ public:
       }
       // Pointer-typed anchor with unresolved origin (e.g., a block argument
       // not handled by the framework, or a value outside this analysis's
-      // purview). Must be treated as MayAlias anything.
+      // purview). Treated as Unknown.
       propagateIfChanged(lattice, lattice->join(AliasInfo::getUnknown()));
       return;
     }
@@ -303,7 +303,7 @@ public:
 
     // Any other op: pointer-typed results come from an opaque producer
     // (e.g., arith.select between two pointers) and must be treated as
-    // Unknown (⊤) — MayAlias anything. Non-pointer results stay at Bottom.
+    // Unknown (⊤). Non-pointer results stay at Bottom.
     for (auto *result : results) {
       if (isPointerLike(result->getAnchor().getType()))
         propagateIfChanged(result, result->join(AliasInfo::getUnknown()));
@@ -393,46 +393,13 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
     snapshotRoots(ptr);
 }
 
-ArrayRef<Operation *>
-AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
-  auto [it, inserted] = resultCache.try_emplace(queryOp);
-  if (!inserted)
-    return it->second;
-
-  SmallVector<Operation *> &peers = it->second;
-
-  // A query op is "tracked" iff it was collected by the ctor into `memOps`:
-  // the modeled ops, the interface-tracked ops and tt.call. An untracked op
-  // (no effect interface, or created after construction) may still touch
-  // memory, so it gets every tracked op unless it has no memory effect.
-  bool queryTracked = llvm::is_contained(memOps, queryOp);
-  if (!queryTracked) {
-    if (isMemoryEffectFree(queryOp))
-      return peers;
-    peers.reserve(memOps.size());
-    peers.append(memOps.begin(), memOps.end());
-    LDBG("getAliasingMemOps(" << *queryOp << "): untracked, " << peers.size()
-                              << " peer(s)");
-    return peers;
-  }
-
-  // Any two tracked ops may alias (see the class comment).
-  // `queryOp` is in `memOps` here, so `memOps.size() - 1` cannot wrap.
-  peers.reserve(memOps.size() - 1);
-  for (Operation *op : memOps)
-    if (op != queryOp)
-      peers.push_back(op);
-
-  LDBG("getAliasingMemOps(" << *queryOp << "): " << peers.size() << " peer(s)");
-  return peers;
-}
-
 SmallVector<Operation *>
 AliasAnalysis::getCacheHintPeersAssumingDistinctArgs(Operation *queryOp) const {
   SmallVector<Operation *> peers;
   auto queryIt = llvm::find(memOps, queryOp);
-  // An untracked op gets every tracked op unless it has no memory effect, as
-  // in getAliasingMemOps.
+  // An op the ctor did not collect into `memOps` (no Read or Write effect
+  // declared, or created after construction) may still touch memory, so it gets
+  // every tracked op unless it has no memory effect.
   if (queryIt == memOps.end()) {
     if (!isMemoryEffectFree(queryOp))
       peers.append(memOps.begin(), memOps.end());
@@ -499,17 +466,7 @@ AliasAnalysis::getPointerRoots(Value ptr) const {
   return result;
 }
 
-ArrayRef<Operation *>
-AliasAnalysis::getAliasingMemOps(tt::LoadOp loadOp) const {
-  return getAliasingMemOps(loadOp.getOperation());
-}
-
-ArrayRef<Operation *>
-AliasAnalysis::getAliasingMemOps(tt::DescriptorLoadOp loadOp) const {
-  return getAliasingMemOps(loadOp.getOperation());
-}
-
-bool AliasAnalysis::mayClobber(Operation *op, Value readPtr) {
+bool mayClobberGlobalRead(Operation *op) {
   // Split barriers: see the header for why they are exempt.
   if (isa<tt::TritonGEN::SplitBarrierArriveOp,
           tt::TritonGEN::SplitBarrierWaitOp>(op))
@@ -525,7 +482,7 @@ bool AliasAnalysis::mayClobber(Operation *op, Value readPtr) {
   // above rather than counting as ops without effect information.
   for (Region &region : op->getRegions())
     for (Operation &nestedOp : region.getOps())
-      if (mayClobber(&nestedOp, readPtr))
+      if (mayClobberGlobalRead(&nestedOp))
         return true;
   return false;
 }

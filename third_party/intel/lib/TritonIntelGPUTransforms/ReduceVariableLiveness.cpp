@@ -116,14 +116,13 @@ bool isLoadCandidate(tt::DescriptorLoadOp loadOp, Type expectedElementType,
 }
 
 /// Return true if any operation strictly between \p loadOp and \p end may
-/// clobber what \p loadOp reads (`AliasAnalysis::mayClobber` for the load's
-/// descriptor). \p loadOp and \p end must be in the same block, with \p loadOp
-/// before \p end.
-bool crossesAliasingWrite(tt::DescriptorLoadOp loadOp, Operation *end) {
+/// clobber what \p loadOp reads (`mayClobberGlobalRead`). \p loadOp and \p end
+/// must be in the same block, with \p loadOp before \p end.
+bool crossesAliasingWrite(Operation *loadOp, Operation *end) {
   assert(loadOp->getBlock() == end->getBlock() && "expecting the same block");
   for (Operation *op = loadOp->getNextNode(); op && op != end;
        op = op->getNextNode())
-    if (tti::AliasAnalysis::mayClobber(op, loadOp.getDesc()))
+    if (tti::mayClobberGlobalRead(op))
       return true;
   return false;
 }
@@ -131,9 +130,7 @@ bool crossesAliasingWrite(tt::DescriptorLoadOp loadOp, Operation *end) {
 /// Return true if a write between \p loadOp and a copy of it in or right after
 /// \p forOp may change what the copy reads. The op of the load's block holding
 /// \p forOp is checked whole: an enclosing loop runs its later ops in between.
-/// Any op `AliasAnalysis::mayClobber` reports for the load's descriptor counts.
-bool movedLoadCrossesAliasingWrite(tt::DescriptorLoadOp loadOp,
-                                   scf::ForOp forOp) {
+bool movedLoadCrossesAliasingWrite(Operation *loadOp, scf::ForOp forOp) {
   Operation *loopAncestor =
       loadOp->getBlock()->findAncestorOpInBlock(*forOp.getOperation());
   if (!loopAncestor)
@@ -141,9 +138,7 @@ bool movedLoadCrossesAliasingWrite(tt::DescriptorLoadOp loadOp,
   return llvm::any_of(
       llvm::make_range(std::next(Block::iterator(loadOp)),
                        std::next(Block::iterator(loopAncestor))),
-      [&](Operation &op) {
-        return tti::AliasAnalysis::mayClobber(&op, loadOp.getDesc());
-      });
+      [](Operation &op) { return tti::mayClobberGlobalRead(&op); });
 }
 
 /// The first use in its loop body that \p loadOp is sunk to, or null when it

@@ -180,11 +180,9 @@ static bool hasWriteEffect(Operation *op) {
   return false;
 }
 
-/// Returns true iff `load` has at least one aliasing peer with a write effect.
-/// Read-only peers (e.g. a second `tt.load` of the same arg) are not a reason
-/// to suppress `.cg`: see AliasAnalysisTest.cpp TwoLoadsSameArgDifferentOffsets
-/// — read-only loads from the same arg alias each other and `.cg` is still
-/// correct for both.
+/// Returns true iff `load` has at least one cache-hint peer with a write
+/// effect. Read-only peers (e.g. a second `tt.load` of the same arg) do not
+/// suppress `.cg`.
 /// The hint is a heuristic, not a proof: it assumes distinct kernel arguments
 /// do not overlap (AliasAnalysis::getCacheHintPeersAssumingDistinctArgs).
 template <typename OpTy, typename = std::enable_if_t<llvm::is_one_of<

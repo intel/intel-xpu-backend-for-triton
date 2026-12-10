@@ -672,8 +672,8 @@ static void addOperandDeps(Operation *op, DenseSet<Operation *> &deps,
 /// where scheduleKeepsLoadOrder checks it. predicateOp masks only tt.load and
 /// prefetches, so any other op with effects in the slice, tt.descriptor_load
 /// included, would also run in the prologue, unmasked.
-/// `bodyMayClobber` caches whether an op in the body may clobber a read at an
-/// unknown address; it holds only while the body is unchanged, and
+/// `bodyMayClobber` caches whether an op in the body may clobber a global
+/// read; it holds only while the body is unchanged, and
 /// preProcessLoopAndGetSchedule changes the body only after
 /// scheduleKeepsLoadOrder.
 static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
@@ -691,7 +691,7 @@ static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
       if (!bodyMayClobber)
         bodyMayClobber = llvm::any_of(
             forOp.getBody()->without_terminator(), [](Operation &bodyOp) {
-              return tt::intel::AliasAnalysis::mayClobber(&bodyOp, Value());
+              return tt::intel::mayClobberGlobalRead(&bodyOp);
             });
       if (*bodyMayClobber) {
         LDBG("No prefetch: the loop may clobber "
@@ -894,12 +894,12 @@ static bool scheduleKeepsLoadOrder(scf::ForOp forOp, int numStages,
       addDep(&op, moved, /*includeArg=*/false);
   }
 
-  // The first op that stays in place and may clobber a read at an unknown
-  // address: every moved load after it would move ahead of it.
+  // The first op that stays in place and may clobber a global read: every
+  // moved load after it would move ahead of it.
   Operation *firstClobber = nullptr;
   for (Operation &op : forOp.getBody()->without_terminator()) {
     if (!moved.contains(&op)) {
-      if (!firstClobber && tt::intel::AliasAnalysis::mayClobber(&op, Value()))
+      if (!firstClobber && tt::intel::mayClobberGlobalRead(&op))
         firstClobber = &op;
       continue;
     }

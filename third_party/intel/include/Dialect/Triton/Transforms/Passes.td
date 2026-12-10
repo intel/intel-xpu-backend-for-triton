@@ -204,7 +204,7 @@ def TritonIntelLoopInvariantCodeMotion
     A copy of core's triton-licm (lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp) that does not move
     an op carrying the `tt.no_licm` attribute out of its loop. TritonIntelGPUHoistLayoutConversions stamps that
     attribute on the layout conversions it decides to leave in place. A load leaves its loop only when
-    AliasAnalysis::mayClobber reports no op in the loop that may change what it reads.
+    mayClobberGlobalRead reports no op in the loop that may change what it reads.
   }];
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }

@@ -1,6 +1,6 @@
 // Core's triton-licm, except that ops marked tt.no_licm stay in their loop and
 // a tt.load leaves its loop unless an op in the loop may clobber it
-// (AliasAnalysis::mayClobber).
+// (mayClobberGlobalRead).
 // clang-format off
 // copied-from: lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp
 // copied-from-sha256: c4cbd027766c8787f7cd827afd2c7ebeebbdb7147062c0931249997fd61e3757
@@ -60,9 +60,9 @@ class LoopInvariantCodeMotionPass
     getOperation()->walk([&](LoopLikeOpInterface loopLike) {
       if (isLICMDisabled(loopLike))
         return;
-      // Whether an op in the loop may clobber a read at an unknown address.
+      // Whether an op in the loop may clobber a global read.
       // Hoisting cannot change it: only effect-free ops and non-volatile reads
-      // (none of which mayClobber reports) leave the loop.
+      // (none of which mayClobberGlobalRead reports) leave the loop.
       std::optional<bool> loopMayClobber;
       moveLoopInvariantCode(
           loopLike.getLoopRegions(),
@@ -78,7 +78,7 @@ class LoopInvariantCodeMotionPass
             if (!loadOp)
               return isSpeculatable(op) && isMemoryEffectFree(op);
             // Only a load the loop does not feed is hoisted; testing that
-            // first keeps the loop walk in mayClobber to those loads.
+            // first keeps the loop walk in mayClobberGlobalRead to those loads.
             if (!llvm::all_of(op->getOperands(), [&](Value v) {
                   return loopLike.isDefinedOutsideOfLoop(v);
                 }))
@@ -86,8 +86,7 @@ class LoopInvariantCodeMotionPass
             if (!isMemoryEffectFreeOrOnlyRead(op))
               return false;
             if (!loopMayClobber)
-              loopMayClobber =
-                  AliasAnalysis::mayClobber(loopLike.getOperation(), Value());
+              loopMayClobber = mayClobberGlobalRead(loopLike.getOperation());
             return !*loopMayClobber;
           },
           // moveOutOfRegion
