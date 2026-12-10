@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --cse | FileCheck %s
+// COM: Separate checks cover whole functions for forbidden shuffles and branches.
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --cse | FileCheck %s --check-prefixes=PACK,NOBR
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=MASK
 
@@ -16,10 +17,6 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32,
   // CHECK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<1xi64> -> vector<4xi16>
   // CHECK: llvm.bitcast {{.*}} : vector<4xi16> to vector<4xbf16>
   // CHECK: llvm.return
-  // MASK-LABEL: llvm.func spir_kernelcc @gather_sg32_row_shuffle
-  // MASK: triton_gen.predicated_load {{.*}} -> vector<1xi64>
-  // MASK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<1xi64> -> vector<4xi16>
-  // MASK: llvm.return
   tt.func public @gather_sg32_row_shuffle(%base: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %rows: tensor<128xi32, #moe_rows>, %y: i32 {tt.divisibility = 16 : i32}) -> tensor<128x64xbf16, #moe_dot> {
     %c1 = arith.constant 1 : i64
     %c64 = arith.constant 64 : i64

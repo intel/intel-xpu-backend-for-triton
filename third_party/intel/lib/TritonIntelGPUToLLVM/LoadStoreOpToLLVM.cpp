@@ -2739,6 +2739,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         LinearLayout::empty(),
     };
 
+    // Keep the original conservative 256-byte cap on work per gather tile.
     constexpr unsigned totalBytesPerGatherLoadNonTrans = 256;
     unsigned bytesPerRow =
         sizeInfo.numElemPerPackedVal * sizeInfo.tileWidth * elemSizeInBits / 8;
@@ -2756,6 +2757,8 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     cfg.bytesPerPtr = bytesPerPtr;
     cfg.numAddressSlots = totalBytesPerTile / bytesPerPtr;
     unsigned ptrsPerRow = bytesPerRow / bytesPerPtr;
+    // A row must fit within the logical address lanes; excess tile addresses
+    // are split into multiple loads per subgroup.
     if (cfg.numAddressSlots < threadsPerWarp ||
         cfg.numAddressSlots % threadsPerWarp != 0 ||
         ptrsPerRow > threadsPerWarp)
@@ -2846,8 +2849,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
   struct GatherLayoutConfig {
     unsigned numElemsPerLoad = 1;
     unsigned numLoadsPerTile = 1;
-    // The fast path redistributes loaded
-    // components with a subgroup bitcast shuffle rather than a plain bitcast.
+    // The fast path redistributes components with a subgroup bitcast shuffle.
     bool needsSubgroupBitcastShuffle = false;
     LinearLayout regMapping;
     // Maps address registers, lanes, warps and blocks to column displacements.
@@ -2911,10 +2913,10 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     return config;
   }
 
-  // Each lane loads or stores `vec` registers that are adjacent columns of one
-  // row with one predicated vector access, as tt.load and tt.store do. `vec`
-  // divides shape[1] and is aligned with y, so a chunk is either wholly in or
-  // wholly out of bounds and its first column's predicate covers it.
+  // For the default gather and scatter paths, each lane accesses `vec`
+  // adjacent columns of one row. `vec` divides shape[1] and is aligned with y,
+  // so a chunk is wholly in or out of bounds and its first predicate covers it.
+  // The fast gather path instead uses a subgroup bitcast shuffle.
   struct VectorizedAccess {
     unsigned vec;
     Type type;
@@ -3118,7 +3120,8 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     return GatherLoweringConfig{std::move(layout), access};
   }
 
-  /// Prefer a mask-aligned redistributed tile, otherwise coalesce per lane.
+  /// Prefer a redistributed tile whose column chunks share bounds predicates;
+  /// otherwise coalesce per lane.
   GatherLoweringConfig buildLayoutConfig(
       Operation *op, RankedTensorType resultType, RankedTensorType offXTy,
       Value desc, Value yOffset, const LinearLayout &llEncoding,
@@ -3128,6 +3131,8 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     unsigned descriptorAlignment =
         const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
             .getDescriptorAlignment(desc, /*dim=*/1, yOffset, elemBits);
+    // The subgroup bitcast shuffle assumes unpacked loads of at least 4 bytes
+    // per address; try the wider chunks first.
     for (unsigned bytesPerPtr : {8u, 4u})
       if (auto config = buildFastLayoutConfig(
               op, resultType, offXTy, llEncoding, offsetsXLLEncoding,
@@ -3272,7 +3277,6 @@ private:
                         OpAdaptor adaptor,
                         ConversionPatternRewriter &rewriter) const {
     Location loc = op->getLoc();
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto typeConverter = getTypeConverter();
     MLIRContext *ctx = rewriter.getContext();
     // Get the descriptor and indices (no IR generated yet).
@@ -3357,7 +3361,7 @@ private:
       Value ret =
           generatePerLaneLoad(op, loc, rewriter, common, gatherAttrs, laneId,
                               warpId, registerIdx, layoutConfig);
-      // The gather load only padding the zero for the out-of-bound elements.
+      // Out-of-bounds elements read zero.
       unpackBlockLoadResult(ret, loadedVals, elemIdx, layoutConfig.regMapping,
                             shuffleMapping, {}, unpackedType, vec,
                             /*numPackedVals=*/1, {}, {},
@@ -3562,7 +3566,7 @@ private:
     }
   }
 
-  // The gather's vectorized path (emitVectorized), with stores.
+  // Coalesce adjacent columns within each lane, as in the default gather path.
   void emitPerLaneStores(mlir::triton::gpu::intel::DescriptorScatterOp op,
                          const ScatterOperands &s,
                          ConversionPatternRewriter &rewriter) const {
