@@ -138,18 +138,16 @@ XPU, so that their tests run:
   `inplace_update=False` because it keeps `h` in the state slot between chunks;
   the patch gives it a private copy of the slots instead.
 - The prefill conv block table (`test_compact_prefill_conv_matches_rectangular_output_and_cache`),
-  which `gdn_backend.py` builds, and the test checks, only on CUDA. XPU runs
-  the same Triton `causal_conv1d_fn`. With 8192 channels and the table shared
-  by 24 layers, it is 1.3-4.2x faster for skewed mixed batches (one long
-  prefill plus 63-255 decodes) on Max 1550 and B580, and about even for the
-  8-sequence batch of the test.
+  which `gdn_backend.py` builds, and the test checks, only on CUDA. Without
+  sgl-kernel-xpu, XPU runs the same Triton `causal_conv1d_fn`, so the patch
+  turns the table on there. With it (BMG CI), `causal_conv1d_fn_xpu` ignores
+  the table, so the table stays off and the test is skipped. On the Triton
+  path, with 8192 channels and the table shared by 24 layers, it is 1.3-4.2x
+  faster for skewed mixed batches (one long prefill plus 63-255 decodes) on
+  Max 1550 and B580, and about even for the 8-sequence batch of the test.
 
-`test_fused_split_qk_norm_matches_existing_rounding` allows 1 ULP on XPU, as its
-198-token variant does upstream. The fused split and `l2norm_fwd` reduce in
-different tiles (4x128 and 16x128), so their fp32 sums differ, and one fp16
-value whose float64 reference is 3.6e-9 below the rounding midpoint rounds the
-other way. The test still checks the fused value against `l2norm_fwd` and
-float64 within 1 ULP.
+`test_fused_split_qk_norm_matches_existing_rounding` allows 1 ULP on XPU, like
+its 198-token variant, because the two kernels sum in a different order.
 
 `test_gdn_decode_fused_proj_conv.py` is left out: the fused decode
 projection/conv kernel needs CUDA tensors, and XPU decode falls back to

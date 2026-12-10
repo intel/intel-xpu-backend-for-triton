@@ -526,7 +526,7 @@ index d4adf872b1..da0a1c7a70 100644
                      output = adapter.run_forward(
                          graph_fixture, capture_batch, capture_inputs
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 7133bb7f27..d93d393299 100644
+index 7133bb7f27..5047ecd114 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
 @@ -282,14 +282,18 @@ elif is_cpu():
@@ -555,12 +555,14 @@ index 7133bb7f27..d93d393299 100644
  
  
  def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
-@@ -974,7 +978,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
+@@ -974,7 +978,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
          metadata = self.forward_metadata
          metadata.conv_block_table = None
          if (
 -            not is_cuda()
-+            not (is_cuda() or is_xpu())
++            not (
++                is_cuda() or (is_xpu() and causal_conv1d_fn is causal_conv1d_fn_triton)
++            )
              or forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
              or self.mis_metadata is not None
              or forward_batch.tbo_parent_token_range is not None
@@ -1038,10 +1040,14 @@ index eaa6a54349..04fb278063 100644
  
          got_qkv, got_z, got_b, got_a = fused_qkvzba_split_reshape_cat_contiguous(
 diff --git a/test/registered/attention/test_gdn_prefill_layout.py b/test/registered/attention/test_gdn_prefill_layout.py
-index e779b9c406..ef9c75a0d7 100644
+index e779b9c406..0c735c4c37 100644
 --- a/test/registered/attention/test_gdn_prefill_layout.py
 +++ b/test/registered/attention/test_gdn_prefill_layout.py
-@@ -19,21 +19,30 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOC
+@@ -16,24 +16,41 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+     qwen3_5_gdn_prefill_projection_views,
+ )
+ from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOCK_M
++from sglang.srt.layers.attention.linear import gdn_backend
  from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
  from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
  from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -1071,12 +1077,19 @@ index e779b9c406..ef9c75a0d7 100644
  
 -    @unittest.skipIf(not is_cuda(), "conv_block_table is CUDA-only")
 +    @unittest.skipIf(
-+        not (is_cuda() or is_xpu()), "conv_block_table is CUDA- and XPU-only"
++        not (
++            is_cuda()
++            or (
++                is_xpu()
++                and gdn_backend.causal_conv1d_fn is gdn_backend.causal_conv1d_fn_triton
++            )
++        ),
++        "conv_block_table needs the CUDA or Triton conv",
 +    )
      def test_compact_prefill_conv_matches_rectangular_output_and_cache(self):
          torch.manual_seed(0)
          long_len = 8 * CAUSAL_CONV1D_FWD_BLOCK_M + 1
-@@ -41,37 +50,37 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -41,37 +58,37 @@ class TestGdnPrefillLayout(unittest.TestCase):
              with self.subTest(batch_size=len(seq_lens)):
                  dim, width = 768, 4
                  batch_size = len(seq_lens)
@@ -1122,7 +1135,7 @@ index e779b9c406..ef9c75a0d7 100644
                  backend.mis_metadata = None
                  backend.forward_metadata = ForwardMetadata(
                      query_start_loc=starts, mamba_cache_indices=cache_indices
-@@ -99,13 +108,13 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -99,13 +116,13 @@ class TestGdnPrefillLayout(unittest.TestCase):
              self.TOKENS,
              qkv_dim + self.NUM_V_HEADS * self.HEAD_DIM,
              dtype=dtype,
@@ -1138,7 +1151,7 @@ index e779b9c406..ef9c75a0d7 100644
          )
          return (qkvz, ba), qwen3_5_gdn_prefill_projection_views(
              qkvz,
-@@ -187,9 +196,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -187,9 +204,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
                          self.TOKENS * self.NUM_V_HEADS,
                          self.HEAD_DIM,
                          dtype=dtype,
@@ -1150,7 +1163,7 @@ index e779b9c406..ef9c75a0d7 100644
                      expected = rms_norm_gated(
                          x=x,
                          weight=weight,
-@@ -211,7 +220,7 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -211,7 +228,7 @@ class TestGdnPrefillLayout(unittest.TestCase):
                      norm = RMSNorm(
                          self.HEAD_DIM,
                          dtype=dtype,
