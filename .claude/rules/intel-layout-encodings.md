@@ -282,7 +282,7 @@ Eliminates redundant register copies by routing through shared memory:
 Three lowering patterns (in order of priority):
 
 1. **LinearLayout-based conversion** (benefit +2): Highest priority
-   - Detects sub-group shuffles: `cvtIsSubGroupShuffle(srcTy, dstTy, isLTS)` — lane reordering via shuffles (on LTS drivers, not with fewer registers than lanes)
+   - Detects sub-group shuffles: `cvtIsSubGroupShuffle(srcTy, dstTy, targetsLTS)` — lane reordering via shuffles (returns false on LTS drivers when there are fewer registers than lanes)
    - Detects sub-group transposes: `cvtIsSubGroupTranspose(srcTy, dstTy)` — transpose via shared memory
    - Returns failure for other cases (falls through to lower-priority patterns)
 

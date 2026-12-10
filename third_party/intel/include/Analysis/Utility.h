@@ -26,11 +26,11 @@ getSubGroupReinterpretPackInfo(MLIRContext *ctx,
 /// is compiled for an LTS driver.
 bool isLTS(Operation *op);
 /// Return whether the layout conversion from `srcTy` to `dstTy` can be
-/// performed as a sub-group shuffle. `isLTS` is whether the module targets an
-/// LTS driver (see `isLTS`); every caller of one conversion must pass the same
-/// value, so that allocation, cost model and lowering agree.
+/// performed as a sub-group shuffle. `targetsLTS` is whether the module targets
+/// an LTS driver (see `isLTS`); every caller of one conversion must pass the
+/// same value, so that allocation, cost model and lowering agree.
 bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy,
-                          bool isLTS);
+                          bool targetsLTS);
 /// Return whether the layout conversion from `srcTy` to `dstTy` can be
 /// performed as a sub-group transpose through local memory.
 bool cvtIsSubGroupTranspose(RankedTensorType srcTy, RankedTensorType dstTy);
