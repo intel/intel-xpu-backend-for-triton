@@ -196,6 +196,8 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
   ADD_PASS_OPTION_WRAPPER_1(
       "add_materialize_block_pointer",
       gpu::intel::createTritonIntelGPUMaterializeBlockPointer, bool);
+  ADD_PASS_WRAPPER_0("add_tail_unaligned_width_loads",
+                     gpu::intel::createTritonIntelGPUTailUnalignedWidthLoads);
   ADD_PASS_WRAPPER_0("add_optimize_reduction_locality",
                      gpu::intel::createTritonIntelGPUOptimizeReductionLocality);
   ADD_PASS_WRAPPER_0("add_lower_to_2d_block_load",
@@ -212,6 +214,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                      gpu::intel::createTritonIntelGPUAnnotateCacheControl);
   ADD_PASS_WRAPPER_0("add_widen_load_store_encoding",
                      gpu::intel::createTritonIntelGPUWidenLoadStoreEncoding);
+  ADD_PASS_WRAPPER_0(
+      "add_share_descriptor_vector_width",
+      gpu::intel::createTritonIntelGPUShareDescriptorVectorWidth);
   ADD_PASS_WRAPPER_0(
       "add_rewrite_tensor_descriptor_gather_scatter",
       gpu::intel::createTritonIntelGPURewriteDescriptorGatherScatter);
@@ -532,6 +537,14 @@ void init_triton_intel(py::module_ &m) {
       mod->removeAttr(name);
     else if (!mod->hasAttr(name))
       mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
+  // Overwrites: an `.ttgir` saved on one device must not keep that device's
+  // size.
+  m.def("set_grf_register_size", [](mlir::ModuleOp &mod, int size) {
+    using namespace mlir::triton::gpu::intel;
+    mod->setAttr(TritonIntelGPUDialect::getGRFRegisterSizeAttrName(),
+                 mlir::Builder(mod.getContext()).getI32IntegerAttr(size));
   });
 
   m.def("set_is_lts", [](mlir::ModuleOp &mod) {

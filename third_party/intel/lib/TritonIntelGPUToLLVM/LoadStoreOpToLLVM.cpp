@@ -22,6 +22,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 
 #include "intel/include/Analysis/StrideInfo.h"
+#include "intel/include/Analysis/Utility.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
@@ -2403,7 +2404,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
         cast<PointerType>(getElementTypeOrSelf(op.getPtr().getType()))
                 .getAddressSpace() != PtrAddrSpace::Global ||
         mlir::triton::intel_env::getBoolEnv(
-            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ") ||
+        !supportsSubGroupBlockIO(op->getParentOfType<ModuleOp>()))
       return std::nullopt;
     std::optional<SubGroupBlockRead> read = matchSubGroupBlockRead(
         type,
@@ -3381,7 +3383,8 @@ struct DescriptorScatterOpConversion
     // 16-byte aligned and stride1 is 1.
     unsigned bits = getIntOrFloatOrPtrBitWidth(srcTy.getElementType());
     std::optional<SmallVector<ScatterBlockWriteRun>> runs;
-    if (const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
+    if (supportsSubGroupBlockIO(mod) &&
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
             .isDescriptorRow16ByteAligned(op.getDesc(), op.getYOffset(), bits))
       runs = getScatterBlockWriteRuns(srcTy);
 
@@ -3596,7 +3599,8 @@ struct DescriptorLoadOpConversion
                            unsigned descRank, ArrayRef<int32_t> blockLevelDims,
                            PaddingOption padding) const {
     if (mlir::triton::intel_env::getBoolEnv(
-            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"))
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ") ||
+        !supportsSubGroupBlockIO(op->getParentOfType<ModuleOp>()))
       return std::nullopt;
     std::optional<SubGroupBlockRead> read = matchSubGroupBlockRead(
         resultType,

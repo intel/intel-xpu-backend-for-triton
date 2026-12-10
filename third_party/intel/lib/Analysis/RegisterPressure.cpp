@@ -1,4 +1,5 @@
 #include "intel/include/Analysis/RegisterPressure.h"
+#include "intel/include/Analysis/Utility.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Matchers.h"
@@ -40,24 +41,6 @@ unsigned RegisterPressureAnalysis::getPerThreadSizeInBytes(Type type) {
 
   // All other types contribute zero pressure
   return 0;
-}
-
-/// GRF register width in bytes assumed when the module carries no valid
-/// `ttig.grf_register_size` attribute (e.g. a hand-written test module that
-/// never went through TritonAnnotateModule). 32 B preserves the behaviour from
-/// before the attribute existed; every compile through the Python pipeline
-/// stamps the target's real size (the Intel backend's
-/// `properties['grf_register_size']`).
-static constexpr unsigned DefaultGRFRegisterSizeBytes = 32;
-
-static unsigned getGRFRegisterSizeBytes(ModuleOp mod) {
-  if (auto sizeAttr = mod->getAttrOfType<IntegerAttr>(
-          TritonIntelGPUDialect::getGRFRegisterSizeAttrName())) {
-    uint64_t size = sizeAttr.getValue().getLimitedValue();
-    if (size == 32 || size == 64)
-      return size;
-  }
-  return DefaultGRFRegisterSizeBytes;
 }
 
 static constexpr unsigned SmallestGRFModeRegisters = 128;

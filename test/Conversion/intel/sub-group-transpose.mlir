@@ -595,7 +595,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [2, 2], order = [0, 1]}>
 
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_32(
   tt.func @test_32(%arg0: tensor<64x64xf32, #blocked>) -> tensor<64x64xf32, #blocked1> {
     // CHECK-COUNT-32:  llvm.bitcast %{{.*}} : f32 to i32
@@ -638,7 +638,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
 
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_32_i8(
   tt.func @test_32_i8(%arg0: tensor<32x32xi8, #blocked>) -> tensor<32x32xi8, #blocked1> {
     // CHECK:           %[[VAL_34:.*]] = llvm.mlir.constant(0 : i32) : i32
@@ -774,5 +774,100 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     %0 = ttg.convert_layout %arg0 {force_warp_shuffle} : tensor<16x16xf32, #blocked> -> tensor<16x16xf32, #blocked1>
     // CHECK:     llvm.return
     tt.return %0 : tensor<16x16xf32, #blocked1>
+  }
+}
+
+// -----
+
+// COM: IGC rejects SIMD32 block writes with 32-byte GRF registers, and Triton falls back to the per-lane path when the
+// COM: size is unknown, as here: each lane stores its element of the row, then the sub-group synchronizes before and
+// COM: after the per-lane row loads (scope Subgroup = 3, AcquireRelease | WorkgroupMemory = 264).
+
+#blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [0, 1]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_32_no_block_write_f32(
+  tt.func @test_32_no_block_write_f32(%arg0: tensor<32x32xf32, #blocked>) -> tensor<32x32xf32, #blocked1> {
+    // CHECK-NOT:       intel_sub_group_block_write
+    // CHECK:           %[[LANE:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
+    // CHECK:           %[[LANE64:.*]] = llvm.zext %[[LANE]] : i32 to i64
+    // CHECK:           %[[P0:.*]] = llvm.getelementptr inbounds %{{.*}}{{\[}}%[[LANE64]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
+    // CHECK:           llvm.store %{{.*}}, %[[P0]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-NOT:       llvm.store
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK-NOT:       intel_sub_group_block_write
+    %0 = ttg.convert_layout %arg0 : tensor<32x32xf32, #blocked> -> tensor<32x32xf32, #blocked1>
+    tt.return %0 : tensor<32x32xf32, #blocked1>
+  }
+
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_32_no_block_write_i8(
+  tt.func @test_32_no_block_write_i8(%arg0: tensor<32x32xi8, #blocked>) -> tensor<32x32xi8, #blocked1> {
+    // CHECK-NOT:       intel_sub_group_block_write
+    // CHECK:           llvm.store %{{.*}}, %{{.*}} <alignment = 1> : i8, !llvm.ptr<3>
+    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 1> : i8, !llvm.ptr<3>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi8>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    %0 = ttg.convert_layout %arg0 : tensor<32x32xi8, #blocked> -> tensor<32x32xi8, #blocked1>
+    tt.return %0 : tensor<32x32xi8, #blocked1>
+  }
+
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_32_no_block_write_i16(
+  tt.func @test_32_no_block_write_i16(%arg0: tensor<32x32xi16, #blocked>) -> tensor<32x32xi16, #blocked1> {
+    // CHECK-NOT:       intel_sub_group_block_write
+    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 2> : i16, !llvm.ptr<3>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi16>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    %0 = ttg.convert_layout %arg0 : tensor<32x32xi16, #blocked> -> tensor<32x32xi16, #blocked1>
+    tt.return %0 : tensor<32x32xi16, #blocked1>
+  }
+}
+
+// -----
+
+// COM: The same module with an explicit 32-byte GRF and the 2D block IO flag still takes the fallback.
+
+#blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [0, 1]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 32 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_32_grf32_with_2d_block_io(
+  tt.func @test_32_grf32_with_2d_block_io(%arg0: tensor<32x32xf32, #blocked>) -> tensor<32x32xf32, #blocked1> {
+    // CHECK-NOT:       intel_sub_group_block_write
+    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    %0 = ttg.convert_layout %arg0 : tensor<32x32xf32, #blocked> -> tensor<32x32xf32, #blocked1>
+    tt.return %0 : tensor<32x32xf32, #blocked1>
   }
 }

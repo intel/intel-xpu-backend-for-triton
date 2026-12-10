@@ -1,0 +1,2 @@
+# Native SYCL shared-expert decode integration test; no Triton coverage.
+tests/kernels/moe/test_moe.py::test_xpu_qwen3_5_shared_expert_decode

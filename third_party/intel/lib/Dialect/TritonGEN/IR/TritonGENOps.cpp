@@ -26,6 +26,25 @@ namespace ttgi = mlir::triton::gpu::intel;
 
 #define CEIL(A, B) (((A) + (B) - 1) / (B))
 
+// A row of a 2D block load or store holds at most 64 bytes over all its blocks
+// (a prefetch at most 256 bytes with ttig.support_prefetch_256b), and a 2D
+// block message holds at most 4 blocks.
+constexpr unsigned kMax2DBlockBytesPerRow = 64;
+constexpr unsigned kMax2DBlockVBlocks = 4;
+
+unsigned tt::TritonGEN::getMax2DBlockLoadVBlocks(unsigned elemSizeInBits,
+                                                 unsigned tileWidth) {
+  constexpr unsigned maxBitsPerRow = kMax2DBlockBytesPerRow * 8;
+  unsigned maxVBlocks = kMax2DBlockVBlocks;
+  if (unsigned bitsPerBlockRow = elemSizeInBits * tileWidth)
+    maxVBlocks = std::min(maxVBlocks, maxBitsPerRow / bitsPerBlockRow);
+  if (elemSizeInBits == 32)
+    return std::min(maxVBlocks, 2u);
+  if (elemSizeInBits == 64)
+    return std::min(maxVBlocks, 1u);
+  return maxVBlocks;
+}
+
 template <typename OpTy, typename = std::enable_if_t<llvm::is_one_of<
                              OpTy, tt::TritonGEN::Matrix2DBlockLoadOp,
                              tt::TritonGEN::Matrix2DBlockStoreOp,
@@ -94,8 +113,9 @@ static LogicalResult verify2DBlockAddressPayloadRestriction(OpTy op) {
                            std::to_string(maxTileWidth));
   if (tileHeight > 32)
     return op->emitOpError("expecting tile_height to be between 1 and 32");
-  if (vBlocks > 4)
-    return op->emitOpError("expecting v_blocks to be between 1 and 4");
+  if (vBlocks > kMax2DBlockVBlocks)
+    return op->emitOpError("expecting v_blocks to be between 1 and " +
+                           std::to_string(kMax2DBlockVBlocks));
 
   return success();
 }
@@ -130,7 +150,7 @@ static LogicalResult verify2DBlockHWRestriction(OpTy op) {
       (std::is_same_v<OpTy, tt::TritonGEN::Matrix2DBlockPrefetchOp> &&
        isPrefetch256BSupported)
           ? (256 * 8)
-          : (64 * 8);
+          : (kMax2DBlockBytesPerRow * 8);
 
   if (elemSizeInBits * tileWidth * vBlocks > maxBitsPerOpPerRow)
     return op->emitOpError(
@@ -147,14 +167,7 @@ static LogicalResult verify2DBlockHWRestriction(OpTy op) {
     minTileWidth = 2;
     break;
   case 32:
-    if constexpr (!std::is_same_v<OpTy, tt::TritonGEN::Matrix2DBlockPrefetchOp>)
-      if (vBlocks == 4)
-        return op->emitOpError("v_blocks for 32 bit elements should be 1 or 2");
-    break;
   case 64:
-    if constexpr (!std::is_same_v<OpTy, tt::TritonGEN::Matrix2DBlockPrefetchOp>)
-      if (vBlocks != 1)
-        return op->emitOpError("v_blocks for 64 bit elements should be 1");
     break;
   default:
     llvm_unreachable("unexpected element size");
@@ -349,6 +362,13 @@ LogicalResult tt::TritonGEN::MatrixBlockScaleDPASOp::verify() {
 
 static LogicalResult
 verify2DBlockLoadHWRestriction(tt::TritonGEN::Matrix2DBlockLoadOp op) {
+  unsigned maxVBlocks = tt::TritonGEN::getMax2DBlockLoadVBlocks(
+      op.getElemSizeInBits(), op.getTileWidth());
+  if (op.getVBlocks() > maxVBlocks)
+    return op->emitOpError()
+           << "v_blocks for " << op.getElemSizeInBits()
+           << " bit elements should be at most " << maxVBlocks;
+
   VectorType resTy = op.getRes().getType();
   unsigned resElemTySize = resTy.getElementType().getIntOrFloatBitWidth();
   unsigned resSize = resTy.getNumElements() * resElemTySize;
@@ -501,7 +521,8 @@ LogicalResult tt::TritonGEN::Matrix2DBlockPrefetchOp::verify() {
   auto m = this->getOperation()->getParentOfType<ModuleOp>();
   bool isPrefetch256BSupported =
       m->hasAttr(ttgi::TritonIntelGPUDialect::getSupportPrefetch256BAttrName());
-  unsigned maxBitsPerOpPerRow = isPrefetch256BSupported ? (256 * 8) : (64 * 8);
+  unsigned maxBitsPerOpPerRow =
+      isPrefetch256BSupported ? (256 * 8) : (kMax2DBlockBytesPerRow * 8);
 
   unsigned tileWidth = getTileWidth();
   unsigned vBlocks = getVBlocks();

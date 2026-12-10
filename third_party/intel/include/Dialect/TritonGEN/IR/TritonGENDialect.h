@@ -35,5 +35,12 @@ struct L2Cache : public SideEffects::Resource::Base<L2Cache> {
   StringRef getName() const final { return "<L2Cache>"; }
 };
 
+/// Return the largest v_blocks of a non-transposed `triton_gen.2Dblockload`
+/// (a transposed one reads 1 block) whose block rows are `tileWidth` elements
+/// of `elemSizeInBits` bits: a row of all blocks holds at most 64 bytes, and a
+/// load reads at most 4 blocks, 2 blocks of 32-bit elements, and 1 block of
+/// 64-bit elements. Return 0 if one block row is over 64 bytes.
+unsigned getMax2DBlockLoadVBlocks(unsigned elemSizeInBits, unsigned tileWidth);
+
 } // namespace mlir::triton::TritonGEN
 #endif // TRITON_DIALECT_TRITONGENDIALECT_H
