@@ -348,22 +348,30 @@ module attributes {ATTRS} {
 """
 
 
-@pytest.mark.parametrize("y", [0, 2])
-def test_gather_sg16_dpas_address_width(y, device, tmp_path):
+@pytest.mark.parametrize("warp_size, y", [(16, 0), (16, 2), (32, 0), (32, 4)])
+def test_gather_dpas_address_width(y, warp_size, device, tmp_path):
     props = xpu_properties()
-    if 16 not in props["sub_group_sizes"] or not props["has_subgroup_matrix_multiply_accumulate"]:
-        pytest.skip("SG16 DPAS is not supported")
+    if warp_size not in props["sub_group_sizes"] or not props["has_subgroup_matrix_multiply_accumulate"]:
+        pytest.skip(f"SG{warp_size} DPAS is not supported")
+    if props["is_lts"]:
+        pytest.skip("the gather bitcast shuffle is not supported on LTS")
     x = torch.zeros(16, device=device)
     attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
-    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 16', attrs)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', f'"ttg.threads-per-warp" = {warp_size}', attrs)
     attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 4', attrs)
+    ttgir = _TTGIR_SG16_DPAS.replace("ATTRS", attrs).replace("YOFFSET", str(y))
+    if warp_size == 32:
+        ttgir = ttgir.replace("threadsPerWarp = [1, 16]", "threadsPerWarp = [1, 32]")
+        ttgir = ttgir.replace("repeatCount = 4", "repeatCount = 8")
+        ttgir = ttgir.replace("threadsPerWarp = 16, warpsPerCTA", "threadsPerWarp = 32, warpsPerCTA")
+        ttgir = ttgir.replace("A = [4, 16]", "A = [8, 16]").replace("C = [4, 16]", "C = [8, 16]")
     path = tmp_path / "gather_dpas.ttgir"
-    path.write_text(_TTGIR_SG16_DPAS.replace("ATTRS", attrs).replace("YOFFSET", str(y)))
-    k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 4})
-    assert k.metadata.threads_per_warp == 16
+    path.write_text(ttgir)
+    k = triton.compile(str(path), options={"warp_size": warp_size, "num_warps": 4})
+    assert k.metadata.threads_per_warp == warp_size
     llir = k.asm["llir"]
     assert "SubgroupBitcastShuffleINTEL" in llir or "GenISA.SubgroupBitcastShuffle" in llir
-    assert (8 if y == 0 else 4) in _load_widths(llir, masked_only=True)
+    assert (4 if y == 2 else 8) in _load_widths(llir, masked_only=True)
     torch.manual_seed(0)
     src = torch.randn(256, 16, device=device, dtype=torch.float16)
     idx = torch.randperm(256, device=device)[:16].to(torch.int32)
@@ -374,14 +382,20 @@ def test_gather_sg16_dpas_address_width(y, device, tmp_path):
     assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, y, 16).view(torch.int16))
 
 
+@pytest.mark.parametrize("y", [0, 4])
 @pytest.mark.parametrize("warp_size", [16, 32])
-def test_gather_blocked_address_reordering(warp_size, device, tmp_path):
-    if warp_size not in xpu_properties()["sub_group_sizes"]:
+def test_gather_blocked_address_reordering(warp_size, y, device, tmp_path):
+    props = xpu_properties()
+    if warp_size not in props["sub_group_sizes"]:
         pytest.skip(f"SG{warp_size} is not supported")
+    if props["is_lts"]:
+        pytest.skip("the gather bitcast shuffle is not supported on LTS")
     x = torch.zeros(16, device=device)
     attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
     attrs = re.sub(r'"ttg.threads-per-warp" = \d+', f'"ttg.threads-per-warp" = {warp_size}', attrs)
-    ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
+    attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 4', attrs)
+    ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%y")
+    ttgir = ttgir.replace("%c0 = arith.constant 0 : i32", f"%y = arith.constant {y} : i32")
     ttgir = ttgir.replace(
         "sizePerThread = [1, 4], threadsPerWarp = [2, 8]",
         f"sizePerThread = [1, 1], threadsPerWarp = [1, {warp_size}]",
@@ -399,7 +413,7 @@ def test_gather_blocked_address_reordering(warp_size, device, tmp_path):
     idx[3::4] = -1
     out = torch.full((64, 64), 7.0, device=device, dtype=torch.float16)
     k[(1, 1, 1)](src, idx, out)
-    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, 0, 64).view(torch.int16))
+    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, y, 64).view(torch.int16))
 
 
 @pytest.mark.parametrize("out_of_bounds", [False, True])
