@@ -1,6 +1,7 @@
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-remove-layout-conversions | FileCheck %s
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-remove-layout-conversions='max-backward-remat-iterations=10' | FileCheck %s
 // RUN: env TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP=1 triton-opt %s -split-input-file -tritonintelgpu-remove-layout-conversions | FileCheck %s --check-prefix=FOR-LOOP
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-remove-layout-conversions -cse | FileCheck %s --check-prefix=CSE
 
 // COM: https://github.com/intel/intel-xpu-backend-for-triton/issues/8192
 // COM: The convert of %x1 survives (its backward slice reaches a function argument) but is recorded as a remat.
@@ -68,7 +69,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // COM: Forward-propagating the %x0 convert reaches arith.mulf, whose other operand %w has a remat in the new layout:
 // COM: the surviving convert %a, defined after the mulf. Rewriting the mulf converts %w again, after math.exp, which
-// COM: CSE later merges with %a. Not propagating into the mulf would leave both %a and the mulf's own convert.
+// COM: a later CSE merges with %a. Not propagating into the mulf would leave both %a and the mulf's own convert.
+// COM: The CSE run checks that one convert of the exp is left, used by the mulf and by the return.
 
 #blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
@@ -78,6 +80,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-NEXT: [[CVT:%.*]] = ttg.convert_layout [[EXP]] :
   // CHECK-NEXT: [[MUL:%.*]] = arith.mulf {{.*}}, [[CVT]] :
   // CHECK: tt.return {{.*}}, [[MUL]] :
+  // CSE-LABEL: tt.func public @kernel_operand_remat_after_user(
+  // CSE-NOT: ttg.convert_layout
+  // CSE: [[EXP:%.*]] = math.exp
+  // CSE-NEXT: [[CVT:%.*]] = ttg.convert_layout [[EXP]] :
+  // CSE-NEXT: [[MUL:%.*]] = arith.mulf {{.*}}, [[CVT]] :
+  // CSE-NOT: ttg.convert_layout
+  // CSE: tt.return [[CVT]], {{.*}}, [[MUL]] :
   tt.func public @kernel_operand_remat_after_user(%y: tensor<128xf32, #blocked1>) -> (tensor<128xf32, #blocked>, tensor<128xf32, #blocked>, tensor<128xf32, #blocked>) {
     %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked1>
     %x0 = arith.sitofp %r : tensor<128xi32, #blocked1> to tensor<128xf32, #blocked1>

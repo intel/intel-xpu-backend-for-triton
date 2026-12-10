@@ -187,7 +187,7 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 32 : i32
 // COM: The issue's kernel when its pointers are 16-byte aligned, as with torch tensors: Coalesce vectorizes the
 // COM: gathers (sizePerThread = [1, 4]), and the bounds checks stay in the layout the asserts have. No convert is left.
 // COM: Each index is loaded twice, once in the gathers' layout and once in the asserts' layout, as upstream's pass
-// COM: also does: a single load would need a convert across warps.
+// COM: also does: a single load would need a convert across warps, or the asserts in the gathers' layout.
 // CHECK-LABEL: tt.func public @aligned_min_gather_kernel
 // CHECK-COUNT-4: tt.load {{.*}} : tensor<2x1x!tt.ptr<i64>
 // CHECK-NOT:     tt.load {{.*}} : tensor<2x1x!tt.ptr<i64>

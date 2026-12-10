@@ -1631,7 +1631,7 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // it, or is a value whose convert canonicalization folds away: a splat, a
     // make_range or a splat constant. A remat that does not dominate the user
     // is a convert that survived its own remat; getValueAs converts the operand
-    // again and CSE merges the two converts.
+    // again, and a later CSE merges the two converts.
     // Still propagate through a user whose results already have a remat in
     // `layout`: forwardPropagateRemat does not rewrite it, so its users are
     // still propagated.
