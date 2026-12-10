@@ -1203,4 +1203,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     } {tt.flatten}
     tt.return
   }
+
+  // COM: Column-major, so the row is dim 0: 32 bytes, too narrow for a runtime pitch, while dim 1 is 128 bytes.
+  // CHECK-LABEL: tt.func @narrow_column_major_keeps_flatten
+  tt.func @narrow_column_major_keeps_flatten(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %ldap: !tt.ptr<i32>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %mr = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %mr1 = tt.expand_dims %mr {axis = 1 : i32} : tensor<16xi32, #ttg.slice<{dim = 1, parent = #dot0}>> -> tensor<16x1xi32, #dot0>
+    %rows = tt.broadcast %mr1 : tensor<16x1xi32, #dot0> -> tensor<16x64xi32, #dot0>
+    %mc = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #dot0}>>
+    %mc1 = tt.expand_dims %mc {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #dot0}>> -> tensor<1x64xi32, #dot0>
+    %cols = tt.broadcast %mc1 : tensor<1x64xi32, #dot0> -> tensor<16x64xi32, #dot0>
+    %base = tt.splat %arg0 : !tt.ptr<f16> -> tensor<16x64x!tt.ptr<f16>, #dot0>
+    // CHECK: tt.load {{.*}} {ttig.block_io = "column_major"}
+    // CHECK: } {tt.flatten}
+    scf.for %t = %c0 to %n step %c1 : i32 {
+      %lda = tt.load %ldap : !tt.ptr<i32>
+      %s = tt.splat %lda : i32 -> tensor<16x64xi32, #dot0>
+      %cl = arith.muli %cols, %s : tensor<16x64xi32, #dot0>
+      %off = arith.addi %cl, %rows : tensor<16x64xi32, #dot0>
+      %p = tt.addptr %base, %off {tt.divisibility = dense<16> : tensor<2xi32>} : tensor<16x64x!tt.ptr<f16>, #dot0>, tensor<16x64xi32, #dot0>
+      scf.for %k = %c0 to %n step %c1 : i32 {
+        %a = tt.load %p : tensor<16x64x!tt.ptr<f16>, #dot0>
+      }
+    } {tt.flatten}
+    tt.return
+  }
 }
