@@ -49,10 +49,8 @@ def test_widen_byte_ops(device, monkeypatch, fresh_triton_cache_scope):
     lo_off, hi_off, llir_off = _decode(p, fresh_triton_cache_scope)
     assert BYTE_OP.search(llir_off)
 
+    # Compare the bits: -0 and +0 are equal as values.
     for got in (lo, lo_off):
-        torch.testing.assert_close(got.cpu(), ref_lo, rtol=0, atol=0)
+        assert torch.equal(got.cpu().view(torch.int32), ref_lo.view(torch.int32))
     for got in (hi, hi_off):
-        torch.testing.assert_close(got.cpu(), ref_hi, rtol=0, atol=0)
-    # -0 and +0 compare equal above: compare the bits.
-    assert torch.equal(lo.cpu().view(torch.int32), ref_lo.view(torch.int32))
-    assert torch.equal(hi.cpu().view(torch.int32), ref_hi.view(torch.int32))
+        assert torch.equal(got.cpu().view(torch.int32), ref_hi.view(torch.int32))

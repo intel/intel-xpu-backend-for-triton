@@ -11,8 +11,6 @@
 using namespace llvm;
 using namespace llvm::PatternMatch;
 
-#define DEBUG_TYPE "widen-byte-ops"
-
 // Rewrites `zext (op i8 x, C)` into `op (zext x), C'`, for chains of `and`,
 // `or`, `xor` and `lshr` with a constant operand, so that the i8 value x is
 // extended once and the ops are done at the extended width.
@@ -28,6 +26,10 @@ using namespace llvm::PatternMatch;
 // Every op of a chain has a constant operand, so a chain has one i8 leaf; the
 // ops are only rewritten when the zext is their only user, so no i8 op stays
 // next to its widened copy.
+//
+// Only chains that end in a zext are handled, the form of the nibble decode.
+// i8 ops that feed a sext, a uitofp or sitofp, or more than one zext are left
+// as they are.
 namespace {
 
 bool isWidenableOp(Instruction *inst) {
@@ -90,19 +92,40 @@ bool widenZExt(ZExtInst *zext,
   IRBuilder<> builder(zext);
   for (Instruction *inst : llvm::reverse(chain)) {
     Value *c = builder.CreateZExt(inst->getOperand(1), wideType);
-    wide = builder.CreateBinOp(cast<BinaryOperator>(inst)->getOpcode(), wide, c,
-                               inst->getName() + ".wide");
-    if (inst->getOpcode() == Instruction::LShr)
-      cast<BinaryOperator>(wide)->setIsExact(inst->isExact());
+    auto *wideOp = cast<BinaryOperator>(
+        builder.CreateBinOp(cast<BinaryOperator>(inst)->getOpcode(), wide, c,
+                            inst->getName() + ".wide"));
+    // exact and disjoint hold at the extended width too.
+    wideOp->copyIRFlags(inst);
     if (inst->getOpcode() == Instruction::And)
-      wideAnds.push_back(cast<BinaryOperator>(wide));
+      wideAnds.push_back(wideOp);
+    wide = wideOp;
   }
   zext->replaceAllUsesWith(wide);
   zext->eraseFromParent();
+  // From the zext down: each op's only user was erased just before it.
   for (Instruction *inst : chain)
-    if (inst->use_empty())
-      inst->eraseFromParent();
+    inst->eraseFromParent();
   return true;
+}
+
+// The value of `mask` is about to change in bits that no user reads. Drop the
+// poison-generating flags that may only have held for the old value: those of
+// every user of a changed value, as BDCE does. A user whose bits are all read
+// keeps its value, so the walk stops there.
+void dropFlagsOfUsers(Instruction *mask, DemandedBits &demandedBits,
+                      SmallPtrSetImpl<Instruction *> &dropped) {
+  SmallVector<Instruction *> worklist{mask};
+  while (!worklist.empty())
+    for (User *user : worklist.pop_back_val()->users()) {
+      auto *inst = dyn_cast<Instruction>(user);
+      if (!inst || !dropped.insert(inst).second)
+        continue;
+      inst->dropPoisonGeneratingAnnotations();
+      if (inst->getType()->isIntOrIntVectorTy() &&
+          !demandedBits.getDemandedBits(inst).isAllOnes())
+        worklist.push_back(inst);
+    }
 }
 
 } // namespace
@@ -128,9 +151,11 @@ PreservedAnalyses WidenByteOpsPass::run(Function &F,
   // x & 15 above bit 2 are not used. Drop the masks that clear only bits no
   // user reads. InstCombine marked the shifts of a masked value nuw/nsw, which
   // makes DemandedBits count their high operand bits as read, and which a
-  // shift of the unmasked value would violate: clear those flags, and keep
-  // them where the mask stays. Only masks whose users are shifts left and
-  // masks by constants are considered, the users whose flags are handled.
+  // shift of the unmasked value would violate: clear those flags for the
+  // analysis. Only masks whose users are shifts left and masks by constants
+  // are considered. Dropping a mask also drops the flags of the users of the
+  // values that it changes; a shift gets its flags back only if its mask stays
+  // and no dropped mask changes its operand.
   auto isMaskUser = [](User *user) {
     auto *op = dyn_cast<BinaryOperator>(user);
     return op && isa<Constant>(op->getOperand(1)) &&
@@ -143,8 +168,7 @@ PreservedAnalyses WidenByteOpsPass::run(Function &F,
   };
   SmallVector<std::pair<BinaryOperator *, SmallVector<ShlFlags>>> candidates;
   for (BinaryOperator *wideAnd : wideAnds) {
-    if (!isa<Constant>(wideAnd->getOperand(1)) ||
-        !llvm::all_of(wideAnd->users(), isMaskUser))
+    if (!llvm::all_of(wideAnd->users(), isMaskUser))
       continue;
     SmallVector<ShlFlags> flags;
     for (User *user : wideAnd->users())
@@ -163,18 +187,28 @@ PreservedAnalyses WidenByteOpsPass::run(Function &F,
   AssumptionCache ac(F);
   DominatorTree dt(F);
   DemandedBits demandedBits(F, ac, dt);
+  SmallVector<BinaryOperator *> redundant;
+  SmallPtrSet<Instruction *, 16> dropped;
   for (auto &[wideAnd, flags] : candidates) {
     const APInt *mask;
     if (match(wideAnd->getOperand(1), m_APInt(mask)) &&
         (demandedBits.getDemandedBits(wideAnd) & ~*mask).isZero()) {
-      wideAnd->replaceAllUsesWith(wideAnd->getOperand(0));
-      wideAnd->eraseFromParent();
+      redundant.push_back(wideAnd);
+      dropFlagsOfUsers(wideAnd, demandedBits, dropped);
+    }
+  }
+  for (auto &[wideAnd, flags] : candidates) {
+    if (llvm::is_contained(redundant, wideAnd))
       continue;
-    }
-    for (ShlFlags &f : flags) {
-      f.shl->setHasNoUnsignedWrap(f.nuw);
-      f.shl->setHasNoSignedWrap(f.nsw);
-    }
+    for (ShlFlags &f : flags)
+      if (!dropped.contains(f.shl)) {
+        f.shl->setHasNoUnsignedWrap(f.nuw);
+        f.shl->setHasNoSignedWrap(f.nsw);
+      }
+  }
+  for (BinaryOperator *wideAnd : redundant) {
+    wideAnd->replaceAllUsesWith(wideAnd->getOperand(0));
+    wideAnd->eraseFromParent();
   }
   return PreservedAnalyses::none();
 }

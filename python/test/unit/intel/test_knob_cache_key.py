@@ -75,6 +75,8 @@ INVALIDATING_RAW_ENV_VARS = (
     "TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP",
     # Keeps 16-bit 2D block stores at 16 columns in `allowStoreColumnBlockFold`.
     "TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE",
+    # Turns off `WidenByteOpsPass` after the LLVM pipeline in `optimize_module`.
+    "TRITON_INTEL_DISABLE_WIDEN_BYTE_OPS",
     # Picks `runSpirvBackend` over `writeSpirv` in SPIRVTranslation.cpp.
     "TRITON_USE_SPIRV_BACKEND",
 )

@@ -56,8 +56,8 @@ static cl::opt<bool> ScalarizePtrVectors(
 
 static cl::opt<bool> WidenByteOps(
     "widen-byte-ops",
-    llvm::cl::desc("do zero-extended chains of i8 and/or/xor/lshr with "
-                   "constants at the extended width"),
+    llvm::cl::desc("widen zero-extended chains of i8 and/or/xor/lshr with "
+                   "constants to the extended width"),
     cl::init(false));
 
 static cl::opt<bool> ExpandSaddOverflow(
