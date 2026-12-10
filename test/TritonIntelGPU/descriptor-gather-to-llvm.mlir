@@ -86,6 +86,29 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
 
 // -----
 
+// LTS must use per-lane loads instead of the unsupported bitcast shuffle.
+#lts_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#lts_dot = #ttg.dot_op<{opIdx = 0, parent = #lts_dpas, kWidth = 1}>
+#lts_rows = #ttg.slice<{dim = 1, parent = #lts_dot}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.is_lts} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg32_lts
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.load
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.return
+  tt.func public @gather_sg32_lts(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #lts_rows>) -> tensor<32x64xf16, #lts_dot> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i64
+    %c1 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <f16>, <1x64xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xf16>, tensor<32xi32, #lts_rows>, i32) -> tensor<32x64xf16, #lts_dot>
+    tt.return %result : tensor<32x64xf16, #lts_dot>
+  }
+}
+
+// -----
+
 // SG16: each lane loads one 8-byte address from a 4x16 f16 tile.
 #small_dpas = #ttig.dpas<{repeatCount = 4, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [4, 16], B = [16, 16], C = [4, 16]}>
 #small_dot = #ttg.dot_op<{opIdx = 0, parent = #small_dpas, kWidth = 1}>
