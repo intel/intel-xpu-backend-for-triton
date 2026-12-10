@@ -41,6 +41,7 @@ VALIDATION_MAX_TOKENS = 1024
 
 # (intermediate_size, hidden_size, num_experts, topk) of one expert FFN.
 MODEL_CONFIGS = [(1408, 2048, 64, 6),  # DeepSeek-V2-Lite
+                 (896, 1280, 64, 6),  # DeepSeek-OCR
                  (768, 2048, 128, 8),  # Qwen3-30B-A3B
                  ]
 # Decode batches, then the e2e prefill shape (16 requests of 1024 tokens).
