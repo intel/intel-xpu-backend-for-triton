@@ -6,12 +6,12 @@ It is built for BMG only, see scripts/sglang/install-sgl-kernel-xpu.sh, so every
 """
 
 import importlib
-from typing import Any, Optional
+from typing import Any
 
 from triton_kernels_benchmark.benchmark_testing import DEVICE
 
 
-def import_sycl_tla(qualified_name: str) -> Optional[Any]:
+def import_sycl_tla(qualified_name: str) -> Any | None:
     """Import `<module>.<attribute>` from sgl-kernel-xpu, or return None when there is no SYCL-TLA baseline.
 
     That is the case on CUDA, when sgl-kernel-xpu is not installed, and on a GPU it has no kernels for: the

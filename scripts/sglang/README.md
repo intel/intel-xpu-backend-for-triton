@@ -346,8 +346,10 @@ only rebuilt when one of them changes.
 
 On BMG the attention and fused MoE benchmarks also have a `sycl-tla` provider, the
 same operation through the SYCL-TLA kernels of `sgl_kernel`. `sglang-benchmarks.yml`
-builds that wheel when `install_sgl_kernel_xpu` is set, which the BMG callers do; it
-shares the wheel cache with the tests workflows. The provider is only added when
+builds that wheel when `install_sgl_kernel_xpu` is set, which the BMG callers do. It uses
+the same cache key as the tests workflows, but `/cache` is local to a runner host, so
+each host builds the wheel once: about 6 hours on the 14-core `b580` runner (2 build
+jobs). The provider is only added when
 `sgl_kernel` imports and the GPU is Xe2 (`sglang/sycl_tla.py`), so PVC keeps the Triton
 rows only. Each provider is checked against the same torch reference before it is timed.
 

@@ -129,9 +129,10 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           github-token: ${{ github.token }}
 
-      # The SYCL-TLA baseline of the benchmarks is the `sgl_kernel` module. The wheel is cached, shared with the
-      # sglang-tests workflows, so only the first run for a new pin, PyTorch or oneAPI pays for the build.
-      # The benchmarks run without it if this fails, with the Triton provider only.
+      # The SYCL-TLA baseline of the benchmarks is the `sgl_kernel` module. The cache key is the same as in the
+      # sglang-tests workflows, but /cache is local to a runner host: the first run on a host, and the first after
+      # a new pin, PyTorch or oneAPI, pays for the build (about 6 hours on b580).
+      # If a step here fails, the job is red but the benchmarks still run, with the Triton provider only.
       - name: Identify sgl-kernel-xpu cache key
         if: ${{ inputs.install_sgl_kernel_xpu }}
         run: |

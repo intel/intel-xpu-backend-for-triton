@@ -10,7 +10,6 @@ is `triton`, so the `triton` provider would time the SYCL-TLA kernels as well.
 import dataclasses
 import functools
 from types import SimpleNamespace
-from typing import Optional
 
 import torch
 
@@ -29,12 +28,15 @@ sycl_tla_fused_experts = import_sycl_tla('sgl_kernel.moe.fused_experts')
 # bf16 activations, fp8 (e4m3) weights with one fp32 scale per BLOCK x BLOCK tile for the fp8 variant.
 FP8_BLOCK = 128
 
-VALIDATION_ATOL = 3e-2
-VALIDATION_RTOL = 3e-2
-# Looser for fp8: the Triton kernel also quantizes the activations, which the torch reference does not. Measured on
-# B60 against a reference std of 0.3: max error 0.09 (4% relative L2) for Triton, 0.03 (1%) for SYCL-TLA.
-VALIDATION_ATOL_FP8 = 1.5e-1
-VALIDATION_RTOL_FP8 = 1e-1
+# (atol, rtol) by (is_fp8, provider). The fp8 Triton kernel also quantizes the activations, which the torch reference
+# does not. Measured on B60 against a reference std of 0.3: max error 0.11 (4% relative L2) for Triton and 0.03 (1%)
+# for SYCL-TLA, which only applies the fp8 weights. Rolling the scales by one tile misses these bounds by 4x or more.
+VALIDATION_TOLERANCE = {
+    (False, 'triton'): (3e-2, 3e-2),
+    (False, 'sycl-tla'): (3e-2, 3e-2),
+    (True, 'triton'): (1.5e-1, 1e-1),
+    (True, 'sycl-tla'): (5e-2, 5e-2),
+}
 VALIDATION_MAX_TOKENS = 1024
 
 # (intermediate_size, hidden_size, num_experts, topk) of one expert FFN.
@@ -63,8 +65,8 @@ class MoeArgs:  # pylint: disable=too-many-instance-attributes
     a: torch.Tensor
     w1: torch.Tensor
     w2: torch.Tensor
-    w1_scale: Optional[torch.Tensor]
-    w2_scale: Optional[torch.Tensor]
+    w1_scale: torch.Tensor | None
+    w2_scale: torch.Tensor | None
     topk_weights: torch.Tensor
     topk_ids: torch.Tensor
     router_logits: torch.Tensor
@@ -151,7 +153,7 @@ PROVIDER_FN_FACTORIES = {
 }
 
 
-def get_benchmark(providers_filter: Optional[list[str]] = None, is_fp8: bool = False):
+def get_benchmark(providers_filter: list[str] | None = None, is_fp8: bool = False):
     """Returns a Mark object with the SGLang fused MoE benchmark."""
     supported_providers = {
         'triton': 'triton',
@@ -182,11 +184,12 @@ def get_benchmark(providers_filter: Optional[list[str]] = None, is_fp8: bool = F
         make_fn = PROVIDER_FN_FACTORIES[provider]
         bench_fn = make_fn(args)
 
-        # The reference is checked on fewer tokens: the kernels use the same tile config from there on.
+        # The torch reference loops over the experts, so only the first tokens are checked. Both providers also
+        # matched it at 4096 and 16384 tokens on B60 (checked by hand).
         args_ref = args.first_tokens(VALIDATION_MAX_TOKENS)
         provider_ref_fn = make_fn(args_ref)
         torch_ref_fn = lambda: _fused_moe_torch_ref(args_ref)
-        atol, rtol = (VALIDATION_ATOL_FP8, VALIDATION_RTOL_FP8) if is_fp8 else (VALIDATION_ATOL, VALIDATION_RTOL)
+        atol, rtol = VALIDATION_TOLERANCE[(is_fp8, provider)]
         benchmark_suite.assert_close(provider_ref_fn, torch_ref_fn, atol=atol, rtol=rtol,
                                      err_msg=f'fused_moe {provider}')
 
