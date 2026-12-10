@@ -4912,6 +4912,9 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
 
     unsigned elemBytes = elemBits / 8;
     unsigned chunkElems = loadConfig->bytesPerPtr / elemBytes;
+    // Redistribution only saves loads when an address combines elements.
+    if (chunkElems == 1)
+      return failure();
     if (loadConfig->bytesPerPtr % elemBytes != 0 ||
         !llvm::isPowerOf2_32(chunkElems) ||
         descriptorAlignment % chunkElems != 0)
@@ -5026,17 +5029,16 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     if (outerColumnBits % chunkElems != 0)
       return failure();
 
-    if (!llvm::isPowerOf2_32(layout.numElemsPerLoad))
-      return failure();
+    assert(llvm::isPowerOf2_32(layout.numElemsPerLoad) &&
+           "elements per load must be a power of two");
     unsigned loadBits = layout.numElemsPerLoad * elemBits;
     unsigned addressBits = loadConfig->bytesPerPtr * 8;
-    unsigned wordBits = addressBits;
-    if (loadBits != addressBits * layout.numLoadsPerTile)
-      return failure();
+    assert(loadBits == addressBits * layout.numLoadsPerTile &&
+           "load width must match the address decomposition");
     VectorizedAccess access{
         layout.numElemsPerLoad,
-        vec_ty(IntegerType::get(ctx, wordBits), loadBits / wordBits),
-        wordBits / 8};
+        vec_ty(IntegerType::get(ctx, addressBits), loadBits / addressBits),
+        addressBits / 8};
     return GatherLoweringConfig{std::move(layout), access};
   }
 
@@ -5053,12 +5055,14 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
             .getDescriptorAlignment(desc, /*dim=*/1, yOffset, elemBits);
     // The subgroup bitcast shuffle assumes unpacked loads of at least 4 bytes
     // per address; try the wider chunks first.
-    for (unsigned bytesPerPtr : {8u, 4u})
-      if (auto config = buildFastLayoutConfig(
-              op, resultType, offXTy, llEncoding, offsetsXLLEncoding,
-              valueElemTy, descriptorAlignment, bytesPerPtr);
-          succeeded(config))
-        return std::move(*config);
+    if (!mlir::triton::intel_env::getBoolEnv(
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH"))
+      for (unsigned bytesPerPtr : {8u, 4u})
+        if (auto config = buildFastLayoutConfig(
+                op, resultType, offXTy, llEncoding, offsetsXLLEncoding,
+                valueElemTy, descriptorAlignment, bytesPerPtr);
+            succeeded(config))
+          return std::move(*config);
 
     GatherLayoutConfig layout =
         buildDefaultLayoutConfig(llEncoding, resultType);
@@ -5252,6 +5256,8 @@ private:
     SmallVector<Value> offsetsX =
         unpackTensorElements(loc, lowered, rewriter, dstType);
 
+    // Share lane and warp IDs across column calculations so LLVM can CSE the
+    // i32 column offset; a lone copy can then be widened to i64.
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 
     unsigned vec = layoutConfig.numElemsPerLoad;
@@ -5330,6 +5336,7 @@ struct DescriptorScatterOpConversion
     MLIRContext *ctx = rewriter.getContext();
     StringAttr kRegister = S("register");
     StringAttr kDim0 = S("dim0");
+    StringAttr kOffXIdx = S("offx_idx");
     auto rowLayout =
         s.ll.sublayout(llvm::to_vector(s.ll.getInDimNames()), {kDim0});
     auto rowRegisterMapping = rowLayout.invertAndCompose(
@@ -5337,11 +5344,11 @@ struct DescriptorScatterOpConversion
     rowRegisterMapping = rowRegisterMapping.sublayout({kRegister}, {kRegister});
     rowRegisterMapping =
         renameLinearLayoutDims(rowRegisterMapping, /*inDimRenames=*/{},
-                               /*outDimRenames=*/{{kRegister, kDim0}});
+                               /*outDimRenames=*/{{kRegister, kOffXIdx}});
     StringAttr kLane = S("lane");
     s.offMapping = rowRegisterMapping.concatIns(
-        LinearLayout::zeros1D(s.threadsPerWarp, kLane, kDim0,
-                              rowRegisterMapping.getOutDimSize(kDim0)));
+        LinearLayout::zeros1D(s.threadsPerWarp, kLane, kOffXIdx,
+                              rowRegisterMapping.getOutDimSize(kOffXIdx)));
 
     // The alignment that isAlignedNativeScatter checks in TTIR: rows and y are
     // 16-byte aligned and stride1 is 1.

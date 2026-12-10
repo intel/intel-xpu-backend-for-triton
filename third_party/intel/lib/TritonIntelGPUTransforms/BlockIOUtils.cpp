@@ -277,10 +277,20 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   // We already get the basic tile shape in packing values.
   // To increase the tile shape along each lane dimension.
   bool vnni = false;
+  bool lanesSpanRows = false;
   for (const std::vector<int> &base : basesOfLane) {
     if (!validateBase(base))
       break; // break if the lane bases are not trivial.
     int dim = getFirstNonZeroDim(base);
+    // Only non-interleaved lane tile growth is supported: grow the entire
+    // fast-changing dimension first, then grow the row dimension without
+    // returning to the first dimension. For example, column-row-column lane
+    // bits can describe a dense tile, but do not match block IO's delivery
+    // order. The per-dimension stride and density checks below do not reject
+    // that interleaving, so check the dimension order explicitly here.
+    if (dim == fastChangeDim && lanesSpanRows)
+      return BlockIOTileSizeInfo::unknown();
+    lanesSpanRows |= dim != fastChangeDim;
     if (tileShape[dim] != base[dim]) {
       if (numElemPerPackedVal == 1) {
         // There is no register packing yet.

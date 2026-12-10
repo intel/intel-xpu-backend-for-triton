@@ -1,8 +1,8 @@
 """Native descriptor gathers (#8666) on XPU: a gather with a 16-byte-aligned row
 access and a measured tile class (here 16-bit tt.dot A operands and an fp8 reduction) stays a ttig.descriptor_gather
-and reads zero out of bounds. Its fallback matches pointer-expanded load widths; the fast path redistributes loads
-and uses a subgroup bitcast shuffle. Other gathers, including the 16-bit stores and reductions here, are expanded
-as with TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1.
+and reads zero out of bounds. For aligned offsets its fallback matches pointer-expanded load widths; the fast path
+redistributes loads and uses a subgroup bitcast shuffle. Other gathers, including the 16-bit stores and reductions
+here, are expanded as with TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER=1.
 """
 
 import os
@@ -75,6 +75,20 @@ def _gather_dot_loop(out_ptr, a_ptr, b_ptr, idx_ptr, X, K, BLOCK_M: tl.constexpr
 
 
 @triton.jit
+def _gather_dot_loop_descriptor_b(out_ptr, a_ptr, b_ptr, idx_ptr, X, K, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                                  BLOCK_K: tl.constexpr):
+    idx = tl.load(idx_ptr + tl.arange(0, BLOCK_M))
+    a_desc = tl.make_tensor_descriptor(a_ptr, [X, K], [K, 1], [1, BLOCK_K])
+    b_desc = tl.make_tensor_descriptor(b_ptr, [BLOCK_N, K], [K, 1], [BLOCK_N, BLOCK_K])
+    acc = tl.full((BLOCK_M, BLOCK_N), 0, tl.float32)
+    for tile in range(tl.cdiv(K, BLOCK_K)):
+        a = a_desc.gather(idx, tile * BLOCK_K)
+        b = b_desc.load([0, tile * BLOCK_K]).T
+        acc = tl.dot(a, b, acc)
+    tl.store(out_ptr + tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :], acc)
+
+
+@triton.jit
 def _gather_hint(out_ptr, in_ptr, idx_ptr, b_ptr, X, w_ptr, P, HINT: tl.constexpr, BLOCK_X: tl.constexpr,
                  BLOCK_Y: tl.constexpr):
     # multiple_of drops a hint on a kernel argument, so the hinted extent is a loaded scalar. The gather feeds a
@@ -139,7 +153,7 @@ def _load_widths(llir, masked_only=False):
     return widths
 
 
-def _launch_arms(kernel, monkeypatch, admitted, *args, **kwargs):
+def _launch_arms(kernel, monkeypatch, admitted, *args, check_widths=True, **kwargs):
     """Launch `kernel` natively and compare it with a separate JITFunction compiled, not launched, with the pointer
     expansion: an admitted gather stays native; a rejected one compiles to the pointer arm's TTGIR."""
     monkeypatch.setenv(ENV, "1")
@@ -151,7 +165,7 @@ def _launch_arms(kernel, monkeypatch, admitted, *args, **kwargs):
         _check_native(native)
         if "SubgroupBitcastShuffle" in native.asm["llir"]:
             assert {4, 8} & _load_widths(native.asm["llir"], masked_only=True).keys()
-        else:
+        elif check_widths:
             assert _load_widths(native.asm["llir"]) == _load_widths(pointer.asm["llir"])
     else:
         assert native.asm["ttgir"] == pointer.asm["ttgir"]
@@ -212,8 +226,10 @@ def test_gather_dot(case, y0, device, monkeypatch):
     a, idx, y = _make_case(case, 64, 32, torch.float16, device)
     b = torch.randn(32, 64, device=device, dtype=torch.float16)
     out = torch.empty(64, 64, device=device)
-    _launch_arms(_gather_dot, monkeypatch, _admitted(a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32, Y0=y0,
-                 num_warps=4)
+    k = _launch_arms(_gather_dot, monkeypatch, _admitted(a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32,
+                     check_widths=y0 or _aligned(y, a), Y0=y0, num_warps=4)
+    # The gather's packed blocked layout uses per-lane loads before conversion to DotA.
+    assert "SubgroupBitcastShuffle" not in k.asm["llir"]
     ref = _gather_ref(a, idx, y, 32).float() @ b.float()
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
@@ -254,6 +270,18 @@ def test_gather_dot_loop_offsets(device):
     kernel = _gather_dot_loop[(1, )](out, a, b, idx, 128, 144, 64, 64, 32, num_warps=4)
     _check_native(kernel)
     torch.testing.assert_close(out, _gather_ref(a, idx, 0, 144).float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_gather_dot_loop_offsets_descriptor_b(device):
+    torch.manual_seed(0)
+    a = torch.randn(128, 144, device=device, dtype=torch.bfloat16)
+    idx = torch.randperm(128, device=device)[:64].to(torch.int32)
+    idx[0] = -1
+    b = torch.randn(64, 144, device=device, dtype=a.dtype)
+    out = torch.empty(64, 64, device=device)
+    kernel = _gather_dot_loop_descriptor_b[(1, )](out, a, b, idx, 128, 144, 64, 64, 32, num_warps=4)
+    _check_native(kernel)
+    torch.testing.assert_close(out, _gather_ref(a, idx, 0, 144).float() @ b.float().T, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize("num_warps", [2, 4, 8])
@@ -323,10 +351,8 @@ def test_gather_shape_hint(width, hint, block_y, device):
     k = _gather_hint[(1, )](out, src, idx, b, 128, w, 64, hint, 64, block_y, num_warps=4)
     _check_native(k)
     masked_widths = set(_load_widths(k.asm["llir"], masked_only=True))
-    if "SubgroupBitcastShuffle" in k.asm["llir"]:
-        assert masked_widths & {4, 8}
-    else:
-        assert masked_widths == {16}
+    assert "SubgroupBitcastShuffle" not in k.asm["llir"]
+    assert masked_widths == {16}
     g = _gather_ref(src[:, :width], idx, 0, block_y) if width else torch.zeros(64, block_y, device=device,
                                                                                dtype=src.dtype)
     torch.testing.assert_close(out, g.float() @ b.float(), atol=1e-2, rtol=1e-2)
@@ -505,6 +531,50 @@ def test_gather_blocked_address_reordering(warp_size, y, device, tmp_path):
 
 
 @pytest.mark.parametrize("out_of_bounds", [False, True])
+@pytest.mark.parametrize("y", [0, 4])
+def test_gather_interleaved_lanes_fallback(y, out_of_bounds, device, tmp_path, monkeypatch):
+    props = xpu_properties()
+    if 16 not in props["sub_group_sizes"]:
+        pytest.skip("SG16 is not supported")
+    if props["is_lts"]:
+        pytest.skip("the gather fast path is not supported on LTS")
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH", "0")
+    x = torch.zeros(16, device=device)
+    attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 16', attrs)
+    attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 1', attrs)
+    ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
+    # Column, row, then column lane bits do not match the fast path's bitcast shuffle.
+    ttgir = ttgir.replace(
+        "#ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [1, 4], order = [1, 0]}>",
+        "#ttg.linear<{register = [[0, 8], [2, 0], [4, 0]], "
+        "lane = [[0, 1], [1, 0], [0, 2], [0, 4]], warp = [], block = []}>",
+    )
+    ttgir = (ttgir.replace("32x", "8x").replace("end = 32 : i32", "end = 8 : i32").replace("64x", "16x").replace(
+        "dense<64>", "dense<16>").replace("constant 64 : i32", "constant 16 : i32").replace(
+            "constant 64 : i64",
+            "constant 16 : i64").replace("end = 64 : i32",
+                                         "end = 16 : i32").replace("%c0 = arith.constant 0 : i32",
+                                                                   f"%c0 = arith.constant {y} : i32"))
+    path = tmp_path / "gather_interleaved_lanes.ttgir"
+    path.write_text(ttgir)
+    k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 1})
+    assert k.metadata.threads_per_warp == 16
+    assert "ttig.descriptor_gather" in k.asm["ttgir"]
+    assert "SubgroupBitcastShuffle" not in k.asm["llir"]
+
+    torch.manual_seed(0)
+    src = torch.randn(256, 16, device=device, dtype=torch.float16)
+    idx = torch.tensor([2, 7, 19, 34, 60, 101, 151, 200], device=device, dtype=torch.int32)
+    if out_of_bounds:
+        idx[1] = -1
+        idx[5] = 256
+    out = torch.full((8, 16), 7.0, device=device, dtype=torch.float16)
+    k[(1, 1, 1)](src, idx, out)
+    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, y, 16).view(torch.int16))
+
+
+@pytest.mark.parametrize("out_of_bounds", [False, True])
 def test_gather_vnni_fallback(out_of_bounds, device, tmp_path):
     if 32 not in xpu_properties()["sub_group_sizes"]:
         pytest.skip("SG32 is not supported")
@@ -538,30 +608,31 @@ def test_gather_vnni_fallback(out_of_bounds, device, tmp_path):
 
 
 @pytest.mark.parametrize("cols", [64, 256])
+@pytest.mark.parametrize("warp_size", [16, 32])
 @pytest.mark.parametrize(
     "size_per_thread, warps_per_cta, packed",
     [([1, 2], [1, 4], True), ([2, 2], [1, 4], True), ([2, 2], [4, 1], True), ([2, 1], [4, 1], False)],
     ids=["packed-columns", "packed-rows-and-columns", "packed-rows-and-columns-row-warps", "two-byte-address"],
 )
-def test_gather_issue_9129_9130(size_per_thread, warps_per_cta, packed, cols, device, tmp_path):
-    if 16 not in xpu_properties()["sub_group_sizes"]:
-        pytest.skip("SG16 is not supported")
+def test_gather_issue_9129_9130(size_per_thread, warps_per_cta, packed, warp_size, cols, device, tmp_path):
+    if warp_size not in xpu_properties()["sub_group_sizes"]:
+        pytest.skip(f"SG{warp_size} is not supported")
     x = torch.zeros(16, device=device)
     attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
-    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 16', attrs)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', f'"ttg.threads-per-warp" = {warp_size}', attrs)
     attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 4', attrs)
     ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
     ttgir = ttgir.replace(
         "sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [1, 4]",
-        f"sizePerThread = {size_per_thread}, threadsPerWarp = [1, 16], warpsPerCTA = {warps_per_cta}",
+        f"sizePerThread = {size_per_thread}, threadsPerWarp = [1, {warp_size}], warpsPerCTA = {warps_per_cta}",
     )
     ttgir = (ttgir.replace("64x", f"{cols}x").replace("dense<64>", f"dense<{cols}>").replace(
         "constant 64 : i32", f"constant {cols} : i32").replace("constant 64 : i64", f"constant {cols} : i64").replace(
             "end = 64 : i32", f"end = {cols} : i32").replace("32x", "64x").replace("end = 32 : i32", "end = 64 : i32"))
     path = tmp_path / "gather_issue_9129_9130.ttgir"
     path.write_text(ttgir)
-    k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 4})
-    assert k.metadata.threads_per_warp == 16
+    k = triton.compile(str(path), options={"warp_size": warp_size, "num_warps": 4})
+    assert k.metadata.threads_per_warp == warp_size
     if packed:
         assert "SubgroupBitcastShuffle" not in k.asm["llir"]
 

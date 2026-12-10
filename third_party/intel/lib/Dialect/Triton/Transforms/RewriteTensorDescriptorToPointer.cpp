@@ -1816,9 +1816,10 @@ public:
     mlir::scf::populateSCFStructuralTypeConversions(converter, patterns);
     triton::populateArithTypeConversions(converter, patterns);
 
-    patterns.add<RewriteMakeTensorDesc, RewriteLoadPattern, RewriteStorePattern,
-                 /*RewriteGatherPattern,*/ RewriteScatterPattern,
-                 RewriteReducePattern>(converter, &getContext());
+    patterns
+        .add<RewriteMakeTensorDesc, RewriteLoadPattern, RewriteStorePattern,
+             RewriteGatherPattern, RewriteScatterPattern, RewriteReducePattern>(
+            converter, &getContext());
 
     ConversionConfig config;
     config.buildMaterializations = false;

@@ -2,6 +2,52 @@
 // COM: Separate checks cover whole functions for forbidden shuffles and branches.
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --cse | FileCheck %s --check-prefixes=PACK,NOBR
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=MASK
+// RUN: env TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH=1 triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=DEFAULT --implicit-check-not=triton_gen.sub_group_bitcast_shuffle
+
+// COM: A column offset of one limits f32 addresses to one element per load.
+// COM: Redistribution would not reduce the load count, so use per-lane loads.
+#scalar = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#rows = #ttg.slice<{dim = 1, parent = #scalar}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_f32_single_element_chunk
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> i32
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.return
+  tt.func public @gather_f32_single_element_chunk(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #rows>) -> tensor<64x64xf32, #scalar> {
+    %c1 = arith.constant 1 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1_i64] : <f32>, <1x64xf32>
+    %result = ttig.descriptor_gather %desc[%rows, %c1] : (!tt.tensordesc<1x64xf32>, tensor<64xi32, #rows>, i32) -> tensor<64x64xf32, #scalar>
+    tt.return %result : tensor<64x64xf32, #scalar>
+  }
+}
+
+// -----
+
+// COM: Even aligned 64-bit elements cannot combine elements in an 8-byte load.
+#scalar = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#rows = #ttg.slice<{dim = 1, parent = #scalar}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_i64_single_element_chunk
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> i64
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.return
+  tt.func public @gather_i64_single_element_chunk(%base: !tt.ptr<i64> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #rows>) -> tensor<64x64xi64, #scalar> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i64
+    %c1 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <i64>, <1x64xi64>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xi64>, tensor<64xi32, #rows>, i32) -> tensor<64x64xi64, #scalar>
+    tt.return %result : tensor<64x64xi64, #scalar>
+  }
+}
+
+// -----
 
 #moe_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 2], repCluster = [4, 2], A = [32, 16], B = [16, 32], C = [32, 32]}>
 #moe_dot = #ttg.dot_op<{opIdx = 0, parent = #moe_dpas, kWidth = 1}>
@@ -11,6 +57,9 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32,
   // COM: and lanes without shared memory, even though allocation already ran.
   // CHECK: module attributes {{.*}}ttg.shared = 0 : i32
   // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg32_row_shuffle
+  // DEFAULT-LABEL: llvm.func spir_kernelcc @gather_sg32_row_shuffle
+  // DEFAULT: triton_gen.predicated_load {{.*}} -> i16
+  // DEFAULT: llvm.return
   // CHECK: llvm.select
   // CHECK: llvm.call spir_funccc @_Z17sub_group_shuffleij
   // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi64>
@@ -169,7 +218,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// SG16 4x16 blocked layout from the zero-length-vector review. Aligned y=0
+// SG16 4x16 blocked layout. Aligned y=0
 // uses one i64 address per lane; y=2 forces two i32 addresses per lane.
 #small_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
 #small_blocked_rows = #ttg.slice<{dim = 1, parent = #small_blocked}>
@@ -210,7 +259,7 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// SG16 blocked layout from the two-address zero-length-vector regression.
+// SG16 blocked layout with four rows per thread uses one i64 address per lane.
 #blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #rows = #ttg.slice<{dim = 1, parent = #blocked}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
@@ -257,8 +306,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// The issue 9130 layout uses 4-byte chunks rather than the old 2-byte
-// subgroup gather addresses, for both reported tile widths.
+// Two rows per thread use 4-byte address chunks for both tile widths.
 #issue9130 = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #issue9130_rows = #ttg.slice<{dim = 1, parent = #issue9130}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
@@ -700,7 +748,32 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// Test 7: this DPAS dot-operand layout uses subgroup gathers.
+// Contiguous columns plus a zero register basis use vectorized per-lane loads.
+// The return struct contains only the 16 unique values, not 32 logical registers.
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>
+#slice_x = #ttg.slice<{dim = 1, parent = #linear}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @broadcast_registers_columns
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<4xi32>
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<4xi32>
+  // CHECK-NOT: triton_gen.predicated_load
+  // CHECK: llvm.return %{{.*}} : !llvm.struct<(f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16)>
+  tt.func public @broadcast_registers_columns(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<16xi32, #slice_x>) -> tensor<16x16xf16, #linear> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c16 = arith.constant 16 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c16], [%c16_i64, %c1_i64] : <f16>, <1x16xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x16xf16>, tensor<16xi32, #slice_x>, i32) -> tensor<16x16xf16, #linear>
+    tt.return %result : tensor<16x16xf16, #linear>
+  }
+}
+
+// -----
+
+// Test 7: this DPAS dot-operand layout uses two addresses per lane.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 #slice_x = #ttg.slice<{dim = 1, parent = #dot0}>
