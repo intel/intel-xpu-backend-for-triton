@@ -61,8 +61,8 @@ kernels to `kernels/ops/` (RFC #29630), so recheck them after a pin bump.
 | `get_num_kv_splits_triton` | `kernels/ops/attention/metadata.py` |
 | `compute_position_kernel` | `kernels/ops/attention/position.py` |
 
-`unittests/dense/test_triton.py` is the second source of coverage for those
-kernels and the only one that reaches `get_num_kv_splits_triton`. Instead of
+`unittests/dense/test_triton.py` is the second source of coverage for the
+first five rows and the only one that reaches `get_num_kv_splits_triton`. Instead of
 calling the kernels directly it drives `RadixAttention` through the real
 `TritonAttnBackend` and compares against HF-style torch reference modules, so it
 also covers the metadata builders, page sizes 1/16/32, CUDA-graph decode,
@@ -192,7 +192,7 @@ kernels of VAE encode and decode, and the DiT RoPE:
 | `_cat_pad_cl3d` (`cat_pad_channels_last_3d`), `_dup_up3d_add_kernel` (`dup_up3d_add`) | `kernels/ops/diffusion/layout/wan_causal_cache_triton.py` |
 | `_rotary_embedding_kernel` (`apply_rotary_embedding`) | `kernels/ops/diffusion/rope/rotary_triton.py` |
 
-Both tests compare bitwise against the aten chain the kernels replace. The rest
+The two `test_layout.py` tests compare bitwise against the aten chain the kernels replace. The rest
 of `test_layout.py` tests other kernels, outside #9050, and is not run. Some of
 them are CUDA-only (FlashAttention varlen, the CUDA causal-Conv3d JIT, the USP
 head-merge JIT), and the NHWC upsample test hardcodes `"cuda"` although the

@@ -1650,10 +1650,10 @@ index 0000000000..9befe7f12b
 +    torch.testing.assert_close(out, ref)
 diff --git a/test/registered/kernels/ops/memory/test_write_req_to_token_pool.py b/test/registered/kernels/ops/memory/test_write_req_to_token_pool.py
 new file mode 100644
-index 0000000000..68969826ad
+index 0000000000..9be828ffc0
 --- /dev/null
 +++ b/test/registered/kernels/ops/memory/test_write_req_to_token_pool.py
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,86 @@
 +import pytest
 +import torch
 +
@@ -1670,15 +1670,24 @@ index 0000000000..68969826ad
 +
 +
 +@pytest.mark.parametrize(
-+    "req_pool_indices, prefix_lens, extend_lens",
++    "req_pool_indices, prefix_lens, extend_lens, prefix_in_place",
 +    [
-+        ([0], [0], [1024]),
-+        ([0, 1, 2, 3], [0] * 4, [2048] * 4),
++        ([0], [0], [1024], [False]),
++        ([0, 1, 2, 3], [0] * 4, [2048] * 4, [False] * 4),
 +        # Scattered pool rows, cached prefixes, lengths around the kernel's 512 block.
-+        ([3, 0, 7, 12], [0, 5, 512, 1500], [1, 600, 513, 3]),
++        ([3, 0, 7, 12], [0, 5, 512, 1500], [1, 600, 513, 3], [False] * 4),
++        # A later prefill chunk: the row already holds the prefix, so pointer 0.
++        (
++            [3, 0, 7, 12],
++            [0, 5, 512, 1500],
++            [1, 600, 513, 3],
++            [False, True, False, True],
++        ),
 +    ],
 +)
-+def test_write_req_to_token_pool(req_pool_indices, prefix_lens, extend_lens):
++def test_write_req_to_token_pool(
++    req_pool_indices, prefix_lens, extend_lens, prefix_in_place
++):
 +    torch.manual_seed(0)
 +    seq_lens = [p + e for p, e in zip(prefix_lens, extend_lens)]
 +    prefix_tensors = [
@@ -1691,14 +1700,23 @@ index 0000000000..68969826ad
 +    req_to_token = torch.full(
 +        (16, MAX_CONTEXT_LEN), -1, dtype=torch.int32, device=DEVICE
 +    )
++    for idx, prefix, in_place in zip(req_pool_indices, prefix_tensors, prefix_in_place):
++        if in_place:
++            req_to_token[idx, : len(prefix)] = prefix
 +
 +    # The loop write_cache_indices runs when the backend has no Triton.
 +    ref = req_to_token.clone()
 +    pt = 0
-+    for idx, pre, seq, ext, prefix in zip(
-+        req_pool_indices, prefix_lens, seq_lens, extend_lens, prefix_tensors
++    for idx, pre, seq, ext, prefix, in_place in zip(
++        req_pool_indices,
++        prefix_lens,
++        seq_lens,
++        extend_lens,
++        prefix_tensors,
++        prefix_in_place,
 +    ):
-+        ref[idx, :pre] = prefix
++        if not in_place:
++            ref[idx, :pre] = prefix
 +        ref[idx, pre:seq] = out_cache_loc[pt : pt + ext]
 +        pt += ext
 +
@@ -1710,7 +1728,9 @@ index 0000000000..68969826ad
 +        req_to_token,
 +        lens(req_pool_indices),
 +        torch.tensor(
-+            [t.data_ptr() for t in prefix_tensors], dtype=torch.uint64, device=DEVICE
++            [0 if p else t.data_ptr() for t, p in zip(prefix_tensors, prefix_in_place)],
++            dtype=torch.uint64,
++            device=DEVICE,
 +        ),
 +        lens(prefix_lens),
 +        lens(seq_lens),
