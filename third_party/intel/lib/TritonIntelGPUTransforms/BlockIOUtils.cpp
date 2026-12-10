@@ -1,6 +1,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Analysis/StrideInfo.h"
+#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/Utils/GetEnv.h"
@@ -41,6 +42,33 @@ bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
     return *constPitchBytes >= minPitch && *constPitchBytes % 16 == 0 &&
            *constPitchBytes <= maxPitch;
   return hasRuntimeStride && fullRowBytes >= minPitch;
+}
+
+// Check a descriptor's load/store-time index in the stride-one dimension.
+// Unlike isDescriptorAligned (base pointer / pitch), an unknown divisibility
+// must refuse here: make_tensor_descriptor makes no alignment promise about the
+// indices, so there is no contract to fall back on. isDivisible alone was
+// once unsound because triton::intel::getFinalValue resolved an scf.for
+// iteration argument to its init operand without looking at the yielded update,
+// so an index initialized to zero and advanced by an odd step was proved from
+// the zero and an odd offsetX reached the 2D block message (issue #7990).
+// getFinalValue now stops at such an argument, and the dataflow analysis -
+// which trusts tt.divisibility hints - must still agree; being a conjunction it
+// can only refuse more. isDivisible is kept rather than replaced because
+// it also refuses a nested-loop induction variable that the analysis would
+// admit, so dropping it would widen the gate; it is not kept for soundness.
+bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
+                              Value v, unsigned divisor) {
+  // Note for future callers: an unknown divisibility is reported as 1, so
+  // calling this with divisor == 1 degrades it to a no-op. That is the correct
+  // answer at that divisor - everything is 1-aligned - but it is not a check.
+  const AxisInfo *info = axisInfo.getAxisInfo(v);
+  int64_t div = info ? info->getDivisibility(0) : 1;
+  if (div % divisor != 0) {
+    LDBG("Index " << v << " has divisibility " << div << ", need " << divisor);
+    return false;
+  }
+  return isDivisible(triton::intel::getFinalValue(v), divisor);
 }
 
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
@@ -509,17 +537,10 @@ getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   if (sizeInfo.transpose) {
     vBlocks = 1;
   } else {
-    constexpr int MAX_WIDTH_BYTES = 64;
     unsigned packedElemSizeInBits =
         elemSizeInBits * sizeInfo.numElemPerPackedVal;
-    unsigned totalBytesPerRowPerMatrix =
-        sizeInfo.tileWidth * packedElemSizeInBits / 8;
-    if (totalBytesPerRowPerMatrix > 0) {
-      vBlocks =
-          std::min(vBlocks, static_cast<unsigned>(MAX_WIDTH_BYTES /
-                                                  totalBytesPerRowPerMatrix));
-    }
-    vBlocks = std::min(vBlocks, 4u);
+    vBlocks = std::min(vBlocks, TritonGEN::getMax2DBlockLoadVBlocks(
+                                    packedElemSizeInBits, sizeInfo.tileWidth));
     constexpr unsigned GRF_SIZE = 64;
     if (sizeInfo.tileHeight * sizeInfo.tileWidth * packedElemSizeInBits / 8 <
         GRF_SIZE)

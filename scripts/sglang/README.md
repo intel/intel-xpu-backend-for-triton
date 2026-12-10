@@ -218,15 +218,15 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 24 passed, 3 skipped upstream | 578s |
-| `--sglang-quant` | 3 passed | 14s |
-| `--sglang-moe` | 110 passed | 46s |
-| `--sglang-mamba` | 940 passed, 16 skipped upstream | 19s |
-| `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 30 passed, 1 skipped upstream; the other six files: 348 passed, 5 skipped | 9s + 29s |
-| `--sglang-kda` | 16 passed, 5 skipped (4 CUDA-only, 1 ROCm-only) | 190s |
-| `--sglang-spec` | 1 passed, 20 subtests | 35s |
-| `--sglang-memory` | 2 passed, 120 subtests | 38s |
-| `--sglang-diffusion` | 60 passed | 41s |
+| `--sglang-attention` | 32 passed, 3 skipped upstream | 295s |
+| `--sglang-quant` | 4 passed, 173 subtests | 59s |
+| `--sglang-moe` | 10 passed, 408 subtests | 150s |
+| `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |
+| `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 33 passed, 1 skipped upstream; the other six files: 349 passed, 6 skipped, 1 xfailed | 103s |
+| `--sglang-kda` | 16 passed, 7 skipped (6 CUDA-only, 1 ROCm-only) | 1574s |
+| `--sglang-spec` | 1 passed, 19 subtests | 25s |
+| `--sglang-memory` | 2 passed, 120 subtests | 16s |
+| `--sglang-diffusion` | 60 passed | 28s |
 | `--sglang-e2e` | not measured locally - needs model weights and a server launch | - |
 
 ## Known gaps
@@ -246,7 +246,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   `rmsnorm`/`fused_add_rmsnorm` directly, so that needs real torch fallbacks
   rather than deferred import errors.
 
-  `install-sglang.sh` strips the `sglang-kernel-xpu==0.6.0` requirement together
+  `install-sglang.sh` strips the `sglang-kernel-xpu==0.7.0` requirement together
   with the `torch==2.14.0+xpu` pin: the requirement resolves to a prebuilt wheel
   that upstream pairs with that torch, and the pin would replace ours. The
   out-of-band build avoids both (`--no-isolation`, and `dependencies = []`
@@ -256,7 +256,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   architecture-gated in 79 places with no Xe-HPC branch, so there is nothing to
   target. vllm-xpu-kernels serves `max1100` and `b580` from one wheel
   (`SYCL_SUPPORTED_ARCHS` includes `intel_gpu_pvc`); this cannot.
-  Upstream's only artifact is that wheel (`v0.6.0+xpu` in `sgl-project/whl`,
+  Upstream's only artifact is that wheel (`0.7.0` in `sgl-project/whl`,
   served through the `https://docs.sglang.io/whl/xpu/` index): PyPI only has a
   1.2 kB `sglang-kernel-xpu` 0.0.1 placeholder (PyPI `sgl-kernel` is the
   unrelated CUDA package) and the `sgl-kernel-xpu` releases have no assets.
@@ -277,7 +277,9 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   turns packed decode off on XPU (`supports_packed_decode`, and
   `supports_packed_decode_safe_gate` is `is_cuda()`), and `match_cutedsl_decode`
   emits PTX inline asm. The Triton packed-decode kernel itself is covered by the
-  direct `TestKDAPackedDecode` cases.
+  direct `TestKDAPackedDecode` cases. The two `TestKDAPrefillBeyondInt32TokenOffset`
+  tests are CUDA-gated upstream: they use `torch.cuda.mem_get_info` and need 20-32
+  GiB.
 - **`_rotary_embedding_kernel`** (`kernels/ops/diffusion/rope/rotary_triton.py`,
   the Wan DiT RoPE, #9050) has no SGLang test to enable: upstream only tests
   its torch fallback (`unit/utils/test_diffusion_torch_fallback.py`, CPU). The
@@ -299,7 +301,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 - **BMG.** `scripts/skiplist/xe2/` is a copy of `default/`; nothing measured on
   B580 yet. `--skip-list` replaces the directory instead of merging, so the
   entries have to be duplicated.
-- `install-sglang.sh` pins `xgrammar==0.2.7` (SGLang's CUDA manifest); every
+- `install-sglang.sh` pins `xgrammar==0.2.9` (SGLang's CUDA manifest); every
   upstream XPU path pins `0.1.33`.
 
 ## CI

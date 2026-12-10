@@ -675,6 +675,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
+// COM: The same on a target with block scale DPAS but not fp8 DPAS (#8986): the block scale DPAS takes fp8 operands.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 4, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [1, 1]}>
+#dot_operand_a = #ttg.dot_op<{opIdx=0, parent=#dpas, kWidth=2}>
+#dot_operand_b = #ttg.dot_op<{opIdx=1, parent=#dpas, kWidth=4}>
+#linear = #ttg.linear<{register = [[16, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>
+#linear1 = #ttg.linear<{register = [[8, 0], [16, 0]], lane = [[1, 0], [2, 0], [4, 0], [0, 0]], warp = [], block = []}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_subgroup_scaled_matrix_multiply_accumulate} {
+  // CHECK: llvm.func spir_funccc @_Z51__spirv_SubgroupScaledMatrixMultiplyAccumulateINTELiDv8_sDv8_iDv8_fcci(i32, vector<8xi16>, vector<8xi32>, vector<8xf32>, i8, i8, i32) -> vector<8xf32>
+  // CHECK-LABEL: scale_dot_f32_f32_bf8_bf8_without_fp8_dpas
+  tt.func @scale_dot_f32_f32_bf8_bf8_without_fp8_dpas(%a: tensor<16x32xf8E5M2, #dot_operand_a>, %b: tensor<32x16xf8E5M2, #dot_operand_b>, %c: tensor<16x16xf32, #dpas>, %scale_a: tensor<16x1xi8, #linear1>, %scale_b: tensor<16x1xi8, #linear>) {
+    // CHECK: llvm.call spir_funccc @_Z51__spirv_SubgroupScaledMatrixMultiplyAccumulateINTELiDv8_sDv8_iDv8_fcci({{.*}}, {{.*}}, {{.*}}, {{.*}}, {{.*}}, {{.*}}, {{.*}}) {{.*}} : (i32, vector<8xi16>, vector<8xi32>, vector<8xf32>, i8, i8, i32) -> vector<8xf32>
+    %accumulator = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %c lhs = e5m2 rhs = e5m2 {fastMath = false} : tensor<16x32xf8E5M2, #dot_operand_a>, tensor<16x1xi8, #linear1> * tensor<32x16xf8E5M2, #dot_operand_b>, tensor<16x1xi8, #linear> -> tensor<16x16xf32, #dpas>
+    tt.return
+  }
+}
+
+// -----
+
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 4, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [1, 1]}>
 #dot_operand_a = #ttg.dot_op<{opIdx=0, parent=#dpas, kWidth=2}>
 #dot_operand_b = #ttg.dot_op<{opIdx=1, parent=#dpas, kWidth=4}>

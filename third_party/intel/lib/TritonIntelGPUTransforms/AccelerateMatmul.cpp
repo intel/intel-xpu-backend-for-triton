@@ -70,13 +70,13 @@ static void setAttrOnBOperand(Operation *op, StringRef attrName,
     descLoadOp->setAttr(attrName, attr);
 }
 
-unsigned getOpsPerChannel(Type elemType, ModuleOp m) {
+/// \p supportsFP8 is whether the DPAS instruction the dot lowers to takes fp8
+/// operands as they are (DPASCapability::supportsFP8).
+unsigned getOpsPerChannel(Type elemType, bool supportsFP8) {
   assert((elemType.isIntOrFloat() || isa<tt::PackedFloat4E2M1Type>(elemType)) &&
          "unsupported type for DpasEncodingAttr");
 
   unsigned dpasElemBitWidths = getIntOrFloatOrPtrBitWidth(elemType);
-  bool supportsFP8 =
-      m->hasAttr(ttgi::TritonIntelGPUDialect::getSupportDPASWithBF8AttrName());
   if (!supportsFP8 && llvm::isa<Float8E5M2Type, Float8E4M3FNType>(elemType))
     dpasElemBitWidths *= 2; // We are upcasting FP8 to FP16.
 
@@ -549,6 +549,16 @@ public:
         ttgi::DpasEncodingAttr::getDPASCapability(mod);
     if (!dpasCap.has_value())
       return failure();
+    // This pattern only handles tt.dot_scaled on targets with block scale
+    // DPAS, which takes fp8 operands as they are even where the non-scaled
+    // DPAS does not (#8986).
+    if constexpr (std::is_same_v<OpTy, tt::DotScaledOp>) {
+      if (!dpasCap->supportsFP8) {
+        // emplace destroys the current value before it constructs the new one.
+        unsigned executionSize = dpasCap->executionSize;
+        dpasCap.emplace(executionSize, /*dpasSupportsFP8=*/true);
+      }
+    }
 
     // Create a DPAS encoding for the requested number of warps.
     ArrayRef<int64_t> retShape = oldRetType.getShape();
@@ -560,7 +570,7 @@ public:
     auto oldBType = cast<RankedTensorType>(b.getType());
 
     Type elemType = oldAType.getElementType();
-    unsigned opsPerChan = getOpsPerChannel(elemType, mod);
+    unsigned opsPerChan = getOpsPerChannel(elemType, dpasCap->supportsFP8);
 
     // Verify shape for DPAS dot. Does not apply to tt::DotScaledOp.
     if constexpr (std::is_same_v<OpTy, tt::DotOp>) {
@@ -1501,11 +1511,11 @@ tt::DotOp getDotFedAsA(tt::TransOp trans) {
 
 // The shape check of BlockedToDPAS for `dot` with result shape `shape`.
 bool fitsDPASShape(tt::DotOp dot, ArrayRef<int64_t> shape,
-                   const ttgi::DpasEncodingAttr::DPASCapability &dpasCap,
-                   ModuleOp mod) {
+                   const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
   RankedTensorType aType = dot.getA().getType();
-  return isDPASDotShape(shape, aType.getShape().back(), dpasCap,
-                        getOpsPerChannel(aType.getElementType(), mod));
+  return isDPASDotShape(
+      shape, aType.getShape().back(), dpasCap,
+      getOpsPerChannel(aType.getElementType(), dpasCap.supportsFP8));
 }
 
 bool isFreeLeaf(Operation *def) {
@@ -1592,7 +1602,6 @@ struct TransposeRegion {
 std::optional<TransposeRegion>
 collectRegion(ArrayRef<tt::TransOp> roots,
               const ttgi::DpasEncodingAttr::DPASCapability &dpasCap,
-              ModuleOp mod,
               SmallVectorImpl<tt::DotScaledOp> *candidates = nullptr) {
   Block *block = roots.front()->getBlock();
   TransposeRegion region;
@@ -1653,8 +1662,8 @@ collectRegion(ArrayRef<tt::TransOp> roots,
     if (!dot)
       continue;
     ArrayRef<int64_t> shape = dot.getType().getShape();
-    if (fitsDPASShape(dot, shape, dpasCap, mod) &&
-        !fitsDPASShape(dot, {shape[1], shape[0]}, dpasCap, mod))
+    if (fitsDPASShape(dot, shape, dpasCap) &&
+        !fitsDPASShape(dot, {shape[1], shape[0]}, dpasCap))
       return std::nullopt;
   }
 
@@ -1869,7 +1878,7 @@ void forEachFoldRoots(
           !isa<tt::FuncOp, scf::ForOp>(trans->getParentOp()))
         return;
       tt::DotOp dot = getDotFedAsA(trans);
-      if (dot && fitsDPASShape(dot, dot.getType().getShape(), *dpasCap, mod) &&
+      if (dot && fitsDPASShape(dot, dot.getType().getShape(), *dpasCap) &&
           sliceHasDot(trans))
         rootsPerBlock[trans->getBlock()].push_back(trans);
     });
@@ -1882,8 +1891,7 @@ void foldTransposeIntoProducers(ModuleOp mod) {
   forEachFoldRoots(
       mod, [&](ArrayRef<tt::TransOp> roots,
                const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
-        std::optional<TransposeRegion> region =
-            collectRegion(roots, dpasCap, mod);
+        std::optional<TransposeRegion> region = collectRegion(roots, dpasCap);
         if (!region) {
           LDBG("fold-trans: region rejected in block of " << *roots.front());
           return;
@@ -1908,7 +1916,7 @@ void transposeFoldedEmulationCandidates(ModuleOp mod) {
         mod, [&](ArrayRef<tt::TransOp> roots,
                  const ttgi::DpasEncodingAttr::DPASCapability &dpasCap) {
           SmallVector<tt::DotScaledOp> inRegion;
-          if (collectRegion(roots, dpasCap, mod, &inRegion))
+          if (collectRegion(roots, dpasCap, &inRegion))
             llvm::append_range(candidates, inRegion);
         });
     if (candidates.empty())

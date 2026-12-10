@@ -348,9 +348,9 @@ def test_typeconvert_upcast(src_dtype, dst_dtype, device):
 
 @pytest.mark.parametrize("dst_type, dst_dtype", [(tl.float8e5, torch.float8_e5m2), (tl.float8e4nv, torch.float8_e4m3fn)])
 def test_typeconvert_e4b15_to_fp8(dst_type, dst_dtype, device):
-    if not is_cuda():
-        pytest.skip("float8e4b15 is only supported on CUDA")
-    if dst_type == tl.float8e4nv and torch.cuda.get_device_capability() < (8, 9):
+    if not (is_cuda() or is_xpu()):
+        pytest.skip("float8e4b15 is only supported on CUDA and XPU")
+    if is_cuda() and dst_type == tl.float8e4nv and torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("E4M3 conversion requires SM89")
 
     src = launch_exhaustive_populate(tl.float8e4b15, 0, 4096, False, 8, 0x7e, device)

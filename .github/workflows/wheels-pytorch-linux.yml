@@ -1,6 +1,6 @@
 name: PyTorch wheels (Linux)
 
-# Builds the PyTorch wheel at the pin on main for the CI Python version.
+# Builds the PyTorch wheel at the pin on main for each Python version the CI jobs build PyTorch with.
 # setup-pytorch installs it from the latest successful run when its cache key matches the runner's,
 # else it builds as before. Keep it to main: setup-pytorch trusts the runs of this workflow on main
 # of this repository.
@@ -39,9 +39,14 @@ jobs:
     strategy:
       matrix:
         python:
-          # Keep in sync with the Python version of the CI jobs that build PyTorch
+          # Keep in sync with the Python versions of the CI jobs that build PyTorch
           - "3.11"
+          - "3.12"
+          - "3.13"
+          - "3.14"
       fail-fast: false
+      # Two max1550 runners at a time; the run counts only when all versions finish
+      max-parallel: 2
     env:
       PYTHON_VERSION: ${{ matrix.python }}
     steps:
