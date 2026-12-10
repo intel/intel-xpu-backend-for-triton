@@ -827,3 +827,36 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
     tt.return
   }
 }
+
+// -----
+
+// COM: The load LowerTo2DBlockLoad emits for a column-only boundary mask with a
+// COM: batch-dim predicate ANDed in (pointer-load.mlir,
+// COM: `col_limit_mask_rank3_batch_pred`): the predicate is forwarded as the
+// COM: mask, and its constancy of 1 along dim 0 keeps the rows on dim 1, as
+// COM: the 256-byte pitch (dim 1's) assumes. Without the mask the layout's
+// COM: tallest tile takes 32 rows from dim 0.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1, 2], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 1, 4], order = [2, 0, 1]}>
+#s1 = #ttg.slice<{dim = 1, parent = #blocked}>
+#s2 = #ttg.slice<{dim = 2, parent = #blocked}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: @block_load_from_ptr_batch_pred
+  tt.func @block_load_from_ptr_batch_pred(%ptrs: tensor<32x2x128x!tt.ptr<f16>, #blocked>, %nb: i32, %width: i32) {
+    %pitch = arith.constant 256 : i32
+    %height = arith.constant 2 : i32
+    %zero = arith.constant dense<0.000000e+00> : tensor<32x2x128xf16, #blocked>
+    %r0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>>
+    %e0a = tt.expand_dims %r0 {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>> -> tensor<32x1xi32, #s2>
+    %e0 = tt.expand_dims %e0a {axis = 2 : i32} : tensor<32x1xi32, #s2> -> tensor<32x1x1xi32, #blocked>
+    %nbs = tt.splat %nb : i32 -> tensor<32x1x1xi32, #blocked>
+    %cmp = arith.cmpi slt, %e0, %nbs : tensor<32x1x1xi32, #blocked>
+    %mask = tt.broadcast %cmp : tensor<32x1x1xi1, #blocked> -> tensor<32x2x128xi1, #blocked>
+    // CHECK: %[[PITCH:.*]] = llvm.mlir.constant(256 : i32) : i32
+    // CHECK-NOT: tile_height = 32,
+    // CHECK: triton_gen.2Dblockload %{{[^,]*}}, %{{[^,]*}}, %{{[^,]*}}, %[[PITCH]], {{.*}} tile_height = 2,
+    // CHECK-NOT: tile_height = 32,
+    // CHECK: llvm.return
+    %v = ttig.2d_block_load_from_ptr %ptrs, %pitch, %height, %width, %mask, %zero {row_major} {ttig.block_io_runtime_col_limit} : (tensor<32x2x128x!tt.ptr<f16>, #blocked>, i32, i32, i32, tensor<32x2x128xi1, #blocked>, tensor<32x2x128xf16, #blocked>) -> tensor<32x2x128xf16, #blocked>
+    tt.return
+  }
+}
