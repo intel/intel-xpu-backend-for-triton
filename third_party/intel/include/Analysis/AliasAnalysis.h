@@ -23,8 +23,8 @@ namespace mlir::triton::intel {
 ///     resolved through `findMakeTensorDescOp`).
 ///   - Any other op implementing `MemoryEffectOpInterface` with at
 ///     least one `MemoryEffects::Read` or `MemoryEffects::Write`
-///     effect. For these, the pointer is its pointer-like operand (at
-///     most one); if none exists, the op has no pointer and is a cache-hint
+///     effect. For these, the pointer is its pointer-like operand; with
+///     none or more than one, the op has no pointer and is a cache-hint
 ///     peer of every tracked op.
 ///
 /// Construct once per `tt::FuncOp`, after the last op is created or erased:

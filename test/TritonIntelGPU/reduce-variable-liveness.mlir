@@ -1405,9 +1405,8 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
 
 // -----
 
-// COM: A barrier with global_read makes the reads before it complete before other
-// COM: threads pass it, so it orders them before those threads' later writes: the
-// COM: A load stays before the loop.
+// COM: A barrier with global_read orders the reads before it ahead of other
+// COM: threads' writes after it, so the load stays before the loop.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dotA = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
 #dotB = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth=2}>

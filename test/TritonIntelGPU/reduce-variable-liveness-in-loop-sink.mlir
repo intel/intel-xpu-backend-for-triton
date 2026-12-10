@@ -469,8 +469,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
 // -----
 
 // COM: Peak 1344 B/lane. Impure inline asm may write any global memory: it blocks
-// COM: the sink. It takes two pointers, on which constructing an AliasAnalysis
-// COM: asserts; this pass builds none, so it must not abort.
+// COM: the sink.
 #dpas3 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
 #dot0_3 = #ttg.dot_op<{opIdx = 0, parent = #dpas3, kWidth = 1}>
 #dot1_3 = #ttg.dot_op<{opIdx = 1, parent = #dpas3, kWidth = 2}>

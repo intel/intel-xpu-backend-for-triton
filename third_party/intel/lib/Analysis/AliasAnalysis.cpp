@@ -125,21 +125,17 @@ static bool writesGlobalMemory(Operation *op) {
 /// tt.descriptor_* ops and ttig.descriptor_gather/scatter), returns
 /// the pointer operand directly. For descriptor ops, traces the base pointer
 /// through SCF iter_args, yields, `scf.if`, `arith.select`, and unrealized
-/// casts via `findMakeTensorDescOp`. When that trace fails
-/// (e.g., the descriptor comes from a call, a region with mismatched
-/// branches, or any unmodeled producer), returns the descriptor Value
-/// itself. A descriptor produced outside the
-/// passthrough set (a call result, a mismatched scf.if, a
-/// make_tensor_descriptor the trace cannot reach) is Unknown in the lattice
-/// (AliasDataflow::visitOperation); a !tt.tensordesc kernel argument is its
-/// own Known root (seeded in setToEntryState), distinct from every pointer
-/// argument.
+/// casts via `findMakeTensorDescOp`. When that trace fails (a call result, a
+/// mismatched scf.if, any unmodeled producer), returns the descriptor Value
+/// itself; the lattice treats it as Unknown (AliasDataflow::visitOperation),
+/// except a !tt.tensordesc kernel argument, its own Known root
+/// (setToEntryState), distinct from every pointer argument.
 ///
 /// For any other op implementing `MemoryEffectOpInterface` with a Read or
-/// Write effect, returns the first pointer-like operand (per
-/// `isPointerLike`). Returns a null Value if the op has no pointer-like
-/// operand, or if it is a tt.call; the caller (ctor) still tracks such ops
-/// so they are cache-hint peers of every op.
+/// Write effect, returns its pointer-like operand (per `isPointerLike`).
+/// Returns a null Value if the op has none or more than one, or if it is a
+/// tt.call; the caller (ctor) still tracks such ops so they are cache-hint
+/// peers of every op.
 ///
 /// Returns a null Value for ops that are neither modeled nor interface-
 /// tracked.
@@ -163,8 +159,8 @@ static Value getMemOpPointer(Operation *op) {
           })
       .Default([](Operation *op) -> Value {
         // Interface-tracked path: any op with a Read or Write effect. Find
-        // the single pointer-like operand; if none, return null (the op is
-        // still tracked by the ctor as a universal peer).
+        // the single pointer-like operand; with none or several, return null
+        // (the ctor still tracks the op as a cache-hint peer of every op).
         auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
         if (!memEffects)
           return Value();
@@ -172,11 +168,9 @@ static Value getMemOpPointer(Operation *op) {
             !memEffects.hasEffect<MemoryEffects::Write>())
           return Value();
         auto isPtr = [](Value v) { return isPointerLike(v.getType()); };
-        assert(llvm::count_if(op->getOperands(), isPtr) <= 1 &&
-               "interface-tracked memory-effect op must have at most one "
-               "pointer-like operand");
-        auto it = llvm::find_if(op->getOperands(), isPtr);
-        return it == op->operand_end() ? Value() : *it;
+        if (llvm::count_if(op->getOperands(), isPtr) != 1)
+          return Value();
+        return *llvm::find_if(op->getOperands(), isPtr);
       });
 }
 

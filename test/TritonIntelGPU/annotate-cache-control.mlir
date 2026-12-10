@@ -1154,6 +1154,22 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
+// COM: The same asm with two pointer operands has no single pointer: it is a
+// COM: peer of every op too.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @impure_asm_with_two_pointers_blocks_cg
+  tt.func public @impure_asm_with_two_pointers_blocks_cg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %b: tensor<1024x!tt.ptr<f32>, #blocked1d>, %c: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    %r = tt.elementwise_inline_asm "st.global.b32 [$1], 0;" {constraints = "=r,l,l", packed_element = 1 : i32, pure = false} %b, %c : tensor<1024x!tt.ptr<f32>, #blocked1d>, tensor<1024x!tt.ptr<f32>, #blocked1d> -> tensor<1024xi32, #blocked1d>
+    // CHECK: tt.load %arg0 :
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %v : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
 // COM: Impure tt.extern_elementwise declares a write that names no operand:
 // COM: like the asm above, it blocks the hint on the load of %a.
 
