@@ -43,7 +43,12 @@ Value TargetInfo::ballot(RewriterBase &rewriter, Location loc, Type type,
   Value threadId = getThreadId(rewriter, loc);
   int numThreadPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
   Value laneId = b.and_(threadId, b.i32_val(numThreadPerWarp - 1));
-  Value reduced_val = b.shl(b.select(cmp, b.i32_val(1), b.i32_val(0)), laneId);
+  // No call takes more than one argument that creates an op, so that the order
+  // of the ops does not depend on the order in which C++ evaluates arguments.
+  Value zero = b.i32_val(0);
+  Value one = b.i32_val(1);
+  Value bit = b.select(cmp, one, zero);
+  Value reduced_val = b.shl(bit, laneId);
   for (int offs = 1; offs < numThreadPerWarp; offs = offs << 1) {
     Value other_val = LLVM::intel::shuffleXor(loc, rewriter, reduced_val, offs);
     reduced_val = b.or_(reduced_val, other_val);
@@ -87,8 +92,11 @@ Value TargetInfo::getGlobalTimer(RewriterBase &rewriter, Location loc) const {
   int64_t coreClockRate = clockRateAttr.getInt();
   int64_t nsPerMs = 1000000;
   int64_t g = std::gcd(nsPerMs, coreClockRate);
-  return b.udiv(b.mul(ticks, b.i64_val(nsPerMs / g)),
-                b.i64_val(coreClockRate / g));
+  // No call takes more than one argument that creates an op, so that the order
+  // of the ops does not depend on the order in which C++ evaluates arguments.
+  Value den = b.i64_val(coreClockRate / g);
+  Value num = b.mul(ticks, b.i64_val(nsPerMs / g));
+  return b.udiv(num, den);
 }
 
 StringRef TargetInfo::getAtomicSyncScope(MemSyncScope scope) const {
@@ -237,7 +245,10 @@ std::pair<Value, Value> TargetInfo::shuffleUp(RewriterBase &rewriter,
   // The SPIR-V lowering of `gpu.shuffle` does not compute its `valid` result,
   // so derive the bounds predicate from the lane id.
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value sourceInBounds = b.icmp_sge(getLaneId(rewriter, loc), b.i32_val(delta));
+  // No call takes more than one argument that creates an op, as in ballot.
+  Value bound = b.i32_val(delta);
+  Value laneId = getLaneId(rewriter, loc);
+  Value sourceInBounds = b.icmp_sge(laneId, bound);
   return {LLVM::intel::shuffleUp(loc, rewriter, val, delta), sourceInBounds};
 }
 
@@ -247,8 +258,10 @@ std::pair<Value, Value> TargetInfo::shuffleDown(RewriterBase &rewriter,
   // As for shuffleUp, derive the bounds predicate from the lane id.
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   unsigned warpSize = triton::gpu::lookupThreadsPerWarp(rewriter);
-  Value sourceInBounds =
-      b.icmp_ult(getLaneId(rewriter, loc), b.i32_val(warpSize - delta));
+  // No call takes more than one argument that creates an op, as in ballot.
+  Value bound = b.i32_val(warpSize - delta);
+  Value laneId = getLaneId(rewriter, loc);
+  Value sourceInBounds = b.icmp_ult(laneId, bound);
   return {LLVM::intel::shuffleDown(loc, rewriter, val, delta), sourceInBounds};
 }
 

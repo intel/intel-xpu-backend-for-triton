@@ -1,3 +1,8 @@
+// clang-format off
+// copied-from: lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp
+// copied-from-sha256: 634dbc73b14b06f40af681b7e3893442e0dfbe162510b97e3e05b5a78d6c360b
+// clang-format on
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -612,6 +617,33 @@ static bool keepsStoreLayout(tt::DescriptorStoreOp storeOp,
          !storeOp->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
 }
 
+// rewriteOp aborts on a non-scf op unless this holds for its new encoding.
+static bool canRewriteInPlace(Operation *op, Attribute encoding) {
+  return canUseResultEncoding(op, encoding) ||
+         op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
+         op->hasTrait<OpTrait::Elementwise>() ||
+         isa<tt::BroadcastOp, tt::ReduceOp, tt::ExpandDimsOp, tt::ReshapeOp,
+             tt::TransOp, tt::JoinOp, tt::SplitOp, tt::GatherOp,
+             ttg::ConvertLayoutOp>(op);
+}
+
+// resolveConflicts' choice among encodings; op is null for a block argument.
+static Attribute
+pickEncoding(Operation *op,
+             const llvm::SmallSetVector<Attribute, 8> &encodings) {
+  // Hacky resolve, prefer block encoding.
+  // TODO: add a proper heuristic.
+  bool isLoadOrStore =
+      op && isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp,
+                tt::DescriptorStoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op);
+  for (Attribute e : encodings) {
+    if ((isLoadOrStore && isa<ttg::BlockedEncodingAttr>(e)) ||
+        (!isLoadOrStore && isa<ttg::MmaEncodingTrait>(e)))
+      return e;
+  }
+  return *encodings.begin();
+}
+
 SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
                                                        LayoutInfo &info) {
   SmallVector<Value> changed;
@@ -679,7 +711,33 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
         SmallVector<Value> valuesToChange{storeOp.getPtr(), storeOp.getValue()};
         if (storeOp.getMask())
           valuesToChange.emplace_back(storeOp.getMask());
-        setEncoding(valuesToChange, info, changed, user);
+        // rewriteOp aborts on a producer it cannot retype (#8896). scf.if is
+        // safe; scf.for/while would retype region args but not their users.
+        // An anchor is safe if resolveConflicts keeps its own layout.
+        bool canPush = llvm::all_of(valuesToChange, [&](Value v) {
+          auto type = dyn_cast<RankedTensorType>(v.getType());
+          if (!type || v == use.get() || isa<BlockArgument>(v))
+            return true;
+          Operation *defOp = v.getDefiningOp();
+          auto canRetype = [&](Attribute encoding) {
+            return type.getEncoding() == encoding ||
+                   canRewriteInPlace(defOp, encoding);
+          };
+          auto keepsOwnEncoding = [&] {
+            LayoutInfo afterPush = layouts.lookup(v);
+            afterPush.encodings.set_union(info.encodings);
+            return pickEncoding(defOp, afterPush.encodings) ==
+                   type.getEncoding();
+          };
+          if (isa<scf::IfOp>(defOp) ||
+              llvm::all_of(info.encodings, canRetype) ||
+              (isLayoutAnchor(defOp) && keepsOwnEncoding()))
+            return true;
+          LDBG("store push blocked by operand " << v);
+          return false;
+        });
+        if (canPush)
+          setEncoding(valuesToChange, info, changed, user);
       }
       continue;
     }
@@ -731,19 +789,7 @@ void LayoutPropagation::resolveConflicts() {
     LayoutInfo &info = it.second;
     if (info.encodings.size() <= 1)
       continue;
-    // Hacky resolve, prefer block encoding.
-    // TODO: add a proper heuristic.
-    Attribute encoding = *info.encodings.begin();
-    bool isLoadOrStore =
-        op && isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp,
-                  tt::DescriptorStoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(op);
-    for (Attribute e : info.encodings) {
-      if ((isLoadOrStore && isa<ttg::BlockedEncodingAttr>(e)) ||
-          (!isLoadOrStore && isa<ttg::MmaEncodingTrait>(e))) {
-        encoding = e;
-        break;
-      }
-    }
+    Attribute encoding = pickEncoding(op, info.encodings);
     info.encodings.clear();
     info.encodings.insert(encoding);
   }
@@ -1076,7 +1122,8 @@ bool LayoutPropagation::rewriteDescriptorStoreOp(
 }
 
 // The scatter takes the analysis encoding only if that layout admits sub-group
-// block writes; otherwise the caller converts both operands back.
+// block writes on this target; otherwise the caller converts both operands
+// back.
 bool LayoutPropagation::rewriteDescriptorScatterOp(
     ttgi::DescriptorScatterOp scatterOp) {
   Value src = scatterOp.getSrc();
@@ -1094,7 +1141,9 @@ bool LayoutPropagation::rewriteDescriptorScatterOp(
     return false;
   RankedTensorType newSrcType =
       scatterOp.getSrc().getType().cloneWithEncoding(targetEncoding);
-  if (!ttgi::getScatterBlockWriteRuns(newSrcType))
+  if (!ttg::intel::supportsSubGroupBlockIO(
+          scatterOp->getParentOfType<ModuleOp>()) ||
+      !ttgi::getScatterBlockWriteRuns(newSrcType))
     return false;
 
   scatterOp.getSrcMutable().assign(getValueAs(src, targetEncoding));
@@ -1118,11 +1167,7 @@ void LayoutPropagation::rewriteOp(Operation *op) {
     Attribute encoding = *layouts[op->getResult(0)].encodings.begin();
     if (canUseResultEncoding(op, encoding)) {
       setEncodingInPlace(op->getResult(0), encoding);
-    } else if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-               op->hasTrait<OpTrait::Elementwise>() ||
-               isa<tt::BroadcastOp, tt::ReduceOp, tt::ExpandDimsOp,
-                   tt::ReshapeOp, tt::TransOp, tt::JoinOp, tt::SplitOp,
-                   tt::GatherOp, ttg::ConvertLayoutOp>(op)) {
+    } else if (canRewriteInPlace(op, encoding)) {
       rewriteGenericOpInPlace(op, encoding);
     } else {
       llvm::report_fatal_error("unexpected op in rewrite");
@@ -1319,7 +1364,7 @@ void LayoutRematerialization::rewriteSlice(
     SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
     ttg::ConvertLayoutOp convertOp, IRMapping &mapping) {
-  bool enableForLoopSupport = mlir::triton::tools::getBoolEnv(
+  bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
   SetVector<Operation *> opsToRewrite;
@@ -1382,71 +1427,41 @@ void LayoutRematerialization::rewriteSlice(
   IRRewriter builder(convertOp.getContext());
   for (Operation *op : opsToRewrite) {
     if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+      // Each loop-carried index the slice touches gets one new slot, whose
+      // init is the remapped init operand.
+      SmallVector<std::pair<unsigned, bool>> carried;
       SmallVector<Value> newOperands;
-      if (enableForLoopSupport) {
-        // Construct the new initialization argument by adding yielded operands
-        // that have been remapped.
-        auto yieldOp = cast<scf::YieldOp>(forOp.getBody()->getTerminator());
-        auto yieldOperands = llvm::to_vector(yieldOp.getOperands());
-        auto &operandsSet = yieldOperandsMap[yieldOp];
-        SmallVector<int> operandsToRewrite(operandsSet.begin(),
-                                           operandsSet.end());
-        std::sort(operandsToRewrite.begin(), operandsToRewrite.end());
-        for (int operandIdx : operandsToRewrite) {
-          Value yieldOperand = yieldOp.getOperand(operandIdx);
-          if (mapping.contains(yieldOperand))
-            newOperands.push_back(mapping.lookup(yieldOperand));
-        }
+      for (auto [i, arg] : llvm::enumerate(forOp.getRegionIterArgs())) {
+        bool argInSlice = slice.count(arg);
+        if (!argInSlice &&
+            !(enableForLoopSupport && slice.count(forOp.getResult(i))))
+          continue;
+        carried.emplace_back(i, argInSlice);
+        newOperands.push_back(mapping.lookup(forOp.getInitArgs()[i]));
       }
-
-      // Keep a mapping of the operands index to the new operands index.
-      SmallVector<std::pair<size_t, size_t>> argMapping;
-      for (auto arg : forOp.getRegionIterArgs()) {
-        if (slice.count(arg)) {
-          OpOperand &initVal = *forOp.getTiedLoopInit(arg);
-          argMapping.push_back(std::make_pair(
-              forOp.getTiedLoopResult(&initVal).getResultNumber(),
-              forOp.getInitArgs().size() + newOperands.size()));
-          newOperands.push_back(mapping.lookup(initVal.get()));
-        }
-      }
-      // Create a new for loop with the new operands.
       scf::ForOp newForOp = replaceForOpWithNewSignature(
           builder, forOp, newOperands, replacements);
-
-      if (enableForLoopSupport) {
-        // Add rematerializations for loop results in the slice.
-        unsigned oldIdx = 0;
-        unsigned newIdx = forOp.getNumResults();
-        for (auto res : forOp.getResults()) {
-          if (slice.count(res)) {
-            mapping.map(forOp.getResult(oldIdx), newForOp.getResult(newIdx));
-            addRematValue(forOp.getResult(oldIdx), layout[res],
-                          newForOp.getResult(newIdx));
-            ++newIdx;
-          }
-          ++oldIdx;
-        }
-      }
-
       deadOps.push_back(forOp.getOperation());
       Block &loopBody = *newForOp.getBody();
-      for (auto m : argMapping) {
-        mapping.map(forOp.getResult(m.first), newForOp.getResult(m.second));
-        int numIndVars = newForOp.getNumInductionVars();
-        mapping.map(loopBody.getArgument(m.first + numIndVars),
-                    loopBody.getArgument(m.second + numIndVars));
-        LLVM_DEBUG({
-          DBGS() << "mapping forOp "
-                 << loopBody.getArgument(m.first + numIndVars) << " to "
-                 << loopBody.getArgument(m.second + numIndVars) << '\n';
-        });
-        // The result is not in the layout/slice, the argument is.
-        Value oldArg = loopBody.getArgument(m.first + numIndVars);
-        addRematValue(newForOp.getResult(m.first), layout[oldArg],
-                      newForOp.getResult(m.second));
-        addRematValue(oldArg, layout[oldArg],
-                      loopBody.getArgument(m.second + numIndVars));
+      unsigned numIndVars = newForOp.getNumInductionVars();
+      for (auto [k, entry] : llvm::enumerate(carried)) {
+        auto [i, argInSlice] = entry;
+        unsigned newIdx = forOp.getNumResults() + k;
+        Value oldArg = loopBody.getArgument(i + numIndVars);
+        Value newArg = loopBody.getArgument(newIdx + numIndVars);
+        Attribute enc = layout.lookup(argInSlice ? oldArg : forOp.getResult(i));
+        // A result that reuses an existing remat keeps that mapping.
+        if (!valuesWithExistingRemat.contains(forOp.getResult(i)))
+          mapping.map(forOp.getResult(i), newForOp.getResult(newIdx));
+        if (argInSlice) {
+          mapping.map(oldArg, newArg);
+          LLVM_DEBUG({
+            DBGS() << "mapping forOp " << oldArg << " to " << newArg << '\n';
+          });
+        }
+        addRematValue(newForOp.getResult(i), enc, newForOp.getResult(newIdx));
+        if (argInSlice)
+          addRematValue(oldArg, enc, newArg);
       }
       continue;
     }

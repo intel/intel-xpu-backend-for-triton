@@ -5,7 +5,7 @@
 // COM: uniform mask becomes sub-group block reads.
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // COM: A contiguous, word-aligned row under a uniform mask: one block read
   // COM: under a branch that falls back to `other`.
   // CHECK-LABEL: @row(
@@ -66,6 +66,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-LABEL: @keep_unaligned(
   // CHECK-NOT: sub_group_block_read
   // CHECK: llvm.load
+  // CHECK-NOT: sub_group_block_read
   tt.func public @keep_unaligned(%base: !tt.ptr<f32>) -> tensor<128xf32, #blocked> {
     %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked>
     %s = tt.splat %base : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>, #blocked>
@@ -92,7 +93,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // COM: Two f32 per lane: one 64-bit word, which needs an 8-byte aligned row.
 #blocked = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: @row_u64(
   // CHECK: %[[WORD:.*]] = triton_gen.sub_group_block_read %{{.*}} : !llvm.ptr<1> -> i64
   // CHECK: llvm.bitcast %[[WORD]] : i64 to vector<2xf32>
@@ -119,7 +120,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // COM: A register stepping by one sub-group of words folds into a 2-word read.
 #linear = #ttg.linear<{register = [[32]], lane = [[1], [2], [4], [8], [16]], warp = [[64], [128]], block = []}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: @row_vec2(
   // CHECK: %[[WORDS:.*]] = triton_gen.sub_group_block_read %{{.*}} : !llvm.ptr<1> -> vector<2xi32>
   // CHECK: llvm.extractelement %[[WORDS]]
@@ -130,5 +131,53 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %p = tt.addptr %s, %r : tensor<256x!tt.ptr<f32>, #linear>, tensor<256xi32, #linear>
     %x = tt.load %p : tensor<256x!tt.ptr<f32>, #linear>
     tt.return %x : tensor<256xf32, #linear>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: @keep_simd32_without_grf64(
+  // CHECK-NOT: sub_group_block_read
+  // CHECK: llvm.load
+  // CHECK-NOT: sub_group_block_read
+  tt.func public @keep_simd32_without_grf64(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<128xf32, #blocked> {
+    %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked>
+    %s = tt.splat %base : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>, #blocked>
+    %p = tt.addptr %s, %r : tensor<128x!tt.ptr<f32>, #blocked>, tensor<128xi32, #blocked>
+    %x = tt.load %p : tensor<128x!tt.ptr<f32>, #blocked>
+    tt.return %x : tensor<128xf32, #blocked>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.support_2d_block_io, ttig.grf_register_size = 32 : i32} {
+  // CHECK-LABEL: @keep_simd32_grf32_with_2d_block_io(
+  // CHECK-NOT: sub_group_block_read
+  // CHECK: llvm.load
+  tt.func public @keep_simd32_grf32_with_2d_block_io(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<128xf32, #blocked> {
+    %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked>
+    %s = tt.splat %base : !tt.ptr<f32> -> tensor<128x!tt.ptr<f32>, #blocked>
+    %p = tt.addptr %s, %r : tensor<128x!tt.ptr<f32>, #blocked>, tensor<128xi32, #blocked>
+    %x = tt.load %p : tensor<128x!tt.ptr<f32>, #blocked>
+    tt.return %x : tensor<128xf32, #blocked>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: @simd16_without_grf64(
+  // CHECK: triton_gen.sub_group_block_read %{{.*}} : !llvm.ptr<1> -> i32
+  tt.func public @simd16_without_grf64(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<64xf32, #blocked> {
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #blocked>
+    %s = tt.splat %base : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>, #blocked>
+    %p = tt.addptr %s, %r : tensor<64x!tt.ptr<f32>, #blocked>, tensor<64xi32, #blocked>
+    %x = tt.load %p : tensor<64x!tt.ptr<f32>, #blocked>
+    tt.return %x : tensor<64xf32, #blocked>
   }
 }

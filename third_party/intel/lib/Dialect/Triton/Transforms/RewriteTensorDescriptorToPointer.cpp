@@ -1,6 +1,11 @@
+// clang-format off
+// copied-from: lib/Dialect/Triton/Transforms/RewriteTensorDescriptorToPointer.cpp
+// copied-from-sha256: 4f86ed9c7888b2e5a943bd2532777f21d09b1ecb4e80119695af9ec6960989be
+// clang-format on
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Dialect/Triton/Transforms/Passes.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -1424,10 +1429,10 @@ static bool isDotFedScatterSource(Value src) {
 static llvm::SmallSetVector<triton::MakeTensorDescOp, 4>
 collectCandidateMakeTensorDescOps(Operation *op, int numWarps,
                                   bool nativeGatherClasses) {
-  const bool keepNativeGathers =
-      !tools::getBoolEnv("TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER");
-  const bool keepNativeScatters =
-      !tools::getBoolEnv("TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_SCATTER");
+  const bool keepNativeGathers = !mlir::triton::intel_env::getBoolEnv(
+      "TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER");
+  const bool keepNativeScatters = !mlir::triton::intel_env::getBoolEnv(
+      "TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_SCATTER");
   // Built on the IR as it is now (after the greedy pre-rewrites), and only if
   // a gather or a scatter may stay native.
   std::optional<intel::ModuleAxisInfoAnalysis> axisInfo;
@@ -1490,9 +1495,11 @@ collectCandidateMakeTensorDescOps(Operation *op, int numWarps,
                 .insert(d);
         })
         .Case<triton::DescriptorScatterOp>([&](triton::DescriptorScatterOp op) {
-          // A scatter stays native (lowered as ttig.descriptor_scatter) where
-          // that lowering should take its block-write arm:
-          // isDotFedScatterSource and isAlignedNativeScatter.
+          // With native scatter enabled, a dot-fed, aligned scatter
+          // (isDotFedScatterSource, isAlignedNativeScatter) is a candidate to
+          // stay native (lowered as ttig.descriptor_scatter). The lowering
+          // takes its block-write arm only where supportsSubGroupBlockIO
+          // allows it; at SIMD32 on 32-byte GRF targets it stores per lane.
           bool keepNative = keepNativeScatters &&
                             isDotFedScatterSource(op.getSrc()) &&
                             isAlignedNativeScatter(op, *axisInfo);
@@ -1672,7 +1679,7 @@ public:
     // extracting store slices with tt.gather).
     // Enabled by default. Set
     // TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_SCATTER_REWRITE=1 to disable.
-    if (!tools::getBoolEnv(
+    if (!mlir::triton::intel_env::getBoolEnv(
             "TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_SCATTER_REWRITE")) {
       auto moduleOp = cast<ModuleOp>(op);
       intel::ModuleAxisInfoAnalysis axisInfoAnalysis(moduleOp);

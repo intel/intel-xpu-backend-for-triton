@@ -10,6 +10,7 @@
 #include "Utils/LLVMIntr.h"
 #include "Utils/LibCallEmitter.h"
 #include "Utils/Mangling.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Conversion/ConvertToLLVM/ToLLVMInterface.h"
 #include "mlir/Conversion/LLVMCommon/ConversionTarget.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
@@ -149,6 +150,18 @@ static bool isSPVBuiltinAvailable(OpTy op) {
 
 // HW requires base address to be 64-byte aligned. Compensate the non-64-byte
 // alignment base address by adjusting the base width and x-coordinate offset.
+/// The <2 x i32> byte coordinate (x, y) of a 2D block load, store or prefetch.
+/// No call takes more than one argument that creates an op, so that the order
+/// of the ops does not depend on the order in which C++ evaluates arguments.
+static Value createByteCoord(TritonLLVMOpBuilder &b, VectorType vecType,
+                             Value x, Value y) {
+  Value one = b.i32_val(1);
+  Value zero = b.i32_val(0);
+  Value undef = b.undef(vecType);
+  Value withX = b.insert_element(vecType, undef, x, zero);
+  return b.insert_element(vecType, withX, y, one);
+}
+
 template <
     typename OpTy,
     std::enable_if_t<llvm::is_one_of<OpTy, TritonGEN::Matrix2DBlockLoadOp,
@@ -578,7 +591,7 @@ static void
 create2DBlockAsserts(OpTy op, mlir::ConversionPatternRewriter &rewriter,
                      const mlir::triton::gpu::intel::LibCallEmitter &emitter) {
 
-  if (!triton::tools::getBoolEnv("TRITON_INTEL_2DBLOCK_ASSERT")) {
+  if (!mlir::triton::intel_env::getBoolEnv("TRITON_INTEL_2DBLOCK_ASSERT")) {
     return;
   }
 
@@ -981,10 +994,7 @@ struct TritonMatrix2DBlockLoadLowering
     auto [ptr, baseWidth, offsetX] =
         computeAlignedBasePtrWidthAndOffset(op, rewriter);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    Value byteCoord = createByteCoord(b, vecType, offsetX, op.getY());
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
@@ -1067,10 +1077,7 @@ struct TritonMatrix2DBlockStoreLowering
                                i32_ty,      vecType};
     fnName = intel::mangle(fnName, argTypes);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    Value byteCoord = createByteCoord(b, vecType, offsetX, op.getY());
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),
@@ -1143,10 +1150,7 @@ struct TritonMatrix2DBlockPrefetchLowering
                                i32_ty, i32_ty, i32_ty, vecType};
     fnName = intel::mangle(fnName, argTypes);
 
-    Value byteCoord = b.insert_element(
-        vecType,
-        b.insert_element(vecType, b.undef(vecType), offsetX, b.i32_val(0)),
-        op.getY(), b.i32_val(1));
+    Value byteCoord = createByteCoord(b, vecType, offsetX, op.getY());
 
     SmallVector<Value> args{b.i32_val(op.getElemSizeInBits() / 8),
                             b.i32_val(op.getTileWidth()),

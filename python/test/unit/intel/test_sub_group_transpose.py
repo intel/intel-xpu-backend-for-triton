@@ -25,41 +25,43 @@ import triton
 import triton.language as tl
 from triton._internal_testing import is_xpu
 
+from .sg_block_io import supports_sg_block_io
+
 # fp4 (E2M1) code -> value; every product of two of these is exact in fp32.
 E2M1 = [0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6]
 
-# A pure 16x16 sub-group transpose per warp: each lane holds a 16-element row of the loaded tile and
+# A pure WxW sub-group transpose per warp (W = 16 or 32): each lane holds a W-element row of the loaded tile and
 # must end up holding a column, the layout the (`lane = K column`) dot operands are built from.
 _TRANSPOSE_TTGIR = """
-#blocked = #ttg.blocked<{{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [{warps}, 1], order = [1, 0]}}>
-#blocked1 = #ttg.blocked<{{sizePerThread = [16, 1], threadsPerWarp = [1, 16], warpsPerCTA = [{warps}, 1], order = [0, 1]}}>
-module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = {warps} : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64"}} {{
+#blocked = #ttg.blocked<{{sizePerThread = [1, {w}], threadsPerWarp = [{w}, 1], warpsPerCTA = [{warps}, 1], order = [1, 0]}}>
+#blocked1 = #ttg.blocked<{{sizePerThread = [{w}, 1], threadsPerWarp = [1, {w}], warpsPerCTA = [{warps}, 1], order = [0, 1]}}>
+module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = {warps} : i32, ttg.target = "xpu", "ttg.threads-per-warp" = {w} : i32, ttig.min_sg_size = {w} : i32, ttig.target_arch = "spir64"}} {{
   tt.func public @transpose(%A: !tt.ptr<{ty}> {{tt.divisibility = 16 : i32}}, %C: !tt.ptr<{ty}> {{tt.divisibility = 16 : i32}}) attributes {{noinline = false}} {{
-    %c16 = arith.constant dense<16> : tensor<{rows}x1xi32, #blocked>
-    %c16t = arith.constant dense<16> : tensor<{rows}x1xi32, #blocked1>
+    %cw = arith.constant dense<{w}> : tensor<{rows}x1xi32, #blocked>
+    %cwt = arith.constant dense<{w}> : tensor<{rows}x1xi32, #blocked1>
     %rm = tt.make_range {{end = {rows} : i32, start = 0 : i32}} : tensor<{rows}xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>>
-    %rk = tt.make_range {{end = 16 : i32, start = 0 : i32}} : tensor<16xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
+    %rk = tt.make_range {{end = {w} : i32, start = 0 : i32}} : tensor<{w}xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
     %rm2 = tt.expand_dims %rm {{axis = 1 : i32}} : tensor<{rows}xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>> -> tensor<{rows}x1xi32, #blocked>
-    %rk2 = tt.expand_dims %rk {{axis = 0 : i32}} : tensor<16xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>> -> tensor<1x16xi32, #blocked>
-    %rm16 = arith.muli %rm2, %c16 : tensor<{rows}x1xi32, #blocked>
-    %rmb = tt.broadcast %rm16 : tensor<{rows}x1xi32, #blocked> -> tensor<{rows}x16xi32, #blocked>
-    %rkb = tt.broadcast %rk2 : tensor<1x16xi32, #blocked> -> tensor<{rows}x16xi32, #blocked>
-    %off = arith.addi %rmb, %rkb : tensor<{rows}x16xi32, #blocked>
-    %Ab = tt.splat %A : !tt.ptr<{ty}> -> tensor<{rows}x16x!tt.ptr<{ty}>, #blocked>
-    %Ap = tt.addptr %Ab, %off : tensor<{rows}x16x!tt.ptr<{ty}>, #blocked>, tensor<{rows}x16xi32, #blocked>
-    %a = tt.load %Ap : tensor<{rows}x16x!tt.ptr<{ty}>, #blocked>
-    %at = ttg.convert_layout %a : tensor<{rows}x16x{ty}, #blocked> -> tensor<{rows}x16x{ty}, #blocked1>
+    %rk2 = tt.expand_dims %rk {{axis = 0 : i32}} : tensor<{w}xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>> -> tensor<1x{w}xi32, #blocked>
+    %rmw = arith.muli %rm2, %cw : tensor<{rows}x1xi32, #blocked>
+    %rmb = tt.broadcast %rmw : tensor<{rows}x1xi32, #blocked> -> tensor<{rows}x{w}xi32, #blocked>
+    %rkb = tt.broadcast %rk2 : tensor<1x{w}xi32, #blocked> -> tensor<{rows}x{w}xi32, #blocked>
+    %off = arith.addi %rmb, %rkb : tensor<{rows}x{w}xi32, #blocked>
+    %Ab = tt.splat %A : !tt.ptr<{ty}> -> tensor<{rows}x{w}x!tt.ptr<{ty}>, #blocked>
+    %Ap = tt.addptr %Ab, %off : tensor<{rows}x{w}x!tt.ptr<{ty}>, #blocked>, tensor<{rows}x{w}xi32, #blocked>
+    %a = tt.load %Ap : tensor<{rows}x{w}x!tt.ptr<{ty}>, #blocked>
+    %at = ttg.convert_layout %a : tensor<{rows}x{w}x{ty}, #blocked> -> tensor<{rows}x{w}x{ty}, #blocked1>
     %tm = tt.make_range {{end = {rows} : i32, start = 0 : i32}} : tensor<{rows}xi32, #ttg.slice<{{dim = 1, parent = #blocked1}}>>
-    %tk = tt.make_range {{end = 16 : i32, start = 0 : i32}} : tensor<16xi32, #ttg.slice<{{dim = 0, parent = #blocked1}}>>
+    %tk = tt.make_range {{end = {w} : i32, start = 0 : i32}} : tensor<{w}xi32, #ttg.slice<{{dim = 0, parent = #blocked1}}>>
     %tm2 = tt.expand_dims %tm {{axis = 1 : i32}} : tensor<{rows}xi32, #ttg.slice<{{dim = 1, parent = #blocked1}}>> -> tensor<{rows}x1xi32, #blocked1>
-    %tk2 = tt.expand_dims %tk {{axis = 0 : i32}} : tensor<16xi32, #ttg.slice<{{dim = 0, parent = #blocked1}}>> -> tensor<1x16xi32, #blocked1>
-    %tm16 = arith.muli %tm2, %c16t : tensor<{rows}x1xi32, #blocked1>
-    %tmb = tt.broadcast %tm16 : tensor<{rows}x1xi32, #blocked1> -> tensor<{rows}x16xi32, #blocked1>
-    %tkb = tt.broadcast %tk2 : tensor<1x16xi32, #blocked1> -> tensor<{rows}x16xi32, #blocked1>
-    %toff = arith.addi %tmb, %tkb : tensor<{rows}x16xi32, #blocked1>
-    %Cb = tt.splat %C : !tt.ptr<{ty}> -> tensor<{rows}x16x!tt.ptr<{ty}>, #blocked1>
-    %Cp = tt.addptr %Cb, %toff : tensor<{rows}x16x!tt.ptr<{ty}>, #blocked1>, tensor<{rows}x16xi32, #blocked1>
-    tt.store %Cp, %at : tensor<{rows}x16x!tt.ptr<{ty}>, #blocked1>
+    %tk2 = tt.expand_dims %tk {{axis = 0 : i32}} : tensor<{w}xi32, #ttg.slice<{{dim = 0, parent = #blocked1}}>> -> tensor<1x{w}xi32, #blocked1>
+    %tmw = arith.muli %tm2, %cwt : tensor<{rows}x1xi32, #blocked1>
+    %tmb = tt.broadcast %tmw : tensor<{rows}x1xi32, #blocked1> -> tensor<{rows}x{w}xi32, #blocked1>
+    %tkb = tt.broadcast %tk2 : tensor<1x{w}xi32, #blocked1> -> tensor<{rows}x{w}xi32, #blocked1>
+    %toff = arith.addi %tmb, %tkb : tensor<{rows}x{w}xi32, #blocked1>
+    %Cb = tt.splat %C : !tt.ptr<{ty}> -> tensor<{rows}x{w}x!tt.ptr<{ty}>, #blocked1>
+    %Cp = tt.addptr %Cb, %toff : tensor<{rows}x{w}x!tt.ptr<{ty}>, #blocked1>, tensor<{rows}x{w}xi32, #blocked1>
+    tt.store %Cp, %at : tensor<{rows}x{w}x!tt.ptr<{ty}>, #blocked1>
     tt.return
   }}
 }}
@@ -74,21 +76,29 @@ _TRANSPOSE_DTYPES = {
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("ty", list(_TRANSPOSE_DTYPES))
 @pytest.mark.parametrize("num_warps", [1, 8])
-def test_sub_group_transpose_through_slm(ty, num_warps, device, tmp_path):
-    """Each lane's row of a 16x16 tile comes back as a column, for every element size.
+@pytest.mark.parametrize("warp_size", [16, 32])
+def test_sub_group_transpose_through_slm(ty, num_warps, warp_size, device, tmp_path):
+    """Each lane's row of a `warp_size`-wide tile comes back as a column, for every element size.
 
     The copy through local memory must be exact; before the fix the 1- and 2-byte rows were not
-    dword-aligned and lane `l` read its rows shifted by `l % 4` (zero-filled) or `l % 2`.
+    dword-aligned and lane `l` got its rows shifted by `l % 4` (zero-filled) or `l % 2`. At SIMD32 on 32-byte GRF
+    targets IGC rejects the block writes, so each lane stores its element and the sub-group synchronizes.
     """
-    rows = 16 * num_warps
+    if warp_size not in triton.runtime.driver.active.get_current_target().arch["sub_group_sizes"]:
+        pytest.skip(f"sub-group size {warp_size} is not supported by the device")
+    rows = warp_size * num_warps
     path = tmp_path / f"transpose_{ty}.ttgir"
-    path.write_text(_TRANSPOSE_TTGIR.format(ty=ty, rows=rows, warps=num_warps))
+    path.write_text(_TRANSPOSE_TTGIR.format(ty=ty, rows=rows, warps=num_warps, w=warp_size))
     kernel = triton.compile(str(path))
-    assert "intel_sub_group_block_write" in kernel.asm["llir"], "the conversion did not take the sub-group transpose"
+    llir = kernel.asm["llir"]
+    if supports_sg_block_io(warp_size):
+        assert "intel_sub_group_block_write" in llir, "the conversion did not take the sub-group transpose"
+    else:
+        assert "intel_sub_group_block_write" not in llir and "__spirv_ControlBarrier" in llir
 
     torch.manual_seed(0)
     dtype = _TRANSPOSE_DTYPES[ty]
-    values = torch.randint(-100, 100, (rows, 16)) if ty != "i8" else torch.randint(0, 256, (rows, 16))
+    values = torch.randint(-100, 100, (rows, warp_size)) if ty != "i8" else torch.randint(0, 256, (rows, warp_size))
     a = values.to(dtype).to(device)
     c = torch.zeros_like(a)
     kernel[(1, 1, 1)](a, c)

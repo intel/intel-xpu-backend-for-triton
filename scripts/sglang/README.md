@@ -30,10 +30,11 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 | `--sglang-quant` | `registered/kernels/ops/quantization/test_fp8_kernel.py`, `test_awq_dequant.py`, `registered/kernels/ops/gemm/test_triton_scaled_mm.py` |
 | `--sglang-moe` | `registered/moe/test_fused_moe.py`, `registered/kernels/ops/lora/test_fused_moe_lora_kernel.py` |
 | `--sglang-mamba` | `registered/layers/mamba/test_causal_conv1d.py`, `test_mamba_ssm.py`, `test_mamba_ssm_ssd.py` |
-| `--sglang-gdn` | `registered/attention/test_chunk_gated_delta_rule.py`, `test_gdn_fused_split_head_ratios.py`, `test_gdn_prefill_layout.py`, `registered/kernels/ops/attention/test_gdn_mis_output.py`, `registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py`, `registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py` |
+| `--sglang-gdn` | `registered/attention/test_chunk_gated_delta_rule.py`, `test_gdn_fused_split_head_ratios.py`, `test_gdn_prefill_layout.py`, `registered/kernels/ops/attention/test_gdn_mis_output.py`, `registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py`, `manual/layers/test_fused_sigmoid_mul.py`, `registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py` |
 | `--sglang-kda` | `registered/attention/test_kda_kernels.py` |
 | `--sglang-spec` | `registered/spec/dspark/test_dspark_kernel_parity.py` |
 | `--sglang-memory` | `registered/kernels/ops/memory/test_paged_allocator.py` |
+| `--sglang-diffusion` | `registered/kernels/ops/diffusion/test_layout.py`: `test_cat_pad_channels_last_3d_bitwise`, `test_dup_up3d_add_bitwise` |
 | `--sglang-e2e` | `registered/xpu/test_xpu_basic.py` |
 
 Two things to know before editing this:
@@ -124,16 +125,41 @@ The suite also covers the other Triton kernels of the Qwen3.5 hybrid layers
 | `fused_qkv_split_gdn_prefill_kernel` | `kernels/ops/attention/triton_gdn_fused_proj.py` | `test_gdn_mis_output.py`, `test_gdn_prefill_layout.py` |
 | `_layer_norm_fwd_1pass_kernel` | `kernels/ops/attention/fla/layernorm_gated.py` | `test_gdn_prefill_layout.py` |
 | `_fused_qk_gemma_rmsnorm_gate_kernel` | `srt/models/utils.py` | `test_fused_qk_gemma_rmsnorm_gate.py` |
-| `_fused_sigmoid_mul_kernel` | `kernels/ops/elementwise/elementwise.py` | `test_sigmoid_gate_mul.py` |
+| `_fused_sigmoid_mul_kernel` | `kernels/ops/elementwise/elementwise.py` | `test_sigmoid_gate_mul.py`, `test_fused_sigmoid_mul.py` |
 
 Upstream registers these tests for CUDA or ROCm only and hardcodes `"cuda"`;
 `sglang-test-fix.patch` switches them to `get_device()` and adds
-`register_xpu_ci`. Four of them test paths XPU does not take and are in
-`sglang_gdn.txt`: three need GDN multi-item scoring, which the XPU chunk
-kernel does not implement, and one the prefill conv block table, which
-`gdn_backend.py` only builds on CUDA. `test_gdn_decode_fused_proj_conv.py` is
-left out for the same reason: the fused decode projection/conv kernel needs CUDA
-tensors, and XPU decode falls back to `fused_qkvzba_split_reshape_cat_contiguous`.
+`register_xpu_ci`. It also turns on two GDN paths that upstream keeps off on
+XPU, so that their tests run:
+
+- GDN multi-item scoring (four `test_gdn_mis_output.py` tests). `gdn_triton.py`
+  rejects the mapped output on XPU, although XPU runs the upstream `chunk_fwd_o`
+  that writes it. The XPU `chunk_gated_delta_rule_fwd_h` rejects
+  `inplace_update=False` because it keeps `h` in the state slot between chunks;
+  the patch gives it a private copy of the slots instead. The tests pass int64
+  slots, which `causal_conv1d_fn_xpu` (sgl-kernel-xpu) rejects, so the patch
+  casts them to int32 as the CUDA wrapper does.
+- The prefill conv block table (`test_compact_prefill_conv_matches_rectangular_output_and_cache`),
+  which `gdn_backend.py` builds, and the test checks, only on CUDA. Without
+  sgl-kernel-xpu, XPU runs the same Triton `causal_conv1d_fn`, so the patch
+  turns the table on there. With it (BMG CI), `causal_conv1d_fn_xpu` ignores
+  the table, so the table stays off and the test is skipped. On the Triton
+  path, with 8192 channels and the table shared by 24 layers, it is 1.3-4.2x
+  faster for skewed mixed batches (one long prefill plus 63-255 decodes) on
+  Max 1550 and B580, and about even for the 8-sequence batch of the test.
+
+`test_fused_split_qk_norm_matches_existing_rounding` allows 1 ULP on XPU, like
+its 198-token variant, because the two kernels sum in a different order.
+
+`test_gdn_decode_fused_proj_conv.py` is left out: the fused decode
+projection/conv kernel needs CUDA tensors, and XPU decode falls back to
+`fused_qkvzba_split_reshape_cat_contiguous`.
+
+`test_fused_sigmoid_mul.py` is the exception: it is in `test/manual/`, upstream
+does not register it for any CI, and it already uses `get_device()`, so it needs
+no patch. It is the only test of the gate `qwen3_5.py` passes, a 3D strided view
+(`torch.chunk` of the interleaved q/gate, head_dim 256);
+`test_sigmoid_gate_mul.py` only tests 2D gates.
 
 `--sglang-kda`:
 
@@ -164,6 +190,26 @@ and hardcodes `device="cuda"`; `sglang-test-fix.patch` switches both to
 |---|---|
 | `alloc_extend_kernel`, `alloc_decode_kernel` | `kernels/ops/memory/allocator.py` |
 
+`--sglang-diffusion`, the Wan causal-VAE cache kernels that Wan2.2 T2V/I2V run in
+VAE encode and decode (#9050):
+
+| Kernels | Source |
+|---|---|
+| `_cat_pad_cl3d` (`cat_pad_channels_last_3d`), `_dup_up3d_add_kernel` (`dup_up3d_add`) | `kernels/ops/diffusion/layout/wan_causal_cache_triton.py` |
+
+Both tests compare bitwise against the aten chain the kernels replace. The rest
+of `test_layout.py` tests other kernels, outside #9050, and is not run. Some of
+them are CUDA-only (FlashAttention varlen, the CUDA causal-Conv3d JIT, the USP
+head-merge JIT), and the NHWC upsample test hardcodes `"cuda"` although the
+kernel is Triton. The Triton tests for `head_group_copy_triton.py`,
+`ulysses_qkv_triton.py` and `varlen_pack_pad_triton.py` already pass on XPU with
+the patch applied. `test_wan_cached_conv_chunk_loop_bitwise` reaches `_cat_pad_cl3d` through the Wan
+VAE too, but needs `sgl_kernel` (`multimodal_gen/runtime/layers/activation.py`)
+and `cache_dit`, so it is left out as well. `sglang-test-fix.patch` makes the
+device, the module gate and the RNG seeding device-agnostic, and
+`install-sglang.sh` installs `imageio` and `diffusers` from the diffusion extra,
+which the file's `sglang.multimodal_gen` imports need.
+
 `--sglang-e2e`. The only suite that runs a real forward pass, so the only one
 that reaches these two - every other suite builds `ForwardBatch` directly and
 passes `positions` in by hand, bypassing `ForwardBatch.init_new`:
@@ -191,14 +237,15 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 24 passed, 3 skipped upstream | 578s |
-| `--sglang-quant` | 3 passed | 14s |
-| `--sglang-moe` | 110 passed | 46s |
-| `--sglang-mamba` | 940 passed, 16 skipped upstream | 19s |
-| `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 30 passed, 1 skipped upstream; the other five files: 147 passed, 5 skipped | 9s + 19s |
-| `--sglang-kda` | 1 passed, 19 skipped upstream | 18s |
-| `--sglang-spec` | 1 passed, 20 subtests | 35s |
-| `--sglang-memory` | 2 passed, 120 subtests | 38s |
+| `--sglang-attention` | 32 passed, 3 skipped upstream | 295s |
+| `--sglang-quant` | 4 passed, 173 subtests | 59s |
+| `--sglang-moe` | 10 passed, 408 subtests | 150s |
+| `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |
+| `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 33 passed, 1 skipped upstream; the other six files: 355 passed, 1 xfailed | 170s |
+| `--sglang-kda` | 16 passed, 7 skipped (6 CUDA-only, 1 ROCm-only) | 1574s |
+| `--sglang-spec` | 1 passed, 19 subtests | 25s |
+| `--sglang-memory` | 2 passed, 120 subtests | 16s |
+| `--sglang-diffusion` | 60 passed | 28s |
 | `--sglang-e2e` | not measured locally - needs model weights and a server launch | - |
 
 ## Known gaps
@@ -218,7 +265,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   `rmsnorm`/`fused_add_rmsnorm` directly, so that needs real torch fallbacks
   rather than deferred import errors.
 
-  `install-sglang.sh` strips the `sglang-kernel-xpu==0.6.0` requirement together
+  `install-sglang.sh` strips the `sglang-kernel-xpu==0.7.0` requirement together
   with the `torch==2.14.0+xpu` pin: the requirement resolves to a prebuilt wheel
   that upstream pairs with that torch, and the pin would replace ours. The
   out-of-band build avoids both (`--no-isolation`, and `dependencies = []`
@@ -228,7 +275,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   architecture-gated in 79 places with no Xe-HPC branch, so there is nothing to
   target. vllm-xpu-kernels serves `max1100` and `b580` from one wheel
   (`SYCL_SUPPORTED_ARCHS` includes `intel_gpu_pvc`); this cannot.
-  Upstream's only artifact is that wheel (`v0.6.0+xpu` in `sgl-project/whl`,
+  Upstream's only artifact is that wheel (`0.7.0` in `sgl-project/whl`,
   served through the `https://docs.sglang.io/whl/xpu/` index): PyPI only has a
   1.2 kB `sglang-kernel-xpu` 0.0.1 placeholder (PyPI `sgl-kernel` is the
   unrelated CUDA package) and the `sgl-kernel-xpu` releases have no assets.
@@ -245,7 +292,19 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   lever for that; it moves the cost to the first call per configuration and
   needs `icpx` at test time, which the CI shell already provides via
   `setvars.sh`.
-- **CUDA-only tests.** Three of four `test_kda_kernels.py` classes skip themselves.
+- **CUDA-only KDA tests.** Four `test_kda_kernels.py` tests skip on XPU: SGLang
+  turns packed decode off on XPU (`supports_packed_decode`, and
+  `supports_packed_decode_safe_gate` is `is_cuda()`), and `match_cutedsl_decode`
+  emits PTX inline asm. The Triton packed-decode kernel itself is covered by the
+  direct `TestKDAPackedDecode` cases. The two `TestKDAPrefillBeyondInt32TokenOffset`
+  tests are CUDA-gated upstream: they use `torch.cuda.mem_get_info` and need 20-32
+  GiB.
+- **`_rotary_embedding_kernel`** (`kernels/ops/diffusion/rope/rotary_triton.py`,
+  the Wan DiT RoPE, #9050) has no SGLang test to enable: upstream only tests
+  its torch fallback (`unit/utils/test_diffusion_torch_fallback.py`, CPU). The
+  GPU tests that reach `apply_rotary_embedding` only use it as a reference,
+  inside FlashInfer-based (`test_rmsnorm_interleaved_rope.py`) or full-model
+  (`test_model_fast_paths.py`) tests.
 - **e2e is smoke only.** `--sglang-e2e` asserts throughput, not numerics, so a
   subtly wrong position id or token-pool write still passes. No SGLang test
   checks those two kernels against a reference.
@@ -261,7 +320,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 - **BMG.** `scripts/skiplist/xe2/` is a copy of `default/`; nothing measured on
   B580 yet. `--skip-list` replaces the directory instead of merging, so the
   entries have to be duplicated.
-- `install-sglang.sh` pins `xgrammar==0.2.7` (SGLang's CUDA manifest); every
+- `install-sglang.sh` pins `xgrammar==0.2.9` (SGLang's CUDA manifest); every
   upstream XPU path pins `0.1.33`.
 
 ## CI
@@ -282,7 +341,7 @@ Matrix entries, one report artifact each, aggregated by the `reports` job:
 | `sglang-quant` | `--sglang-quant` |
 | `sglang-moe` | `--sglang-moe` |
 | `sglang-mamba` | `--sglang-mamba` |
-| `sglang-rest` | `--sglang-gdn`, `--sglang-kda`, `--sglang-spec`, `--sglang-memory` |
+| `sglang-rest` | `--sglang-gdn`, `--sglang-kda`, `--sglang-spec`, `--sglang-memory`, `--sglang-diffusion` |
 | `sglang-e2e` | `--sglang-e2e` |
 
 The short suites share `sglang-rest`, like `vllm-rest`. `sglang-e2e` gets its own

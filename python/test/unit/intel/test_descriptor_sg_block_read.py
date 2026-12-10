@@ -12,6 +12,8 @@ import triton
 import triton.language as tl
 from triton._internal_testing import is_xpu
 
+from .sg_block_io import supports_sg_block_io
+
 pytestmark = pytest.mark.skipif(not is_xpu(), reason="Sub-group block reads are specific to the XPU backend")
 
 DISABLE_ENV = "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"
@@ -69,21 +71,23 @@ def _bits(t):
                           ])
 def test_row_copy(dtype, N, warp_size, pitch_pad, mult, block_read, device, with_allocator, monkeypatch, tmp_path):
     k, out, ref, _ = _row_copy(dtype, N, warp_size, pitch_pad, mult, monkeypatch, tmp_path, device)
-    assert (_block_reads(k) > 0) == block_read
+    assert (_block_reads(k) > 0) == (block_read and supports_sg_block_io(warp_size))
     assert torch.equal(_bits(out), _bits(ref))
 
 
 def test_nan_padding(device, with_allocator, monkeypatch, tmp_path):
     k, out, ref, inside = _row_copy(torch.float32, 128, 32, 0, 1, monkeypatch, tmp_path, device, nan=True)
-    assert _block_reads(k) > 0
+    assert (_block_reads(k) > 0) == supports_sg_block_io(32)
     assert torch.equal(_bits(out[inside]), _bits(ref[inside]))
     assert torch.isnan(out[~inside]).all()
 
 
-def test_disabled(device, with_allocator, monkeypatch, tmp_path):
-    k_on, out_on, ref_on, _ = _row_copy(torch.float32, 128, 32, 0, 1, monkeypatch, tmp_path, device)
-    k_off, out_off, ref_off, _ = _row_copy(torch.float32, 128, 32, 0, 1, monkeypatch, tmp_path, device, disable=True)
-    assert _block_reads(k_on) > 0 and _block_reads(k_off) == 0
+@pytest.mark.parametrize("N, warp_size", [(128, 32), (64, 16)])
+def test_disabled(N, warp_size, device, with_allocator, monkeypatch, tmp_path):
+    k_on, out_on, ref_on, _ = _row_copy(torch.float32, N, warp_size, 0, 1, monkeypatch, tmp_path, device)
+    k_off, out_off, ref_off, _ = _row_copy(torch.float32, N, warp_size, 0, 1, monkeypatch, tmp_path, device,
+                                           disable=True)
+    assert (_block_reads(k_on) > 0) == supports_sg_block_io(warp_size) and _block_reads(k_off) == 0
     assert torch.equal(_bits(out_on), _bits(ref_on)) and torch.equal(_bits(out_off), _bits(ref_off))
 
 
@@ -107,7 +111,7 @@ def test_split_sum(conditional, device, with_allocator, monkeypatch, tmp_path):
     x = torch.randn(B, S, N, device=device)
     out = torch.empty(B, N, device=device)
     k = _compile_run(_split_sum_fn, (B, ), (x, out, S), dict(CONDITIONAL=conditional, N=N), monkeypatch, tmp_path)
-    assert _block_reads(k) > 0
+    assert (_block_reads(k) > 0) == supports_sg_block_io(32)
     rows = x[:, ::2] if conditional else x
     acc = torch.zeros(B, N, device=device)
     for s in range(rows.shape[1]):
@@ -134,7 +138,7 @@ declare spir_func i32 @_Z29intel_sub_group_block_read_uiPU3AS1j(ptr addrspace(1)
 
 
 def test_cache_control_decorates_block_read_pointer():
-    from triton._C.libtriton import intel
+    from triton.backends.intel.native import intel
     spirv, _ = intel.translate_to_spirv(_BLOCK_READ_CACHE_CONTROL_IR, False, {})
     words = struct.unpack(f"<{len(spirv) // 4}I", spirv)
     decorated, read_ptrs = set(), []

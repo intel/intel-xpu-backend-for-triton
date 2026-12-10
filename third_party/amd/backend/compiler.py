@@ -477,6 +477,11 @@ class HIPBackend(BaseBackend):
         return f"hip:{options.arch}"
 
     def parse_options(self, opts) -> Any:
+        # The GSan allocator supports HIP, but the device runtime and
+        # instrumentation enablement are WIP.
+        if is_enabled(opts, "gsan"):
+            raise ValueError("GSan instrumentation support on the AMD backend is WIP")
+
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if is_enabled(opts, "consan"):
             opts["debug"] = True
@@ -858,7 +863,9 @@ class HIPBackend(BaseBackend):
 
         # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
         if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):
-            amd.add_mfma_schedule_pass(kernel_fn, options.arch)
+            amd.add_mfma_mem_schedule_pass(kernel_fn, options.arch)
+        if options.arch == "gfx950":
+            amd.add_mfma_valu_schedule_pass(kernel_fn)
 
         # Get some metadata
         metadata["num_warps"] = total_warps_num
