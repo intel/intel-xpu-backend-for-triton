@@ -445,7 +445,8 @@ module {
 
 // CHECK-LABEL: @select_keyed_tf32
 // CHECK-SAME: %{{[^:]*}}: i1, %[[ROUND0:[^:]*]]: i1, %{{[^:]*}}: i32, %{{[^:]*}}: i32,
-// CHECK: %[[D1:.*]] = tt.make_tensor_descriptor %arg11
+// CHECK-SAME: %{{[^:]*}}: i64, %{{[^:]*}}: i64, %[[P1:[^:]*]]: !tt.ptr<f32>
+// CHECK: %[[D1:.*]] = tt.make_tensor_descriptor %[[P1]]
 // CHECK: %[[A:.*]] = tt.load
 // CHECK: %[[A_RT:.*]] = scf.if %[[ROUND0]]
 // CHECK: %[[B:.*]] = tt.descriptor_load %[[D1]]
@@ -578,5 +579,81 @@ module {
 // CHECK: tt.bitcast
 // CHECK: scf.for
 // CHECK: tt.descriptor_load
-// CHECK: tt.bitcast
+// CHECK-COUNT-2: tt.bitcast
+// CHECK-NOT: tt.bitcast
+// CHECK: scf.yield
 // CHECK-NOT: scf.if
+
+
+// -----
+
+// Test that two keyed f32 descriptors with tt.round_f32_to_tf32=1 merged via
+// arith.select stay on the descriptor-native path, with the merged load
+// rounded once at compile time.
+module {
+  tt.func public @select_both_keyed_tf32(
+      %d0: !tt.tensordesc<16x32xf32> {tt.round_f32_to_tf32 = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s00: i32, %s01: i32, %t00: i64, %t01: i64,
+      %d1: !tt.tensordesc<16x32xf32> {tt.round_f32_to_tf32 = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s10: i32, %s11: i32, %t10: i64, %t11: i64,
+      %c: i1) -> (tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>) {
+    %c0 = arith.constant 0 : i32
+    %a = tt.descriptor_load %d0[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %b = tt.descriptor_load %d1[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %d = arith.select %c, %d0, %d1 : !tt.tensordesc<16x32xf32>
+    %v = tt.descriptor_load %d[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    tt.return %a, %b, %v : tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>
+  }
+}
+
+// CHECK-LABEL: @select_both_keyed_tf32
+// CHECK: tt.make_tensor_descriptor
+// CHECK: tt.make_tensor_descriptor
+// CHECK: tt.descriptor_load
+// CHECK-COUNT-2: tt.bitcast
+// CHECK: tt.descriptor_load
+// CHECK-COUNT-2: tt.bitcast
+// CHECK: arith.select
+// CHECK: tt.descriptor_load
+// CHECK-COUNT-2: tt.bitcast
+// CHECK-NOT: tt.bitcast
+// CHECK-NOT: scf.if
+// CHECK: tt.return
+
+// -----
+
+// Test that two keyed f32 descriptors with tt.round_f32_to_tf32=1 merged via
+// scf.if stay on the descriptor-native path, with the merged load rounded once
+// at compile time.
+module {
+  tt.func public @if_yield_both_keyed_tf32(
+      %d0: !tt.tensordesc<16x32xf32> {tt.round_f32_to_tf32 = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s00: i32, %s01: i32, %t00: i64, %t01: i64,
+      %d1: !tt.tensordesc<16x32xf32> {tt.round_f32_to_tf32 = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s10: i32, %s11: i32, %t10: i64, %t11: i64,
+      %c: i1) -> (tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>) {
+    %c0 = arith.constant 0 : i32
+    %a = tt.descriptor_load %d0[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %b = tt.descriptor_load %d1[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %d = scf.if %c -> (!tt.tensordesc<16x32xf32>) {
+      scf.yield %d0 : !tt.tensordesc<16x32xf32>
+    } else {
+      scf.yield %d1 : !tt.tensordesc<16x32xf32>
+    }
+    %v = tt.descriptor_load %d[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    tt.return %a, %b, %v : tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>
+  }
+}
+
+// CHECK-LABEL: @if_yield_both_keyed_tf32
+// CHECK: tt.make_tensor_descriptor
+// CHECK: tt.make_tensor_descriptor
+// CHECK: tt.descriptor_load
+// CHECK-COUNT-2: tt.bitcast
+// CHECK: tt.descriptor_load
+// CHECK-COUNT-2: tt.bitcast
+// CHECK: scf.if
+// CHECK: tt.descriptor_load
+// CHECK-COUNT-2: tt.bitcast
+// CHECK-NOT: tt.bitcast
+// CHECK: tt.return

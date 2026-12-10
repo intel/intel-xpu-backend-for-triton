@@ -1078,8 +1078,10 @@ struct RewriteReducePattern : OpConversionPattern<triton::DescriptorReduceOp> {
 };
 
 /// Check if a descriptor-typed function argument only feeds DescriptorLoadOp
-/// or DescriptorStoreOp (directly or through loops/conditionals), and does NOT
-/// feed DescriptorGatherOp, DescriptorScatterOp, or DescriptorReduceOp.
+/// or DescriptorStoreOp (directly or through loops; without alias checks,
+/// scf.if yields and arith.select are allowed without tracing their results,
+/// letting the later candidate filter handle merged uses), and does NOT feed
+/// DescriptorGatherOp, DescriptorScatterOp, or DescriptorReduceOp.
 /// With `requireSameDesc`, every collected load must read `descArg` itself:
 /// an scf.for slot must hold it on entry and on the back-edge, and an scf.if
 /// yield or arith.select bails out.
@@ -1299,8 +1301,8 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
 
       // TF32 rounding from tt.round_f32_to_tf32 (set by the specialization
       // system, like tt.padding above). When the attribute is present,
-      // rounding is a compile-time constant; otherwise `needRound` branches on
-      // the runtime flag.
+      // rounding is a compile-time constant; otherwise, for an unkeyed
+      // descriptor, `needRound` branches on the runtime flag.
       IntegerAttr roundAttr = getIntAttr("tt.round_f32_to_tf32");
       bool roundF32 =
           elemType.isF32() && roundAttr && roundAttr.getValue().getZExtValue();
@@ -1391,6 +1393,7 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
       // Replace all uses of the old descriptor arg and erase it.
       if (keyed && roundF32)
         keyedRoundDescs.insert(syntheticDesc);
+      keyedRoundDescs.erase(oldDescArg);
       oldDescArg.replaceAllUsesWith(syntheticDesc);
       entryBlock.eraseArgument(oldDescIdx);
 

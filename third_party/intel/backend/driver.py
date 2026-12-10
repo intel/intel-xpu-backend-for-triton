@@ -843,7 +843,7 @@ class _HostDescriptorVariants:
         self._backend = make_backend(metadata.target)
         self.by_facts = {}  # (shape, padding, round) per descriptor -> variant, None if it failed
         self.by_key = {}  # backend key per descriptor -> variant, None if it failed
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
 
     @staticmethod
@@ -869,16 +869,21 @@ class _HostDescriptorVariants:
                 for j, t in enumerate(ty):
                     visit(t, arg_path + (j, ), attr_path + (j, ))
             elif isinstance(ty, str) and ty.startswith("tensordesc"):
-                paths.append((arg_path, attr_path))
+                rank = ty.count(",") + 1
+                paths.append((arg_path, attr_path, rank))
 
         for sig_idx, (name, ty) in enumerate(src.signature.items()):
             fn_idx = name_to_fn_idx.get(name, sig_idx)
             visit(ty, (sig_idx, ), (fn_idx, ))
         attrs = getattr(src, "attrs", None) or {}
-        # Match RewriteTensorDescriptorToPointer: a descriptor is keyed only when `tt.shape.*` is present
-        # (e.g. Inductor passes pointer-style `[["tt.divisibility", 16]]` without shape keys).
-        return [(arg_p, attr_p) for arg_p, attr_p in paths if not any(a[0].startswith("tt.shape.")
-                                                                      for a in (attrs.get(attr_p) or ()))]
+        # Match RewriteTensorDescriptorToPointer: a descriptor is keyed only when every dimension has
+        # `tt.shape.<d>.divisibility` (e.g. Inductor passes `[["tt.divisibility", 16]]` without shape keys).
+        out = []
+        for arg_p, attr_p, rank in paths:
+            attr_names = {a[0] for a in (attrs.get(attr_p) or ())}
+            if not all(f"tt.shape.{d}.divisibility" in attr_names for d in range(rank)):
+                out.append((arg_p, attr_p))
+        return out
 
     def select(self, args):
         descs, facts = [], []
