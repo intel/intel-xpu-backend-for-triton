@@ -1,0 +1,44 @@
+{
+  "vllm_install_pin": "a01451befcf4a0f7cc7247235a486fc42d9f3006",
+  "attention_upstream_revision": "9b2d6eb3461a28fe0309df343b612149db523a05",
+  "attention_pr1_revision": "53be3212d65538cb5ce02b1792baf2d0a856a105",
+  "profiles_run": 48161115787,
+  "profiles_head": "b4f80ea3f8804fff6d24e6d8b50d96fa0748ef6c",
+  "profiles_full_head_groups": true,
+  "source_hashes": {
+    "upstream": "804f6414999a40053af64ed1a04113db97e1452b8c0b600d4c0067b83d4bbf8f",
+    "pr1": "c5ee1c4bba0730f243c37fe1965f217ad9d040c514a9cbf751cce2a58563e4ef"
+  },
+  "variants": [
+    "upstream",
+    "heuristic",
+    "tuned"
+  ],
+  "rounds": 3,
+  "dtypes": [
+    "bf16",
+    "fp8"
+  ],
+  "tensor_descriptors": true,
+  "timing": "unchanged CI UPSTREAM_PYTORCH_PROFILER: 256 MiB cache flush per measured call; n_warmup=100 ms; n_repeat=10",
+  "tracing": "correctness checks only; original resolver restored before timing",
+  "scope": "exact upstream and PR1 attention source files; existing Intel CI installation pin for other vLLM files",
+  "config_helper_sha256": "22c2b000d59ad3af932ac17af6573da083096e08491f2a6e1f47c0cedb755e5c",
+  "shared_helper_sha256": "329a61710b3397b4a94f6d9c3336251642effb692718e02771aef3154fd1ebcb",
+  "profile_sha256": {
+    "H=128,G=8,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "361e5fb43360a5013712995c2bcee2252918399a754b7777d65c5f24da10659e",
+    "H=128,G=8,B=16,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=8192.json": "22603287c54bba9b76d8c36700fb6c12a3b9908d8025391e43eb6506d9681911",
+    "H=128,G=16,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "3fb603b16282d7961632178a6e193acea4b49bd66a8a8f18893afe988b1e8d1e",
+    "H=128,G=16,B=16,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=256.json": "31c5cc43bf77b9a4d7fb31d4b8d65623f28993eb63e9c824c8c5ed38b5e7d896",
+    "H=128,G=4,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "8ae3f604f4f453fe444d7f79c63eace1829cd2d98c7924c6c77affd3ab2e4d49",
+    "H=128,G=4,B=16,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "fdf15b7c56bd59dc99ff90c641e542d969586da6887f5d645dffca25f0056fec",
+    "H=128,G=7,B=16,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "a244910cd28bb85004d3e0adc234cdcccc2a64300752c30af3076a4df4c221f2",
+    "H=128,G=8,B=16,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "e37c1d6ad7954bd76ef6ab2fb0e7730abffc129dd9040f02c996b5e226b72f80",
+    "H=128,G=7,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "e87e01cf4780d7785010eecb164a9e66487d219115fe4f3bde4f0109cc902bb0",
+    "H=128,G=8,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=8d514037,td=1,sc=0,w=0.json": "e7fc79620df3173a15ef9552503342e6cf04d45c97a650a29a57394af158895c",
+    "H=128,G=8,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=8192.json": "d8760e7fe2f0f2210e685db9999819ccfafb946d85456eef7daed26e0ca18d96",
+    "H=128,G=16,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=256.json": "0307c40b84f911df55580aea06b77d3590f15a656c53623afe0dc43233f4e910",
+    "H=128,G=16,B=16,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=401736f1,td=1,sc=0,w=0.json": "5cffd152f6b7361f319fd00e3d40218e39bed48e5a4a88ad8809b83b580a3a53",
+    "H=128,G=8,B=64,dev=Intel(R)_Arc(TM)_B580_Graphics,dt=8d514037,td=1,sc=0,w=8192.json": "b0e44e9d0c08cc903adea5e6e64688d16b047a33230acb408097f513e63bd067"
+  }
+}
