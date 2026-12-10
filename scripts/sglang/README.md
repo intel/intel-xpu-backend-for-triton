@@ -136,7 +136,9 @@ XPU, so that their tests run:
   rejects the mapped output on XPU, although XPU runs the upstream `chunk_fwd_o`
   that writes it. The XPU `chunk_gated_delta_rule_fwd_h` rejects
   `inplace_update=False` because it keeps `h` in the state slot between chunks;
-  the patch gives it a private copy of the slots instead.
+  the patch gives it a private copy of the slots instead. The tests pass int64
+  slots, which `causal_conv1d_fn_xpu` (sgl-kernel-xpu) rejects, so the patch
+  casts them to int32 as the CUDA wrapper does.
 - The prefill conv block table (`test_compact_prefill_conv_matches_rectangular_output_and_cache`),
   which `gdn_backend.py` builds, and the test checks, only on CUDA. Without
   sgl-kernel-xpu, XPU runs the same Triton `causal_conv1d_fn`, so the patch

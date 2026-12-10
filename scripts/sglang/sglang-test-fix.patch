@@ -526,10 +526,10 @@ index d4adf872b1..da0a1c7a70 100644
                      output = adapter.run_forward(
                          graph_fixture, capture_batch, capture_inputs
 diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-index 7133bb7f27..5047ecd114 100644
+index 7133bb7f27..5b106be176 100644
 --- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
 +++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
-@@ -282,14 +282,18 @@ elif is_cpu():
+@@ -282,14 +282,24 @@ elif is_cpu():
      causal_conv1d_update = causal_conv1d_update_cpu
      fused_gdn_gating = torch.ops.sgl_kernel.fused_gdn_gating_cpu
  elif is_xpu():
@@ -540,9 +540,6 @@ index 7133bb7f27..5047ecd114 100644
 -    from sglang.srt.layers.attention.linear.kernels.gdn_xpu import (
 -        causal_conv1d_update_xpu_dispatch,
 -    )
--
--    causal_conv1d_fn = causal_conv1d_fn_xpu
--    causal_conv1d_update = causal_conv1d_update_xpu_dispatch
 +        from sglang.srt.layers.attention.linear.kernels.gdn_xpu import (
 +            causal_conv1d_update_xpu_dispatch,
 +        )
@@ -550,12 +547,20 @@ index 7133bb7f27..5047ecd114 100644
 +        # sgl-kernel-xpu is optional, so keep the Triton causal_conv1d kernels.
 +        pass
 +    else:
-+        causal_conv1d_fn = causal_conv1d_fn_xpu
+ 
+-    causal_conv1d_fn = causal_conv1d_fn_xpu
+-    causal_conv1d_update = causal_conv1d_update_xpu_dispatch
++        def causal_conv1d_fn(*args, cache_indices=None, **kwargs):
++            # The SYCL op takes int32 slots only; cast like the CUDA wrapper.
++            if cache_indices is not None and cache_indices.dtype != torch.int32:
++                cache_indices = cache_indices.to(torch.int32)
++            return causal_conv1d_fn_xpu(*args, cache_indices=cache_indices, **kwargs)
++
 +        causal_conv1d_update = causal_conv1d_update_xpu_dispatch
  
  
  def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
-@@ -974,7 +978,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
+@@ -974,7 +984,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
          metadata = self.forward_metadata
          metadata.conv_block_table = None
          if (
