@@ -24,6 +24,66 @@ STATISTIC(NumLoopsDistributed, "Number of loops distributed");
 
 namespace {
 
+/// Return the GRF budget in bytes per hardware thread, at 32 bytes per GRF.
+/// \p grfMode is a GRF count, or "default"/"auto", which can escalate to
+/// \p maxGRFMode but stay at 128 GRFs above 32 warps, since a larger mode
+/// cannot launch them.
+unsigned getGRFBytesPerThread(StringRef grfMode, StringRef maxGRFMode,
+                              unsigned numWarps) {
+  constexpr unsigned BytesPerGRF = 32;
+  unsigned entries = 0;
+  if (!grfMode.getAsInteger(10, entries))
+    return entries * BytesPerGRF;
+  if (numWarps > 32)
+    return 128 * BytesPerGRF;
+  if (!maxGRFMode.getAsInteger(10, entries))
+    return entries * BytesPerGRF;
+  return 256 * BytesPerGRF;
+}
+
+/// Returns true if distributing a loop containing \p dots is expected to pay
+/// off, i.e. if the accumulators the fused loop must keep live do not fit in
+/// the register budget.
+///
+/// A dot's accumulator is distributed over all `numWarps` warps, so the fused
+/// loop holds `sum(accumulator bytes) / numWarps` bytes per hardware thread.
+/// That is compared against the GRF budget; `threadsPerWarp` cancels out of
+/// the comparison (dividing both sides by it compares bytes per lane instead),
+/// so it is not needed here.
+///
+/// The per-warp share is a slight underestimate for a tile too small to fill
+/// `warpsPerCTA`: such a layout replicates the accumulator across warps rather
+/// than splitting it. That errs towards not distributing, which is the safe
+/// direction.
+///
+/// All arithmetic is done in 64-bit: byte products of large accumulators can
+/// exceed the 32-bit range.
+///
+/// \param dots      The dot operations found in the loop body.
+/// \param numWarps  Number of warps the kernel is compiled for.
+/// \param grfBudget The GRF budget in bytes per hardware thread.
+/// \return          True if the loop should be distributed.
+bool isProfitableToDistribute(ArrayRef<tt::DotOp> dots, unsigned numWarps,
+                              unsigned grfBudget) {
+  if (numWarps == 0)
+    return false;
+
+  // A dot's result type is constrained to a ranked tensor of int or float, so
+  // the element size is always available.
+  uint64_t accBytes = 0;
+  for (tt::DotOp dot : dots) {
+    RankedTensorType accType = dot.getType();
+    accBytes += static_cast<uint64_t>(accType.getNumElements()) *
+                (accType.getElementTypeBitWidth() / 8);
+  }
+
+  uint64_t accBytesPerThread = accBytes / numWarps;
+  LDBG("Cost model: accumulators use "
+       << accBytesPerThread << " bytes/thread, budget is " << grfBudget
+       << " bytes/thread");
+  return accBytesPerThread > grfBudget;
+}
+
 /// Computes the backward slice of `root` -- i.e. the ops it transitively
 /// depends on, including its own defining op -- following values captured
 /// from inside nested regions (e.g. an `scf.if` that reads a value defined
@@ -116,7 +176,13 @@ enum class Owner { Both, Dot0, Dot1 };
 
 /// Try to distribute a for loop with exactly two dot operations into two
 /// separate loops. Returns true if the transformation was applied.
-bool tryDistributeLoop(scf::ForOp forOp) {
+///
+/// \param useCostModel When true, only distribute loops the profitability cost
+///                     model accepts; when false, distribute every legal loop.
+/// \param numWarps     Number of warps the kernel is compiled for.
+/// \param grfBudget    The GRF budget in bytes per hardware thread.
+bool tryDistributeLoop(scf::ForOp forOp, bool useCostModel, unsigned numWarps,
+                       unsigned grfBudget) {
   Block *body = forOp.getBody();
 
   // Collect all dot operations in the loop body (top-level only).
@@ -130,6 +196,13 @@ bool tryDistributeLoop(scf::ForOp forOp) {
   if (dots.size() != 2) {
     LDBG("Skipping loop: does not have exactly 2 dots (has " << dots.size()
                                                              << ")");
+    return false;
+  }
+
+  // Consult the cost model as soon as the accumulators are known, before the
+  // (more expensive) legality analysis below.
+  if (useCostModel && !isProfitableToDistribute(dots, numWarps, grfBudget)) {
+    LDBG("Skipping loop: cost model rejected it");
     return false;
   }
 
@@ -477,6 +550,7 @@ public:
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
+    unsigned grfBudget = getGRFBytesPerThread(grfMode, maxGRFMode, numWarps);
 
     // Collect loops first to avoid modifying while walking. Post-order
     // (the default, made explicit here) visits inner loops before outer
@@ -488,7 +562,7 @@ public:
         [&](scf::ForOp forOp) { loops.push_back(forOp); });
 
     for (scf::ForOp forOp : loops) {
-      tryDistributeLoop(forOp);
+      tryDistributeLoop(forOp, useCostModel, numWarps, grfBudget);
     }
   }
 };
