@@ -1,8 +1,8 @@
 diff --git a/python/sglang/kernels/ops/attention/dsv4/compress.py b/python/sglang/kernels/ops/attention/dsv4/compress.py
-index bbe5e111f0..ca6878e79f 100644
+index 9fb83ba58f..23b7e005dc 100644
 --- a/python/sglang/kernels/ops/attention/dsv4/compress.py
 +++ b/python/sglang/kernels/ops/attention/dsv4/compress.py
-@@ -20,23 +20,27 @@ from .kv_layout import KVLayout
+@@ -20,21 +20,25 @@ from .kv_layout import KVLayout
  from .utils import make_name
  
  _is_xpu = is_xpu()
@@ -14,9 +14,7 @@ index bbe5e111f0..ca6878e79f 100644
 -        flash_compress128_decode,
 -        flash_compress128_prefill,
 -        plan_compress_decode,
--        plan_compress_decode_legacy,
 -        plan_compress_prefill,
--        plan_compress_prefill_legacy,
 -    )
 +try:
 +    if _is_xpu:
@@ -27,9 +25,7 @@ index bbe5e111f0..ca6878e79f 100644
 +            flash_compress128_decode,
 +            flash_compress128_prefill,
 +            plan_compress_decode,
-+            plan_compress_decode_legacy,
 +            plan_compress_prefill,
-+            plan_compress_prefill_legacy,
 +        )
  
 -    _XPU_COMPRESS_FNS = {
@@ -47,7 +43,7 @@ index bbe5e111f0..ca6878e79f 100644
  
  if TYPE_CHECKING:
 diff --git a/python/sglang/kernels/ops/attention/dsv4/norm_rope.py b/python/sglang/kernels/ops/attention/dsv4/norm_rope.py
-index 24acfae2a8..26a8ad0d8d 100644
+index 3ed4b333b0..5137237c58 100644
 --- a/python/sglang/kernels/ops/attention/dsv4/norm_rope.py
 +++ b/python/sglang/kernels/ops/attention/dsv4/norm_rope.py
 @@ -16,9 +16,15 @@ from .utils import make_name
@@ -70,10 +66,10 @@ index 24acfae2a8..26a8ad0d8d 100644
  
  @cache_once
 diff --git a/python/sglang/kernels/ops/quantization/fp8_kernel.py b/python/sglang/kernels/ops/quantization/fp8_kernel.py
-index 44f55a7b54..eaa80c726f 100644
+index 52ec35d289..9f100492a6 100644
 --- a/python/sglang/kernels/ops/quantization/fp8_kernel.py
 +++ b/python/sglang/kernels/ops/quantization/fp8_kernel.py
-@@ -48,7 +48,11 @@ if _is_cuda:
+@@ -50,7 +50,11 @@ if _is_cuda:
          per_token_group_quant,
      )
  elif _is_xpu:
@@ -83,11 +79,11 @@ index 44f55a7b54..eaa80c726f 100644
 +    except ImportError:
 +        # sgl-kernel-xpu is optional, so just run without the FP8 quant kernels.
 +        pass
- 
- if _is_musa:
+ elif _is_musa:
      from sgl_kernel import sgl_per_token_quant_fp8
+ 
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index 22ff81cb61..0473d9184e 100644
+index 2a6a3b3a4c..e260c39872 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -22,7 +22,12 @@ from sglang.kernels.ops.attention.prefill_attention import (
@@ -129,7 +125,7 @@ index 22ff81cb61..0473d9184e 100644
  
  
  def decode_attention_fwd_torch(
-@@ -953,6 +963,7 @@ class TestTritonAttention(CustomTestCase):
+@@ -1176,6 +1186,7 @@ class TestTritonAttention(CustomTestCase):
          so every replay must see its own flag and match an eager run without rotation.
          """
          device = get_device()
@@ -137,7 +133,7 @@ index 22ff81cb61..0473d9184e 100644
          dtype = torch.bfloat16
          bs, pool, D, max_kv_splits = 8, 8192, 128, 8
          rounds = [
-@@ -966,9 +977,7 @@ class TestTritonAttention(CustomTestCase):
+@@ -1189,9 +1200,7 @@ class TestTritonAttention(CustomTestCase):
              backend = TritonAttnBackend.__new__(TritonAttnBackend)
              backend.num_head, backend.num_kv_head = H_Q, H_KV
              backend.max_kv_splits = max_kv_splits
@@ -148,7 +144,7 @@ index 22ff81cb61..0473d9184e 100644
              backend.static_kv_splits = False
              backend.enable_deterministic = False
              backend.split_tile_size = None
-@@ -1025,9 +1034,9 @@ class TestTritonAttention(CustomTestCase):
+@@ -1249,9 +1258,9 @@ class TestTritonAttention(CustomTestCase):
  
              update(rounds[1][0])
              decode(o, backend.cuda_graph_uneven_batch)
@@ -161,7 +157,7 @@ index 22ff81cb61..0473d9184e 100644
                  decode(o, backend.cuda_graph_uneven_batch)
              flag_ptr = backend.cuda_graph_uneven_batch.data_ptr()
              for lens, uneven in rounds:
-@@ -1182,15 +1191,22 @@ class TestTritonAttention(CustomTestCase):
+@@ -1406,15 +1415,22 @@ class TestTritonAttention(CustomTestCase):
              v_scale=1.0,
          )
  
@@ -191,7 +187,7 @@ index 22ff81cb61..0473d9184e 100644
          unified_kv_indptr, unified_kv_indices, prefix_lens = build_unified_kv_indices(
              kv_indptr,
 diff --git a/python/sglang/srt/layers/activation.py b/python/sglang/srt/layers/activation.py
-index 8b28083108..0fa5945d0e 100644
+index 6eac0beaa9..9ea862db28 100644
 --- a/python/sglang/srt/layers/activation.py
 +++ b/python/sglang/srt/layers/activation.py
 @@ -105,7 +105,23 @@ if _is_cuda:
@@ -220,7 +216,7 @@ index 8b28083108..0fa5945d0e 100644
      from sgl_kernel import gelu_and_mul, gelu_quick, gelu_tanh_and_mul, silu_and_mul
  elif _is_musa:
 diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
-index d423975a63..40eb8a4099 100644
+index d8d47b8518..e9a8c01e38 100644
 --- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
 +++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe.py
 @@ -87,7 +87,12 @@ elif _is_hip:
@@ -277,7 +273,7 @@ index d423975a63..40eb8a4099 100644
  def _validate_fused_swiglu_interleaved(
      *,
      activation: str,
-@@ -1299,7 +1337,18 @@ def fused_moe(
+@@ -1324,7 +1362,18 @@ def fused_moe(
      Returns:
      - torch.Tensor: The output tensor after applying the MoE layer.
      """
@@ -364,10 +360,10 @@ index 1c7b31b054..df39754fa8 100644
      from sglang.kernels.ops.moe.moe_align_small_numel import (
          SMALL_NUMEL_LIMIT,
 diff --git a/python/sglang/srt/layers/moe/topk.py b/python/sglang/srt/layers/moe/topk.py
-index 834cb1d432..942de5b3cd 100644
+index 2352465d49..4fd6320624 100644
 --- a/python/sglang/srt/layers/moe/topk.py
 +++ b/python/sglang/srt/layers/moe/topk.py
-@@ -268,7 +268,28 @@ if _is_cuda or _is_hip or _is_xpu:
+@@ -265,7 +265,28 @@ if _is_cuda or _is_hip or _is_xpu:
          # XPU has no tvm_ffi; use the AOT symbols from sgl_kernel directly.
          # topk_sigmoid was aligned with the post-#28715 CUDA signature in
          # sgl-kernel-xpu#285.
@@ -398,7 +394,7 @@ index 834cb1d432..942de5b3cd 100644
          from sglang.kernels.ops.moe import topk_softmax
  if _use_aiter:
 diff --git a/test/registered/moe/test_fused_moe.py b/test/registered/moe/test_fused_moe.py
-index bd46a16f12..7c6cfc296e 100644
+index b077b29892..c056a1178c 100644
 --- a/test/registered/moe/test_fused_moe.py
 +++ b/test/registered/moe/test_fused_moe.py
 @@ -120,7 +120,12 @@ class TestFusedMOE(CustomTestCase):
@@ -416,7 +412,7 @@ index bd46a16f12..7c6cfc296e 100644
  
              a = self.create_random_gpu_tensor((m, k), dtype)
 diff --git a/python/sglang/test/kits/attention_unittest/attention_methods/dense_attention.py b/python/sglang/test/kits/attention_unittest/attention_methods/dense_attention.py
-index 7237880479..4e12e369d3 100644
+index f2cc4dba4e..11b0fbbcdf 100644
 --- a/python/sglang/test/kits/attention_unittest/attention_methods/dense_attention.py
 +++ b/python/sglang/test/kits/attention_unittest/attention_methods/dense_attention.py
 @@ -22,6 +22,7 @@ from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
@@ -436,7 +432,7 @@ index 7237880479..4e12e369d3 100644
  DENSE_ATOL = 3e-2
  DENSE_RTOL = 3e-2
  
-@@ -979,7 +980,7 @@ def build_dense_attention_fixture(
+@@ -978,7 +979,7 @@ def build_dense_attention_fixture(
  ) -> DenseAttentionFixture:
      seed = 2026 + len(case.name) + case.num_kv_heads
      torch.manual_seed(seed)
@@ -446,10 +442,10 @@ index 7237880479..4e12e369d3 100644
      # A hybrid model (Gemma-4: 256-wide SWA layers, 512-wide global layers)
      # declares its widest head model-wide; the layer under test may be narrower.
 diff --git a/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_runner.py b/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_runner.py
-index 401ec6bba3..8d4a5ed966 100644
+index 32951edaa0..f9189dd682 100644
 --- a/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_runner.py
 +++ b/python/sglang/test/kits/attention_unittest/runner_modes/speculative_draft_runner.py
-@@ -31,6 +31,7 @@ from sglang.srt.speculative.frozen_kv_mtp_info import (
+@@ -30,6 +30,7 @@ from sglang.srt.speculative.frozen_kv_mtp_info import (
  )
  from sglang.srt.speculative.frozen_kv_mtp_worker_v2 import FrozenKVMTPDraftWorker
  from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -457,7 +453,7 @@ index 401ec6bba3..8d4a5ed966 100644
  from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
      _token_loc as _dsa_token_loc,
  )
-@@ -270,22 +271,25 @@ def _seeded_rng(seed: int, *, device: str | torch.device):
+@@ -280,22 +281,25 @@ def _seeded_rng(seed: int, *, device: str | torch.device):
      input builders below need deterministic randomness per case but must not
      leak that seed into the rest of the test process (build_*_fixture relies
      on its own seeding for parameter init)."""
@@ -529,8 +525,38 @@ index d4adf872b1..da0a1c7a70 100644
                      backend.init_forward_metadata_in_graph(capture_batch)
                      output = adapter.run_forward(
                          graph_fixture, capture_batch, capture_inputs
+diff --git a/python/sglang/srt/layers/attention/linear/gdn_backend.py b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+index 7133bb7f27..560f1f79e8 100644
+--- a/python/sglang/srt/layers/attention/linear/gdn_backend.py
++++ b/python/sglang/srt/layers/attention/linear/gdn_backend.py
+@@ -282,14 +282,18 @@ elif is_cpu():
+     causal_conv1d_update = causal_conv1d_update_cpu
+     fused_gdn_gating = torch.ops.sgl_kernel.fused_gdn_gating_cpu
+ elif is_xpu():
+-    from sgl_kernel.mamba import causal_conv1d_fn_xpu
++    try:
++        from sgl_kernel.mamba import causal_conv1d_fn_xpu
+ 
+-    from sglang.srt.layers.attention.linear.kernels.gdn_xpu import (
+-        causal_conv1d_update_xpu_dispatch,
+-    )
+-
+-    causal_conv1d_fn = causal_conv1d_fn_xpu
+-    causal_conv1d_update = causal_conv1d_update_xpu_dispatch
++        from sglang.srt.layers.attention.linear.kernels.gdn_xpu import (
++            causal_conv1d_update_xpu_dispatch,
++        )
++    except ImportError:
++        # sgl-kernel-xpu is optional, so keep the Triton causal_conv1d kernels.
++        pass
++    else:
++        causal_conv1d_fn = causal_conv1d_fn_xpu
++        causal_conv1d_update = causal_conv1d_update_xpu_dispatch
+ 
+ 
+ def _validate_gdn_linear_attn_backends(backends: LinearAttnBackends) -> None:
 diff --git a/test/registered/attention/unittests/dense/test_triton.py b/test/registered/attention/unittests/dense/test_triton.py
-index 2d79949829..b834f3f116 100644
+index b293d6933e..3187472936 100644
 --- a/test/registered/attention/unittests/dense/test_triton.py
 +++ b/test/registered/attention/unittests/dense/test_triton.py
 @@ -3,8 +3,12 @@ import unittest
@@ -549,9 +575,9 @@ index 2d79949829..b834f3f116 100644
      DenseAttentionCase,
      make_dense_cases,
 @@ -33,9 +37,10 @@ from sglang.test.test_utils import CustomTestCase
- register_cuda_ci(est_time=19, stage="base-b", runner_config="4-gpu-b200")
+ register_cuda_ci(est_time=37, stage="base-b", runner_config="4-gpu-b200")
  register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-small")
- register_amd_ci(est_time=25, suite="stage-b-test-1-gpu-large-amd")
+ register_amd_ci(est_time=25, suite="base-b-test-1-gpu-large-amd")
 +register_xpu_ci(est_time=25, suite="stage-b-test-1-gpu-xpu")
  
  
@@ -572,10 +598,10 @@ index 2d79949829..b834f3f116 100644
          for case in self.CASES:
              with self.subTest(case=case.name, backend=case.backend):
 diff --git a/python/sglang/srt/layers/layernorm.py b/python/sglang/srt/layers/layernorm.py
-index 6f7fc405ab..99107ffafd 100644
+index 690156855f..bb967080e2 100644
 --- a/python/sglang/srt/layers/layernorm.py
 +++ b/python/sglang/srt/layers/layernorm.py
-@@ -103,12 +103,22 @@ if _is_cuda or _is_xpu or _is_musa:
+@@ -101,12 +101,22 @@ if _is_cuda or _is_xpu or _is_musa:
          _flashinfer_layernorm_available = False
          _flashinfer_rmsnorm_quant_available = False
  
@@ -605,7 +631,7 @@ index 6f7fc405ab..99107ffafd 100644
  _has_vllm_rms_norm = False
  _has_rocm_triton_gemma_rms_norm = False
 diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
-index 0829892cba..d7d7b0c4e6 100644
+index 8a385ca157..1fc7687c60 100644
 --- a/python/sglang/srt/layers/sampler.py
 +++ b/python/sglang/srt/layers/sampler.py
 @@ -53,10 +53,20 @@ if is_cuda():
@@ -634,7 +660,7 @@ index 0829892cba..d7d7b0c4e6 100644
      from sglang.srt.layers.sampling_renorm import (
          top_k_renorm_prob,
 diff --git a/python/sglang/srt/managers/hisparse_coordinator.py b/python/sglang/srt/managers/hisparse_coordinator.py
-index 9d31623e29..33633fae32 100644
+index 5f0a658948..939aa6ce4c 100644
 --- a/python/sglang/srt/managers/hisparse_coordinator.py
 +++ b/python/sglang/srt/managers/hisparse_coordinator.py
 @@ -17,10 +17,19 @@ import torch
@@ -661,36 +687,12 @@ index 9d31623e29..33633fae32 100644
  
      def copy_cache_planned_mla(*args, **kwargs):
          raise RuntimeError(
-diff --git a/python/sglang/srt/mem_cache/hisparse_memory_pool.py b/python/sglang/srt/mem_cache/hisparse_memory_pool.py
-index 99523e59fb..2cff915928 100644
---- a/python/sglang/srt/mem_cache/hisparse_memory_pool.py
-+++ b/python/sglang/srt/mem_cache/hisparse_memory_pool.py
-@@ -24,7 +24,18 @@ _is_cuda = is_cuda()
- _is_hip = is_hip()
- _is_xpu = is_xpu()
- if _is_cuda or _is_hip or _is_xpu:
--    from sgl_kernel.kvcacheio import transfer_kv_all_layer_mla
-+    try:
-+        from sgl_kernel.kvcacheio import transfer_kv_all_layer_mla
-+    except ImportError:
-+        if not _is_xpu:
-+            raise
-+
-+        # sgl-kernel-xpu is optional.
-+        def transfer_kv_all_layer_mla(*args, **kwargs):
-+            raise ImportError(
-+                "HiSparse requires sgl-kernel-xpu, which is not installed"
-+            )
-+
- else:
- 
-     def transfer_kv_all_layer_mla(*args, **kwargs):
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
-index 3c18f44e0a..6eb01a618f 100644
+index d93b514d0c..68d739fa0b 100644
 --- a/python/sglang/srt/mem_cache/memory_pool.py
 +++ b/python/sglang/srt/mem_cache/memory_pool.py
-@@ -134,7 +134,11 @@ _is_fp8_fnuz = is_fp8_fnuz()
- _use_aiter = bool(envs.SGLANG_USE_AITER.get()) and _is_hip
+@@ -150,7 +150,11 @@ _is_gfx95_supported = is_gfx95_supported()
+ _use_aiter = use_aiter()
  
  if _is_xpu:
 -    from sgl_kernel import store_cache_xpu
@@ -702,7 +704,7 @@ index 3c18f44e0a..6eb01a618f 100644
  
  
  def conv_window_dedup_enabled(
-@@ -189,7 +193,7 @@ def _set_kv_buffer_impl(
+@@ -281,7 +285,7 @@ def _set_kv_buffer_impl(
              size_limit=size_limit,
          )
  
@@ -712,10 +714,10 @@ index 3c18f44e0a..6eb01a618f 100644
              k.view(-1, row_dim),
              v.view(-1, row_dim),
 diff --git a/python/sglang/srt/layers/attention/dsa_backend.py b/python/sglang/srt/layers/attention/dsa_backend.py
-index 0c9e2c01df..256de0081d 100644
+index 9b8adb76b7..8ff649c706 100644
 --- a/python/sglang/srt/layers/attention/dsa_backend.py
 +++ b/python/sglang/srt/layers/attention/dsa_backend.py
-@@ -186,10 +186,19 @@ if _is_hip:
+@@ -218,10 +218,19 @@ if _is_hip:
              "aiter is AMD specific kernel library. Please make sure aiter is installed on your AMD device."
          )
  elif _is_xpu:
@@ -739,8 +741,141 @@ index 0c9e2c01df..256de0081d 100644
  else:
      from sglang.kernels.ops.attention.flash_attention import (
          flash_attn_varlen_func,
+diff --git a/test/registered/attention/test_kda_kernels.py b/test/registered/attention/test_kda_kernels.py
+index 08bb66efa3..aa06446087 100644
+--- a/test/registered/attention/test_kda_kernels.py
++++ b/test/registered/attention/test_kda_kernels.py
+@@ -38,7 +38,10 @@ def _normalize_qk_reference(X, Y, K: tl.constexpr, BK: tl.constexpr):
+     tl.store(Y + offsets, x * reciprocal_norm, tl.arange(0, BK) < K)
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestRecurrentQKNormalization(unittest.TestCase):
+     def test_fused_matches_pre_normalized_inputs(self):
+         torch.manual_seed(42)
+@@ -220,7 +223,10 @@ class TestKDAFusedSigmoidGatingRecurrent(unittest.TestCase):
+         self.assertTrue(torch.allclose(last_state, last_state_ref))
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAGateChunkCumsum(unittest.TestCase):
+     """Test kda_gate_chunk_cumsum against torch reference (gate activation + cumsum)."""
+ 
+@@ -244,17 +250,18 @@ class TestKDAGateChunkCumsum(unittest.TestCase):
+ 
+     def _run_case(self, B, T_per_seq, H, K, use_bias, use_varlen):
+         T = B * T_per_seq
++        device = get_device()
+         torch.manual_seed(42)
+-        raw_g = torch.randn(1, T, H, K, dtype=torch.bfloat16, device="cuda")
+-        A_log = torch.randn(H, dtype=torch.float32, device="cuda") * 0.5
++        raw_g = torch.randn(1, T, H, K, dtype=torch.bfloat16, device=device)
++        A_log = torch.randn(H, dtype=torch.float32, device=device) * 0.5
+         dt_bias = (
+-            torch.randn(H * K, dtype=torch.float32, device="cuda") * 0.1
++            torch.randn(H * K, dtype=torch.float32, device=device) * 0.1
+             if use_bias
+             else None
+         )
+         cu_seqlens = (
+             torch.arange(
+-                0, (B + 1) * T_per_seq, T_per_seq, dtype=torch.long, device="cuda"
++                0, (B + 1) * T_per_seq, T_per_seq, dtype=torch.long, device=device
+             )
+             if use_varlen
+             else None
+@@ -402,7 +409,10 @@ class TestKDAPrefillBeyondInt32TokenOffset(unittest.TestCase):
+         self._assert_second_sequence_matches(intra, q, k, gk, beta)
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAChunkExponentDomain(CustomTestCase):
+     """Guard KDA prefill against mixing natural-log gates with exp2 kernels."""
+ 
+@@ -538,7 +548,10 @@ class TestKDAChunkExponentDomain(CustomTestCase):
+                 self.assertLess(state_error, 1e-2, f"state error={state_error:.3%}")
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAPackedDecode(unittest.TestCase):
+     """Verify ``fused_recurrent_kda_packed_decode`` matches the existing decode
+     path (split + unflatten + ``fused_sigmoid_gating_delta_rule_update``)."""
+@@ -728,6 +741,9 @@ class TestKDAPackedDecode(unittest.TestCase):
+             o_packed.float(), o_baseline.float(), atol=2e-2, rtol=1e-2
+         )
+ 
++    @unittest.skipIf(
++        torch.xpu.is_available(), "XPU routes decode to the non-packed kernel"
++    )
+     def test_production_shapes_through_dispatcher(self):
+         """Go through ``TritonKDAKernel.packed_decode`` with the exact tensor
+         shapes the KimiDeltaAttention model produces at decode time, so the
+@@ -801,7 +817,10 @@ class TestKDAPackedDecode(unittest.TestCase):
+             rtol=1e-2,
+         )
+ 
+-    @unittest.skipIf(torch.version.hip, "Safe-gate packed decode is CUDA-only")
++    @unittest.skipIf(
++        torch.version.hip or torch.xpu.is_available(),
++        "Safe-gate packed decode is CUDA-only",
++    )
+     def test_safe_gate_packed_decode_stays_on_triton(self):
+         """Safe-gate layers take packed decode on CUDA, on the triton kernel: the
+         row-streaming kernel is slower at their 8-32 heads per rank."""
+@@ -823,7 +842,10 @@ class TestKDAPackedDecode(unittest.TestCase):
+                 self._run_packed(*inputs, 8, 128, 128)
+ 
+ 
+-@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
++@unittest.skipIf(
++    not (torch.cuda.is_available() or torch.xpu.is_available()),
++    "Test requires CUDA or XPU",
++)
+ class TestKDAVerifyDecodeParity(CustomTestCase):
+     """With ``match_cutedsl_decode`` a T-token verify launch must reproduce the
+     T single-token launches a decode loop runs over a BF16 state pool, bit for
+@@ -902,7 +924,10 @@ class TestKDAVerifyDecodeParity(CustomTestCase):
+         )
+         return decode_output, decode_state, verify_output, verify_state[slots]
+ 
+-    @unittest.skipIf(torch.version.hip, "match_cutedsl_decode is NVIDIA-only")
++    @unittest.skipIf(
++        torch.version.hip or torch.xpu.is_available(),
++        "match_cutedsl_decode is NVIDIA-only",
++    )
+     def test_bf16_state_verify_matches_single_token_launches(self):
+         for K in (128, 64):
+             with self.subTest(head_dim=K):
+@@ -931,7 +956,10 @@ class TestKDAVerifyDecodeParity(CustomTestCase):
+             verify_output.float(), decode_output.float(), atol=2e-2, rtol=1e-2
+         )
+ 
+-    @unittest.skipIf(torch.version.hip, "match_cutedsl_decode is NVIDIA-only")
++    @unittest.skipIf(
++        torch.version.hip or torch.xpu.is_available(),
++        "match_cutedsl_decode is NVIDIA-only",
++    )
+     def test_fp32_state_pool_is_not_rounded(self):
+         _, decode_state, _, verify_state = self._run_decode_loop_and_verify(
+             B=2, T=16, H=4, K=128, state_dtype=torch.float32, match_decode=True
 diff --git a/test/registered/kernels/ops/memory/test_paged_allocator.py b/test/registered/kernels/ops/memory/test_paged_allocator.py
-index 44db6fec06..c0e4d1dbe6 100644
+index 2d3eaebf10..33aa192c29 100644
 --- a/test/registered/kernels/ops/memory/test_paged_allocator.py
 +++ b/test/registered/kernels/ops/memory/test_paged_allocator.py
 @@ -7,14 +7,20 @@ from sglang.kernels.ops.memory.allocator import (
@@ -757,7 +892,7 @@ index 44db6fec06..c0e4d1dbe6 100644
  from sglang.test.test_utils import CustomTestCase
  
  register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
- register_amd_ci(est_time=15, stage="jit-kernel-unit", runner_config="amd")
+ register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 +register_xpu_ci(est_time=15, suite="stage-b-test-1-gpu-xpu")
  
  
@@ -801,7 +936,7 @@ index 44db6fec06..c0e4d1dbe6 100644
          batch_size = len(prefixes)
          if decode:
 diff --git a/test/registered/attention/test_gdn_fused_split_head_ratios.py b/test/registered/attention/test_gdn_fused_split_head_ratios.py
-index 5e34974061..7b1c90f87a 100644
+index eaa6a54349..04fb278063 100644
 --- a/test/registered/attention/test_gdn_fused_split_head_ratios.py
 +++ b/test/registered/attention/test_gdn_fused_split_head_ratios.py
 @@ -5,10 +5,18 @@ import torch
@@ -817,7 +952,7 @@ index 5e34974061..7b1c90f87a 100644
 +)
  
  register_cuda_ci(est_time=7, stage="base-b", runner_config="1-gpu-small")
- register_amd_ci(est_time=6, suite="stage-b-test-1-gpu-small-amd")
+ register_amd_ci(est_time=6, suite="base-b-test-1-gpu-small-amd")
 +register_xpu_ci(est_time=7, suite="stage-b-test-1-gpu-xpu")
 +
 +DEVICE = get_device()
@@ -846,29 +981,35 @@ index 5e34974061..7b1c90f87a 100644
  
          got_qkv, got_z, got_b, got_a = fused_qkvzba_split_reshape_cat_contiguous(
 diff --git a/test/registered/attention/test_gdn_prefill_layout.py b/test/registered/attention/test_gdn_prefill_layout.py
-index 752b2e750a..74e132cb30 100644
+index e779b9c406..8ca0da3f46 100644
 --- a/test/registered/attention/test_gdn_prefill_layout.py
 +++ b/test/registered/attention/test_gdn_prefill_layout.py
-@@ -18,12 +18,16 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+@@ -19,14 +19,21 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import CAUSAL_CONV1D_FWD_BLOC
  from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
  from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
  from sglang.srt.model_executor.forward_mode import ForwardMode
--from sglang.test.ci.ci_register import register_cuda_ci
-+from sglang.srt.utils import get_device, get_device_module
-+from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
+-from sglang.srt.utils import is_cuda
+-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
++from sglang.srt.utils import get_device, get_device_module, is_cuda
++from sglang.test.ci.ci_register import (
++    register_amd_ci,
++    register_cuda_ci,
++    register_xpu_ci,
++)
  
  register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
+ register_amd_ci(est_time=13, stage="base-b", runner_config="1-gpu-small-amd")
 +register_xpu_ci(est_time=13, suite="stage-b-test-1-gpu-xpu")
- 
++
 +DEVICE = get_device()
  
+ 
 -@unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
-+
 +@unittest.skipIf(not get_device_module().is_available(), "Test requires a GPU")
  class TestGdnPrefillLayout(unittest.TestCase):
      TOKENS = 33
      NUM_QK_HEADS = 2
-@@ -36,37 +40,37 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -41,37 +48,37 @@ class TestGdnPrefillLayout(unittest.TestCase):
              with self.subTest(batch_size=len(seq_lens)):
                  dim, width = 768, 4
                  batch_size = len(seq_lens)
@@ -914,7 +1055,7 @@ index 752b2e750a..74e132cb30 100644
                  backend.mis_metadata = None
                  backend.forward_metadata = ForwardMetadata(
                      query_start_loc=starts, mamba_cache_indices=cache_indices
-@@ -94,13 +98,13 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -99,13 +106,13 @@ class TestGdnPrefillLayout(unittest.TestCase):
              self.TOKENS,
              qkv_dim + self.NUM_V_HEADS * self.HEAD_DIM,
              dtype=dtype,
@@ -930,7 +1071,7 @@ index 752b2e750a..74e132cb30 100644
          )
          return (qkvz, ba), qwen3_5_gdn_prefill_projection_views(
              qkvz,
-@@ -182,9 +186,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -187,9 +194,9 @@ class TestGdnPrefillLayout(unittest.TestCase):
                          self.TOKENS * self.NUM_V_HEADS,
                          self.HEAD_DIM,
                          dtype=dtype,
@@ -942,7 +1083,7 @@ index 752b2e750a..74e132cb30 100644
                      expected = rms_norm_gated(
                          x=x,
                          weight=weight,
-@@ -206,7 +210,7 @@ class TestGdnPrefillLayout(unittest.TestCase):
+@@ -211,7 +218,7 @@ class TestGdnPrefillLayout(unittest.TestCase):
                      norm = RMSNorm(
                          self.HEAD_DIM,
                          dtype=dtype,
@@ -952,10 +1093,10 @@ index 752b2e750a..74e132cb30 100644
                      )
                      norm.weight.data.copy_(weight)
 diff --git a/test/registered/kernels/ops/attention/test_gdn_mis_output.py b/test/registered/kernels/ops/attention/test_gdn_mis_output.py
-index 7a094e5248..242b7c03d3 100644
+index 1750c3bd5c..f161eee5ae 100644
 --- a/test/registered/kernels/ops/attention/test_gdn_mis_output.py
 +++ b/test/registered/kernels/ops/attention/test_gdn_mis_output.py
-@@ -15,13 +15,17 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+@@ -17,13 +17,17 @@ from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
  from sglang.srt.layers.attention.linear import gdn_backend
  from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
  from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
@@ -974,8 +1115,8 @@ index 7a094e5248..242b7c03d3 100644
 +@unittest.skipUnless(get_device_module().is_available(), "GPU required")
  class TestGDNMISOutput(CustomTestCase):
      @torch.inference_mode()
-     def test_mapped_chunk_output_preserves_unmapped_positions_and_state(self):
-@@ -32,29 +36,29 @@ class TestGDNMISOutput(CustomTestCase):
+     def test_mis_reset_preserves_other_slots_without_host_synchronization(self):
+@@ -106,29 +110,29 @@ class TestGDNMISOutput(CustomTestCase):
                          torch.manual_seed(45)
                          total = 90
                          q = torch.randn(
@@ -1012,7 +1153,7 @@ index 7a094e5248..242b7c03d3 100644
                              ),
                              inplace_update=update,
                              use_qk_l2norm_in_kernel=True,
-@@ -65,11 +69,11 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -139,11 +143,11 @@ class TestGDNMISOutput(CustomTestCase):
                          destination = torch.full(
                              (1, total + 31, 4, dimension),
                              123,
@@ -1026,7 +1167,7 @@ index 7a094e5248..242b7c03d3 100644
                              .to(index_dtype)
                              .contiguous()
                          )
-@@ -84,7 +88,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -158,7 +162,7 @@ class TestGDNMISOutput(CustomTestCase):
                              actual[:, mapping.long()], expected, rtol=0, atol=0
                          )
                          untouched = torch.ones(
@@ -1035,7 +1176,7 @@ index 7a094e5248..242b7c03d3 100644
                          )
                          untouched[mapping.long()] = False
                          self.assertTrue(bool(torch.all(actual[:, untouched] == 123)))
-@@ -97,16 +101,16 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -171,16 +175,16 @@ class TestGDNMISOutput(CustomTestCase):
      @torch.inference_mode()
      def test_graph_tables_and_mapped_output_forward_through_dispatcher(self):
          torch.manual_seed(11)
@@ -1058,7 +1199,7 @@ index 7a094e5248..242b7c03d3 100644
              query_start_loc=cu_seqlens,
          )
          expected_state, actual_state = state.clone(), state.clone()
-@@ -122,9 +126,9 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -196,9 +200,9 @@ class TestGDNMISOutput(CustomTestCase):
              use_qk_l2norm_in_kernel=True,
          )
          chunk_indices = prepare_chunk_indices(cu_seqlens, 64)
@@ -1070,7 +1211,131 @@ index 7a094e5248..242b7c03d3 100644
          actual, _, actual_h = TritonGDNKernel().extend(
              **args,
              ssm_states=actual_state,
-@@ -176,7 +180,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -230,20 +234,20 @@ class TestGDNMISOutput(CustomTestCase):
+                 torch.manual_seed(55)
+                 tokens, source_tokens, heads, dim = 19, 29, 5, 64
+                 packed = torch.randn(
+-                    tokens, (2 * 3 + heads) * dim, device="cuda", dtype=dtype
++                    tokens, (2 * 3 + heads) * dim, device=DEVICE, dtype=dtype
+                 )
+-                a = torch.randn(source_tokens, heads * 3, device="cuda", dtype=dtype)[
++                a = torch.randn(source_tokens, heads * 3, device=DEVICE, dtype=dtype)[
+                     :, ::3
+                 ]
+-                b = torch.randn(source_tokens, heads * 4, device="cuda", dtype=dtype)[
++                b = torch.randn(source_tokens, heads * 4, device=DEVICE, dtype=dtype)[
+                     :, 1::4
+                 ]
+                 a[0] = 40
+                 a[1] = -40
+-                A_log = torch.randn(heads * 2, device="cuda")[::2]
+-                dt_bias = torch.randn(heads * 2, device="cuda", dtype=dtype)[::2]
++                A_log = torch.randn(heads * 2, device=DEVICE)[::2]
++                dt_bias = torch.randn(heads * 2, device=DEVICE, dtype=dtype)[::2]
+                 indices = (
+-                    torch.arange(tokens - 1, -1, -1, device="cuda")
++                    torch.arange(tokens - 1, -1, -1, device=DEVICE)
+                     .to(index_dtype)
+                     .contiguous()
+                 )
+@@ -276,18 +280,18 @@ class TestGDNMISOutput(CustomTestCase):
+         """Mapped reads preserve valid gate offsets beyond signed int32."""
+         heads, row_stride = 2, 1 << 30
+         storage = torch.empty(
+-            2 * row_stride + heads, device="cuda", dtype=torch.bfloat16
++            2 * row_stride + heads, device=DEVICE, dtype=torch.bfloat16
+         )
+         strided = torch.as_strided(storage, (3, heads), (row_stride, 1))
+         strided[2].fill_(0.5)
+-        contiguous = torch.full((3, heads), -0.5, device="cuda", dtype=storage.dtype)
+-        packed = torch.zeros(1, 384, device="cuda", dtype=storage.dtype)
+-        A_log = torch.zeros(heads, device="cuda")
+-        dt_bias = torch.zeros(heads, device="cuda", dtype=storage.dtype)
++        contiguous = torch.full((3, heads), -0.5, device=DEVICE, dtype=storage.dtype)
++        packed = torch.zeros(1, 384, device=DEVICE, dtype=storage.dtype)
++        A_log = torch.zeros(heads, device=DEVICE)
++        dt_bias = torch.zeros(heads, device=DEVICE, dtype=storage.dtype)
+         for index_dtype in (torch.int64, torch.int32):
+             for a, b in ((strided, contiguous), (contiguous, strided)):
+                 with self.subTest(index_dtype=index_dtype, a_stride=a.stride(0)):
+-                    indices = torch.tensor([2], device="cuda", dtype=index_dtype)
++                    indices = torch.tensor([2], device=DEVICE, dtype=index_dtype)
+                     expected = fused_gdn_gating(A_log, a[indices], b[indices], dt_bias)
+                     actual = fused_qkv_gating_gdn_prefill(
+                         packed,
+@@ -310,17 +314,17 @@ class TestGDNMISOutput(CustomTestCase):
+     def test_mapped_prepare_preserves_large_qkv_offsets(self):
+         """Compact token reads preserve valid QKV offsets beyond signed int32."""
+         row_stride = 1 << 30
+-        storage = torch.empty(2 * row_stride + 384, device="cuda", dtype=torch.bfloat16)
++        storage = torch.empty(2 * row_stride + 384, device=DEVICE, dtype=torch.bfloat16)
+         packed = torch.as_strided(storage, (3, 384), (row_stride, 1))
+         for row in range(3):
+             packed[row].fill_(0.5)
+-        gates = torch.full((3, 2), 0.5, device="cuda", dtype=storage.dtype)
++        gates = torch.full((3, 2), 0.5, device=DEVICE, dtype=storage.dtype)
+         parameters = dict(
+-            A_log=torch.zeros(2, device="cuda"),
++            A_log=torch.zeros(2, device=DEVICE),
+             a=gates,
+             b=gates,
+-            dt_bias=torch.zeros(2, device="cuda", dtype=storage.dtype),
+-            token_indices=torch.arange(3, device="cuda"),
++            dt_bias=torch.zeros(2, device=DEVICE, dtype=storage.dtype),
++            token_indices=torch.arange(3, device=DEVICE),
+         )
+         actual = fused_qkv_gating_gdn_prefill(packed, 2, 2, 2, 64, 64, 64, **parameters)
+         expected = fused_qkv_gating_gdn_prefill(
+@@ -333,18 +337,18 @@ class TestGDNMISOutput(CustomTestCase):
+     def test_mapped_prepare_preserves_large_head_offsets(self):
+         """Strided gate heads and parameters preserve large element offsets."""
+         heads, stride = 3, 1 << 30
+-        storage = torch.empty(2 * stride + 1, device="cuda")
++        storage = torch.empty(2 * stride + 1, device=DEVICE)
+         strided = torch.as_strided(storage, (heads,), (stride,))
+         strided.fill_(0.5)
+-        packed = torch.zeros(1, heads * 3 * 64, device="cuda", dtype=torch.bfloat16)
+-        indices = torch.zeros(1, device="cuda", dtype=torch.int64)
++        packed = torch.zeros(1, heads * 3 * 64, device=DEVICE, dtype=torch.bfloat16)
++        indices = torch.zeros(1, device=DEVICE, dtype=torch.int64)
+         for field in ("a", "b", "A_log", "dt_bias"):
+             with self.subTest(field=field):
+                 values = dict(
+-                    A_log=torch.zeros(heads, device="cuda"),
+-                    dt_bias=torch.zeros(heads, device="cuda"),
+-                    a=torch.zeros(1, heads, device="cuda"),
+-                    b=torch.zeros(1, heads, device="cuda"),
++                    A_log=torch.zeros(heads, device=DEVICE),
++                    dt_bias=torch.zeros(heads, device=DEVICE),
++                    a=torch.zeros(1, heads, device=DEVICE),
++                    b=torch.zeros(1, heads, device=DEVICE),
+                 )
+                 values[field] = strided.unsqueeze(0) if field in ("a", "b") else strided
+                 expected = fused_gdn_gating(
+@@ -372,17 +376,17 @@ class TestGDNMISOutput(CustomTestCase):
+         """Strided QKV columns preserve offsets beyond signed int32."""
+         column_stride = 1 << 23
+         storage = torch.empty(
+-            383 * column_stride + 1, device="cuda", dtype=torch.bfloat16
++            383 * column_stride + 1, device=DEVICE, dtype=torch.bfloat16
+         )
+         packed = torch.as_strided(storage, (1, 384), (1, column_stride))
+         packed.fill_(0.5)
+-        gates = torch.zeros(1, 2, device="cuda", dtype=storage.dtype)
++        gates = torch.zeros(1, 2, device=DEVICE, dtype=storage.dtype)
+         parameters = dict(
+-            A_log=torch.zeros(2, device="cuda"),
++            A_log=torch.zeros(2, device=DEVICE),
+             a=gates,
+             b=gates,
+-            dt_bias=torch.zeros(2, device="cuda", dtype=storage.dtype),
+-            token_indices=torch.zeros(1, device="cuda", dtype=torch.int64),
++            dt_bias=torch.zeros(2, device=DEVICE, dtype=storage.dtype),
++            token_indices=torch.zeros(1, device=DEVICE, dtype=torch.int64),
+         )
+         for prepare in (
+             lambda tensor: fused_qkv_gating_gdn_prefill(
+@@ -425,7 +429,7 @@ class TestGDNMISOutput(CustomTestCase):
                          torch.manual_seed(53)
                          channels = sum(head * dim for head, dim in zip(heads, dims))
                          storage = torch.randn(
@@ -1079,7 +1344,7 @@ index 7a094e5248..242b7c03d3 100644
                          )
                          packed = (
                              storage[:, ::2]
-@@ -239,7 +243,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -506,7 +510,7 @@ class TestGDNMISOutput(CustomTestCase):
                      torch.manual_seed(46)
                      tokens, heads, key_heads, dim = 198, 4, 2, 128
                      channels = (key_heads * 2 + heads) * dim
@@ -1088,7 +1353,7 @@ index 7a094e5248..242b7c03d3 100644
                      backend = object.__new__(gdn_backend.GDNAttnBackend)
                      backend.mis_metadata = gdn_backend.build_gdn_mis_metadata(
                          SimpleNamespace(
-@@ -250,7 +254,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -517,7 +521,7 @@ class TestGDNMISOutput(CustomTestCase):
                                  torch.tensor([query_len, 68, 132, 197])
                              ],
                              input_ids=torch.zeros(
@@ -1097,7 +1362,7 @@ index 7a094e5248..242b7c03d3 100644
                              ),
                          ),
                          cache_indices=slots,
-@@ -278,21 +282,21 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -547,27 +551,27 @@ class TestGDNMISOutput(CustomTestCase):
                          k_dim=key_heads * dim,
                          v_dim=heads * dim,
                          conv_weights=torch.randn(
@@ -1116,9 +1381,16 @@ index 7a094e5248..242b7c03d3 100644
 -                        tokens + 3, channels, device="cuda", dtype=dtype
 +                        tokens + 3, channels, device=DEVICE, dtype=dtype
                      )
--                    a = torch.randn(tokens + 3, heads, device="cuda", dtype=dtype)
-+                    a = torch.randn(tokens + 3, heads, device=DEVICE, dtype=dtype)
-                     b = torch.randn_like(a)
+                     if mapped_gating:
+                         gates = torch.randn(
+-                            tokens + 3, heads * 2, device="cuda", dtype=dtype
++                            tokens + 3, heads * 2, device=DEVICE, dtype=dtype
+                         )
+                         a, b = gates.split(heads, dim=-1)
+                     else:
+-                        a = torch.randn(tokens + 3, heads, device="cuda", dtype=dtype)
++                        a = torch.randn(tokens + 3, heads, device=DEVICE, dtype=dtype)
+                         b = torch.randn_like(a)
 -                    conv = torch.randn(6, channels, 3, device="cuda", dtype=dtype)
 -                    ssm = torch.randn(6, heads, dim, dim, device="cuda")
 +                    conv = torch.randn(6, channels, 3, device=DEVICE, dtype=dtype)
@@ -1126,7 +1398,7 @@ index 7a094e5248..242b7c03d3 100644
                      expected_conv, expected_ssm = conv.clone(), ssm.clone()
                      args = dict(
                          layer=layer,
-@@ -340,7 +344,7 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -617,7 +621,7 @@ class TestGDNMISOutput(CustomTestCase):
                  tokens, dimension = 3, 128
                  channels = heads * dimension * 3
                  packed = torch.randn(
@@ -1135,7 +1407,7 @@ index 7a094e5248..242b7c03d3 100644
                  )
                  backend = object.__new__(gdn_backend.GDNAttnBackend)
                  backend.kernel_dispatcher = SimpleNamespace(
-@@ -359,10 +363,10 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -636,12 +640,12 @@ class TestGDNMISOutput(CustomTestCase):
                      conv_weights=None,
                      bias=None,
                      activation="silu",
@@ -1145,18 +1417,17 @@ index 7a094e5248..242b7c03d3 100644
 +                    dt_bias=torch.randn(heads, device=DEVICE, dtype=packed.dtype),
                  )
 -                index = torch.tensor([0], device="cuda")
+-                token_indices = torch.tensor([4, 0, 2], device="cuda")
+-                a = torch.randn(tokens + 2, heads, device="cuda", dtype=packed.dtype)
 +                index = torch.tensor([0], device=DEVICE)
++                token_indices = torch.tensor([4, 0, 2], device=DEVICE)
++                a = torch.randn(tokens + 2, heads, device=DEVICE, dtype=packed.dtype)
+                 b = torch.randn_like(a)
                  with (
                      patch.object(
-                         gdn_backend,
-@@ -375,21 +379,21 @@ class TestGDNMISOutput(CustomTestCase):
-                     backend._forward_mis_segments(
-                         layer=layer,
-                         mixed_qkv=packed,
--                        a=torch.randn(tokens, heads, device="cuda", dtype=packed.dtype),
--                        b=torch.randn(tokens, heads, device="cuda", dtype=packed.dtype),
-+                        a=torch.randn(tokens, heads, device=DEVICE, dtype=packed.dtype),
-+                        b=torch.randn(tokens, heads, device=DEVICE, dtype=packed.dtype),
+@@ -658,18 +662,18 @@ class TestGDNMISOutput(CustomTestCase):
+                         a=a,
+                         b=b,
                          conv_states=torch.empty(
 -                            1, channels, 3, device="cuda", dtype=packed.dtype
 +                            1, channels, 3, device=DEVICE, dtype=packed.dtype
@@ -1177,7 +1448,7 @@ index 7a094e5248..242b7c03d3 100644
                          ),
                          ssm_cache_indices=index,
                          inplace_update=True,
-@@ -413,16 +417,16 @@ class TestGDNMISOutput(CustomTestCase):
+@@ -701,16 +705,16 @@ class TestGDNMISOutput(CustomTestCase):
  
      @torch.inference_mode()
      def test_invalid_mapped_output_rejected_before_launch(self):
@@ -1199,28 +1470,8 @@ index 7a094e5248..242b7c03d3 100644
              out=out,
              output_indices=indices,
          )
-@@ -432,16 +436,16 @@ class TestGDNMISOutput(CustomTestCase):
-             {"cu_seqlens": None},
-             {"out": out.float()},
-             {"out": out.transpose(1, 2)},
--            {"out": torch.empty(1, 3, 2, 128, device="cuda", dtype=q.dtype)[..., ::2]},
-+            {"out": torch.empty(1, 3, 2, 128, device=DEVICE, dtype=q.dtype)[..., ::2]},
-             {"out": out.cpu()},
-             {"output_indices": indices.float()},
-             {"output_indices": indices[:2]},
-             {"output_indices": indices.cpu()},
--            {"output_indices": torch.arange(6, device="cuda")[::2]},
-+            {"output_indices": torch.arange(6, device=DEVICE)[::2]},
-             {"q": q.detach().requires_grad_()},
-             {
-                 "initial_state": torch.empty(
--                    1, 2, 64, 64, device="cuda", requires_grad=True
-+                    1, 2, 64, 64, device=DEVICE, requires_grad=True
-                 )
-             },
-         ):
 diff --git a/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py b/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py
-index 5155ca98e4..1a9b9caa08 100644
+index c1ba3302ba..3ea997053a 100644
 --- a/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py
 +++ b/test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py
 @@ -3,12 +3,18 @@ import sys
@@ -1236,7 +1487,7 @@ index 5155ca98e4..1a9b9caa08 100644
 +)
  
  register_cuda_ci(est_time=4, stage="base-b-kernel-unit", runner_config="1-gpu-small")
- register_amd_ci(est_time=4, stage="jit-kernel-unit", runner_config="amd")
+ register_amd_ci(est_time=4, stage="base-a-jit-kernel-unit", runner_config="amd")
 +register_xpu_ci(est_time=4, suite="stage-b-test-1-gpu-xpu")
  
 -DEVICE = "cuda"
@@ -1245,23 +1496,23 @@ index 5155ca98e4..1a9b9caa08 100644
  
  def reference_sigmoid_gate_mul(x, gate):
 diff --git a/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py b/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
-index 4a6a149ca3..b7e3b09804 100644
+index a450d5e838..9dcb10c130 100644
 --- a/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
 +++ b/test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
 @@ -5,9 +5,11 @@ import pytest
  import torch
  
- from sglang.srt.models.utils import fused_qk_gemma_rmsnorm_with_gate
+ from sglang.srt.layers.qk_norm import fused_qk_gemma_rmsnorm_with_gate
 -from sglang.test.ci.ci_register import register_amd_ci
 +from sglang.srt.utils import get_device
 +from sglang.test.ci.ci_register import register_amd_ci, register_xpu_ci
  
- register_amd_ci(est_time=20, stage="jit-kernel-unit", runner_config="amd")
+ register_amd_ci(est_time=20, stage="base-a-jit-kernel-unit", runner_config="amd")
 +register_xpu_ci(est_time=20, suite="stage-b-test-1-gpu-xpu")
  
  
  def reference_qk_gemma_rmsnorm_with_gate(
-@@ -42,7 +44,7 @@ def reference_qk_gemma_rmsnorm_with_gate(
+@@ -40,7 +42,7 @@ def reference_qk_gemma_rmsnorm_with_gate(
      return q_out, k_out, gate
  
  
@@ -1271,7 +1522,7 @@ index 4a6a149ca3..b7e3b09804 100644
  
  SEQ_LENS = [1, 2, 4, 7, 16, 128]
 diff --git a/test/registered/kernels/ops/diffusion/test_layout.py b/test/registered/kernels/ops/diffusion/test_layout.py
-index 86aecfd074..37a7c3b039 100644
+index 70eb03b863..364df637e3 100644
 --- a/test/registered/kernels/ops/diffusion/test_layout.py
 +++ b/test/registered/kernels/ops/diffusion/test_layout.py
 @@ -43,6 +43,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends import (
@@ -1283,8 +1534,8 @@ index 86aecfd074..37a7c3b039 100644
  
  register_cuda_ci(est_time=110, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 @@ -53,9 +54,11 @@ register_cuda_ci(est_time=20, stage="nightly", runner_config="1-gpu-large")
- register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
- register_amd_ci(est_time=15, suite="nightly-amd-kernel-1-gpu", nightly=True)
+ register_amd_ci(est_time=10, stage="base-a-jit-kernel-unit", runner_config="amd")
+ register_amd_ci(est_time=15, suite="nightly-kernel-test-1-gpu-amd", nightly=True)
  
 -pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 +pytestmark = pytest.mark.skipif(
@@ -1296,7 +1547,7 @@ index 86aecfd074..37a7c3b039 100644
  
  
  def _cl3d(shape, dtype):
-@@ -634,7 +637,7 @@ def _ref_cat_pad(x, cache, padding):
+@@ -614,7 +617,7 @@ def _ref_cat_pad(x, cache, padding):
      ],
  )
  def test_cat_pad_channels_last_3d_bitwise(dtype, c, t, h, w, cache_t, pads, x_layout):
@@ -1305,7 +1556,7 @@ index 86aecfd074..37a7c3b039 100644
      x = _video(x_layout, (1, c, t, h, w), dtype)
      cache = None
      if cache_t:
-@@ -681,7 +684,7 @@ def test_cat_pad_channels_last_3d_bitwise(dtype, c, t, h, w, cache_t, pads, x_la
+@@ -661,7 +664,7 @@ def test_cat_pad_channels_last_3d_bitwise(dtype, c, t, h, w, cache_t, pads, x_la
  def test_dup_up3d_add_bitwise(
      dtype, c_in, c_out, t, h, w, ft, fs, drop, main_layout, src_layout
  ):

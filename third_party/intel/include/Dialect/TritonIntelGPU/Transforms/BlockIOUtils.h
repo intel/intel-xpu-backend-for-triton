@@ -138,6 +138,9 @@ pickBlockIOLoadEncoding(RankedTensorType type, unsigned numWarps,
 /// Determine whether memory layout is row-major from the block_io attribute.
 bool isMemoryRowMajor(Operation *op);
 
+/// Return true if \p order swaps the inner two dims and keeps the others.
+bool isInnerDimsTranspose(ArrayRef<int32_t> order);
+
 /// Check whether a load is eligible for 2D block IO lowering based on
 /// attributes and encoding. Callers holding a generic Operation* that has
 /// already been confirmed to be tt::LoadOp or tt::DescriptorLoadOp may use
@@ -157,9 +160,12 @@ bool isBlockIOEligible(OpTy loadOp, RankedTensorType tensorTy) {
 /// with result type \p tensorTy, which may differ from op.getType(). Emits no
 /// diagnostics and skips the 16-byte pitch check, which the pass reports as an
 /// error, so true means "eligible", not "safe to emit" for hand-tagged IR.
+/// \p transposed: \p tensorTy is the load transposed by a tt.trans of its inner
+/// two dims.
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
-    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis);
+    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+    bool transposed = false);
 
 /// Estimate the hardware message count for a load with the given type and
 /// encoding. Higher values indicate more HW cost. Used for cost modeling in
@@ -186,6 +192,10 @@ Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
 /// A runtime pitch needs a stride value and a full row of >= 64 bytes.
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
                            bool hasRuntimeStride, int64_t fullRowBytes);
+
+/// Whether the stride-one index `v` is provably a multiple of `divisor`.
+bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
+                              Value v, unsigned divisor);
 
 /// Build `stride * elemSizeInBytes` as an i32; null for non-integer stride.
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,

@@ -92,6 +92,7 @@ jobs:
       - name: Run unit tests for scripts
         run: |
           pip install pytest pytest-xdist ./scripts/triton_utils
+          pytest -v scripts/test_check_copied_sources.py
           cd scripts/triton_utils
           pytest -v -n 4 test/
 

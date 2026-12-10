@@ -9,6 +9,7 @@ import ctypes
 import subprocess
 import sysconfig
 import tempfile
+import threading
 import warnings
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,12 +18,14 @@ from functools import cached_property, lru_cache
 from triton import knobs
 import triton
 from triton.runtime import _allocation
-from triton.runtime.build import _build, platform_key, _load_module_from_path
+from triton.runtime.build import platform_key, _load_module_from_path
+from .build import _build
 from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
 from triton.backends.driver import expand_signature, get_kernel_argument_layout, wrap_handle_tensordesc_impl
 from . import native
+from .errors import IntelGPUError
 
 # A hard-coded cache version that can be updated when we know that the cached file is invalid and
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
@@ -36,37 +39,48 @@ ARG_KERNEL = None
 ARG_TUPLE = None
 
 
-def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+def _find_sycl_from_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the `icpx` on `PATH`: only the compiler knows where its runtime and headers are."""
     include_dir = include_dir.copy()
     icpx_path = shutil.which("icpx")
-    if icpx_path:
-        # only `icpx` compiler knows where sycl runtime binaries and header files are
-        compiler_root = os.path.abspath(f"{icpx_path}/../..")
-        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-        sycl_dir = os.path.join(compiler_root, "lib")
-        return include_dir, [sycl_dir]
+    if not icpx_path:
+        return include_dir, []
+    compiler_root = os.path.abspath(f"{icpx_path}/../..")
+    include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
+    return include_dir, [os.path.join(compiler_root, "lib")]
 
+
+def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the compiler under `ONEAPI_ROOT`, if the variable names an install that has one."""
+    include_dir = include_dir.copy()
     oneapi_root = os.getenv("ONEAPI_ROOT")
-    if oneapi_root:
-        # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
-        # installed here (a VTune-only install has no `compiler` directory at all). Check that both
-        # paths exist before returning them.
-        # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
-        compiler_root = os.path.join(oneapi_root, "compiler", "latest")
-        sycl_dir = os.path.join(compiler_root, "lib")
-        if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
-            include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-            return include_dir, [sycl_dir]
-        if os.path.isdir(compiler_root):
-            # A compiler directory with only half of SYCL in it is not something a normal install
-            # leaves behind, and the SYCL found below may be a different version than the one
-            # meant to be used, so do not skip it silently.
-            warnings.warn(
-                f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
-                "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
-                stacklevel=2,
-            )
+    if not oneapi_root:
+        return include_dir, []
+    # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
+    # installed here (a VTune-only install has no `compiler` directory at all). Check that both
+    # paths exist before returning them.
+    # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
+    compiler_root = os.path.join(oneapi_root, "compiler", "latest")
+    sycl_dir = os.path.join(compiler_root, "lib")
+    if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
+        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
+        return include_dir, [sycl_dir]
+    if os.path.isdir(compiler_root):
+        # A compiler directory with only half of SYCL in it is not something a normal install
+        # leaves behind, and the SYCL found below may be a different version than the one
+        # meant to be used, so do not skip it silently.
+        warnings.warn(
+            f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
+            "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
+            # Point at the caller of `find_sycl_icpx`, as before it called this function.
+            stacklevel=3,
+        )
+    return include_dir, []
 
+
+def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The SYCL of the `intel-sycl-rt` wheel, which PyTorch's XPU wheels depend on."""
+    include_dir = include_dir.copy()
     try:
         sycl_rt = importlib.metadata.metadata("intel-sycl-rt")
     except importlib.metadata.PackageNotFoundError:
@@ -91,6 +105,15 @@ def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
             sycl_dirs.append(str(sycl_dir))
 
     return include_dir, sycl_dirs
+
+
+def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
+    """The first SYCL found among `icpx` on `PATH`, `ONEAPI_ROOT` and the `intel-sycl-rt` wheel."""
+    for finder in (_find_sycl_from_icpx, _find_sycl_from_oneapi_root):
+        found_include_dir, sycl_dirs = finder(include_dir)
+        if sycl_dirs:
+            return found_include_dir, sycl_dirs
+    return _find_sycl_from_wheel(include_dir)
 
 
 def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
@@ -274,18 +297,49 @@ class ArchParser:
                 ctypes.windll.kernel32.FreeLibrary(handle)
 
 
+# The compile metadata of the kernels whose launcher was created on this thread and whose binary is not loaded yet, by
+# kernel name. Core's CompiledKernel._init_handles creates the launcher from the metadata, then calls
+# load_binary(name, kernel, shared, device), which lacks the build flags, the binary kind and the GRF mode the loader
+# needs (see SpirvUtils.load_binary). A launcher made without a load (core raised in between, or retried a failed load
+# hook on a loaded kernel) leaves its record until the next launcher of that name replaces it.
+class _LauncherMetadata(threading.local):
+
+    def __init__(self):
+        self.pending = {}
+
+
+_launcher_metadata = _LauncherMetadata()
+
+
+def _load_binary_args(args):
+    """Return the loader's (name, kernel, shared, build_flags, is_spv, device, max_grf_mode). Core's four-argument call
+    is completed from the metadata this thread's launcher recorded; other forms pass through."""
+    pending = _launcher_metadata.pending
+    if len(args) != 4:
+        pending.pop(args[0] if args else None, None)
+        return args
+    name, kernel, shared, device = args
+    metadata = pending.pop(name, None)
+    if metadata is None:
+        raise RuntimeError(f"load_binary('{name}'): no compile metadata recorded on this thread; create the kernel's "
+                           "launcher (driver.active.launcher_cls) first")
+    max_grf_mode = getattr(metadata, "max_grf_mode", None)
+    # `make_zebin` records its own GRF retry there; cache entries from before it have the result in `build_flags`.
+    build_flags = getattr(metadata, "zebin_build_flags", metadata.build_flags)
+    return name, kernel, shared, build_flags, not metadata.generate_native_code, device, max_grf_mode
+
+
 class SpirvUtils:
 
     def __init__(self, cache_path: str):
         self.shared_library = ctypes.PyDLL(cache_path)
         methods = ("init_devices", "load_binary", "wait_on_sycl_queue", "sycl_queue_memset", "launch",
-                   "build_signature_metadata")
+                   "build_signature_metadata", "get_build_flags")
         for method in methods:
             getattr(self.shared_library, method).restype = ctypes.py_object
             getattr(self.shared_library, method).argtypes = (ctypes.py_object, )
         self.shared_library.get_device_properties.restype = ctypes.py_object
         self.shared_library.get_device_properties.argtypes = (ctypes.c_int, )
-        self.shared_library.get_last_selected_build_flags.restype = ctypes.py_object
 
         self.shared_library.build_signature_metadata.restype = ctypes.py_object
         self.shared_library.build_signature_metadata.argtypes = (ctypes.py_object, )
@@ -293,9 +347,13 @@ class SpirvUtils:
         self.shared_library.init_PyKernelArgType.restype = ctypes.py_object
         self.shared_library.init_PyKernelArgType.argtypes = tuple()
 
+        self.shared_library.set_intel_gpu_error_class.restype = ctypes.py_object
+        self.shared_library.set_intel_gpu_error_class.argtypes = (ctypes.py_object, )
+        self.shared_library.set_intel_gpu_error_class(IntelGPUError)
+
     def __getattribute__(self, name):
-        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "get_last_selected_build_flags",
-                    "sycl_queue_memset", "build_signature_metadata", "init_PyKernelArgType"):
+        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "sycl_queue_memset",
+                    "build_signature_metadata", "init_PyKernelArgType", "get_build_flags"):
             shared_library = super().__getattribute__("shared_library")
             return getattr(shared_library, name)
 
@@ -306,23 +364,17 @@ class SpirvUtils:
         return self.shared_library.launch(args)
 
     def load_binary(self, *args):
-        # if we don't use parameter passing in this way,
-        # we will need to rewrite the line in the general part of the code:
-        # driver.active.utils.load_binary(
-        #     self.name, self.kernel, self.metadata.shared,
-        #     self.metadata.build_flags, is_spv, device, max_grf_mode) ->
-        # driver.active.utils.load_binary(
-        #     (self.name, self.kernel, self.metadata.shared,
-        #      self.metadata.build_flags, is_spv, device, max_grf_mode))
+        # Core passes 4 arguments; `_load_binary_args` completes them into the 7-tuple `driver.c` expects
+        # from the compile metadata recorded by `XPULauncher`.
         # PTSS-overflow detection happens at the C level (driver.c
         # tryRaisePTSSOutOfResources): when zeModuleCreate fails and the
         # IGC build log carries a PTSS marker, OutOfResources is raised
         # directly so triton.runtime.autotuner can skip the offending tile.
         # No per-launch overhead on the success path.
+        args = _load_binary_args(args)
         try:
             return self.shared_library.load_binary(args)
         except Exception as e:
-            from .errors import IntelGPUError
             from triton.runtime.errors import OutOfResources
             if isinstance(e, OutOfResources):
                 raise
@@ -537,6 +589,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
+    if os.name == "nt":
+        # The modules import syclN.dll; `find_sycl` adds its directory only for the intel-sycl-rt wheel, torch loads it.
+        import torch  # noqa: F401
     if name == 'arch_utils':
         return ArchParser(cache_path)
     if name == 'spirv_utils':
@@ -610,8 +665,8 @@ class XPUUtils(object):
         self._dram = {}
         self.device_count = mod.init_devices(self.get_sycl_queue())
         self.wait_on_sycl_queue = mod.wait_on_sycl_queue
-        self.get_last_selected_build_flags = mod.get_last_selected_build_flags
         self.sycl_queue_memset = mod.sycl_queue_memset
+        self.get_build_flags = mod.get_build_flags
         self.unload_module = lambda module: None
         self.launch = mod.launch
         self.build_signature_metadata = mod.build_signature_metadata
@@ -706,7 +761,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
     return wrap_handle_tensordesc_impl(launcher, signature, tensordesc_meta, _make_intel_tensordesc_arg)
 
 
-def serialize_args(args, constants, signature, dir_path):
+def serialize_args(args, constants, signature, dir_path, build_flags):
     import torch
     import numbers
     os.makedirs(dir_path, exist_ok=True)
@@ -720,7 +775,7 @@ def serialize_args(args, constants, signature, dir_path):
         binary_ext = "zebin" if is_native_binary else "spv"
         args_dict['binary_name'] = f"{arg.name}.{binary_ext}"
         args_dict['is_native_binary'] = is_native_binary
-        args_dict['build_flags'] = arg.build_flags
+        args_dict['build_flags'] = build_flags
 
     cnt = 0
     args_dict = {"gridX": int(args[cnt]), "gridY": int(args[cnt + 1]), "gridZ": int(args[cnt + 2])}
@@ -765,6 +820,18 @@ def serialize_args(args, constants, signature, dir_path):
         json.dump(args_dict, json_file, indent=4)
 
 
+def kernel_cache_dir(kernel_hash: str) -> str:
+    cache = get_cache_manager(kernel_hash)
+    cache_dir = getattr(cache, "cache_dir", None)
+    if cache_dir is None:
+        # Upstream RemoteCacheManager has no public local cache_dir; fall back to its backing FileCacheManager.
+        cache_dir = getattr(getattr(cache, "_file_cache_manager", None), "cache_dir", None)
+    if not cache_dir:
+        raise RuntimeError(
+            f"{type(cache).__name__} does not provide a local cache directory for dumping kernel {kernel_hash}")
+    return cache_dir
+
+
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -781,8 +848,10 @@ class XPULauncher(object):
 
         # Serialize KernelArguments for TritonKernelRunner
         self.serialize_kernel_args = knobs.intel.enable_dump_kernel_args
-        self.cache_dir = metadata.cache_dir
-        self.dump_dir = self._resolve_dump_dir(metadata.cache_dir)
+        self.cache_dir = self.dump_dir = None
+        if self.serialize_kernel_args:
+            self.cache_dir = kernel_cache_dir(metadata.hash)
+            self.dump_dir = self._resolve_dump_dir(self.cache_dir)
         self.print_dump_kernel_args_info = knobs.intel.print_dump_kernel_args_info
         self.constants = constants
         self.signature = signature
@@ -792,6 +861,9 @@ class XPULauncher(object):
         self.profile_scratch_size = metadata.profile_scratch_size
         self.profile_scratch_align = metadata.profile_scratch_align
         self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
+        self._benchmark_state = triton.runtime.driver.active._benchmark_state
+        # Last, so that a launcher whose construction fails leaves no record.
+        _launcher_metadata.pending[metadata.name] = metadata
 
     def _resolve_dump_dir(self, cache_dir):
         dump_dir_root = knobs.intel.dump_kernel_args_dir
@@ -841,6 +913,9 @@ class XPULauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
+        launched_grf_modes = self._benchmark_state.launched_grf_modes
+        if launched_grf_modes is not None:
+            launched_grf_modes.append(_grf_mode_of(kernel_metadata.grf_mode, _build_flags_of(function)))
         global_scratch = None
         profile_scratch = None
         # Most kernels need no scratch memory; skip the allocator setup on the launch hot path for them.
@@ -875,7 +950,8 @@ class XPULauncher(object):
                     f"Triton kernel dump info: kernel_name={kernel_metadata.name}, cache_dir={self.cache_dir}, dump_dir={self.dump_dir}"
                 )
             serialize_args((gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
-                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir)
+                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir,
+                           _build_flags_of(function))
 
         if self.dump_launch_params:
             # This function does not cover all cases, for example when the arguments are tuple,
@@ -888,10 +964,55 @@ class XPULauncher(object):
                     args)
 
 
+@lru_cache
+def _zero_fill_kernel():
+    """L2 flush kernel that can be compiled in any GRF mode."""
+    import triton.language as tl
+
+    @triton.jit
+    def _zero_fill(ptr, n, BLOCK: tl.constexpr):
+        offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+        tl.store(ptr + offs, tl.zeros([BLOCK], dtype=ptr.dtype.element_ty), mask=offs < n)
+
+    return _zero_fill
+
+
+def _build_flags_of(function):
+    """Flags of the build `load_binary` kept for a loaded kernel: a spilling kernel may have been rebuilt with more
+    GRFs, at compile time (zebin) or at load time (SPIR-V)."""
+    return triton.runtime.driver.active.utils.get_build_flags(function)
+
+
+def _grf_mode_of(grf_mode, build_flags):
+    """GRF mode a kernel runs in, as a `grf_mode` launch option."""
+    if grf_mode == "auto":
+        return "default"  # IGC picks the mode, which is not visible here
+    if grf_mode != "default":
+        return grf_mode  # explicit: 128, 160, 192, 256 or 512
+    # The mode of a `default` kernel can still be raised by the large-GRF retry, which sets a build flag.
+    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", build_flags)
+    return match.group(1) if match else "default"
+
+
+def _has_launch_hooks():
+    """Whether a launch hook is registered."""
+    hooks = knobs.runtime.launch_enter_hook, knobs.runtime.launch_exit_hook
+    return any(hook.calls for hook in hooks)
+
+
+class _BenchmarkState(threading.local):
+    """State of the autotune benchmarker, one copy per thread so that concurrent benchmarks do not share it."""
+    # GRF mode of the L2 flush kernel.
+    flush_grf_mode = "default"
+    # GRF modes of the kernels launched while the benchmark waits to learn the mode of its kernel, else None.
+    launched_grf_modes = None
+
+
 class XPUDriver(DriverBase):
 
     def __init__(self):
         self.launcher_cls = XPULauncher
+        self._benchmark_state = _BenchmarkState()
         try:
             from torch._C import _xpu_getCurrentRawStream, _xpu_getDevice
             self.get_current_device = _xpu_getDevice
@@ -1006,17 +1127,45 @@ class XPUDriver(DriverBase):
         return ty_to_cpp(ty)
 
     def get_benchmarker(self):
+        return self._grf_matched_do_bench
+
+    def _grf_matched_do_bench(self, fn, *args, **kwargs):
+        """Flush L2 in the GRF mode of the first timed kernel, so its runs pay no GRF-mode switch (#8465)."""
         from triton.testing import do_bench
-        return do_bench
+
+        state = self._benchmark_state
+        saved = state.flush_grf_mode, state.launched_grf_modes  # a benchmark can run inside another one
+        state.launched_grf_modes = []
+        try:
+            return do_bench(fn, *args, **kwargs)
+        finally:
+            state.flush_grf_mode, state.launched_grf_modes = saved
 
     def get_empty_cache_for_benchmark(self):
         import torch
+
+        state = self._benchmark_state
+        if state.launched_grf_modes is not None:
+            # `do_bench` gets here once, after its first run of the kernel and before it estimates the run time.
+            launched, state.launched_grf_modes = state.launched_grf_modes, None
+            state.flush_grf_mode = launched[0] if launched else "default"
 
         # We maintain a buffer of 256 MB that we clear
         # before each kernel call to make sure that the L2 cache
         # doesn't contain any input data before the run
         cache_size = 256 * 1024 * 1024
-        return torch.empty(int(cache_size // 4), dtype=torch.int, device='xpu')
+        cache = torch.empty(int(cache_size // 4), dtype=torch.int, device='xpu')
+        if state.flush_grf_mode != "default":
+            # Compile the flush kernel now, so that its compile time does not end up in that estimate.
+            self.clear_cache(cache)
+        return cache
 
     def clear_cache(self, cache):
-        cache.zero_()
+        grf_mode = self._benchmark_state.flush_grf_mode
+        if grf_mode == "default" or _has_launch_hooks():
+            # A launch hook (for example the profiler) would treat the flush kernel as a kernel of the user.
+            cache.zero_()
+        else:
+            block = 1024
+            _zero_fill_kernel()[(triton.cdiv(cache.numel(), block), )](cache, cache.numel(), BLOCK=block,
+                                                                       grf_mode=grf_mode)

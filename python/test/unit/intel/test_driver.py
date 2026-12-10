@@ -1,11 +1,17 @@
+import collections
 import gc
+import importlib.abc
 import importlib.metadata
 import io
+import json
 import os
 import re
 import shutil
+import subprocess
 import sys
+import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import torch
@@ -15,13 +21,15 @@ import triton.language as tl
 import pathlib
 
 from elftools.elf.elffile import ELFFile
+from triton import knobs
 from triton.runtime.driver import driver
 from triton._internal_testing import xpu_properties
 from triton.backends.intel import extension_utils
 from triton.backends.intel.compiler import REBUILD_SPILL_BYTES_PER_THREAD
 from triton.backends.compiler import GPUTarget
+from triton.backends.intel import build as intel_build
 from triton.backends.intel import compiler as intel_compiler
-from triton.backends.intel.driver import find_sycl_icpx, has_bf16_fpext, has_spirv_2d_block_io
+from triton.backends.intel.driver import _grf_mode_of, find_sycl_icpx, has_bf16_fpext, has_spirv_2d_block_io
 from triton.backends.intel.errors import IntelGPUError
 from triton.runtime.errors import OutOfResources
 
@@ -61,18 +69,19 @@ def test_auto_grf(device, monkeypatch, capfd, fresh_knobs):
     assert retried.group(1) == selected.group(1)
 
 
-def test_packed_metadata_reflects_auto_grf_retry(device, monkeypatch, capfd, fresh_knobs):
-    """`packed_metadata` must track the GRF mode `load_binary` actually settled on.
+def test_kernel_args_dump_reflects_auto_grf_retry(device, monkeypatch, capfd, tmp_path, fresh_knobs):
+    """The kernel argument dump must record the GRF mode `load_binary` actually settled on.
 
-    `__getitem__` launches with `packed_metadata`, and `serialize_args` (the
-    TritonKernelRunner repro dump) reads `build_flags` off that same object, not off
-    `metadata`. If the two fall out of sync after a JIT auto-GRF retry (issue
-    #5529), the dumped repro replays the pre-retry, un-escalated flags and can
-    build a different binary than the one Triton actually ran.
+    The dump is the TritonKernelRunner repro: if it kept the requested flags after a JIT
+    auto-GRF retry (issue #5529), the repro would replay the pre-retry, un-escalated
+    flags and could build a different binary than the one Triton actually ran.
     """
     fresh_knobs.intel.gen_native_code = False
     monkeypatch.setenv("TRITON_DEBUG", "1")
-    BLOCK = 1024 * 32 if xpu_properties()["max_grf_mode"] == "512" else 1024 * 8
+    monkeypatch.setenv("TRITON_XPU_ENABLE_DUMP_KERNEL_ARGS", "1")
+    monkeypatch.setenv("TRITON_XPU_DUMP_KERNEL_ARGS_DIR", str(tmp_path))
+    max_grf_mode = xpu_properties()["max_grf_mode"]
+    BLOCK = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
     z_tri = torch.empty(BLOCK, dtype=torch.int32, device=device)
 
     @triton.jit
@@ -82,10 +91,12 @@ def test_packed_metadata_reflects_auto_grf_retry(device, monkeypatch, capfd, fre
         result = tl.sum(a, axis=0, keep_dims=True)
         tl.store(z + off, a + result)
 
-    k = _kernel[(1, )](z_tri, BLOCK=BLOCK, num_warps=2)
+    _kernel[(1, )](z_tri, BLOCK=BLOCK, num_warps=2)
 
     assert "retrying with large GRF mode" in capfd.readouterr().out
-    assert k.packed_metadata.build_flags == k.metadata.build_flags
+    large_grf_flag = f"-cl-intel-{max_grf_mode}-GRF-per-thread"
+    [dump] = tmp_path.glob("*/args_data.json")
+    assert large_grf_flag in json.loads(dump.read_text())["build_flags"]
 
 
 @pytest.mark.parametrize("warp_size", [16, 32])
@@ -212,6 +223,40 @@ def test_n_spills_zero_without_spills(device):
     assert kernel.n_spills == 0
 
 
+def test_build_impl_gets_upstream_arguments(monkeypatch, tmp_path: pathlib.Path):
+    """`knobs.build.impl` is called with upstream's six arguments, so an impl written for upstream works."""
+    calls = []
+    monkeypatch.setattr(triton.knobs.build, "impl", lambda *args: calls.append(args) or "impl.so")
+    args = ("mod", "mod.cpp", str(tmp_path), ["lib_dir"], ["include_dir"], ["lib"])
+    assert intel_build._build(*args, ["-DFLAG"]) == "impl.so"
+    assert calls == [args]
+
+
+def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
+    """`CXX` naming the SYCL compiler still gets `-fsycl`, the caller's `ccflags` are left alone, and torch isn't
+    imported."""
+    monkeypatch.setitem(sys.modules, "torch", None)
+    icpx = str(tmp_path / "icpx")
+    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: icpx if cmd in ("icpx", icpx) else None)
+    monkeypatch.setenv("CXX", icpx)
+    monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    cmds = []
+    monkeypatch.setattr(intel_build.subprocess, "run", lambda cmd, **kwargs: cmds.append(cmd))
+    ccflags = ["-DFLAG"]
+    intel_build._build("mod", "mod.cpp", str(tmp_path), [], [], [], ccflags)
+    assert cmds[0][0] == icpx and "-fsycl" in cmds[0], cmds
+    assert ccflags == ["-DFLAG"]
+
+
+def test_helper_loads_from_warm_cache_in_fresh_process(tmp_path: pathlib.Path):
+    """A helper loads in a process that hasn't imported torch, from a cold and then a warm cache. On Windows, with
+    `icpx` or `ONEAPI_ROOT`, only PyTorch makes the SYCL runtime DLL loadable, and a warm cache skips the build."""
+    code = f"import triton; from {extension_utils.__name__} import _get_extension_checker; _get_extension_checker()"
+    env = {**os.environ, "TRITON_CACHE_DIR": str(tmp_path)}
+    for _ in ("cold", "warm"):
+        subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
 @pytest.fixture
 def no_icpx(monkeypatch):
     """Hide `icpx`, which `find_sycl_icpx` checks first and would return early on."""
@@ -251,6 +296,8 @@ def test_find_sycl_skips_oneapi_root(monkeypatch, no_icpx, recwarn, tmp_path: pa
     warned = [str(w.message) for w in recwarn]
     if warns:
         assert any("does not provide SYCL" in m for m in warned), f"half an install was skipped silently: {warned}"
+        # The warning points at the code that looked for SYCL, not into the driver.
+        assert [w.filename for w in recwarn if "does not provide SYCL" in str(w.message)] == [__file__]
     else:
         assert not warned, f"unexpected warnings: {warned}"
 
@@ -415,7 +462,19 @@ def test_load_binary_error_device_error(device, tmp_path: pathlib.Path):
                                             device_count)
 
 
-def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
+class _BlockModule(importlib.abc.MetaPathFinder):
+
+    def __init__(self, name):
+        self.name = name
+
+    def find_spec(self, name, path=None, target=None):
+        if name == self.name:
+            raise ModuleNotFoundError(f"blocked: {name}")
+        return None
+
+
+@pytest.mark.parametrize("errors_importable", [False, True])
+def test_load_binary_error_kernel_error(errors_importable, device, tmp_path: pathlib.Path, monkeypatch):
     ir = """
     module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.support_bf16_conversion, ttig.support_dpas, ttig.support_sg_2d_block, ttig.target_arch = "spir64"} {
       tt.func public @empty_func() {
@@ -429,6 +488,11 @@ def test_load_binary_error_kernel_error(device, tmp_path: pathlib.Path):
     kernel = triton.compile(str(temp_file))
 
     device = driver.active.get_current_device()
+
+    if not errors_importable:
+        # `driver.c` raises the class `driver.py` hands it, so the backend's package name does not matter.
+        monkeypatch.delitem(sys.modules, IntelGPUError.__module__)
+        monkeypatch.setattr(sys, "meta_path", [_BlockModule(IntelGPUError.__module__), *sys.meta_path])
 
     with pytest.raises(IntelGPUError, match=r".*ZE_RESULT_ERROR_INVALID_KERNEL_NAME.*"):
         _ = driver.active.utils.load_binary("invalid name", kernel.kernel, kernel.metadata.shared,
@@ -505,6 +569,195 @@ def test_kernel_handle_valid_while_module_alive(device):
     run(1, 1, 1, stream, function, metadata, None, None, None, x)
     assert x.item() == 1
     del module
+
+
+def _backend_driver_module():
+    # In tree triton.backends.intel.driver; out of tree the extension's own package.
+    return sys.modules[type(driver.active.utils).__module__]
+
+
+@pytest.mark.parametrize("grf_mode", ["default", "256"])
+@pytest.mark.parametrize("generate_native_code", [False, True], ids=["spv", "zebin"])
+def test_load_binary_completes_core_call(device, monkeypatch, generate_native_code, grf_mode, fresh_knobs):
+    """Upstream's core creates the launcher and then calls `load_binary(name, kernel, shared, device)`. The backend
+    completes that call from the metadata the launcher recorded: the loader gets what the fork's core passes."""
+    fresh_knobs.intel.gen_native_code = False
+
+    @triton.jit
+    def _completed_kernel(x_ptr):
+        tl.store(x_ptr, 1)
+
+    x = torch.zeros(1, dtype=torch.int32, device=device)
+    kernel = _completed_kernel.warmup(x, grid=(1, ), grf_mode=grf_mode, generate_native_code=generate_native_code)
+    metadata = kernel.metadata
+    device = driver.active.get_current_device()
+    launcher = driver.active.launcher_cls(kernel.src, metadata)
+    shared = getattr(launcher, "shared", metadata.shared)
+
+    loader = driver.active.utils.load_binary.__self__.shared_library
+    received = []
+    c_load_binary = loader.load_binary
+
+    def recording_load_binary(args):
+        received.append(args)
+        return c_load_binary(args)
+
+    monkeypatch.setattr(loader, "load_binary", recording_load_binary)
+    _, _, n_regs, n_spills, n_max_threads = driver.active.utils.load_binary(kernel.name, kernel.kernel, shared, device)
+
+    build_flags = metadata.zebin_build_flags if generate_native_code else metadata.build_flags
+    full = (kernel.name, kernel.kernel, shared, build_flags, not metadata.generate_native_code, device,
+            metadata.max_grf_mode)
+    assert received == [full]
+    assert kernel.name not in _backend_driver_module()._launcher_metadata.pending
+    assert driver.active.utils.load_binary(*full)[2:] == (n_regs, n_spills, n_max_threads)
+
+
+def test_load_binary_core_call_needs_launcher(device):
+    """Without a launcher created on this thread, core's four-argument call raises instead of guessing."""
+
+    @triton.jit
+    def _kernel_without_launcher(x_ptr):
+        tl.store(x_ptr, 1)
+
+    x = torch.zeros(1, dtype=torch.int32, device=device)
+    kernel = _kernel_without_launcher.warmup(x, grid=(1, ))
+    device = driver.active.get_current_device()
+
+    with pytest.raises(RuntimeError, match="no compile metadata"):
+        driver.active.utils.load_binary(kernel.name, kernel.kernel, kernel.metadata.shared, device)
+
+
+def test_load_binary_core_call_uses_this_threads_launcher(device):
+    """The launcher's record is per thread: core's call on another thread raises, and the creating thread's call
+    still completes from it."""
+
+    @triton.jit
+    def _kernel_across_threads(x_ptr):
+        tl.store(x_ptr, 1)
+
+    x = torch.zeros(1, dtype=torch.int32, device=device)
+    kernel = _kernel_across_threads.warmup(x, grid=(1, ))
+    args = (kernel.name, kernel.kernel, kernel.metadata.shared, driver.active.get_current_device())
+    driver.active.launcher_cls(kernel.src, kernel.metadata)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pytest.raises(RuntimeError, match="no compile metadata"):
+            pool.submit(driver.active.utils.load_binary, *args).result()
+    driver.active.utils.load_binary(*args)
+
+
+def test_concurrent_loads_record_their_own_build_flags(device, fresh_knobs):
+    """Each loaded kernel keeps the flags its load settled on, also while other threads load: a spilling kernel gets
+    the auto-GRF retry's flag, a non-spilling kernel keeps its compile flags."""
+    fresh_knobs.intel.gen_native_code = False
+    max_grf_mode = xpu_properties()["max_grf_mode"]
+    BLOCK = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
+    large_grf_flag = f"-cl-intel-{max_grf_mode}-GRF-per-thread"
+
+    @triton.jit
+    def _spilling_kernel(z, BLOCK: tl.constexpr):
+        off = tl.arange(0, BLOCK)
+        a = tl.load(z + off)
+        tl.store(z + off, a + tl.sum(a, axis=0, keep_dims=True))
+
+    z = torch.empty(BLOCK, dtype=torch.int32, device=device)
+    spilling = _spilling_kernel.warmup(z, BLOCK=BLOCK, grid=(1, ), num_warps=2)
+    plain = _add_one.warmup(z, grid=(1, ))
+    assert large_grf_flag not in spilling.metadata.build_flags
+
+    def load(kernel):
+        driver.active.launcher_cls(kernel.src, kernel.metadata)
+        module, function, *_ = driver.active.utils.load_binary(kernel.name, kernel.kernel, kernel.metadata.shared,
+                                                               driver.active.get_current_device())
+        # `function` is valid while `module` is alive.
+        return driver.active.utils.get_build_flags(function)
+
+    kernels = [spilling, plain] * 8
+    with ThreadPoolExecutor(max_workers=len(kernels)) as pool:
+        flags = list(pool.map(load, kernels))
+    assert all(large_grf_flag in f for f in flags[::2]), flags
+    assert flags[1::2] == [plain.metadata.build_flags] * 8
+
+
+def _spilling_kernel(device):
+    """A new kernel, so that its first launch loads it, whose default-GRF build spills enough to be rebuilt."""
+
+    @triton.jit
+    def _spilling_sum(z, BLOCK: tl.constexpr):
+        off = tl.arange(0, BLOCK)
+        a = tl.load(z + off)
+        tl.store(z + off, a + tl.sum(a, axis=0, keep_dims=True))
+
+    max_grf_mode = xpu_properties()["max_grf_mode"]
+    block = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
+    z = torch.zeros(block, dtype=torch.int32, device=device)
+    return _spilling_sum, z, block, f"-cl-intel-{max_grf_mode}-GRF-per-thread"
+
+
+@pytest.fixture
+def launched_grf_modes():
+    state = driver.active._benchmark_state
+    state.launched_grf_modes = []
+    yield state.launched_grf_modes
+    state.launched_grf_modes = None
+
+
+@pytest.mark.parametrize("disable_igc_opt", [False, True])
+def test_build_flags_agree_across_binary_kinds(device, monkeypatch, tmp_path, launched_grf_modes, disable_igc_opt,
+                                               fresh_knobs):
+    """A spilling kernel is rebuilt with more GRFs by `make_zebin` (zebin) or by `load_binary` (SPIR-V). Either way
+    `metadata.build_flags` keeps the requested flags, and the loaded kernel, the kernel-argument dump and the GRF mode
+    the benchmarker flushes L2 in see the same rebuilt flags."""
+    fresh_knobs.intel.gen_native_code = False
+    # Through the environment, which the compile cache key covers.
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_IGC_OPT", "1" if disable_igc_opt else "0")
+    monkeypatch.setenv("TRITON_XPU_ENABLE_DUMP_KERNEL_ARGS", "1")
+    _spilling_sum, z, block, large_grf_flag = _spilling_kernel(device)
+    kernels, settled = {}, set()
+    for native in (False, True):
+        monkeypatch.setenv("TRITON_XPU_DUMP_KERNEL_ARGS_DIR", str(tmp_path / str(native)))
+        kernels[native] = _spilling_sum[(1, )](z, BLOCK=block, num_warps=2, generate_native_code=native)
+        [dump] = (tmp_path / str(native)).glob("*/args_data.json")
+        settled.add(json.loads(dump.read_text())["build_flags"])
+        settled.add(driver.active.utils.get_build_flags(kernels[native].function))
+    spv, zebin = kernels[False], kernels[True]
+    assert settled == {zebin.metadata.zebin_build_flags}
+    assert spv.metadata.build_flags == zebin.metadata.build_flags
+    assert large_grf_flag not in spv.metadata.build_flags
+    assert large_grf_flag in zebin.metadata.zebin_build_flags
+    assert launched_grf_modes == [xpu_properties()["max_grf_mode"]] * 2
+
+
+def test_load_hook_retry_keeps_settled_build_flags(device, launched_grf_modes, fresh_knobs):
+    """When the load end hook fails, core retries it with a new launcher and without loading again: the launches still
+    see the flags of the build that was loaded, and the record that launcher leaves does not reach the next load."""
+    fresh_knobs.intel.gen_native_code = False
+    _spilling_sum, z, block, large_grf_flag = _spilling_kernel(device)
+    calls = []
+
+    def fail_once(*args):
+        calls.append(args[0])
+        if len(calls) == 1:
+            raise ValueError("load hook failed")
+
+    hooks = triton.knobs.runtime.kernel_load_end_hook
+    hooks.add(fail_once)
+    try:
+        with pytest.raises(ValueError, match="load hook failed"):
+            _spilling_sum[(1, )](z, BLOCK=block, num_warps=2)
+        kernel = _spilling_sum[(1, )](z, BLOCK=block, num_warps=2)
+    finally:
+        hooks.remove(fail_once)
+    assert calls == [kernel.module] * 2
+    assert large_grf_flag in driver.active.utils.get_build_flags(kernel.function)
+    assert launched_grf_modes == [xpu_properties()["max_grf_mode"]]
+
+    # A kernel with the same name replaces the record and loads with its own flags.
+    small = _spilling_sum[(1, )](z, BLOCK=16, num_warps=2)
+    assert small.name == kernel.name
+    assert driver.active.utils.get_build_flags(small.function) == small.metadata.build_flags
+    assert kernel.name not in _backend_driver_module()._launcher_metadata.pending
 
 
 def test_wait_on_sycl_queue_error(device):
@@ -661,3 +914,294 @@ def test_sycl_global_range_overflow(device):
     add_kernel[grid](x, x, output, n_elements, 16)
 
     torch.testing.assert_close(output.cpu(), (x + x).cpu(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("grf_mode", ["default", "256"])
+def test_clear_cache_grf_mode(device, grf_mode):
+    drv = driver.active
+    cache = drv.get_empty_cache_for_benchmark()
+    cache.fill_(1)
+    state = drv._benchmark_state
+    state.flush_grf_mode = grf_mode
+    state.launched_grf_modes = []
+    try:
+        drv.clear_cache(cache)
+        launched = state.launched_grf_modes
+    finally:
+        state.flush_grf_mode = "default"
+        state.launched_grf_modes = None
+    # The default flush is not a Triton kernel; any other one has to be launched in the requested mode.
+    assert launched == ([] if grf_mode == "default" else [grf_mode])
+    assert int(torch.count_nonzero(cache)) == 0
+
+
+def test_benchmarker_return_types(device):
+    x = torch.zeros(1024, device=device)
+    bench = driver.active.get_benchmarker()
+    assert len(bench(lambda: x.add_(1), quantiles=(0.5, 0.2, 0.8))) == 3
+    assert isinstance(bench(lambda: x.add_(1)), float)
+    assert isinstance(bench(lambda: x.add_(1), return_mode="all"), list)
+
+
+def _flush_grf_modes_used(monkeypatch, fn):
+    drv = driver.active
+    used = set()
+    clear_cache = drv.clear_cache
+
+    def recording_clear_cache(cache):
+        used.add(drv._benchmark_state.flush_grf_mode)
+        clear_cache(cache)
+
+    monkeypatch.setattr(drv, "clear_cache", recording_clear_cache)
+    drv.get_benchmarker()(fn)
+    return used
+
+
+@pytest.mark.parametrize("grf_mode", ["default", "256"])
+def test_benchmarker_flushes_in_kernel_grf_mode(device, monkeypatch, grf_mode):
+    # A flush in another GRF mode would charge every timed run a GRF-mode switch (#8465).
+
+    @triton.jit
+    def add_one(x_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        tl.store(x_ptr + offs, tl.load(x_ptr + offs) + 1)
+
+    x = torch.zeros(1024, device=device)
+    assert _flush_grf_modes_used(monkeypatch, lambda: add_one[(1, )](x, BLOCK=1024, grf_mode=grf_mode)) == {grf_mode}
+
+
+def test_benchmarker_flushes_in_auto_upgraded_grf_mode(device, monkeypatch):
+    # The kernel of test_auto_grf spills on the default GRF mode and is rebuilt with more GRF.
+    max_grf_mode = xpu_properties()["max_grf_mode"]
+    BLOCK = 1024 * 32 if max_grf_mode == "512" else 1024 * 8
+    z = torch.zeros(BLOCK, dtype=torch.int32, device=device)
+
+    @triton.jit
+    def _kernel(z, BLOCK: tl.constexpr):
+        off = tl.arange(0, BLOCK)
+        a = tl.load(z + off)
+        result = tl.sum(a, axis=0, keep_dims=True)
+        tl.store(z + off, a + result)
+
+    used = _flush_grf_modes_used(monkeypatch, lambda: _kernel[(1, )](z, BLOCK=BLOCK, num_warps=2))
+    assert used == {max_grf_mode}
+
+
+@pytest.mark.parametrize("grf_mode, warm", [("default", False), ("256", True)])
+def test_benchmarker_warms_up_flush_before_estimate(device, monkeypatch, grf_mode, warm):
+    # Compiling the flush kernel inside the run time estimate of `do_bench` would make it time the kernel once.
+
+    @triton.jit
+    def add_one(x_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        tl.store(x_ptr + offs, tl.load(x_ptr + offs) + 1)
+
+    drv = driver.active
+    x = torch.zeros(1024, device=device)
+    events = []
+    clear_cache = drv.clear_cache
+
+    def run():
+        events.append("run")
+        add_one[(1, )](x, BLOCK=1024, grf_mode=grf_mode)
+
+    def recording_clear_cache(cache):
+        events.append("flush")
+        clear_cache(cache)
+
+    monkeypatch.setattr(drv, "clear_cache", recording_clear_cache)
+    drv.get_benchmarker()(run)
+    assert events[:4] == ["run", "flush", "flush", "run"] if warm else events[:3] == ["run", "flush", "run"]
+
+
+@pytest.mark.parametrize("grf_mode, build_flags, expected", [
+    ("default", "", "default"),
+    ("default", " -cl-intel-256-GRF-per-thread", "256"),
+    ("default", " -cl-intel-512-GRF-per-thread", "512"),
+    ("default", " -cl-intel-192-GRF-per-thread", "192"),
+    ("default", " -cl-opt-disable -cl-intel-256-GRF-per-thread", "256"),
+    ("auto", "", "default"),
+    ("auto", " -cl-intel-enable-auto-large-GRF-mode", "default"),
+    ("128", "", "128"),
+    ("160", "", "160"),
+    ("192", "", "192"),
+    ("256", "", "256"),
+    ("256", " -cl-intel-256-GRF-per-thread", "256"),
+    ("512", "", "512"),
+])
+def test_grf_mode_of(grf_mode, build_flags, expected):
+    assert _grf_mode_of(grf_mode, build_flags) == expected
+
+
+def test_benchmarker_concurrent_threads(device, monkeypatch):
+    # Two threads benchmark kernels in different GRF modes at the same time; each has to flush in its own mode.
+
+    @triton.jit
+    def add_one(x_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        tl.store(x_ptr + offs, tl.load(x_ptr + offs) + 1)
+
+    drv = driver.active
+    xs = {grf_mode: torch.zeros(1024, device=device) for grf_mode in ("default", "256")}
+    for grf_mode, x in xs.items():
+        add_one[(1, )](x, BLOCK=1024, grf_mode=grf_mode)  # compile before the threads start
+
+    used = collections.defaultdict(set)
+    clear_cache = drv.clear_cache
+
+    def recording_clear_cache(cache):
+        used[threading.current_thread().name].add(drv._benchmark_state.flush_grf_mode)
+        clear_cache(cache)
+
+    monkeypatch.setattr(drv, "clear_cache", recording_clear_cache)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def benchmark(grf_mode):
+        first_run = True
+
+        def run():
+            nonlocal first_run
+            if first_run:
+                first_run = False
+                barrier.wait(timeout=60)  # both threads are recording by now
+            add_one[(1, )](xs[grf_mode], BLOCK=1024, grf_mode=grf_mode)
+
+        try:
+            drv.get_benchmarker()(run)
+        except Exception as e:
+            errors.append(e)
+            barrier.abort()  # do not leave the other thread waiting for this one
+
+    threads = [threading.Thread(target=benchmark, args=(grf_mode, ), name=grf_mode) for grf_mode in xs]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+    assert dict(used) == {"default": {"default"}, "256": {"256"}}
+
+
+def test_benchmarker_nested(device, monkeypatch):
+    # A benchmark started inside another one must neither change what the outer one flushes in nor leave state behind.
+
+    @triton.jit
+    def add_one(x_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        tl.store(x_ptr + offs, tl.load(x_ptr + offs) + 1)
+
+    drv = driver.active
+    x = torch.zeros(1024, device=device)
+    add_one[(1, )](x, BLOCK=1024)
+    add_one[(1, )](x, BLOCK=1024, grf_mode="256")
+
+    used = []
+    clear_cache = drv.clear_cache
+
+    def recording_clear_cache(cache):
+        used.append(drv._benchmark_state.flush_grf_mode)
+        clear_cache(cache)
+
+    monkeypatch.setattr(drv, "clear_cache", recording_clear_cache)
+    inner_done = False
+
+    def run():
+        nonlocal inner_done
+        if not inner_done:
+            inner_done = True
+            drv.get_benchmarker()(lambda: add_one[(1, )](x, BLOCK=1024))
+        add_one[(1, )](x, BLOCK=1024, grf_mode="256")
+
+    drv.get_benchmarker()(run)
+    assert used[0] == "default"  # the inner benchmark
+    assert used[-1] == "256"  # the outer one
+    assert drv._benchmark_state.flush_grf_mode == "default"
+    assert drv._benchmark_state.launched_grf_modes is None
+
+
+def test_clear_cache_flush_kernel_is_hidden_from_launch_hooks(device):
+    # A launch hook (for example the profiler) would treat the flush kernel as a kernel of the user.
+    drv = driver.active
+    cache = drv.get_empty_cache_for_benchmark()
+    cache.fill_(1)
+    seen = []
+    state = drv._benchmark_state
+    knobs.runtime.launch_enter_hook.add(seen.append)
+    knobs.runtime.launch_exit_hook.add(seen.append)
+    state.flush_grf_mode = "256"
+    try:
+        drv.clear_cache(cache)
+    finally:
+        state.flush_grf_mode = "default"
+        knobs.runtime.launch_enter_hook.remove(seen.append)
+        knobs.runtime.launch_exit_hook.remove(seen.append)
+    assert seen == []
+    assert int(torch.count_nonzero(cache)) == 0
+
+
+def test_benchmarker_restores_state_on_error(device):
+    # Autotuning takes this path for every config that raises `OutOfResources`.
+    drv = driver.active
+
+    def run():
+        raise RuntimeError("config failed")
+
+    with pytest.raises(RuntimeError):
+        drv.get_benchmarker()(run)
+    assert drv._benchmark_state.flush_grf_mode == "default"
+    assert drv._benchmark_state.launched_grf_modes is None
+
+
+def test_kernel_cache_dir_with_remote_cache_manager(tmp_path, fresh_knobs):
+    from triton.backends.intel.driver import kernel_cache_dir
+    from triton.runtime.cache import CacheManager, RemoteCacheManager, get_cache_manager
+
+    class DictRemoteCacheBackend:
+        data = {}
+
+        def __init__(self, key):
+            self.key = key
+
+        def get(self, filenames):
+            return {name: self.data[name] for name in filenames if name in self.data}
+
+        def put(self, filename, data):
+            self.data[filename] = data
+
+    @triton.jit
+    def noop_kernel(x_ptr):
+        tl.store(x_ptr, tl.load(x_ptr))
+
+    fresh_knobs.cache.dir = str(tmp_path)
+    fresh_knobs.cache.manager_class = RemoteCacheManager
+    fresh_knobs.cache.remote_manager_class = DictRemoteCacheBackend
+    DictRemoteCacheBackend.data = {}
+
+    compiled = triton.compile(triton.compiler.ASTSource(fn=noop_kernel, signature={"x_ptr": "*fp32"}))
+    assert not hasattr(compiled.metadata, "cache_dir")
+
+    resolved = kernel_cache_dir(compiled.metadata.hash)
+    assert resolved == get_cache_manager(compiled.metadata.hash)._file_cache_manager.cache_dir
+    assert os.path.isdir(resolved)
+    assert os.path.dirname(resolved) == str(tmp_path)
+
+    class NoLocalDirCacheManager(CacheManager):
+
+        def __init__(self, key):
+            pass
+
+        def get_file(self, filename):
+            return None
+
+        def put(self, data, filename, binary=True):
+            return filename
+
+        def get_group(self, filename):
+            return None
+
+        def put_group(self, filename, group):
+            pass
+
+    fresh_knobs.cache.manager_class = NoLocalDirCacheManager
+    with pytest.raises(RuntimeError, match=compiled.metadata.hash):
+        kernel_cache_dir(compiled.metadata.hash)

@@ -1,0 +1,22 @@
+name: Copied sources
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions: read-all
+
+jobs:
+  copied-sources:
+    name: Copies of upstream files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The report lists the upstream commits that changed an original.
+          fetch-depth: 0
+      - name: Report copies that are behind their original
+        # Not a required check: the PR can land, and the copy is updated separately.
+        run: python3 scripts/check_copied_sources.py --changed-since HEAD^1

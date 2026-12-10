@@ -77,6 +77,9 @@ def warps_per_cta(layout):
 
 layouts = [
     BlockedLayout([1, 1], [2, 16], [4, 1], [1, 0]),
+    # 4 lanes along the contiguous dim: the block count, not the 64-byte row, limits 32-bit and 64-bit loads
+    BlockedLayout([1, 1], [8, 4], [4, 1], [1, 0]),
+    BlockedLayout([1, 2], [8, 4], [4, 1], [1, 0]),
     # DPAS layout
     DpasLayout(repeatCount=8, systolic_depth=8, execution_size=16, ops_per_chan=1, threads_per_warp=16,
                warps_per_cta=[1, 4], rep_cluster=[1, 2]),
@@ -289,7 +292,7 @@ def test_block_io_nd(shape, dtype_str, block_io, device, tmp_path: pathlib.Path)
     torch_dtype = getattr(torch, dtype_str)
     support_block_io = xpu_properties()['has_2d_block_io']
 
-    # A column_major load reads along the tile's second-to-last dimension, so that
+    # A transposed load reads along the tile's second-to-last dimension, so that
     # dimension has to vary fastest and, below 32 bits, pack to d32 per lane, or the
     # tile is rejected and never becomes a block load at all.
     transpose = block_io == "column_major"
@@ -300,10 +303,17 @@ def test_block_io_nd(shape, dtype_str, block_io, device, tmp_path: pathlib.Path)
     layout = BlockedLayout(size_per_thread, [1, 2, 16] if rank == 3 else [1, 1, 2, 16],
                            [8, 4, 1] if rank == 3 else [4, 2, 4, 1], order)
 
-    # A column_major load declares the descriptor's inner two dimensions swapped
-    # relative to the loaded tile, so the two types differ and must not be merged. The
+    # A transposed load reads the descriptor block, whose inner two dimensions are
+    # swapped relative to the stored tile, in the layout tt.trans maps to `layout`. The
     # source is twice as deep and read at index `batch`, so that leading stride is both
     # folded into the base pointer and walked by the result layout.
+    perm = list(range(rank - 2)) + [rank - 1, rank - 2]
+
+    def swap(v):
+        return [v[p] for p in perm]
+
+    load_layout = BlockedLayout(swap(layout.sz_per_thread), swap(layout.threads_per_warp), swap(layout.warps_per_cta),
+                                [perm[o] for o in order]) if transpose else layout
     desc_shape = shape[:-2] + [shape[-1], shape[-2]] if transpose else list(shape)
     batch = desc_shape[0]
     src_shape = [2 * batch] + desc_shape[1:]
@@ -319,9 +329,18 @@ def test_block_io_nd(shape, dtype_str, block_io, device, tmp_path: pathlib.Path)
 
     src_type = "x".join(str(s) for s in desc_shape) + f"x{ty}"
     dst_type = "x".join(str(s) for s in shape) + f"x{ty}"
+    load = (f'tt.descriptor_load %src_desc[{refs("src_off")}] {{ttig.block_io = "row_major", padding = 1 : i32}} : '
+            f'!tt.tensordesc<{src_type}> -> tensor<{src_type}, #load_layout>')
+    if transpose:
+        load = (
+            f"%tile = {load}\n            %val = tt.trans %tile {{order = array<i32: {', '.join(map(str, perm))}>}} : "
+            f"tensor<{src_type}, #load_layout> -> tensor<{dst_type}, #layout>")
+    else:
+        load = f"%val = {load}"
 
     ir = f"""
     #layout = {layout}
+    #load_layout = {load_layout}
     module attributes {{{"ttig.support_2d_block_io," if support_block_io else ""} "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = {int(np.prod(warps_per_cta(layout)))} : i32, ttg.target = "xpu", "ttg.threads-per-warp" = {int(np.prod(layout.threads_per_warp))} : i32}} {{
         tt.func public @block_store(%src: !tt.ptr<{ty}> {{tt.divisibility = 16 : i32}}, %dst: !tt.ptr<{ty}> {{tt.divisibility = 16 : i32}}) {{
             {consts("src_dim", src_shape, "i32")}
@@ -332,7 +351,7 @@ def test_block_io_nd(shape, dtype_str, block_io, device, tmp_path: pathlib.Path)
             {consts("dst_off", [0] * rank, "i32")}
 
             %src_desc = tt.make_tensor_descriptor %src, [{refs("src_dim")}], [{refs("src_str")}] : !tt.ptr<{ty}>, !tt.tensordesc<{src_type}>
-            %val = tt.descriptor_load %src_desc[{refs("src_off")}] {{ttig.block_io = "{block_io}", padding = 1 : i32}} : !tt.tensordesc<{src_type}> -> tensor<{dst_type}, #layout>
+            {load}
 
             %dst_desc = tt.make_tensor_descriptor %dst, [{refs("dst_dim")}], [{refs("dst_str")}] : !tt.ptr<{ty}>, !tt.tensordesc<{dst_type}>
             tt.descriptor_store %dst_desc[{refs("dst_off")}], %val {{ttig.block_io = "row_major"}} : !tt.tensordesc<{dst_type}>, tensor<{dst_type}, #layout>

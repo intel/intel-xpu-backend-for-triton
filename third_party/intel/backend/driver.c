@@ -39,33 +39,28 @@
 static std::vector<std::pair<sycl::device, ze_device_handle_t>>
     g_sycl_l0_device_list;
 
-// Cache for IntelGPUError exception class
+// IntelGPUError, set by `set_intel_gpu_error_class`: the backend's package
+// name differs between builds, so it is not imported here by name.
 static PyObject *g_intel_gpu_error_class = nullptr;
 // Cache for OutOfResources exception class (autotune-friendly)
 static PyObject *g_out_of_resources_class = nullptr;
 
+extern "C" EXPORT_FUNC PyObject *set_intel_gpu_error_class(PyObject *cls) {
+  if (cls == nullptr || !PyExceptionClass_Check(cls)) {
+    PyErr_SetString(PyExc_TypeError, "expected an exception class");
+    return NULL;
+  }
+  Py_INCREF(cls);
+  PyObject *prev = g_intel_gpu_error_class;
+  g_intel_gpu_error_class = cls;
+  Py_XDECREF(prev);
+  Py_RETURN_NONE;
+}
+
 static PyObject *getIntelGPUErrorClass() {
-  if (g_intel_gpu_error_class != nullptr) {
-    return g_intel_gpu_error_class;
-  }
-
-  PyObject *module = PyImport_ImportModule("triton.backends.intel.errors");
-  if (module == nullptr) {
-    PyErr_SetString(PyExc_ImportError,
-                    "cannot import triton.backends.intel.errors");
-    return NULL;
-  }
-
-  g_intel_gpu_error_class = PyObject_GetAttrString(module, "IntelGPUError");
-  Py_DECREF(module);
-
-  if (g_intel_gpu_error_class == nullptr) {
-    PyErr_SetString(
-        PyExc_AttributeError,
-        "cannot find IntelGPUError in triton.backends.intel.errors");
-    return NULL;
-  }
-
+  if (g_intel_gpu_error_class == nullptr)
+    PyErr_SetString(PyExc_RuntimeError,
+                    "set_intel_gpu_error_class was not called");
   return g_intel_gpu_error_class;
 }
 
@@ -333,6 +328,8 @@ extern "C" EXPORT_FUNC PyObject *get_device_properties(int device_id) {
 struct KernelInfo {
   sycl::kernel *kernel;
   uint32_t kernel_num_args;
+  // The flags of the build `load_binary` kept, after any auto-GRF retry.
+  std::string build_flags;
 };
 
 // `CompiledKernel.module` owns the bundle and the kernel.
@@ -546,7 +543,10 @@ struct BuildFlags {
       flag = XLARGE_GRF_FLAG;
     else if (std::strcmp(mode, "128") == 0)
       flag = SMALL_GRF_FLAG;
-    build_flags_str = build_flags_str.append(" ").append(flag);
+    // No leading space: the same retry yields `make_zebin`'s flags.
+    if (!build_flags_str.empty())
+      build_flags_str += ' ';
+    build_flags_str += flag;
   }
 };
 
@@ -599,12 +599,6 @@ static BinaryGRFMode getSpirvGRFMode(const uint8_t *binary, size_t size) {
     i += wordCount;
   }
   return {};
-}
-
-static BuildFlags last_build_flag("");
-
-extern "C" EXPORT_FUNC PyObject *get_last_selected_build_flags() {
-  return Py_BuildValue("s", last_build_flag().data());
 }
 
 extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
@@ -829,15 +823,26 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
 
   const uint32_t kernel_num_args =
       fun->get_info<sycl::info::kernel::num_args>();
-  KernelInfo *kernel_info = new KernelInfo{fun, kernel_num_args};
+  KernelInfo *kernel_info = new KernelInfo{fun, kernel_num_args, build_flags()};
 
   auto kernel_py = PyLong_FromVoidPtr(reinterpret_cast<void *>(kernel_info));
   auto module_py =
       PyCapsule_New(reinterpret_cast<void *>(new ModuleInfo{mod, kernel_info}),
                     "triton_xpu_module", freeModule);
-  last_build_flag = build_flags;
   return Py_BuildValue("(NNiii)", module_py, kernel_py, n_regs,
                        spillsToPyInt(n_spills.slotsPerLane()), n_max_threads);
+}
+
+// Like `launch`, valid only while the kernel's module is alive.
+extern "C" EXPORT_FUNC PyObject *get_build_flags(PyObject *py_kernel) {
+  KernelInfo *kernel_info =
+      reinterpret_cast<KernelInfo *>(PyLong_AsVoidPtr(py_kernel));
+  if (kernel_info == nullptr) {
+    if (!PyErr_Occurred())
+      PyErr_SetString(PyExc_ValueError, "null kernel handle");
+    return NULL;
+  }
+  return PyUnicode_FromString(kernel_info->build_flags.c_str());
 }
 
 extern "C" EXPORT_FUNC PyObject *init_devices(PyObject *cap) {
@@ -1693,6 +1698,8 @@ extern "C" EXPORT_FUNC PyObject *launch(PyObject *args) {
 
   if (launchFailed) {
     PyObject *exc_class = getIntelGPUErrorClass();
+    if (!exc_class)
+      PyErr_Clear();
     PyErr_Format(exc_class ? exc_class : PyExc_RuntimeError,
                  "Error during Intel kernel launch: %s", launchError.c_str());
     PyBuffer_Release(&signature);

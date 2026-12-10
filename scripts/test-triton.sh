@@ -819,8 +819,11 @@ run_proton_tests() {
   echo "***************************************************"
   cd $TRITON_PROJ/third_party/proton/test
 
+  # The faulthandler watchdog works while the hung thread holds the GIL, which pytest-timeout's thread method cannot handle.
+  # FIXME: Remove the faulthandler options once CI has PTI 1.3 (expected in oneAPI 2026.3, #9007)
   TRITON_TEST_SUITE=proton \
-    run_pytest_command -vvv test_api.py test_cmd.py test_instrumentation.py test_lib.py test_profile.py test_viewer.py --device xpu -s
+    run_pytest_command -vvv test_api.py test_cmd.py test_instrumentation.py test_lib.py test_profile.py test_viewer.py --device xpu -s \
+    -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
 }
 
 run_tutorial_tests() {
@@ -1103,6 +1106,9 @@ run_sglang_gdn_tests() {
   # Triton kernels of the Qwen3.5 hybrid layers: the GDN projection splits and
   # gated RMSNorm, and the QK norm and sigmoid output gate of the attention
   # layers. sglang-test-fix.patch makes them device-agnostic.
+  # test/manual/layers/test_fused_sigmoid_mul.py is not registered upstream, but
+  # it is the only test of the 3D strided gate qwen3_5.py passes; it already
+  # uses get_device().
   TRITON_TEST_SUITE=sglang_gdn \
     run_pytest_command -vvv \
       test/registered/attention/test_chunk_gated_delta_rule.py \
@@ -1110,6 +1116,7 @@ run_sglang_gdn_tests() {
       test/registered/attention/test_gdn_prefill_layout.py \
       test/registered/kernels/ops/attention/test_gdn_mis_output.py \
       test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py \
+      test/manual/layers/test_fused_sigmoid_mul.py \
       test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
 }
 

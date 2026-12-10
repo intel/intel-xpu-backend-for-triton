@@ -1,3 +1,4 @@
+#include "ir.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/Math/IR/Math.h"
@@ -23,6 +24,7 @@
 #include "intel/include/TritonAnnotateModule/Passes.h"
 #include "intel/include/TritonGENToLLVM/Passes.h"
 #include "intel/include/TritonIntelGPUToLLVM/Passes.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/lib/Target/LLVMIR/LLVMPasses.h"
 #include "intel/lib/TritonIntelGPUTransforms/Pipeliner/PrefetchCostModel.h"
 
@@ -117,8 +119,6 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
                      gpu::intel::createIntelAllocateSharedMemory);
   ADD_PASS_WRAPPER_0("add_remove_layout_conversions",
                      gpu::intel::createTritonIntelGPURemoveLayoutConversions);
-  ADD_PASS_WRAPPER_0("add_optimize_dot_operands",
-                     gpu::intel::createTritonIntelGPUOptimizeDotOperands);
   ADD_PASS_OPTION_WRAPPER_2(
       "add_hoist_layout_conversions",
       gpu::intel::createTritonIntelGPUHoistLayoutConversions, std::string,
@@ -196,6 +196,8 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
   ADD_PASS_OPTION_WRAPPER_1(
       "add_materialize_block_pointer",
       gpu::intel::createTritonIntelGPUMaterializeBlockPointer, bool);
+  ADD_PASS_WRAPPER_0("add_tail_unaligned_width_loads",
+                     gpu::intel::createTritonIntelGPUTailUnalignedWidthLoads);
   ADD_PASS_WRAPPER_0("add_optimize_reduction_locality",
                      gpu::intel::createTritonIntelGPUOptimizeReductionLocality);
   ADD_PASS_WRAPPER_0("add_lower_to_2d_block_load",
@@ -213,6 +215,9 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
   ADD_PASS_WRAPPER_0("add_widen_load_store_encoding",
                      gpu::intel::createTritonIntelGPUWidenLoadStoreEncoding);
   ADD_PASS_WRAPPER_0(
+      "add_share_descriptor_vector_width",
+      gpu::intel::createTritonIntelGPUShareDescriptorVectorWidth);
+  ADD_PASS_WRAPPER_0(
       "add_rewrite_tensor_descriptor_gather_scatter",
       gpu::intel::createTritonIntelGPURewriteDescriptorGatherScatter);
 }
@@ -229,7 +234,68 @@ void init_triton_intel_passes_arith(py::module_ &&m) {
         });
 }
 
+namespace {
+// A Gluon layout as a nested tuple the Gluon `intel` module turns into its
+// Python classes (`layout_from_desc`), or None when no DPAS layout is involved.
+py::object describeGluonLayout(mlir::Attribute attr) {
+  namespace ttg = mlir::triton::gpu;
+  auto vec = [](llvm::ArrayRef<unsigned> a) {
+    return std::vector<unsigned>(a.begin(), a.end());
+  };
+  if (auto dpas = mlir::dyn_cast<ttg::intel::DpasEncodingAttr>(attr))
+    return py::make_tuple("dpas", dpas.getRepeatCount(),
+                          dpas.getSystolicDepth(), dpas.getExecutionSize(),
+                          dpas.getOpsPerChannel(), vec(dpas.getWarpsPerCTA()),
+                          vec(dpas.getRepCluster()), dpas.getThreadsPerWarp());
+  if (auto slice = mlir::dyn_cast<ttg::SliceEncodingAttr>(attr)) {
+    py::object parent = describeGluonLayout(slice.getParent());
+    return parent.is_none() ? parent
+                            : py::make_tuple("slice", slice.getDim(), parent);
+  }
+  if (auto dot = mlir::dyn_cast<ttg::DotOperandEncodingAttr>(attr)) {
+    py::object parent = describeGluonLayout(dot.getParent());
+    return parent.is_none() ? parent
+                            : py::make_tuple("dotop", dot.getOpIdx(),
+                                             dot.getKWidth(), parent);
+  }
+  return py::none();
+}
+} // namespace
+
 void init_triton_intel(py::module_ &m) {
+  // Gluon: the DPAS layout from its parameters (IntelDPASLayout._to_ir), and
+  // back (describeGluonLayout). The builder is taken as its TritonOpBuilder
+  // base.
+  m.def("get_dpas_layout",
+        [](TritonOpBuilder &self, unsigned repeatCount, unsigned systolicDepth,
+           unsigned executionSize, unsigned opsPerChannel,
+           std::vector<unsigned> &warpsPerCTA,
+           std::vector<unsigned> &repCluster,
+           unsigned threadsPerWarp) -> mlir::Attribute {
+          return mlir::triton::gpu::intel::DpasEncodingAttr::get(
+              self.getContext(), repeatCount, systolicDepth, executionSize,
+              opsPerChannel, warpsPerCTA, repCluster, threadsPerWarp);
+        });
+  m.def("describe_gluon_layout", &describeGluonLayout);
+  m.def("describe_gluon_layout", [](mlir::Value tensor) -> py::object {
+    auto ty = mlir::dyn_cast<mlir::RankedTensorType>(tensor.getType());
+    return ty && ty.getEncoding() ? describeGluonLayout(ty.getEncoding())
+                                  : py::none();
+  });
+
+  // The backend's cache-invalidating environment variables that are set, with
+  // exact values (preserving "1" vs "true" and "" vs unset) for cache keys and
+  // warmup propagation.
+  m.def("get_cache_invalidating_env_vars",
+        []() -> std::map<std::string, std::string> {
+          std::map<std::string, std::string> ret;
+          for (const auto &envVar : intel_env::CACHE_INVALIDATING_ENV_VARS) {
+            if (auto val = intel_env::getRawEnv(envVar))
+              ret[envVar] = std::move(*val);
+          }
+          return ret;
+        });
+
   auto passes = m.def_submodule("passes");
   init_triton_intel_passes_ttir(passes.def_submodule("ttir"));
   init_triton_intel_passes_ttgpuir(passes.def_submodule("ttgpuir"));
@@ -513,6 +579,10 @@ void init_triton_intel(py::module_ &m) {
   // reassociated with the instructions around them.
   static constexpr llvm::StringRef keepFPMathName =
       mlir::triton::TritonGEN::TritonGENDialect::getKeepFPMathAttrName();
+  // Fast math leaves out `ninf`: kernels use -inf on purpose (an online
+  // softmax starts its running max at -inf and masks scores with -inf), and
+  // under `ninf` an instruction with an infinite operand is poison, so LLVM
+  // deletes the masking selects and the first softmax update.
   m.def("set_fast_math",
         [](llvm::Module *mod, bool enableFpFusion, bool fastMath) {
           using namespace llvm;
@@ -526,12 +596,18 @@ void init_triton_intel(py::module_ &m) {
                 FastMathFlags FMF;
                 if (fastMath && !keep) {
                   FMF.setFast(true);
+                  FMF.setNoInfs(false);
                 } else if (enableFpFusion) {
                   if (op->getOpcode() == Instruction::FAdd ||
+                      op->getOpcode() == Instruction::FSub ||
                       op->getOpcode() == Instruction::FMul)
                     FMF.setAllowContract(true);
                 }
                 inst.setFastMathFlags(FMF);
+                // setFastMathFlags only adds flags: also clear a `ninf` set by
+                // a lowering (the fast sin/cos intrinsics are emitted `fast`).
+                if (fastMath && !keep)
+                  inst.setHasNoInfs(false);
               }
             }
           }

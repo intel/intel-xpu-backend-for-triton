@@ -10,8 +10,9 @@ compiled binary is served from the on-disk cache. That is worst for the
 There are three ways a knob can legitimately reach the key, and
 `test_every_intel_knob_is_cache_classified` requires every knob to use one:
 
-1. Its env var is in `CACHE_INVALIDATING_ENV_VARS` (`Tools/Sys/GetEnv.h`).
-   `get_cache_invalidating_env_vars()` reads that set out of the *process
+1. Its env var is in the backend's `CACHE_INVALIDATING_ENV_VARS`
+   (`intel/include/Utils/GetEnv.h`), whose values `XPUBackend.hash()` folds in.
+   `intel.get_cache_invalidating_env_vars()` reads that set out of the *process
    environment*, so this works for a knob read only from Python just as well as
    for one read from C++ -- and `knobs.base_knobs.__set__` mirrors programmatic
    assignment into `os.environ`, so it covers that too. This is the only option
@@ -27,6 +28,8 @@ runtime-only dump switch) belongs in `CACHE_NEUTRAL_KNOBS` with a reason, the
 Python-side counterpart of `CACHE_NEUTRAL_ENV_VARS`.
 """
 
+import os
+
 import pytest
 
 import triton
@@ -34,7 +37,8 @@ import triton.language as tl
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton._internal_testing import is_xpu
-from triton.backends.intel.compiler import XPUOptions
+from triton.backends.intel.compiler import XPUBackend, XPUOptions
+from triton.backends.intel.native import intel
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.runtime import driver
 from triton.runtime.cache import get_cache_key
@@ -137,13 +141,13 @@ def test_every_intel_knob_is_cache_classified():
 def test_knob_env_var_is_cache_invalidating(knob, monkeypatch):
     env_var = knobs.intel.knob_descriptors[knob].key
     monkeypatch.setenv(env_var, "1")
-    assert env_var in get_cache_invalidating_env_vars()
+    assert env_var in intel.get_cache_invalidating_env_vars()
 
 
 @pytest.mark.parametrize("env_var", INVALIDATING_RAW_ENV_VARS)
 def test_raw_env_var_is_cache_invalidating(env_var, monkeypatch):
     monkeypatch.setenv(env_var, "1")
-    assert env_var in get_cache_invalidating_env_vars()
+    assert env_var in intel.get_cache_invalidating_env_vars()
 
 
 @pytest.mark.parametrize("knob, field", sorted(KNOBS_REFLECTED_IN_OPTIONS.items()))
@@ -159,6 +163,15 @@ def test_target_properties_are_hashed():
     assert str(backend.properties) in backend.hash()
 
 
+@pytest.mark.skipif(not is_xpu(), reason="needs an XPU target to build a backend")
+def test_backend_hash_follows_env(monkeypatch):
+    # JITFunction.device_caches keeps one backend per device, so hash() must not be cached.
+    backend = make_backend(driver.active.get_current_target())
+    before = backend.hash()
+    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    assert backend.hash() != before
+
+
 @pytest.mark.skipif(not is_xpu(), reason="needs an XPU target to build a cache key")
 def test_knob_changes_the_compile_cache_key(monkeypatch):
     """End-to-end check that a knob in `INVALIDATING_KNOBS` moves the key.
@@ -171,3 +184,23 @@ def test_knob_changes_the_compile_cache_key(monkeypatch):
     before = _cache_key()
     monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
     assert _cache_key() != before
+
+
+def test_backend_env_vars_preserve_raw_value_and_empty(monkeypatch):
+    monkeypatch.setenv("TRITON_INTEL_ANNOTATE_LATENCIES", "1")
+    assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_ANNOTATE_LATENCIES"] == "1"
+
+    monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "")
+    assert XPUBackend.get_cache_invalidating_env_vars()["TRITON_INTEL_FAST_MATH"] == ""
+    if os.name != "nt":
+        # On Windows CRT _wputenv_s deletes the variable when set to "", so getenv cannot see it.
+        assert intel.get_cache_invalidating_env_vars()["TRITON_INTEL_FAST_MATH"] == ""
+
+    monkeypatch.delenv("TRITON_INTEL_FAST_MATH", raising=False)
+    assert "TRITON_INTEL_FAST_MATH" not in XPUBackend.get_cache_invalidating_env_vars()
+
+
+def test_backend_env_vars_empty_when_native_missing(monkeypatch):
+    from triton.backends.intel import compiler as intel_compiler
+    monkeypatch.setattr(intel_compiler, "intel", None)
+    assert intel_compiler.XPUBackend.get_cache_invalidating_env_vars() == {}

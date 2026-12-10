@@ -80,6 +80,9 @@ public:
   ///
   /// For a nested op, also counts once each value live through an enclosing
   /// region-holding op (used after it, or for a loop, read in it).
+  ///
+  /// At a tt.trans, it and a descriptor load whose only user it is, in its
+  /// block, count once: the two results hold the same registers.
   unsigned pressureAt(Operation *op) const;
 
   /// Returns the peak per-thread register pressure in bytes within the given
