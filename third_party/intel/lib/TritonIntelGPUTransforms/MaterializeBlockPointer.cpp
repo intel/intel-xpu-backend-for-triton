@@ -583,6 +583,27 @@ private:
                   StringAttr::get(op.getContext(),
                                   ttgi::stringifyBlockIOMode(
                                       ttgi::BlockIOMode::ColumnMajor)));
+
+    // Drop tt.flatten on the loop defining a runtime pitch for a nested load,
+    // or fusion moves the stride into an scf.if and loses the pitch (#8687).
+    // A volatile or .cv load never becomes a 2D block load, and a row too
+    // narrow for a runtime pitch can't take one, so neither load drops it.
+    if constexpr (std::is_same_v<OpType, tt::LoadOp>)
+      if (contiguousDim && strideInfo && !ttgi::isVolatileOrCVLoad(op))
+        if (Value pitch = strideInfo->getStrideValue(
+                *contiguousDim == rank - 1 ? rank - 2 : rank - 1)) {
+          Type elemTy =
+              cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
+          int64_t rowBytes = tensorTy.getDimSize(*contiguousDim) *
+                             getIntOrFloatOrPtrBitWidth(elemTy) / 8;
+          auto outer = pitch.getParentRegion()->getParentOfType<scf::ForOp>();
+          auto inner = op->template getParentOfType<scf::ForOp>();
+          // Same check as LowerTo2DBlockLoad for a runtime pitch.
+          if (outer && inner && outer->isProperAncestor(inner) &&
+              ttgi::isBlockPitchSupported(std::nullopt,
+                                          /*hasRuntimeStride=*/true, rowBytes))
+            outer->removeAttr("tt.flatten");
+        }
   }
 
   /// A 2D block message carries a single predicate for the whole tile, so
