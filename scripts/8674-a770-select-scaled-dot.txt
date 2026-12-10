@@ -1,0 +1,5 @@
+# Select file for the A770 unskip runs of #8674 (build-test-gpu.yml select_from_file input):
+# test_scaled_dot (scripts/skiplist/a770/scaled_dot.txt, ~1.7k cases), left out of 8674-a770-select.txt.
+# test_scaled_dot_zero_scale is on no list; it fails in the A770 nightly.
+python/test/unit/language/test_core.py::test_scaled_dot
+python/test/unit/language/test_core.py::test_scaled_dot_zero_scale

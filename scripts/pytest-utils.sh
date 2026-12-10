@@ -64,6 +64,13 @@ pytest() {
         pytest_extra_args+=(
             "--select-from-file=$TRITON_TEST_SELECTFILE"
         )
+        # Same limits as an unskip run without a select file (below): a selected test can hang.
+        if [[ $TEST_UNSKIP = true ]]; then
+            pytest_extra_args+=(
+                "--timeout=500"
+                "--max-worker-restart=500"
+            )
+        fi
     fi
 
     if [[ ! -f $TRITON_TEST_SELECTFILE && -v TRITON_TEST_SUITE && -f $TRITON_TEST_SKIPLIST_DIR/$TRITON_TEST_SUITE.txt ]]; then
