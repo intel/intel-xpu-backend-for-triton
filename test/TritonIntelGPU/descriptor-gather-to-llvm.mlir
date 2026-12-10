@@ -126,6 +126,28 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
+// SG16 blocked layout from the two-address zero-length-vector regression.
+#blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#rows = #ttg.slice<{dim = 1, parent = #blocked}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg16_blocked_four_rows
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi64>
+  // CHECK: triton_gen.sub_group_bitcast_shuffle {{.*}} : vector<1xi64> -> vector<4xi16>
+  // CHECK: llvm.return
+  tt.func public @gather_sg16_blocked_four_rows(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #rows>) -> tensor<64x64xf16, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %c4096 = arith.constant 4096 : i32
+    %c64 = arith.constant 64 : i32
+    %c64_i64 = arith.constant 64 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c4096, %c64], [%c64_i64, %c1_i64] : <f16>, <1x64xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xf16>, tensor<64xi32, #rows>, i32) -> tensor<64x64xf16, #blocked>
+    tt.return %result : tensor<64x64xf16, #blocked>
+  }
+}
+
+// -----
+
 // SG16 chooses i64 or i32 chunks according to the proven mask alignment.
 #mask_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [4, 2], A = [32, 16], B = [16, 32], C = [32, 32]}>
 #mask_dot = #ttg.dot_op<{opIdx = 0, parent = #mask_dpas, kWidth = 1}>
