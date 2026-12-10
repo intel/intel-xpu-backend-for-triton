@@ -35,7 +35,11 @@ def _emulate_xpu_device_queries():
     torch.xpu.is_available = lambda: True
 
 
-if triton.knobs.intel.target_json:
+# Read once: `fresh_knobs` deletes every knob env var for the duration of a test, which would turn the emulation off
+# half way (autograd would take the real path while `Function.apply` stays replaced).
+_OFFLINE = bool(triton.knobs.intel.target_json)
+
+if _OFFLINE:
     _emulate_xpu_device_queries()
 
 _GRAD_FLAG = "_triton_warmup_requires_grad"
@@ -49,7 +53,7 @@ def _requests_grad(name, func, args, kwargs):
     if kwargs and kwargs.get("requires_grad"):
         return True
     if name == "requires_grad_":
-        return len(args) < 2 or bool(args[1])
+        return bool(args[1] if len(args) > 1 else (kwargs or {}).get("requires_grad", True))
     return name == "__set__" and getattr(func, "__self__", None) is _REQUIRES_GRAD and len(args) == 2 and bool(args[1])
 
 
@@ -70,6 +74,10 @@ def _emulated_apply(cls, *args, **kwargs):
     """`Function.apply` without the autograd graph, which needs the XPU runtime to build.
 
     Remembers how to call `backward`, so that `Tensor.backward` on an output can launch the backward kernels.
+
+    Not emulated (no warmed test needs it): a loss that combines the outputs of several Functions only runs the
+    backward of the first one (`_inherit_autograd_node` keeps one node per tensor), and a Function that defines
+    `setup_context` or reads `ctx.needs_input_grad` in `backward` fails, as `forward` is called with the stand-in context.
     """
     from triton._compile_warmup_state import _COMPILE_WARMUP_ACTIVE
 
@@ -86,7 +94,7 @@ def _emulated_apply(cls, *args, **kwargs):
     return outputs
 
 
-if triton.knobs.intel.target_json:
+if _OFFLINE:
     # Installed at import time, as modules bind `Function.apply` when they are imported (`attention = _attention.apply`).
     torch.autograd.Function.apply = classmethod(_emulated_apply)
 
@@ -160,7 +168,7 @@ class _FakeCudaTensorMode(TorchFunctionMode):
         name = getattr(func, "__name__", "")
         # Recording autograd history of a fake tensor needs the XPU runtime, so autograd is emulated instead: a tensor
         # that requires grad is only flagged, and `Function.apply` and `Tensor.backward` call the user's code directly.
-        if triton.knobs.intel.target_json:
+        if _OFFLINE:
             if _requests_grad(name, func, args, kwargs):
                 kwargs = {key: value for key, value in (kwargs or {}).items() if key != "requires_grad"}
                 if name == "__set__":
@@ -179,34 +187,41 @@ class _FakeCudaTensorMode(TorchFunctionMode):
                 if result is None and getattr(args[0], _GRAD_FLAG, False):
                     result = torch.empty_like(args[0])
                 return result
-        # `torch.tensor(data, device=...)` takes a device guard in C++ before the fake mode can intercept it, which
-        # allocates on (or, without a GPU, aborts for) the real device, and so does copying a real tensor there.
-        # Warmup never reads the values, so build only the metadata on the CPU and return an empty fake tensor.
-        if name in ("tensor", "as_tensor") and kwargs and kwargs.get("device") is not None:
-            device = kwargs["device"]
-            if torch.device(device).type != "cpu":
-                host = func(*args, **{**kwargs, "device": None})
-                # Keep the strides: a transposed numpy array gives a transposed tensor, which specializes differently.
-                return torch.empty_strided(host.shape, host.stride(), dtype=host.dtype, device=device)
-        if name == "__getitem__" and len(args) == 2 and isinstance(args[0], self.fake_tensor_type):
-            result = _basic_getitem(args[0], args[1])
-            if result is not None:
-                return result
-        # Writes into a fake tensor cannot matter, as the values are never read, and these two take a device guard.
-        if name in ("__setitem__", "copy_") and isinstance(args[0], self.fake_tensor_type):
-            return args[0] if name == "copy_" else None
-        # Moving to an accelerator copies under a device guard too; a no-op move returns the tensor itself.
-        if name == "to" and isinstance(args[0], torch.Tensor):
-            device, dtype, *_ = torch._C._nn._parse_to(*args[1:], **(kwargs or {}))
-            if device is not None and device.type != "cpu":
-                tensor = args[0]
-                if (tensor.device.type == device.type and device.index in (None, tensor.device.index)
-                        and dtype in (None, tensor.dtype)):
-                    return tensor
-                return torch.empty_strided(tensor.shape, tensor.stride(), dtype=dtype or tensor.dtype, device=device)
-        # Same device guard problem: a non-contiguous tensor is copied under one.
-        if name == "contiguous" and isinstance(args[0], self.fake_tensor_type) and not args[0].is_contiguous():
-            return args[0].clone(memory_format=(kwargs or {}).get("memory_format", torch.contiguous_format))
+        # These need a device guard that fails without a GPU, so they apply to the offline mode only: warmups on a
+        # GPU runner run the real torch calls.
+        if _OFFLINE:
+            # `torch.tensor(data, device=...)` takes a device guard in C++ before the fake mode can intercept it, which
+            # allocates on (or, without a GPU, aborts for) the real device, and so does copying a real tensor there.
+            # Warmup never reads the values, so build only the metadata on the CPU and return an empty fake tensor.
+            if name in ("tensor", "as_tensor") and kwargs and kwargs.get("device") is not None:
+                device = kwargs["device"]
+                if torch.device(device).type != "cpu":
+                    host = func(*args, **{**kwargs, "device": None})
+                    # Keep the strides: a transposed numpy array gives a transposed tensor, which specializes differently.
+                    return torch.empty_strided(host.shape, host.stride(), dtype=host.dtype, device=device)
+            if name == "__getitem__" and len(args) == 2 and isinstance(args[0], self.fake_tensor_type):
+                result = _basic_getitem(args[0], args[1])
+                if result is not None:
+                    return result
+            # Writes into a fake tensor cannot matter, as the values are never read, and these two take a device guard.
+            if name in ("__setitem__", "copy_") and isinstance(args[0], self.fake_tensor_type):
+                return args[0] if name == "copy_" else None
+            # Moving to an accelerator copies under a device guard too; a no-op move returns the tensor itself.
+            if name == "to" and isinstance(args[0], torch.Tensor):
+                device, dtype, _, memory_format = torch._C._nn._parse_to(*args[1:], **(kwargs or {}))
+                if device is not None and device.type != "cpu":
+                    tensor = args[0]
+                    if (tensor.device.type == device.type and device.index in (None, tensor.device.index)
+                            and dtype in (None, tensor.dtype)):
+                        return tensor
+                    # `to` keeps the strides of a dense source, but makes a non-dense one contiguous (`preserve_format`),
+                    # and honours an explicit `memory_format`.
+                    layout = torch.empty_strided(tensor.shape, tensor.stride(), device="meta")
+                    stride = torch.empty_like(layout, memory_format=memory_format or torch.preserve_format).stride()
+                    return torch.empty_strided(tensor.shape, stride, dtype=dtype or tensor.dtype, device=device)
+            # Same device guard problem: a non-contiguous tensor is copied under one.
+            if name == "contiguous" and isinstance(args[0], self.fake_tensor_type) and not args[0].is_contiguous():
+                return args[0].clone(memory_format=(kwargs or {}).get("memory_format", torch.contiguous_format))
         if name == "data_ptr":
             tensor = args[0]
             storage = tensor.untyped_storage()
@@ -227,7 +242,7 @@ class _FakeCudaTensorMode(TorchFunctionMode):
                 result._triton_warmup_truth = name == "all"
             return result
         result = func(*args, **(kwargs or {}))
-        if triton.knobs.intel.target_json and "detach" not in name:
+        if _OFFLINE and "detach" not in name:
             self._inherit_autograd_node(result, args)
         return result
 
@@ -259,7 +274,7 @@ def compile_warmup_only(dispatcher=None):
         if not any(isinstance(value, FakeTensor) for value in args):
             previous_assert_close(*args, **kwargs)
 
-    def fake_do_bench(fn, *args, quantiles=None, return_mode="mean", **kwargs):
+    def fake_do_bench(fn, warmup=25, rep=100, grad_to_none=None, quantiles=None, return_mode="mean"):
         # Timing needs a device and means nothing here; run `fn` once so its launches are captured. The result is a
         # nonzero placeholder, as benchmarks divide by it.
         fn()
@@ -291,7 +306,8 @@ def compile_warmup_only(dispatcher=None):
             previous_getitem = triton.KernelInterface.__getitem__
             previous_assert_close = torch.testing.assert_close
             previous_do_bench = triton.testing.do_bench
-            triton.testing.do_bench = fake_do_bench
+            if _OFFLINE:
+                triton.testing.do_bench = fake_do_bench
             triton.KernelInterface.__getitem__ = lambda kernel, grid: lambda *args, **kwargs: dispatch(
                 kernel, grid, *args, **kwargs)
             torch.testing.assert_close = fake_assert_close

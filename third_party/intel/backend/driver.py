@@ -1030,7 +1030,9 @@ class XPUDriver(DriverBase):
         # Lazily initialize utils to avoid unnecessary XPU runtime invocations.
         # See https://github.com/intel/intel-xpu-backend-for-triton/issues/624
         if name == "utils":
-            # Compiling for the recorded device needs nothing but its properties, and no XPU runtime.
+            # Compiling for the recorded device needs nothing but its properties, and no XPU runtime. The cache keys
+            # match the GPU's only with TRITON_XPU_GEN_NATIVE_CODE=1: otherwise `parse_options` probes the SPIR-V
+            # JIT through Level Zero, which fails without a GPU, and the `allow_*` options differ.
             self.utils = (SimpleNamespace(
                 get_device_properties=lambda device: _load_offline_target()["device_properties"])
                           if knobs.intel.target_json else XPUUtils())
@@ -1113,10 +1115,10 @@ class XPUDriver(DriverBase):
 
     @staticmethod
     def is_active():
-        if knobs.intel.target_json:
-            return True
         if native.error:  # the backend's C++ module could not be loaded (native.py)
             return False
+        if knobs.intel.target_json:
+            return True
         try:
             import torch
             return torch.xpu.is_available()

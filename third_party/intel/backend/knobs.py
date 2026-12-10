@@ -131,6 +131,8 @@ class intel_knobs(base_knobs):
     # Path to a JSON file written by `scripts/dump_xpu_target.py` on a machine with the GPU. When set, the
     # driver reports that device without touching any hardware, so kernels can be compiled (e.g. to pre-warm
     # the compile cache) on a runner that has no GPU. Launching kernels is not supported in this mode.
+    # Set TRITON_XPU_GEN_NATIVE_CODE=1 as well: otherwise `parse_options` runs the SPIR-V JIT probes through
+    # Level Zero, which fail without a GPU, so the `allow_*` options (part of the cache key) differ from the GPU's.
     target_json: env_opt_str = env_opt_str("TRITON_INTEL_TARGET_JSON")
     # SYCL compiler Triton needs to be compatible with when generating kernel launchers
     sycl_compiler: env_opt_str = env_opt_str("TRITON_INTEL_SYCL_COMPILER")
