@@ -129,12 +129,31 @@ The suite also covers the other Triton kernels of the Qwen3.5 hybrid layers
 
 Upstream registers these tests for CUDA or ROCm only and hardcodes `"cuda"`;
 `sglang-test-fix.patch` switches them to `get_device()` and adds
-`register_xpu_ci`. Four of them test paths XPU does not take and are in
-`sglang_gdn.txt`: three need GDN multi-item scoring, which the XPU chunk
-kernel does not implement, and one the prefill conv block table, which
-`gdn_backend.py` only builds on CUDA. `test_gdn_decode_fused_proj_conv.py` is
-left out for the same reason: the fused decode projection/conv kernel needs CUDA
-tensors, and XPU decode falls back to `fused_qkvzba_split_reshape_cat_contiguous`.
+`register_xpu_ci`. It also turns on two GDN paths that upstream keeps off on
+XPU, so that their tests run:
+
+- GDN multi-item scoring (four `test_gdn_mis_output.py` tests). `gdn_triton.py`
+  rejects the mapped output on XPU, although XPU runs the upstream `chunk_fwd_o`
+  that writes it. The XPU `chunk_gated_delta_rule_fwd_h` rejects
+  `inplace_update=False` because it keeps `h` in the state slot between chunks;
+  the patch gives it a private copy of the slots instead. The tests pass int64
+  slots, which `causal_conv1d_fn_xpu` (sgl-kernel-xpu) rejects, so the patch
+  casts them to int32 as the CUDA wrapper does.
+- The prefill conv block table (`test_compact_prefill_conv_matches_rectangular_output_and_cache`),
+  which `gdn_backend.py` builds, and the test checks, only on CUDA. Without
+  sgl-kernel-xpu, XPU runs the same Triton `causal_conv1d_fn`, so the patch
+  turns the table on there. With it (BMG CI), `causal_conv1d_fn_xpu` ignores
+  the table, so the table stays off and the test is skipped. On the Triton
+  path, with 8192 channels and the table shared by 24 layers, it is 1.3-4.2x
+  faster for skewed mixed batches (one long prefill plus 63-255 decodes) on
+  Max 1550 and B580, and about even for the 8-sequence batch of the test.
+
+`test_fused_split_qk_norm_matches_existing_rounding` allows 1 ULP on XPU, like
+its 198-token variant, because the two kernels sum in a different order.
+
+`test_gdn_decode_fused_proj_conv.py` is left out: the fused decode
+projection/conv kernel needs CUDA tensors, and XPU decode falls back to
+`fused_qkvzba_split_reshape_cat_contiguous`.
 
 `test_fused_sigmoid_mul.py` is the exception: it is in `test/manual/`, upstream
 does not register it for any CI, and it already uses `get_device()`, so it needs
@@ -222,7 +241,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 | `--sglang-quant` | 4 passed, 173 subtests | 59s |
 | `--sglang-moe` | 10 passed, 408 subtests | 150s |
 | `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |
-| `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 33 passed, 1 skipped upstream; the other six files: 349 passed, 6 skipped, 1 xfailed | 103s |
+| `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 33 passed, 1 skipped upstream; the other six files: 355 passed, 1 xfailed | 170s |
 | `--sglang-kda` | 16 passed, 7 skipped (6 CUDA-only, 1 ROCm-only) | 1574s |
 | `--sglang-spec` | 1 passed, 19 subtests | 25s |
 | `--sglang-memory` | 2 passed, 120 subtests | 16s |
