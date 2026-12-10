@@ -833,8 +833,8 @@ class _HostDescriptorVariants:
     nothing about the descriptor's shape, padding or TF32 rounding and gets no 2D block I/O. On the first launch with
     new descriptor facts this compiles a variant with the backend's descriptor key (the key the fork's core passes)
     and launches it through the variant's own launcher. A variant that fails to compile or load is not retried, core's
-    kernel runs instead. Consumers that load core's binary themselves get core's kernel, and `warmup()` does not
-    precompile variants.
+    kernel runs instead. Consumers that load core's binary themselves get core's kernel; `warmup()` does not
+    precompile variants, and variant compiles bypass `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`.
     """
 
     def __init__(self, src, metadata, paths):
@@ -855,6 +855,7 @@ class _HostDescriptorVariants:
         fn = getattr(src, "fn", None)
         if native.in_libtriton or fn is None or getattr(src, "ext", None) != "ttir":
             return []
+        # `_intel_desc_variant` prevents recursion if `parse_attr` ever yields no `tt.shape.*`.
         if getattr(src, "_intel_desc_variant", False) or knobs.compilation.override:
             return []
         if not getenv_bool("TRITON_INTEL_HOST_DESC_VARIANTS", True):
@@ -874,7 +875,10 @@ class _HostDescriptorVariants:
             fn_idx = name_to_fn_idx.get(name, sig_idx)
             visit(ty, (sig_idx, ), (fn_idx, ))
         attrs = getattr(src, "attrs", None) or {}
-        return [(arg_p, attr_p) for arg_p, attr_p in paths if not attrs.get(attr_p)]
+        # Match RewriteTensorDescriptorToPointer: a descriptor is keyed only when `tt.shape.*` is present
+        # (e.g. Inductor passes pointer-style `[["tt.divisibility", 16]]` without shape keys).
+        return [(arg_p, attr_p) for arg_p, attr_p in paths if not any(a[0].startswith("tt.shape.")
+                                                                      for a in (attrs.get(attr_p) or ()))]
 
     def select(self, args):
         descs, facts = [], []
@@ -883,7 +887,8 @@ class _HostDescriptorVariants:
             for j in arg_path[1:]:
                 d = d[j]
             descs.append(d)
-            # Must mirror every field read by `XPUBackend.get_tensordesc_specialization`.
+            # Must mirror every field read by `XPUBackend.get_tensordesc_specialization`, except
+            # block_shape, which is part of the tensordesc type in `src.signature`.
             facts += (tuple(d.shape), getattr(d, "padding", None), bool(getattr(d, "round_f32_to_tf32", False)))
         facts = tuple(facts)
         variant = self.by_facts.get(facts, _MISSING)

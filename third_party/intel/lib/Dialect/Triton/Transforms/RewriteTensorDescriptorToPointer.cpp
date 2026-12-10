@@ -1082,15 +1082,26 @@ struct RewriteReducePattern : OpConversionPattern<triton::DescriptorReduceOp> {
 /// feed DescriptorGatherOp, DescriptorScatterOp, or DescriptorReduceOp.
 /// With `requireSameDesc`, every collected load must read `descArg` itself:
 /// an scf.for slot must hold it on entry and on the back-edge, and an scf.if
-/// yield bails out.
-static bool
-descArgFeedsOnlyLoadStore(Value descArg,
-                          SmallVectorImpl<triton::DescriptorLoadOp> &loads,
-                          bool requireSameDesc) {
+/// yield or arith.select bails out.
+/// With `sameRoundDescs` (keyed f32 descriptors with `tt.round_f32_to_tf32`,
+/// no runtime flags), merges are allowed when every descriptor reaching them
+/// is also in `sameRoundDescs`.
+static bool descArgFeedsOnlyLoadStore(
+    Value descArg, SmallVectorImpl<triton::DescriptorLoadOp> &loads,
+    bool requireSameDesc,
+    const SmallPtrSetImpl<Value> *sameRoundDescs = nullptr) {
   SmallVector<Value, 8> worklist;
   SmallPtrSet<Value, 8> visited;
   SmallVector<std::pair<scf::ForOp, unsigned>, 4> tracedForSlots;
+  SmallVector<std::pair<scf::IfOp, unsigned>, 4> tracedIfSlots;
+  SmallVector<arith::SelectOp, 4> tracedSelects;
   worklist.push_back(descArg);
+
+  bool checkAliases = requireSameDesc || sameRoundDescs != nullptr;
+  auto isAllowed = [&](Value v) {
+    return visited.contains(v) ||
+           (sameRoundDescs && sameRoundDescs->contains(v));
+  };
 
   bool hasLoadOrStore = false;
   while (!worklist.empty()) {
@@ -1119,28 +1130,62 @@ descArgFeedsOnlyLoadStore(Value descArg,
         continue;
       }
       if (auto yieldOp = dyn_cast<scf::YieldOp>(user)) {
-        auto forOp = dyn_cast<scf::ForOp>(yieldOp->getParentOp());
-        if (!requireSameDesc) {
-          if (forOp)
-            worklist.push_back(forOp.getResult(use.getOperandNumber()));
+        if (auto forOp = dyn_cast<scf::ForOp>(yieldOp->getParentOp())) {
+          unsigned argIdx = use.getOperandNumber();
+          if (!checkAliases) {
+            worklist.push_back(forOp.getResult(argIdx));
+            continue;
+          }
+          tracedForSlots.push_back({forOp, argIdx});
+          worklist.push_back(forOp.getRegionIterArg(argIdx));
+          worklist.push_back(forOp.getResult(argIdx));
           continue;
         }
-        if (!forOp)
-          return false;
-        unsigned argIdx = use.getOperandNumber();
-        tracedForSlots.push_back({forOp, argIdx});
-        worklist.push_back(forOp.getRegionIterArg(argIdx));
-        worklist.push_back(forOp.getResult(argIdx));
-        continue;
+        if (!checkAliases)
+          continue;
+        if (sameRoundDescs) {
+          if (auto ifOp = dyn_cast<scf::IfOp>(yieldOp->getParentOp())) {
+            unsigned resIdx = use.getOperandNumber();
+            tracedIfSlots.push_back({ifOp, resIdx});
+            worklist.push_back(ifOp.getResult(resIdx));
+            continue;
+          }
+        }
+        return false;
+      }
+      // The inliner's canonicalizer turns a trivial scf.if into arith.select,
+      // so treat it like an scf.if yield.
+      if (auto selectOp = dyn_cast<arith::SelectOp>(user)) {
+        if (!checkAliases)
+          continue;
+        if (sameRoundDescs) {
+          tracedSelects.push_back(selectOp);
+          worklist.push_back(selectOp.getResult());
+          continue;
+        }
+        return false;
       }
       // Unknown op — bail out conservatively.
       return false;
     }
   }
-  if (requireSameDesc) {
+  if (checkAliases) {
     for (auto [forOp, argIdx] : tracedForSlots) {
-      if (!visited.contains(forOp.getInitArgs()[argIdx]) ||
-          !visited.contains(forOp.getYieldedValues()[argIdx]))
+      if (!isAllowed(forOp.getInitArgs()[argIdx]) ||
+          !isAllowed(forOp.getYieldedValues()[argIdx]))
+        return false;
+    }
+    for (auto [ifOp, resIdx] : tracedIfSlots) {
+      if (!ifOp.elseBlock())
+        return false;
+      Value thenV = ifOp.thenYield().getOperand(resIdx);
+      Value elseV = ifOp.elseYield().getOperand(resIdx);
+      if (!isAllowed(thenV) || !isAllowed(elseV))
+        return false;
+    }
+    for (arith::SelectOp selectOp : tracedSelects) {
+      if (!isAllowed(selectOp.getTrueValue()) ||
+          !isAllowed(selectOp.getFalseValue()))
         return false;
     }
   }
@@ -1187,6 +1232,35 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
     // Pending (Value, divisibility) pairs for descriptor stride/ptr attrs.
     SmallVector<std::pair<Value, unsigned>> pendingAttrs;
 
+    // Collect keyed f32 descriptor arguments with tt.round_f32_to_tf32=1 so
+    // merges between two such descriptors can keep native loads.
+    SmallPtrSet<Value, 4> keyedRoundDescs;
+    for (unsigned i : descArgIndices) {
+      auto descTy = cast<triton::TensorDescType>(funcType.getInput(i));
+      auto blockTy = descTy.getSignlessBlockType();
+      if (!blockTy.getElementType().isF32())
+        continue;
+      DictionaryAttr attrs = funcOp.getArgAttrDict(i);
+      if (!attrs)
+        continue;
+      auto rAttr =
+          dyn_cast_or_null<IntegerAttr>(attrs.get("tt.round_f32_to_tf32"));
+      if (!rAttr || !rAttr.getValue().getZExtValue())
+        continue;
+      unsigned r = blockTy.getRank();
+      bool allShapeDiv = true;
+      for (unsigned d = 0; d < r; ++d) {
+        if (!isa_and_nonnull<IntegerAttr>(
+                attrs.get("tt.shape." + std::to_string(d) + ".divisibility"))) {
+          allShapeDiv = false;
+          break;
+        }
+      }
+      if (allShapeDiv)
+        keyedRoundDescs.insert(entryBlock.getArgument(i));
+    }
+    SmallPtrSet<Operation *, 8> roundedLoads;
+
     for (unsigned idx : llvm::reverse(descArgIndices)) {
       auto descType = cast<triton::TensorDescType>(funcType.getInput(idx));
       auto blockType = descType.getSignlessBlockType();
@@ -1224,10 +1298,9 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
                             : triton::PaddingOption::PAD_ZERO;
 
       // TF32 rounding from tt.round_f32_to_tf32 (set by the specialization
-      // system, like tt.padding above). Using the attribute rather than the
-      // runtime i1 argument keeps the flag a compile-time constant, so the
-      // non-rounding path costs nothing instead of paying for a select on
-      // every loaded element.
+      // system, like tt.padding above). When the attribute is present,
+      // rounding is a compile-time constant; otherwise `needRound` branches on
+      // the runtime flag.
       IntegerAttr roundAttr = getIntAttr("tt.round_f32_to_tf32");
       bool roundF32 =
           elemType.isF32() && roundAttr && roundAttr.getValue().getZExtValue();
@@ -1242,11 +1315,14 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
       bool needPad = !keyed && !padAttr && nanCapable;
       bool needRound = !keyed && !roundAttr && elemType.isF32();
 
-      // Ops attached to the loads below are right only for loads that read
-      // this argument, not a value merged with another descriptor.
+      // Runtime-flag ops must only attach to loads of this exact argument; for
+      // compile-time TF32 rounding without runtime flags, merges with other
+      // keyed rounding descriptors can stay native.
       SmallVector<triton::DescriptorLoadOp> loads;
-      if (!descArgFeedsOnlyLoadStore(descArg, loads,
-                                     roundF32 || needPad || needRound))
+      const SmallPtrSetImpl<Value> *sameRound =
+          (roundF32 && !needPad && !needRound) ? &keyedRoundDescs : nullptr;
+      if (!descArgFeedsOnlyLoadStore(descArg, loads, needPad || needRound,
+                                     sameRound))
         continue;
 
       // The frontend (tensor_descriptor_type._flatten_ir_types) places i32
@@ -1313,12 +1389,16 @@ static void synthesizeDescriptorsFromFuncArgs(Operation *moduleOp) {
           triton::PaddingOptionAttr::get(ctx, paddingOpt));
 
       // Replace all uses of the old descriptor arg and erase it.
+      if (keyed && roundF32)
+        keyedRoundDescs.insert(syntheticDesc);
       oldDescArg.replaceAllUsesWith(syntheticDesc);
       entryBlock.eraseArgument(oldDescIdx);
 
       // MakeTensorDescOp has no TF32 flag, round the loaded values instead.
       if (roundF32) {
         for (triton::DescriptorLoadOp load : loads) {
+          if (!roundedLoads.insert(load).second)
+            continue;
           Value x = load.getResult();
           SmallVector<OpOperand *> uses(llvm::make_pointer_range(x.getUses()));
           builder.setInsertionPointAfter(load);

@@ -358,6 +358,93 @@ module {
 
 // CHECK-LABEL: @if_yield_keyed_round
 // CHECK-SAME: %{{[^:]*}}: i1, %[[ROUND0:[^:]*]]: i1, %{{[^:]*}}: i32, %{{[^:]*}}: i32,
+// CHECK-SAME: %{{[^:]*}}: i64, %{{[^:]*}}: i64, %[[P1:[^:]*]]: !tt.ptr<f32>
+// CHECK: %[[D1:.*]] = tt.make_tensor_descriptor %[[P1]]
+// CHECK: %[[A:.*]] = tt.load
+// CHECK: %[[A_RT:.*]] = scf.if %[[ROUND0]]
+// CHECK: %[[B:.*]] = tt.descriptor_load %[[D1]]
+// CHECK: %[[MERGED:.*]]:7 = scf.if
+// CHECK: %[[V:.*]] = tt.load
+// CHECK: %[[V_RT:.*]] = scf.if %[[MERGED]]#6
+// CHECK: tt.return %[[A_RT]], %[[B]], %[[V_RT]]
+
+// -----
+
+// Test that keyed descriptors merged by arith.select, which the inliner's
+// canonicalizer makes of a trivial scf.if, are still synthesized, as in
+// @if_yield_keyed.
+module {
+  tt.func public @select_keyed(
+      %d0: !tt.tensordesc<16x32xf16> {tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s00: i32, %s01: i32, %t00: i64, %t01: i64,
+      %d1: !tt.tensordesc<16x32xf16> {tt.padding = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s10: i32, %s11: i32, %t10: i64, %t11: i64,
+      %c: i1) -> (tensor<16x32xf16>, tensor<16x32xf16>, tensor<16x32xf16>) {
+    %c0 = arith.constant 0 : i32
+    %a = tt.descriptor_load %d0[%c0, %c0] : !tt.tensordesc<16x32xf16> -> tensor<16x32xf16>
+    %b = tt.descriptor_load %d1[%c0, %c0] : !tt.tensordesc<16x32xf16> -> tensor<16x32xf16>
+    %d = arith.select %c, %d0, %d1 : !tt.tensordesc<16x32xf16>
+    %v = tt.descriptor_load %d[%c0, %c0] : !tt.tensordesc<16x32xf16> -> tensor<16x32xf16>
+    tt.return %a, %b, %v : tensor<16x32xf16>, tensor<16x32xf16>, tensor<16x32xf16>
+  }
+}
+
+// CHECK-LABEL: @select_keyed
+// CHECK: %[[D0:.*]] = tt.make_tensor_descriptor
+// CHECK: %[[D1:.*]] = tt.make_tensor_descriptor {{.*}} {padding = 2 : i32}
+// CHECK: %[[A:.*]] = tt.descriptor_load %[[D0]]
+// CHECK: %[[B:.*]] = tt.descriptor_load %[[D1]]
+// CHECK: %[[V:.*]] = tt.load
+// CHECK: tt.return %[[A]], %[[B]], %[[V]]
+
+// -----
+
+// Test that without a key a descriptor merged by arith.select is not
+// synthesized, as in @if_yield_unkeyed.
+module {
+  tt.func public @select_unkeyed(
+      %d0: !tt.tensordesc<16x32xf16>,
+      %s00: i32, %s01: i32, %t00: i64, %t01: i64,
+      %d1: !tt.tensordesc<16x32xf16>,
+      %s10: i32, %s11: i32, %t10: i64, %t11: i64,
+      %c: i1) -> (tensor<16x32xf16>, tensor<16x32xf16>, tensor<16x32xf16>) {
+    %c0 = arith.constant 0 : i32
+    %a = tt.descriptor_load %d0[%c0, %c0] : !tt.tensordesc<16x32xf16> -> tensor<16x32xf16>
+    %b = tt.descriptor_load %d1[%c0, %c0] : !tt.tensordesc<16x32xf16> -> tensor<16x32xf16>
+    %d = arith.select %c, %d0, %d1 : !tt.tensordesc<16x32xf16>
+    %v = tt.descriptor_load %d[%c0, %c0] : !tt.tensordesc<16x32xf16> -> tensor<16x32xf16>
+    tt.return %a, %b, %v : tensor<16x32xf16>, tensor<16x32xf16>, tensor<16x32xf16>
+  }
+}
+
+// CHECK-LABEL: @select_unkeyed
+// CHECK-NOT: tt.make_tensor_descriptor
+// CHECK-NOT: tt.descriptor_load
+// CHECK: tt.return
+
+// -----
+
+// Test that a keyed TF32-rounding descriptor merged by arith.select with one
+// that does not round is not synthesized, as in @if_yield_keyed_round, while
+// the one that does not round keeps its descriptor load.
+module {
+  tt.func public @select_keyed_tf32(
+      %d0: !tt.tensordesc<16x32xf32> {tt.round_f32_to_tf32 = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s00: i32, %s01: i32, %t00: i64, %t01: i64,
+      %d1: !tt.tensordesc<16x32xf32> {tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s10: i32, %s11: i32, %t10: i64, %t11: i64,
+      %c: i1) -> (tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>) {
+    %c0 = arith.constant 0 : i32
+    %a = tt.descriptor_load %d0[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %b = tt.descriptor_load %d1[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %d = arith.select %c, %d0, %d1 : !tt.tensordesc<16x32xf32>
+    %v = tt.descriptor_load %d[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    tt.return %a, %b, %v : tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>
+  }
+}
+
+// CHECK-LABEL: @select_keyed_tf32
+// CHECK-SAME: %{{[^:]*}}: i1, %[[ROUND0:[^:]*]]: i1, %{{[^:]*}}: i32, %{{[^:]*}}: i32,
 // CHECK: %[[D1:.*]] = tt.make_tensor_descriptor %arg11
 // CHECK: %[[A:.*]] = tt.load
 // CHECK: %[[A_RT:.*]] = scf.if %[[ROUND0]]
@@ -454,3 +541,42 @@ module {
 // CHECK: tt.reshape
 // CHECK-NOT: scf.if
 // CHECK: tt.return %{{.*}}, %[[B]], %{{.*}}
+
+
+// -----
+
+// Test that two keyed f32 descriptors that both carry tt.round_f32_to_tf32=1
+// stay on the descriptor-native path when swapped in scf.for, with each load
+// rounded once at compile time.
+module {
+  tt.func public @for_swapped_both_keyed_tf32(
+      %d0: !tt.tensordesc<16x32xf32> {tt.round_f32_to_tf32 = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s00: i32, %s01: i32, %t00: i64, %t01: i64,
+      %d1: !tt.tensordesc<16x32xf32> {tt.round_f32_to_tf32 = 1 : i32, tt.shape.0.divisibility = 16 : i32, tt.shape.1.divisibility = 16 : i32},
+      %s10: i32, %s11: i32, %t10: i64, %t11: i64,
+      %n: i32) -> (tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a = tt.descriptor_load %d0[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %b = tt.descriptor_load %d1[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+    %init = arith.constant dense<0.0> : tensor<16x32xf32>
+    %res:3 = scf.for %i = %c0 to %n step %c1 iter_args(%x = %d0, %y = %d1, %acc = %init)
+        -> (!tt.tensordesc<16x32xf32>, !tt.tensordesc<16x32xf32>, tensor<16x32xf32>) : i32 {
+      %v = tt.descriptor_load %x[%c0, %c0] : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+      scf.yield %y, %x, %v : !tt.tensordesc<16x32xf32>, !tt.tensordesc<16x32xf32>, tensor<16x32xf32>
+    }
+    tt.return %a, %b, %res#2 : tensor<16x32xf32>, tensor<16x32xf32>, tensor<16x32xf32>
+  }
+}
+
+// CHECK-LABEL: @for_swapped_both_keyed_tf32
+// CHECK: tt.make_tensor_descriptor
+// CHECK: tt.make_tensor_descriptor
+// CHECK: tt.descriptor_load
+// CHECK: tt.bitcast
+// CHECK: tt.descriptor_load
+// CHECK: tt.bitcast
+// CHECK: scf.for
+// CHECK: tt.descriptor_load
+// CHECK: tt.bitcast
+// CHECK-NOT: scf.if

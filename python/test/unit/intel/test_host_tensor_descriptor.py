@@ -666,37 +666,73 @@ def _select_copy_kernel(a_desc, b_desc, out_ptr, flag_ptr, BLOCK_M: tl.constexpr
     tl.store(out_ptr + 2 * BLOCK_M * BLOCK_N + offs, d.load([0, 0]))
 
 
+@triton.jit
+def _swap_copy_kernel(a_desc, b_desc, out_ptr, n, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    offs = tl.arange(0, BLOCK_M)[:, None] * BLOCK_N + tl.arange(0, BLOCK_N)[None, :]
+    tl.store(out_ptr + offs, a_desc.load([0, 0]))
+    tl.store(out_ptr + BLOCK_M * BLOCK_N + offs, b_desc.load([0, 0]))
+    x = a_desc
+    y = b_desc
+    for i in range(n):
+        tl.store(out_ptr + (2 + i) * BLOCK_M * BLOCK_N + offs, x.load([0, 0]))
+        x, y = y, x
+
+
+def _merge_sources(mode, device, BM, BN):
+    """Sources and descriptors a and b that differ in padding (zero, nan) or in TF32 rounding (on, off)."""
+    if mode == "padding":
+        a = _oob_source(torch.float16, device, BN=BN)
+        b = _oob_source(torch.float16, device, BN=BN).add_(1)
+        return a, b, TensorDescriptor.from_tensor(a, [BM, BN]), TensorDescriptor.from_tensor(b, [BM, BN], padding="nan")
+    # 1.0 + 2^-20 differs from its TF32 rounding (1.0).
+    a = b = torch.full((BM, BN), 1.0 + 2.0**-20, device=device, dtype=torch.float32)
+    a_desc = TensorDescriptor.from_tensor(a, [BM, BN], round_f32_to_tf32=True)
+    return a, b, a_desc, TensorDescriptor.from_tensor(b, [BM, BN])
+
+
+def _check_merge_copy(out, mode, src, from_a):
+    if mode == "padding":
+        _check_padded_copy(out, src, "zero" if from_a else "nan")
+    else:
+        torch.testing.assert_close(out, torch.ones_like(src) if from_a else src, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("use_a", [False, True])
 @pytest.mark.parametrize("mode", ["padding", "tf32"])
 def test_host_descriptor_select(mode, use_a, device):
-    """Two host descriptors merged by a runtime `if`: each load keeps its own descriptor's padding or TF32 rounding,
-    and the direct loads of descriptors whose padding is in the key stay descriptor-native."""
+    """Two host descriptors merged by a runtime `if` (an arith.select after inlining): each load keeps its own
+    descriptor's padding or TF32 rounding, and the direct loads of keyed descriptors that need nothing attached per
+    load stay descriptor-native."""
     BM, BN = 16, 32
     flag = torch.tensor([int(use_a)], device=device, dtype=torch.int32)
-    if mode == "padding":
-        a = _oob_source(torch.float16, device, BN=BN)
-        b = _oob_source(torch.float16, device, BN=BN).add_(1)
-        a_desc = TensorDescriptor.from_tensor(a, [BM, BN])
-        b_desc = TensorDescriptor.from_tensor(b, [BM, BN], padding="nan")
-    else:
-        a = b = torch.full((BM, BN), 1.0 + 2.0**-20, device=device, dtype=torch.float32)
-        a_desc = TensorDescriptor.from_tensor(a, [BM, BN], round_f32_to_tf32=True)
-        b_desc = TensorDescriptor.from_tensor(b, [BM, BN])
+    a, b, a_desc, b_desc = _merge_sources(mode, device, BM, BN)
     out = torch.empty((3, BM, BN), device=device, dtype=a.dtype)
     kernel = _select_copy_kernel[(1, )](a_desc, b_desc, out, flag, BM, BN)
 
+    _check_merge_copy(out[0], mode, a, True)
+    _check_merge_copy(out[1], mode, b, False)
+    _check_merge_copy(out[2], mode, a if use_a else b, use_a)
+    # TF32 rounding is attached per load, so only b's direct load stays native.
+    ttgir = launched_kernel(kernel).asm["ttgir"]
+    assert ttgir.count("tt.descriptor_load") == (2 if mode == "padding" else 1), "direct loads left the native path"
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.parametrize("mode", ["padding", "tf32"])
+def test_host_descriptor_loop_swap(mode, device):
+    """Two host descriptors swapped in a runtime loop: each load keeps its own descriptor's padding or TF32
+    rounding, and with the padding in the key the direct loads stay descriptor-native."""
+    BM, BN = 16, 32
+    a, b, a_desc, b_desc = _merge_sources(mode, device, BM, BN)
+    out = torch.empty((4, BM, BN), device=device, dtype=a.dtype)
+    kernel = _swap_copy_kernel[(1, )](a_desc, b_desc, out, 2, BM, BN)
+
+    for i, from_a in enumerate((True, False, True, False)):
+        _check_merge_copy(out[i], mode, a if from_a else b, from_a)
     if mode == "padding":
-        _check_padded_copy(out[0], a, "zero")
-        _check_padded_copy(out[1], b, "nan")
-        _check_padded_copy(out[2], a if use_a else b, "zero" if use_a else "nan")
         ttgir = launched_kernel(kernel).asm["ttgir"]
         assert ttgir.count("tt.descriptor_load") == 2, "direct loads left the native path"
-    else:
-        rounded = torch.ones_like(a)
-        torch.testing.assert_close(out[0], rounded, rtol=0, atol=0)
-        torch.testing.assert_close(out[1], b, rtol=0, atol=0)
-        torch.testing.assert_close(out[2], rounded if use_a else b, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
@@ -775,6 +811,7 @@ def test_host_descriptor_launcher_variants(monkeypatch, device):
         k[(1, 1, 1)](TensorDescriptor.from_tensor(src_oob, [BM, BN], padding=padding), out)
         variants.append(launched_kernel(k))
         _check_padded_copy(out, src_oob, padding)
+    assert all(v is not k for v in variants)
     assert variants[0] is not variants[1]
 
     k32 = _compile_unspecialized_copy(torch.float32, BM, BN)
@@ -785,6 +822,7 @@ def test_host_descriptor_launcher_variants(monkeypatch, device):
         k32[(1, 1, 1)](TensorDescriptor.from_tensor(src32, [BM, BN], round_f32_to_tf32=rnd), out32)
         variants.append(launched_kernel(k32))
         torch.testing.assert_close(out32, torch.ones_like(src32) if rnd else src32, rtol=0, atol=0)
+    assert all(v is not k32 for v in variants)
     assert variants[0] is not variants[1]
 
     # 3. TRITON_INTEL_HOST_DESC_VARIANTS=0 and TRITON_KERNEL_OVERRIDE disable variant specialization cleanly.
@@ -821,3 +859,75 @@ def test_host_descriptor_launcher_variants(monkeypatch, device):
     # Second launch with the same key must not retry compilation.
     k_fallback[(1, 1, 1)](desc_nan, out)
     assert len(attempts) == 1
+
+
+@triton.jit
+def _pair_tuple_copy_kernel(desc_a, desc_pair, out_a, out_b, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    ta = desc_a.load([0, 0])
+    tb = desc_pair[0].load([0, 0])
+    offs_m = tl.arange(0, BLOCK_M)[:, None]
+    offs_n = tl.arange(0, BLOCK_N)[None, :]
+    tl.store(out_a + offs_m * BLOCK_N + offs_n, ta)
+    tl.store(out_b + offs_m * BLOCK_N + offs_n, tb)
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_host_descriptor_launcher_variants_tuple_and_by_key(monkeypatch, device):
+    """Cover multi-descriptor pairing, tuple-nested descriptors, by_key hits, and non-shape attrs."""
+    from triton.compiler import ASTSource
+
+    native = importlib.import_module(f"{_backend_pkg()}.native")
+    native.code_key()
+    monkeypatch.setattr(native, "in_libtriton", False)
+
+    BM, BN = 16, 32
+    # Pointer-style tt.divisibility (without tt.shape.*), as passed by Inductor, must still trigger variants.
+    ast_src = ASTSource(
+        _pair_tuple_copy_kernel,
+        signature={
+            "desc_a": f"tensordesc<fp16[{BM},{BN}]>",
+            "desc_pair": (f"tensordesc<fp16[{BM},{BN}]>", ),
+            "out_a": "*fp16",
+            "out_b": "*fp16",
+        },
+        constexprs={"BLOCK_M": BM, "BLOCK_N": BN},
+        attrs={(0, ): [["tt.divisibility", 16]]},
+    )
+    k = triton.compile(ast_src)
+    hdv = k.run.host_desc_variants
+    assert hdv is not None and len(hdv.paths) == 2
+
+    out_a = torch.empty((BM, BN), device=device, dtype=torch.float16)
+    out_b = torch.empty((BM, BN), device=device, dtype=torch.float16)
+
+    # Two distinct shapes that share the same divisibility key (64, 64) vs (128, 128) -> by_key hit (1 variant).
+    a1 = torch.randn((64, 64), device=device, dtype=torch.float16)
+    b1 = torch.randn((64, 64), device=device, dtype=torch.float16)
+    k[(1, 1, 1)](TensorDescriptor.from_tensor(a1, [BM, BN]), (TensorDescriptor.from_tensor(b1, [BM, BN]), ), out_a,
+                 out_b)
+    v1 = launched_kernel(k)
+    assert v1 is not k
+    torch.testing.assert_close(out_a, a1[:BM, :BN], rtol=0, atol=0)
+    torch.testing.assert_close(out_b, b1[:BM, :BN], rtol=0, atol=0)
+
+    a2 = torch.randn((128, 128), device=device, dtype=torch.float16)
+    b2 = torch.randn((128, 128), device=device, dtype=torch.float16)
+    k[(1, 1, 1)](TensorDescriptor.from_tensor(a2, [BM, BN]), (TensorDescriptor.from_tensor(b2, [BM, BN]), ), out_a,
+                 out_b)
+    v2 = launched_kernel(k)
+    assert v2 is v1 and len(hdv.by_key) == 1 and len(hdv.by_facts) == 2
+    torch.testing.assert_close(out_a, a2[:BM, :BN], rtol=0, atol=0)
+    torch.testing.assert_close(out_b, b2[:BM, :BN], rtol=0, atol=0)
+
+    # Third shape with a non-divisible size -> distinct backend key -> second compiled variant.
+    a3 = torch.randn((11, BN), device=device, dtype=torch.float16)[:, :20]
+    b3 = torch.randn((11, BN), device=device, dtype=torch.float16)[:, :20]
+    k[(1, 1, 1)](TensorDescriptor.from_tensor(a3, [BM, BN], padding="nan"),
+                 (TensorDescriptor.from_tensor(b3, [BM, BN]), ), out_a, out_b)
+    v3 = launched_kernel(k)
+    assert v3 is not k and v3 is not v1 and len(hdv.by_key) == 2
+    torch.testing.assert_close(out_a[:11, :20], a3, rtol=0, atol=0)
+    assert torch.isnan(out_a[11:, :]).all()
+    torch.testing.assert_close(out_b[:11, :20], b3, rtol=0, atol=0)
+    assert (out_b[11:, :] == 0).all()
