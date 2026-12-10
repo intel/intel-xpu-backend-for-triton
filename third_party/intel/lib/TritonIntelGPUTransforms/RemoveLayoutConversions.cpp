@@ -2918,11 +2918,25 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
         createConvert(b, v, encoding);
     slice.remove(v);
   }
-  // Edges sharing a yield, value and encoding take the group's last convert.
+  // Edges sharing a yield, value and encoding take the group's last convert:
+  // the one a value-keyed `mapping.map` kept, so the output is unchanged.
   DenseMap<OpOperand *, Value> yieldOverrides;
   for (auto [result, edge] : hoistAbove)
     yieldOverrides[edge] =
         lastConvert.at({edge->getOwner(), edge->get(), layout.at(result)});
+
+  // A hoisted value kept for its other users must reuse an existing convert;
+  // cloning its def would bypass the checks below, which do not see it.
+  if (llvm::any_of(hoistAbove, [&](const auto &entry) {
+        Value v = entry.second->get();
+        return sliceToRewrite.contains(v) &&
+               !existingRemats.lookup({v, layout.at(v)});
+      })) {
+    LDBG("  skip hoist: a kept hoisted value has no existing convert");
+    for (auto it = newConverts.rbegin(); it != newConverts.rend(); ++it)
+      (*it)->erase();
+    return;
+  }
 
   // Do not hoist a convert into conditionals if doing so would degrade a load
   // that currently rides the 2D block I/O hardware path (issue #7080).

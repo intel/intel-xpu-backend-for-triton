@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file -allow-unregistered-dialect -tritonintelgpu-remove-layout-conversions | FileCheck %s --enable-var-scope
+// RUN: triton-opt %s -allow-unregistered-dialect -tritonintelgpu-remove-layout-conversions | FileCheck %s --enable-var-scope
 
 // COM: https://github.com/intel/intel-xpu-backend-for-triton/issues/9043
 // COM: A convert hoisted into one branch of an scf.if must feed only that branch's yield.
