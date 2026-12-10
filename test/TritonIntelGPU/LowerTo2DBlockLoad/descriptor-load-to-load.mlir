@@ -241,8 +241,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     }
     tt.return %o : tensor<64x32xf16, #blocked>
   }
-// COM: An outer step of 3 starts the inner index off the block grid on every other
-// COM: outer iteration, so the tile can straddle the bound: it is checked per element.
+// COM: An outer step of 3 starts the inner index on the block grid only when %i is a
+// COM: multiple of 64, so off it on most outer iterations, and the tile can straddle the
+// COM: bound: it is checked per element.
   // CHECK-LABEL: tt.func @nested_loop_iv_outer_step_indivisible(
   // CHECK: scf.for
   // CHECK: scf.for
