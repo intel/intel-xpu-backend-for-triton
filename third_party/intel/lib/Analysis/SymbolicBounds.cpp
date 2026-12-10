@@ -940,6 +940,13 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
       .Case<arith::DivSIOp, arith::DivUIOp>([&](auto op) {
         constexpr bool isUnsigned =
             std::is_same_v<decltype(op), arith::DivUIOp>;
+        // Read as a divsi, a divui needs its dividend non-negative as signed:
+        // for `(K + 63) / 64` that is `K + 63` not wrapping, while as an opaque
+        // leaf its range is >= 1 for any positive K. Only a prover that assumes
+        // no signed wrap - as SimplifySignedArithmetic does when it makes such
+        // a divui - gains from the divsi form; a checking one keeps the leaf.
+        if (isUnsigned && wraps == WrapHandling::Check)
+          return giveUp();
         std::optional<int64_t> c = getFoldedConstant(op.getRhs());
         if (!c || *c <= 0)
           return giveUp(); // non-positive or non-constant divisor
@@ -996,6 +1003,9 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
       .Case<arith::RemSIOp, arith::RemUIOp>([&](auto op) {
         constexpr bool isUnsigned =
             std::is_same_v<decltype(op), arith::RemUIOp>;
+        // An opaque leaf for a checking prover, as for divui.
+        if (isUnsigned && wraps == WrapHandling::Check)
+          return giveUp();
         std::optional<int64_t> c = getFoldedConstant(op.getRhs());
         if (!c || *c <= 0)
           return giveUp();

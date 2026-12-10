@@ -239,7 +239,8 @@ enum class ScalarHandling { LookThrough, SplatLeaves };
 /// subtract or multiply wraps as signed, so the wrap obligations of those
 /// operations hold. `NonNegative` obligations are still proven, as is the wrap
 /// obligation of an unsigned loop's IV-stepping iter_arg, which no operation
-/// computes.
+/// computes. Only such a prover reads divui/remui as divsi/remsi of a
+/// non-negative dividend; a checking one keeps them opaque leaves.
 enum class WrapHandling { Check, AssumeNoSignedWrap };
 
 class SymbolicBoundsProver {
