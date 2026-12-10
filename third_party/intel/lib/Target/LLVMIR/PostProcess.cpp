@@ -518,6 +518,8 @@ void expandFmaToContractPair(Module &module) {
     Value *add = builder.CreateFAdd(mul, call->getArgOperand(2));
     call->replaceAllUsesWith(add);
     call->eraseFromParent();
+  }
+}
 
 // W/A for GPUToLLVMSPV's hardcoded names, there are four parameterless names that omit
 // the trailing 'v' that is required for an empty parameter list.
