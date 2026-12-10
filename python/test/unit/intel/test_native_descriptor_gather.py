@@ -14,7 +14,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 ENV = "TRITON_INTEL_DISABLE_NATIVE_DESCRIPTOR_GATHER"
 pytestmark = [
@@ -305,3 +305,98 @@ def test_gather_ttgir_lanes_on_rows(y, device, tmp_path):
     out = torch.full((32, 64), 7.0, device=device, dtype=torch.float16)
     k[(1, 1, 1)](src, idx, out, *([] if y is None else [y]))
     assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, y or 0, 64).view(torch.int16))
+
+
+_TTGIR_SG16_DPAS = """
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#br = #ttg.slice<{dim = 1, parent = #blocked}>
+#bc = #ttg.slice<{dim = 0, parent = #blocked}>
+#dpas = #ttig.dpas<{repeatCount = 4, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [4, 16], B = [16, 16], C = [4, 16]}>
+#dot = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+#rows = #ttg.slice<{dim = 1, parent = #dot}>
+module attributes {ATTRS} {
+  tt.func public @gather_dpas(%in: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+                              %idxp: !tt.ptr<i32> {tt.divisibility = 16 : i32},
+                              %out: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    %y = arith.constant YOFFSET : i32
+    %c256 = arith.constant 256 : i32
+    %c16 = arith.constant 16 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %ct = arith.constant dense<16> : tensor<16x1xi32, #blocked>
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #br>
+    %ip = tt.splat %idxp : !tt.ptr<i32> -> tensor<16x!tt.ptr<i32>, #br>
+    %ipp = tt.addptr %ip, %r : tensor<16x!tt.ptr<i32>, #br>, tensor<16xi32, #br>
+    %idx = tt.load %ipp : tensor<16x!tt.ptr<i32>, #br>
+    %idxdot = ttg.convert_layout %idx : tensor<16xi32, #br> -> tensor<16xi32, #rows>
+    %desc = tt.make_tensor_descriptor %in, [%c256, %c16], [%c16_i64, %c1_i64] : <f16>, <1x16xf16>
+    %g = ttig.descriptor_gather %desc[%idxdot, %y] : (!tt.tensordesc<1x16xf16>, tensor<16xi32, #rows>, i32) -> tensor<16x16xf16, #dot>
+    %gb = ttg.convert_layout %g : tensor<16x16xf16, #dot> -> tensor<16x16xf16, #blocked>
+    %rr = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32, #br> -> tensor<16x1xi32, #blocked>
+    %rowoff = arith.muli %rr, %ct : tensor<16x1xi32, #blocked>
+    %cr = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #bc>
+    %colv = tt.expand_dims %cr {axis = 0 : i32} : tensor<16xi32, #bc> -> tensor<1x16xi32, #blocked>
+    %rb = tt.broadcast %rowoff : tensor<16x1xi32, #blocked> -> tensor<16x16xi32, #blocked>
+    %cb = tt.broadcast %colv : tensor<1x16xi32, #blocked> -> tensor<16x16xi32, #blocked>
+    %off = arith.addi %rb, %cb : tensor<16x16xi32, #blocked>
+    %op = tt.splat %out : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>, #blocked>
+    %opp = tt.addptr %op, %off : tensor<16x16x!tt.ptr<f16>, #blocked>, tensor<16x16xi32, #blocked>
+    tt.store %opp, %gb : tensor<16x16x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+}
+"""
+
+
+@pytest.mark.parametrize("y", [0, 2])
+def test_gather_sg16_dpas_address_width(y, device, tmp_path):
+    props = xpu_properties()
+    if 16 not in props["sub_group_sizes"] or not props["has_subgroup_matrix_multiply_accumulate"]:
+        pytest.skip("SG16 DPAS is not supported")
+    x = torch.zeros(16, device=device)
+    attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 16', attrs)
+    attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 4', attrs)
+    path = tmp_path / "gather_dpas.ttgir"
+    path.write_text(_TTGIR_SG16_DPAS.replace("ATTRS", attrs).replace("YOFFSET", str(y)))
+    k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 4})
+    assert k.metadata.threads_per_warp == 16
+    llir = k.asm["llir"]
+    assert "SubgroupBitcastShuffleINTEL" in llir or "GenISA.SubgroupBitcastShuffle" in llir
+    assert (8 if y == 0 else 4) in _load_widths(llir, masked_only=True)
+    torch.manual_seed(0)
+    src = torch.randn(256, 16, device=device, dtype=torch.float16)
+    idx = torch.randperm(256, device=device)[:16].to(torch.int32)
+    idx[1::4] = 256
+    idx[3::4] = -1
+    out = torch.full((16, 16), 7.0, device=device, dtype=torch.float16)
+    k[(1, 1, 1)](src, idx, out)
+    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, y, 16).view(torch.int16))
+
+
+@pytest.mark.parametrize("warp_size", [16, 32])
+def test_gather_blocked_address_reordering(warp_size, device, tmp_path):
+    if warp_size not in xpu_properties()["sub_group_sizes"]:
+        pytest.skip(f"SG{warp_size} is not supported")
+    x = torch.zeros(16, device=device)
+    attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', f'"ttg.threads-per-warp" = {warp_size}', attrs)
+    ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
+    ttgir = ttgir.replace(
+        "sizePerThread = [1, 4], threadsPerWarp = [2, 8]",
+        f"sizePerThread = [1, 1], threadsPerWarp = [1, {warp_size}]",
+    ).replace("tensor<32x", "tensor<64x").replace("end = 32 : i32", "end = 64 : i32")
+    path = tmp_path / "gather_blocked.ttgir"
+    path.write_text(ttgir)
+    k = triton.compile(str(path), options={"warp_size": warp_size, "num_warps": 4})
+    assert k.metadata.threads_per_warp == warp_size
+    assert "SubgroupBitcastShuffle" in k.asm["llir"]
+    assert 8 in _load_widths(k.asm["llir"], masked_only=True)
+    torch.manual_seed(0)
+    src = torch.randn(256, 64, device=device, dtype=torch.float16)
+    idx = torch.randperm(256, device=device)[:64].to(torch.int32)
+    idx[1::4] = 256
+    idx[3::4] = -1
+    out = torch.full((64, 64), 7.0, device=device, dtype=torch.float16)
+    k[(1, 1, 1)](src, idx, out)
+    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, 0, 64).view(torch.int16))

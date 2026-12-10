@@ -2707,17 +2707,17 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
   struct DescriptorGatherLoadConfig {
     int numPackedVals;
     std::optional<SetVector<unsigned>> regPackedBases;
-    unsigned numPtrsPerLoad;
+    unsigned numAddressSlots;
+    unsigned numLoadsPerTile;
     unsigned bytesPerPtr;
     unsigned numElemsPerLoad;
     LinearLayout offsetMapping;
   };
 
-  static FailureOr<DescriptorGatherLoadConfig>
-  buildDescriptorGatherLoadConfig(MLIRContext *ctx,
-                                  const LinearLayout &llEncoding,
-                                  const LinearLayout &offsetsXLLEncoding,
-                                  Type valueElemTy, unsigned threadsPerWarp) {
+  static FailureOr<DescriptorGatherLoadConfig> buildDescriptorGatherLoadConfig(
+      MLIRContext *ctx, const LinearLayout &llEncoding,
+      const LinearLayout &offsetsXLLEncoding, Type valueElemTy,
+      unsigned threadsPerWarp, unsigned bytesPerPtr) {
     size_t resultRank = llEncoding.getNumOutDims();
     unsigned elemSizeInBits = std::max(8u, valueElemTy.getIntOrFloatBitWidth());
     BlockIOTileSizeInfo sizeInfo = getBlockIOLoadTileSize(
@@ -2728,6 +2728,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     DescriptorGatherLoadConfig cfg{
         sizeInfo.numElemPerPackedVal,
         std::move(sizeInfo.regPackedBases),
+        0,
         0,
         0,
         0,
@@ -2743,27 +2744,26 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         sizeInfo.tileHeight,
         static_cast<int>(totalBytesPerGatherLoadNonTrans / bytesPerRow));
 
-    unsigned numPackedValsPerTile = sizeInfo.tileHeight * sizeInfo.tileWidth;
-    constexpr unsigned maxNumPtrsPerLoad = 32;
-    cfg.numPtrsPerLoad = std::min(numPackedValsPerTile, maxNumPtrsPerLoad);
-
-    unsigned numElemsPerTile = numPackedValsPerTile * cfg.numPackedVals;
+    unsigned numElemsPerTile =
+        sizeInfo.tileHeight * sizeInfo.tileWidth * cfg.numPackedVals;
     unsigned totalBytesPerTile = numElemsPerTile * (elemSizeInBits / 8);
-    cfg.bytesPerPtr = mlir::ceil(totalBytesPerTile, cfg.numPtrsPerLoad);
-    unsigned ptrsPerRow = mlir::ceil(bytesPerRow, cfg.bytesPerPtr);
-    cfg.numElemsPerLoad =
-        (sizeInfo.tileHeight * sizeInfo.tileWidth * cfg.numPackedVals) /
-        threadsPerWarp;
-    if (cfg.numElemsPerLoad == 0)
+    if (cfg.numPackedVals != 1 || bytesPerRow % bytesPerPtr != 0)
       return failure();
-    if (cfg.numPtrsPerLoad != threadsPerWarp &&
+    cfg.bytesPerPtr = bytesPerPtr;
+    cfg.numAddressSlots = totalBytesPerTile / bytesPerPtr;
+    unsigned ptrsPerRow = bytesPerRow / bytesPerPtr;
+    if (cfg.numAddressSlots < threadsPerWarp ||
+        cfg.numAddressSlots % threadsPerWarp != 0 ||
+        ptrsPerRow > threadsPerWarp)
+      return failure();
+    cfg.numLoadsPerTile = cfg.numAddressSlots / threadsPerWarp;
+    cfg.numElemsPerLoad = numElemsPerTile / threadsPerWarp;
+    if (cfg.numAddressSlots != threadsPerWarp &&
         !llEncoding.sublayoutIsZero({S("lane")}, {S("dim0")}))
-      return failure();
-    if (cfg.numPackedVals != 1 || cfg.bytesPerPtr < 4)
       return failure();
 
     FailureOr<LinearLayout> offsetMapping = buildDescriptorGatherOffsetMapping(
-        ctx, llEncoding, offsetsXLLEncoding, cfg.numPtrsPerLoad, ptrsPerRow,
+        ctx, llEncoding, offsetsXLLEncoding, cfg.numAddressSlots, ptrsPerRow,
         cfg.bytesPerPtr, elemSizeInBits);
     if (failed(offsetMapping))
       return failure();
@@ -2773,7 +2773,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
 
   static FailureOr<LinearLayout> buildDescriptorGatherOffsetMapping(
       MLIRContext *ctx, const LinearLayout &llEncoding,
-      const LinearLayout &offsetsXLLEncoding, unsigned numPtrsPerLoad,
+      const LinearLayout &offsetsXLLEncoding, unsigned numAddressSlots,
       unsigned ptrsPerRow, unsigned bytesPerPtr, unsigned elemSizeInBits) {
     StringAttr kRegister = StringAttr::get(ctx, "register");
     StringAttr kLane = StringAttr::get(ctx, "lane");
@@ -2797,15 +2797,15 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       return failure();
 
     auto offsetYLayout = llEncoding.sublayout(kRegister, {dim1Attr});
-    if (!llvm::isPowerOf2_32(numPtrsPerLoad) ||
-        !llvm::isPowerOf2_32(ptrsPerRow) || ptrsPerRow > numPtrsPerLoad)
+    if (!llvm::isPowerOf2_32(numAddressSlots) ||
+        !llvm::isPowerOf2_32(ptrsPerRow))
       return failure();
-    unsigned rowsPerLoad = numPtrsPerLoad / ptrsPerRow;
-    if (rowsPerLoad > offsetsXLLEncoding.getOutDimSize(dim0Attr))
+    unsigned rowsPerTile = numAddressSlots / ptrsPerRow;
+    if (rowsPerTile > offsetsXLLEncoding.getOutDimSize(dim0Attr))
       return failure();
 
     std::vector<std::vector<int>> ptrBases;
-    for (unsigned i = 0; i < llvm::Log2_32(numPtrsPerLoad); ++i) {
+    for (unsigned i = 0; i < llvm::Log2_32(numAddressSlots); ++i) {
       if (i < llvm::Log2_32(ptrsPerRow)) {
         ptrBases.push_back({0, (int)(bytesPerPtr / (elemSizeInBits / 8)) << i});
       } else {
@@ -2827,7 +2827,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     // rows in the address tile; the intermediate domain must fit both.
     int32_t rowSelectorSize =
         std::max(offsetsXLLEncoding.getInDimSize(kRegister),
-                 static_cast<int32_t>(rowsPerLoad));
+                 static_cast<int32_t>(rowsPerTile));
     return LinearLayout({{kRegister, offsetMapBases}, {kLane, ptrBases}},
                         {{rowSelectorAttr, rowSelectorSize},
                          {dim1Attr, llEncoding.getOutDimSize(dim1Attr)}},
@@ -2841,6 +2841,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
 
   struct GatherLayoutConfig {
     unsigned numElemsPerLoad = 1;
+    unsigned numLoadsPerTile = 1;
     // The fast path redistributes loaded
     // components with a subgroup bitcast shuffle rather than a plain bitcast.
     bool needsSubgroupBitcastShuffle = false;
@@ -2941,12 +2942,27 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     VectorizedAccess access;
   };
 
-  /// Build a mask-aligned redistributed tile when the layout supports it.
-  static FailureOr<GatherLoweringConfig>
-  buildFastLayoutConfig(Operation *op, RankedTensorType resultType,
-                        RankedTensorType offXTy, const LinearLayout &llEncoding,
-                        const LinearLayout &offsetsXLLEncoding,
-                        Type valueElemTy, unsigned descriptorAlignment) {
+  // Redistribute a tile into contiguous address chunks: low address bits
+  // select columns, followed by row bits. Each subgroup load uses one address
+  // per lane; any remaining address bits become low register bits for
+  // successive loads. Convert the row offsets to this address layout, load
+  // and pack the chunks, then use a subgroup bitcast shuffle to restore the
+  // result layout. The shuffle orders components across lanes before moving
+  // to the next component.
+  //
+  // For a tile with W columns, element size E bytes, address size A bytes,
+  // and subgroup size S, there are W * E / A lanes per row and S divided by
+  // that value rows per subgroup load. The number of loads follows from the
+  // tile's total address count divided by S.
+  //
+  // Unlike the default path, which coalesces only elements already adjacent
+  // within each lane, redistribution can gather a larger tile with fewer
+  // per-lane load operations when elements are distributed across lanes.
+  // This trades the offset conversion and result shuffle for wider accesses.
+  static FailureOr<GatherLoweringConfig> buildFastLayoutConfig(
+      Operation *op, RankedTensorType resultType, RankedTensorType offXTy,
+      const LinearLayout &llEncoding, const LinearLayout &offsetsXLLEncoding,
+      Type valueElemTy, unsigned descriptorAlignment, unsigned bytesPerPtr) {
     MLIRContext *ctx = op->getContext();
     ModuleOp mod = op->getParentOfType<ModuleOp>();
     StringAttr kRegister = S("register");
@@ -2960,7 +2976,8 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
 
     unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
     auto loadConfig = buildDescriptorGatherLoadConfig(
-        ctx, llEncoding, offsetsXLLEncoding, valueElemTy, threadsPerWarp);
+        ctx, llEncoding, offsetsXLLEncoding, valueElemTy, threadsPerWarp,
+        bytesPerPtr);
     if (failed(loadConfig))
       return failure();
 
@@ -2976,6 +2993,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     GatherLayoutConfig layout;
     layout.needsSubgroupBitcastShuffle = true;
     layout.numElemsPerLoad = loadConfig->numElemsPerLoad;
+    layout.numLoadsPerTile = loadConfig->numLoadsPerTile;
     LinearLayout offsetMapping = std::move(loadConfig->offsetMapping);
 
     auto ptrToOffX = offsetMapping.sublayout({kLane}, {kRowSelector});
@@ -2984,7 +3002,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         ptrToOffY.removeZeroBasesAlongDim(kLane).getInDimSize(kLane);
     unsigned numPtrToOffX =
         ptrToOffX.removeZeroBasesAlongDim(kLane).getInDimSize(kLane);
-    assert(numPtrToOffX * numPtrToOffY == loadConfig->numPtrsPerLoad &&
+    assert(numPtrToOffX * numPtrToOffY == loadConfig->numAddressSlots &&
            "invalid ptrToOffMapping");
 
     LinearLayout::BasesT rowBases;
@@ -3020,15 +3038,15 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         /*requireSurjective=*/false);
     if (!layout.offsetXLayout.isSurjective())
       return failure();
-    if (loadConfig->numPtrsPerLoad > threadsPerWarp) {
+    if (loadConfig->numAddressSlots > threadsPerWarp) {
       // Keep the excess address bits in the low register bits.
       auto splitAddressLanes = [&](const LinearLayout &mapping) {
         SmallVector<StringAttr> originalOrder(mapping.getInDimNames());
         SmallVector<StringAttr> reshapeOrder{kLane, kRegister};
         SmallVector<std::pair<StringAttr, int32_t>> dimensions{
             {kLane, threadsPerWarp},
-            {kRegister, mapping.getInDimSize(kRegister) *
-                            (loadConfig->numPtrsPerLoad / threadsPerWarp)}};
+            {kRegister,
+             mapping.getInDimSize(kRegister) * loadConfig->numLoadsPerTile}};
         for (StringAttr dim : originalOrder) {
           if (dim == kLane || dim == kRegister)
             continue;
@@ -3055,15 +3073,16 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         llvm::is_contained(conversion.getInDimNames(), kBlock))
       return failure();
 
-    unsigned warpColumnBits = 0;
+    unsigned outerColumnBits = 0;
     unsigned threadColumnBits = 0;
-    for (unsigned i = 0; i < llEncoding.getInDimSizeLog2(kWarp); ++i)
-      warpColumnBits |= llEncoding.getBasis(kWarp, i, kDim1);
+    for (StringAttr dim : {kWarp, kBlock})
+      for (unsigned i = 0; i < llEncoding.getInDimSizeLog2(dim); ++i)
+        outerColumnBits |= llEncoding.getBasis(dim, i, kDim1);
     for (StringAttr dim : {kRegister, kLane})
       for (unsigned i = 0; i < llEncoding.getInDimSizeLog2(dim); ++i)
         threadColumnBits |= llEncoding.getBasis(dim, i, kDim1);
-    // Preserve the disjoint warp and thread columns of the address tile.
-    if (warpColumnBits & threadColumnBits)
+    // Preserve disjoint outer and thread columns of the address tile.
+    if (outerColumnBits & threadColumnBits)
       return failure();
 
     layout.offsetYMapping =
@@ -3075,11 +3094,16 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       for (unsigned i = 0; i < layout.offsetYMapping.getInDimSizeLog2(dim); ++i)
         if (layout.offsetYMapping.getBasis(dim, i, kDim1) % chunkElems != 0)
           return failure();
-    if (warpColumnBits % chunkElems != 0)
+    if (outerColumnBits % chunkElems != 0)
       return failure();
 
+    if (!llvm::isPowerOf2_32(layout.numElemsPerLoad))
+      return failure();
     unsigned loadBits = layout.numElemsPerLoad * elemBits;
-    unsigned wordBits = std::min(loadBits, 64u);
+    unsigned addressBits = loadConfig->bytesPerPtr * 8;
+    unsigned wordBits = addressBits;
+    if (loadBits != addressBits * layout.numLoadsPerTile)
+      return failure();
     VectorizedAccess access{
         layout.numElemsPerLoad,
         vec_ty(IntegerType::get(ctx, wordBits), loadBits / wordBits),
@@ -3097,11 +3121,12 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     unsigned descriptorAlignment =
         const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
             .getDescriptorAlignment(desc, /*dim=*/1, yOffset, elemBits);
-    if (auto config = buildFastLayoutConfig(op, resultType, offXTy, llEncoding,
-                                            offsetsXLLEncoding, valueElemTy,
-                                            descriptorAlignment);
-        succeeded(config))
-      return std::move(*config);
+    for (unsigned bytesPerPtr : {8u, 4u})
+      if (auto config = buildFastLayoutConfig(
+              op, resultType, offXTy, llEncoding, offsetsXLLEncoding,
+              valueElemTy, descriptorAlignment, bytesPerPtr);
+          succeeded(config))
+        return std::move(*config);
 
     GatherLayoutConfig layout =
         buildDefaultLayoutConfig(llEncoding, resultType);
@@ -3188,8 +3213,7 @@ private:
     Type addressLoadType = common.loadType;
     Value packed;
     if (layout.needsSubgroupBitcastShuffle) {
-      numAddresses = layout.offsetYMapping.getInDimSize(attrs.kRegister) /
-                     getTotalElemsPerThread(op.getType());
+      numAddresses = layout.numLoadsPerTile;
       packedType = cast<VectorType>(common.loadType);
       wordsPerAddress = packedType.getNumElements() / numAddresses;
       addressLoadType = vec_ty(packedType.getElementType(), wordsPerAddress);
