@@ -1,0 +1,3 @@
+# Copy benchmark gate keys from triton-benchmarks.yml, one per line; # starts a comment.
+# List skips for every runner here and runner-specific skips in <runner-label>.txt (file name = lower-case runner label).
+# Skips override the benchmarks workflow input.
