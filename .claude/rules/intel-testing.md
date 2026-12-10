@@ -295,16 +295,13 @@ From `scripts/pytest-utils.sh`:
 
 ### TEST_UNSKIP Mode
 
-Enabled by `scripts/test-triton.sh --unskip` (CI `enable_unskip` workflow input passes it).
-Exporting `TEST_UNSKIP=true` before running `scripts/test-triton.sh` has no effect: `test-triton.sh` resets it to `false`.
-Only `--unskip` sets it, then `pytest-utils.sh` exports it to each pytest run. In this mode:
+Enabled only by `scripts/test-triton.sh --unskip` (CI: the `enable_unskip` input); exporting
+`TEST_UNSKIP=true` has no effect on the script. In this mode:
 - Skip and xfail list files are not loaded
-- `python/test/conftest.py` turns runtime `pytest.skip()` calls into no-ops, so the test keeps
-  running past its guard. This applies only to tests under `python/test/`. It does **not** override
-  `@pytest.mark.skipif` / `@pytest.mark.skip` markers, `pytest.importorskip`, or xfail markers
-- Forces `TRITON_TEST_IGNORE_ERRORS=true` (`scripts/pytest-utils.sh`), so `handle_test_error`
-  swallows failures: every pytest suite (including `--instrumentation`) and the `--unit` lit run.
-  `ctest` in `--unit` is not covered and still fails the run
+- `pytest.skip()` calls in tests under `python/test/` are no-ops (`python/test/conftest.py`);
+  skip, skipif and xfail markers and `pytest.importorskip` still apply
+- Errors are ignored (`TRITON_TEST_IGNORE_ERRORS=true`): failing pytest suites and the `--unit`
+  lit run do not fail the run; `ctest` in `--unit` still does
 - Adds `--timeout=500` per test
 - Adds `--max-worker-restart=500` for crash tolerance
 - Useful for validating which skips are still needed
