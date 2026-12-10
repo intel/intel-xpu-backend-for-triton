@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 
+import numpy as np
 import pytest
 import torch
 
@@ -64,6 +65,46 @@ def test_cumsum_i32(M, num_warps, reverse, device):
 
     ref = torch.cumsum(x.flip(0) if reverse else x, 0)
     torch.testing.assert_close((ref.flip(0) if reverse else ref).to(torch.int32), out, atol=0, rtol=0)
+
+
+@triton.jit
+def _fadd(a, b):
+    return a + b
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("M, num_warps", SEAM_PARAMS)
+def test_cumsum_negative_zero(M, num_warps, dtype, device):
+    """Float add must not use the hardware scan: it turns a prefix of only -0.0 into +0.0.
+
+    IGC seeds the scan with +0.0 and adds each lane's own value to the exclusive prefix, so
+    `-0.0 + +0.0` loses the sign (intel-xpu-backend-for-triton#9237). IEEE, CUDA and the shuffle
+    scan keep it. A prefix that also holds a +0.0 or cancelling values sums to +0.0.
+    """
+
+    @triton.jit
+    def kernel(out_ptr, in_ptr, M: tl.constexpr):
+        offs = tl.arange(0, M)
+        tl.store(out_ptr + offs, tl.associative_scan(tl.load(in_ptr + offs), 0, _fadd))
+
+    cancel = torch.full((M, ), -0.0)
+    cancel[M // 3], cancel[M // 3 + 1] = 1.0, -1.0  # -0.0 up to here, then non-zero, then back to zero
+    inputs = {
+        "all-neg-zero": torch.full((M, ), -0.0),
+        "all-pos-zero": torch.zeros(M),
+        "neg-then-pos-zero": torch.cat([torch.full((M // 2, ), -0.0),
+                                        torch.zeros(M - M // 2)]),
+        "neg-zero-then-cancel": cancel,
+    }
+    for name, x in inputs.items():
+        x = x.to(dtype).to(device)
+        out = torch.empty_like(x)
+        kernel_ = kernel[(1, )](out, x, M, num_warps=num_warps)
+        assert not _GROUP_OP.findall(kernel_.asm["llir"]), "float add reached the hardware scan"
+        # Not `torch.cumsum`: the CPU kernel seeds with +0.0 itself. numpy folds left to right.
+        ref = torch.from_numpy(np.cumsum(x.float().cpu().numpy(), dtype=np.float32))
+        assert torch.equal(torch.signbit(out.float().cpu()), torch.signbit(ref)), name
+        torch.testing.assert_close(out.float().cpu(), ref, atol=0, rtol=0)
 
 
 @triton.jit
