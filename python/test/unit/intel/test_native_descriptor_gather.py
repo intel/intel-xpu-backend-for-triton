@@ -402,6 +402,39 @@ def test_gather_blocked_address_reordering(warp_size, device, tmp_path):
     assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, 0, 64).view(torch.int16))
 
 
+@pytest.mark.parametrize("out_of_bounds", [False, True])
+def test_gather_vnni_fallback(out_of_bounds, device, tmp_path):
+    if 32 not in xpu_properties()["sub_group_sizes"]:
+        pytest.skip("SG32 is not supported")
+    x = torch.zeros(16, device=device)
+    attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 32', attrs)
+    attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 1', attrs)
+    ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
+    ttgir = ttgir.replace(
+        "sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [1, 4]",
+        "sizePerThread = [2, 1], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1]",
+    )
+    ttgir = (ttgir.replace("32x", "8x").replace("end = 32 : i32", "end = 8 : i32").replace("64x", "16x").replace(
+        "dense<64>", "dense<16>").replace("constant 64 : i32", "constant 16 : i32").replace(
+            "constant 64 : i64", "constant 16 : i64").replace("end = 64 : i32", "end = 16 : i32"))
+    path = tmp_path / "gather_vnni.ttgir"
+    path.write_text(ttgir)
+    k = triton.compile(str(path), options={"warp_size": 32, "num_warps": 1})
+    assert k.metadata.threads_per_warp == 32
+    assert "SubgroupBitcastShuffle" not in k.asm["llir"]
+
+    torch.manual_seed(0)
+    src = torch.randn(256, 16, device=device, dtype=torch.float16)
+    idx = torch.tensor([2, 7, 19, 34, 60, 101, 151, 200], device=device, dtype=torch.int32)
+    if out_of_bounds:
+        idx[1] = -1
+        idx[5] = 256
+    out = torch.full((8, 16), 7.0, device=device, dtype=torch.float16)
+    k[(1, 1, 1)](src, idx, out)
+    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, 0, 16).view(torch.int16))
+
+
 @pytest.mark.parametrize("cols", [64, 256])
 @pytest.mark.parametrize(
     "size_per_thread, warps_per_cta, packed",

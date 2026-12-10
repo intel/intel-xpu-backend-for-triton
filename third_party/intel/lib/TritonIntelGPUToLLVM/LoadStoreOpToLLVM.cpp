@@ -2724,6 +2724,10 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         llEncoding, resultRank - 1, elemSizeInBits, nullptr, false);
     if (!sizeInfo.isValid() || sizeInfo.transpose)
       return failure();
+    // TODO: Support VNNI row packing with an additional shuffle and bitcast.
+    // The current shuffle reconstructs a non-VNNI register order.
+    if (sizeInfo.vnni)
+      return failure();
 
     DescriptorGatherLoadConfig cfg{
         sizeInfo.numElemPerPackedVal,

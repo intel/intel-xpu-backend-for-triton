@@ -61,6 +61,30 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32,
 
 // -----
 
+// SG32 VNNI row packing must use per-lane loads until the fast path can
+// rearrange its results into the packed row order.
+#vnni = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#vnni_rows = #ttg.slice<{dim = 1, parent = #vnni}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_vnni_fallback
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> i16
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.return
+  tt.func public @gather_vnni_fallback(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<8xi32, #vnni_rows>) -> tensor<8x16xf16, #vnni> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c16 = arith.constant 16 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c16], [%c16_i64, %c1_i64] : <f16>, <1x16xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x16xf16>, tensor<8xi32, #vnni_rows>, i32) -> tensor<8x16xf16, #vnni>
+    tt.return %result : tensor<8x16xf16, #vnni>
+  }
+}
+
+// -----
+
 // SG32 DPAS A: offset X is the dim-1 slice of the gather result. Each warp
 // owns eight rows, while its lanes initially select only two of those rows.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
