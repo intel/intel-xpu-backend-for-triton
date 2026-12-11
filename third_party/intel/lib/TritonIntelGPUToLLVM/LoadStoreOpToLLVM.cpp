@@ -2992,6 +2992,9 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
 
     unsigned elemBytes = elemBits / 8;
     unsigned chunkElems = loadConfig->bytesPerPtr / elemBytes;
+    // Redistribution only saves loads when an address combines elements.
+    if (chunkElems == 1)
+      return failure();
     if (loadConfig->bytesPerPtr % elemBytes != 0 ||
         !llvm::isPowerOf2_32(chunkElems) ||
         descriptorAlignment % chunkElems != 0)

@@ -3,6 +3,51 @@
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --cse | FileCheck %s --check-prefixes=PACK,NOBR
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=MASK
 
+// COM: A column offset of one limits f32 addresses to one element per load.
+// COM: Redistribution would not reduce the load count, so use per-lane loads.
+#scalar = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#rows = #ttg.slice<{dim = 1, parent = #scalar}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_f32_single_element_chunk
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> i32
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.return
+  tt.func public @gather_f32_single_element_chunk(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #rows>) -> tensor<64x64xf32, #scalar> {
+    %c1 = arith.constant 1 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1_i64] : <f32>, <1x64xf32>
+    %result = ttig.descriptor_gather %desc[%rows, %c1] : (!tt.tensordesc<1x64xf32>, tensor<64xi32, #rows>, i32) -> tensor<64x64xf32, #scalar>
+    tt.return %result : tensor<64x64xf32, #scalar>
+  }
+}
+
+// -----
+
+// COM: Even aligned 64-bit elements cannot combine elements in an 8-byte load.
+#scalar = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#rows = #ttg.slice<{dim = 1, parent = #scalar}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_i64_single_element_chunk
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> i64
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.return
+  tt.func public @gather_i64_single_element_chunk(%base: !tt.ptr<i64> {tt.divisibility = 16 : i32}, %rows: tensor<64xi32, #rows>) -> tensor<64x64xi64, #scalar> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i64
+    %c1 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <i64>, <1x64xi64>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xi64>, tensor<64xi32, #rows>, i32) -> tensor<64x64xi64, #scalar>
+    tt.return %result : tensor<64x64xi64, #scalar>
+  }
+}
+
+// -----
+
 #moe_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 2], repCluster = [4, 2], A = [32, 16], B = [16, 32], C = [32, 32]}>
 #moe_dot = #ttg.dot_op<{opIdx = 0, parent = #moe_dpas, kWidth = 1}>
 #moe_rows = #ttg.slice<{dim = 1, parent = #moe_dot}>
