@@ -118,8 +118,11 @@ struct ConvertTritonGPUToLLVM
     auto solver = createDataFlowSolver();
     auto *regions = solver->load<triton::BufferRegionAnalysis>(
         triton::BufferRegionAnalysis::Mode::AllMemory, &allocation);
-    if (failed(solver->initializeAndRun(mod)) ||
-        failed(::mlir::intel::placeBarriers(allocation, *regions)))
+    if (failed(solver->initializeAndRun(mod))) {
+      mod.emitError("failed to analyze shared memory buffer regions");
+      return signalPassFailure();
+    }
+    if (failed(::mlir::intel::placeBarriers(allocation, *regions)))
       return signalPassFailure();
 
     // A gpu-scope release does not evict L1 lines that a store wrote back on

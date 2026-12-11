@@ -5,10 +5,14 @@
 #include "triton/Analysis/Membar/Dependencies.h"
 #include "triton/Analysis/Membar/Solver.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "llvm/ADT/Sequence.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
+#include <limits>
 #include <utility>
 
 #define DEBUG_TYPE "membar-placement"
@@ -18,9 +22,8 @@ namespace {
 namespace mb = triton::membar;
 namespace ttg = triton::gpu;
 using MembarCFG = mb::MembarCFG<mb::OpModel>;
-// Intel GPUs have no tensor memory, and a warp sync is a full workgroup
-// barrier on Intel (TargetInfo::warpSync), so we only insert workgroup
-// barriers. They also cover what a warp barrier would.
+// Intel has no tensor memory and no warp barrier (TargetInfo::warpSync emits a
+// workgroup barrier), so workgroup barriers are all we place.
 constexpr std::array actions{mb::SyncKind::RegionBarrier};
 
 triton::gpu::ConvertLayoutOp dynCastToSubGroupTranspose(Operation *op) {
@@ -71,78 +74,126 @@ bool areSafeToOverlapSubGroupTransposeOps(Operation *lhsOp, Operation *rhsOp) {
          rhsTranspose->getAttr("allocation.offset");
 }
 
-/// Mark the points between a shared memory read and the last use of the value
-/// it read, in the same block. IGC won't move a shared memory load across a
-/// barrier, so a barrier there keeps the whole loaded value in registers until
-/// it is used, which can make the kernel spill heavily.
-llvm::BitVector findSharedLoadRanges(const MembarCFG &cfg) {
-  llvm::BitVector inRange(cfg.nodes.size());
+/// IGC doesn't move a shared memory load across a barrier. So a barrier between
+/// the load and the last use of what it read keeps that value alive across the
+/// barrier, and the kernel can spill a lot or run slower.
+struct SharedLoadRanges {
+  /// From the load to the last use of the loaded value.
+  llvm::BitVector direct;
+  /// From there to the last use of a value computed from it.
+  llvm::BitVector derived;
+};
+
+/// Find these ranges for every op that reads shared memory. Only uses in the
+/// block of the load count.
+SharedLoadRanges findSharedLoadRanges(const MembarCFG &cfg) {
+  SharedLoadRanges ranges{llvm::BitVector(cfg.nodes.size()),
+                          llvm::BitVector(cfg.nodes.size())};
+  // Memory descriptors and tokens don't hold data.
+  auto holdsData = [](Value value) {
+    return !isa<ttg::MemDescType, ttg::AsyncTokenType>(value.getType());
+  };
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
-    // Look only at ops that return the data they read, like local_load or a
-    // layout conversion through scratch. Skip allocations, which only return
-    // memory descriptors or tokens.
+    // We want ops that read shared memory and return the data, like local_load
+    // or a layout conversion through scratch.
     if (node.effects.shared.accesses.empty() ||
-        llvm::all_of(node.op->getResultTypes(),
-                     llvm::IsaPred<ttg::MemDescType, ttg::AsyncTokenType>))
+        llvm::none_of(node.op->getResults(), holdsData))
       continue;
+    // Follow the loaded value through its users.
     Block *block = node.op->getBlock();
-    Operation *lastUse = nullptr;
-    for (Operation *user : node.op->getUsers())
-      if (Operation *use = block->findAncestorOpInBlock(*user))
-        if (!lastUse || lastUse->isBeforeInBlock(use))
-          lastUse = use;
-    if (!lastUse || !node.op->isBeforeInBlock(lastUse))
+    Operation *lastDirect = nullptr, *last = nullptr;
+    SmallVector<Operation *> worklist{node.op};
+    DenseSet<Operation *> seen{node.op};
+    while (!worklist.empty()) {
+      Operation *def = worklist.pop_back_val();
+      for (Value result : llvm::make_filter_range(def->getResults(), holdsData))
+        for (Operation *user : result.getUsers()) {
+          Operation *use = block->findAncestorOpInBlock(*user);
+          if (!use)
+            continue;
+          if (!last || last->isBeforeInBlock(use))
+            last = use;
+          if (def == node.op &&
+              (!lastDirect || lastDirect->isBeforeInBlock(use)))
+            lastDirect = use;
+          if (seen.insert(use).second)
+            worklist.push_back(use);
+        }
+    }
+    if (!last)
       continue;
-    // The points of a block are numbered in order, so just walk forward.
+    // The nodes of a block follow each other in order.
     for (unsigned next = id + 1; next < cfg.nodes.size(); ++next) {
       Operation *op = cfg.nodes[next].op;
-      if (op->getBlock() != block || lastUse->isBeforeInBlock(op))
+      if (op->getBlock() != block || last->isBeforeInBlock(op))
         break;
-      inRange.set(next);
+      if (lastDirect->isBeforeInBlock(op))
+        ranges.derived.set(next);
+      else
+        ranges.direct.set(next);
     }
   }
-  return inRange;
+  ranges.derived.reset(ranges.direct);
+  return ranges;
 }
 
-/// The solver may pick a cut with barriers inside shared load ranges, even
-/// when an equally cheap cut avoids them. In that case solve again with the
-/// points in these ranges forbidden, and keep the new cut only if it costs no
-/// more and has fewer barriers in ranges.
-void avoidSharedLoadRanges(MembarCFG &cfg, ArrayRef<mb::Demand> demands,
+/// The solver doesn't know about these ranges and may put barriers in them. If
+/// it did, solve again with a small extra cost on the points in ranges, more in
+/// direct ranges than in derived ones. Take the new cut if it costs no more and
+/// has fewer such barriers.
+void avoidSharedLoadRanges(const MembarCFG &cfg, ArrayRef<mb::Demand> demands,
                            mb::CutSolution &cut) {
-  llvm::BitVector inRange = findSharedLoadRanges(cfg);
-  auto countInRange = [&](const llvm::BitVector &sites) {
-    return llvm::count_if(sites.set_bits(), [&](unsigned site) {
-      return inRange.test(site / actions.size());
-    });
-  };
-  auto count = countInRange(cut.sites);
-  if (!count)
+  if (cut.sites.none())
     return;
-  // A demand within one block can only be covered between its source and its
-  // sink. If all those points are in ranges, keep them allowed. Otherwise the
-  // second solve fails and the other demands don't get fixed either.
-  llvm::BitVector forbidden = inRange;
-  for (const mb::Demand &d : demands) {
-    if (d.path != mb::Path::Any || d.sink <= d.source ||
-        cfg.nodes[d.source].op->getBlock() != cfg.nodes[d.sink].op->getBlock())
-      continue;
-    auto between = llvm::seq(d.source + 1, d.sink + 1);
-    if (llvm::all_of(between, [&](unsigned id) { return inRange.test(id); }))
-      for (unsigned id : between)
-        forbidden.reset(id);
+  SharedLoadRanges ranges = findSharedLoadRanges(cfg);
+  auto countInRanges = [&](const llvm::BitVector &sites) {
+    std::pair<unsigned, unsigned> count;
+    for (unsigned site : sites.set_bits()) {
+      count.first += ranges.direct.test(site / actions.size());
+      count.second += ranges.derived.test(site / actions.size());
+    }
+    return count;
+  };
+  auto count = countInRanges(cut.sites);
+  if (count == std::pair(0u, 0u))
+    return;
+  // Scale the real costs up, so that the extra costs only decide between cuts
+  // that cost the same, and one barrier in a direct range weighs more than all
+  // the barriers in derived ranges. A cut that costs no more than this one has
+  // at most `n` barriers.
+  unsigned minCost = std::numeric_limits<unsigned>::max(), maxCost = 0;
+  for (const auto &node : cfg.nodes)
+    if (node.insertionCost) {
+      minCost = std::min(minCost, node.insertionCost);
+      maxCost = std::max(maxCost, node.insertionCost);
+    }
+  uint64_t n = cut.cost / minCost;
+  uint64_t directCost = n + 1;
+  uint64_t scale = llvm::SaturatingMultiply(directCost, directCost);
+  // Insertion costs are unsigned. Keep the cut if the scaled ones don't fit.
+  if (llvm::SaturatingMultiply(uint64_t{maxCost} + 1, scale) >
+      std::numeric_limits<unsigned>::max()) {
+    LLVM_DEBUG(llvm::dbgs() << "scaled insertion costs overflow\n");
+    return;
   }
-  // An insertion cost of zero tells the solver not to use a point.
-  SmallVector<std::pair<unsigned, unsigned>> costs;
-  for (unsigned id : forbidden.set_bits())
-    costs.emplace_back(id, std::exchange(cfg.nodes[id].insertionCost, 0));
-  auto other = mb::solveMembarCut(cfg, demands, actions);
-  for (auto [id, cost] : costs)
-    cfg.nodes[id].insertionCost = cost;
-  // The new cut uses no forbidden point, so its cost is also right with the
-  // original costs and the two cuts can be compared directly.
-  if (other && other->cost <= cut.cost && countInRange(other->sites) < count)
-    cut = std::move(*other);
+  MembarCFG scaled = cfg;
+  for (auto [id, node] : llvm::enumerate(scaled.nodes)) {
+    // Zero means no barrier may go here. Keep it.
+    if (!node.insertionCost)
+      continue;
+    node.insertionCost *= scale;
+    if (ranges.direct.test(id))
+      node.insertionCost += directCost;
+    else if (ranges.derived.test(id))
+      node.insertionCost += 1;
+  }
+  auto other = mb::solveMembarCut(scaled, demands, actions);
+  // Dividing by `scale` drops the extra costs again.
+  if (other && other->cost / scale <= cut.cost &&
+      countInRanges(other->sites) < count) {
+    cut.sites = std::move(other->sites);
+    cut.cost = other->cost / scale;
+  }
 }
 } // namespace
 bool membarFilter(const triton::membar::SMemAccess &source,
@@ -160,37 +211,42 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
                         mb::SMemModel::Mode::AllEffects);
   mb::MembarCFGBuilder graphs(model, moduleAllocation.getModuleOp());
   for (auto function : moduleAllocation.getRoots()) {
+    Allocation &allocation = *moduleAllocation.getFuncData(function);
     auto cfg =
         graphs.build(function.getFunctionBody(), /*expandWarpRoles=*/false);
-    // Below we use the node index as the CFG point. That only holds while every
-    // operation has exactly one node.
+    // We use the node index as the CFG point below. That is right as long as
+    // every operation has one node.
     assert(llvm::all_of(llvm::enumerate(cfg.nodes),
                         [](auto node) {
                           return node.value().insertionPointId == node.index();
                         }) &&
            "expected one CFG point per operation");
-    // Upstream leaves the issuer of implicit scratch empty, and then
-    // membarFilter is never called. Use the op itself, so back-to-back
-    // sub-group transposes don't get a barrier between them.
+    // Upstream gives implicit scratch no issuer, so membarFilter never sees it.
+    // Use the op, so back-to-back sub-group transposes get no barrier between
+    // them.
     for (auto &node : cfg.nodes)
       for (auto &access : node.effects.shared.accesses)
         if (!access.issuer)
           access.issuer = node.op;
-    auto demands = mb::discoverDemands(
-        cfg, *moduleAllocation.getFuncData(function), membarFilter);
-    // Optional demands only come from per-warp mbarrier arrivals, which Intel
-    // doesn't have.
-    assert(demands.optional.empty() && "unexpected optional demands");
-    auto cut = mb::solveMembarCut(cfg, demands.required, actions);
+    auto [required, optional] =
+        mb::discoverDemands(cfg, allocation, membarFilter);
+    // Only per-warp mbarrier arrivals make optional demands. Intel has none.
+    assert(optional.empty() && "unexpected optional demands");
+    auto cut = mb::solveMembarCut(cfg, required, actions);
     if (!cut)
       return function.emitError("synchronization demand has no legal cut");
-    LLVM_DEBUG(llvm::dbgs() << function.getName() << ": " << cut->sites.count()
-                            << " sites, cost " << cut->cost << "\n");
-    avoidSharedLoadRanges(cfg, demands.required, *cut);
-    for (unsigned site : cut->sites.set_bits()) {
-      Operation *op = cfg.nodes[site / actions.size()].op;
-      OpBuilder builder(op);
-      ttg::BarrierOp::create(builder, op->getLoc(), ttg::AddrSpace::Local);
+    avoidSharedLoadRanges(cfg, required, *cut);
+    LLVM_DEBUG({
+      llvm::dbgs() << function.getName() << ": " << cfg.nodes.size()
+                   << " CFG points, " << required.size() << " demands, "
+                   << cut->sites.count() << " sites, cost " << cut->cost
+                   << ", lower bound " << cut->lowerBound << "\n";
+    });
+    for (unsigned id : cut->sites.set_bits()) {
+      Operation *before = cfg.nodes[id / actions.size()].op;
+      OpBuilder builder(before);
+      ttg::BarrierOp::create(builder, before->getLoc(), ttg::AddrSpace::Local,
+                             ttg::BarrierScope::CTA);
     }
   }
   return success();

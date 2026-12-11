@@ -671,12 +671,10 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// Test a descriptor load in a loop with lb=0, step=4 and a shape divisible by
-// block_shape=4. Membar works on the CFG, so the RUN line lowers scf.for to
-// branches first, like compiler.py does. Then the IV is just a block argument
-// and isDivisible can't prove it is a multiple of 4, so dim0 gets per-thread
-// checks on IV + per-thread index. dim1 still uses the constant zero offset
-// (block-level check).
+// Test a descriptor load in a loop. Membar needs branches, so the RUN line
+// lowers scf.for first, like compiler.py does. The IV is then a block argument
+// and isDivisible can't tell that it is a multiple of the block size, so dim0
+// is checked per thread. dim1 has a constant offset and is checked per block.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 4], order = [1, 0]}>
 
@@ -700,7 +698,7 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
       // Verify dim0 adds the IV to the per-thread index
       // CHECK: %[[IDX:.*]] = llvm.add %{{.*}}, %[[IV]] : i32
 
-      // Verify the dim0 bounds checks use that sum (per-thread check)
+      // Verify the dim0 bounds checks use that sum
       // CHECK: llvm.icmp "sge" %[[IDX]], %{{.*}} : i32
       // CHECK: llvm.icmp "slt" %[[IDX]], %{{.*}} : i32
 
