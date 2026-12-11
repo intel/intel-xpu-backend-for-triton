@@ -65,9 +65,10 @@ pytest() {
             "--select-from-file=$TRITON_TEST_SELECTFILE"
         )
         # Same limits as an unskip run without a select file (below): a selected test can hang.
+        # TRITON_TEST_TIMEOUT raises the limit for slow tests (A770 tutorials take over 500 s).
         if [[ $TEST_UNSKIP = true ]]; then
             pytest_extra_args+=(
-                "--timeout=500"
+                "--timeout=${TRITON_TEST_TIMEOUT:-500}"
                 "--max-worker-restart=500"
             )
         fi

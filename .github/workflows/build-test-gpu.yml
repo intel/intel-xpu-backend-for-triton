@@ -47,6 +47,10 @@ on:
         description: Space-separated integration test jobs to run (minicore_gluon language_and_scaled_dot triton-kernels rest), empty for all
         type: string
         default: ""
+      test_timeout:
+        description: Per-test timeout in seconds for unskip runs with a select file, empty for 500
+        type: string
+        default: ""
       use_pyenv_python:
         description: Use Python built with pyenv
         type: boolean
@@ -78,5 +82,6 @@ jobs:
       enable_unskip: ${{ inputs.enable_unskip }}
       select_from_file: ${{ inputs.select_from_file }}
       suites: ${{ inputs.suites }}
+      test_timeout: ${{ inputs.test_timeout }}
       use_pyenv_python: ${{ inputs.use_pyenv_python || false }}
       warmup_on_cpu: ${{ inputs.warmup_on_cpu || false }}

@@ -60,6 +60,10 @@ on:
         description: Space-separated subset of the integration test jobs to run, empty for all
         type: string
         default: ""
+      test_timeout:
+        description: Per-test timeout in seconds for unskip runs with a select file, empty for 500
+        type: string
+        default: ""
       runner_version:
         description: Runner label for version
         type: string
@@ -82,6 +86,7 @@ permissions: read-all
 env:
   TRITON_DISABLE_LINE_INFO: 1
   TEST_UNSKIP: ${{ inputs.enable_unskip }}
+  TRITON_TEST_TIMEOUT: ${{ inputs.test_timeout }}
   # Increase this value to reset cache
   PIP_CACHE_NUMBER: 1
   # Number of shards for the suites listed in PARALLEL_SUITES
