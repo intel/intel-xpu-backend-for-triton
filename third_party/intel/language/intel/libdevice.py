@@ -1092,20 +1092,26 @@ def tan(arg0, _semantic=None):
 
 @core.extern
 def log2(arg0, _semantic=None):
+    arg0 = _semantic.to_tensor(arg0)
+    # Log2 for fp16 is not allowed based on Triton math language specs.
+    if arg0.dtype.is_fp32():
+        return core.tensor(_semantic.builder.create_log2(arg0.handle), arg0.type)
     return core.extern_elementwise(
         "", "", [arg0], {
             (core.dtype("fp16"), ): ("__imf_log2f16", core.dtype("fp16")),
-            (core.dtype("fp32"), ): ("__imf_log2f", core.dtype("fp32")),
             (core.dtype("fp64"), ): ("__imf_log2", core.dtype("fp64")),
         }, is_pure=True, _semantic=_semantic)
 
 
 @core.extern
 def exp(arg0, _semantic=None):
+    arg0 = _semantic.to_tensor(arg0)
+    # Exponential for fp16 is not allowed based on Triton math language specs.
+    if arg0.dtype.is_fp32():
+        return core.tensor(_semantic.builder.create_exp(arg0.handle), arg0.type)
     return core.extern_elementwise(
         "", "", [arg0], {
             (core.dtype("fp16"), ): ("__imf_expf16", core.dtype("fp16")),
-            (core.dtype("fp32"), ): ("__imf_expf", core.dtype("fp32")),
             (core.dtype("fp64"), ): ("__imf_exp", core.dtype("fp64")),
         }, is_pure=True, _semantic=_semantic)
 
