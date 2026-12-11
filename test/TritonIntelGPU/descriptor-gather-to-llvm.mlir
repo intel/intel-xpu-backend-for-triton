@@ -169,7 +169,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// SG16 4x16 blocked layout from the zero-length-vector review. Aligned y=0
+// SG16 4x16 blocked layout. Aligned y=0
 // uses one i64 address per lane; y=2 forces two i32 addresses per lane.
 #small_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
 #small_blocked_rows = #ttg.slice<{dim = 1, parent = #small_blocked}>
@@ -210,7 +210,7 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// SG16 blocked layout from the two-address zero-length-vector regression.
+// SG16 blocked layout with four rows per thread uses one i64 address per lane.
 #blocked = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #rows = #ttg.slice<{dim = 1, parent = #blocked}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
@@ -257,8 +257,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
-// The issue 9130 layout uses 4-byte chunks rather than the old 2-byte
-// subgroup gather addresses, for both reported tile widths.
+// Two rows per thread use 4-byte address chunks for both tile widths.
 #issue9130 = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #issue9130_rows = #ttg.slice<{dim = 1, parent = #issue9130}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
