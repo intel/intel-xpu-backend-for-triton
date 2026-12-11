@@ -85,13 +85,14 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     tt.return
   }
 
-  // COM: Two yield slots of %x share one convert, created after the convert of %y.
+  // COM: Each yield slot of %x gets its own convert; CSE merges the two later.
   // CHECK-LABEL: tt.func public @shared_hoisted_convert
   // CHECK: %[[X:.*]] = math.exp %arg0
   // CHECK-NEXT: %[[Y:.*]] = math.exp %arg1
-  // CHECK: %[[CY:.*]] = ttg.convert_layout %[[Y]] :
-  // CHECK-NEXT: %[[CX:.*]] = ttg.convert_layout %[[X]] :
-  // CHECK-NEXT: scf.yield %[[CX]], %[[CY]], %[[CX]] :
+  // CHECK: %[[CX0:.*]] = ttg.convert_layout %[[X]] :
+  // CHECK-NEXT: %[[CY:.*]] = ttg.convert_layout %[[Y]] :
+  // CHECK-NEXT: %[[CX1:.*]] = ttg.convert_layout %[[X]] :
+  // CHECK-NEXT: scf.yield %[[CX0]], %[[CY]], %[[CX1]] :
   tt.func public @shared_hoisted_convert(%a: tensor<128xf32, #A>, %b: tensor<128xf32, #A>, %cond: i1, %lb: i32, %ub: i32, %st: i32) {
     scf.for %i = %lb to %ub step %st : i32 {
       %x = math.exp %a : tensor<128xf32, #A>
