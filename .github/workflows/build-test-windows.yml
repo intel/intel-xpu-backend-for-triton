@@ -138,6 +138,9 @@ jobs:
       - windows
       - ${{ inputs.runner_label }}
     timeout-minutes: 900
+    env:
+      # Warmup and the real run must both use native code generation: it is part of the compile cache key.
+      TRITON_XPU_GEN_NATIVE_CODE: 1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -236,6 +239,15 @@ jobs:
           .venv\Scripts\activate.ps1
           pip install -r scripts\requirements-test.txt
           pip uninstall pytest_forked -y
+
+      - name: Warm language compile cache
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          .venv\Scripts\activate.ps1
+          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          cd ${{ env.NEW_WORKSPACE }}\python\test\unit
+          bash -c "pytest -p triton._compile_warmup -s --tb=line --warmup-only --warmup-workers $(( $NUMBER_OF_PROCESSORS * 60 / 100 )) --device xpu --skip-from-file=../../../scripts/skiplist/${{ inputs.skip_list }}/language.txt --xfail-norun-from-file=../../../scripts/skiplist/${{ inputs.skip_list }}/language.xfail.txt language/ --ignore=language/test_line_info.py --ignore=language/test_subprocess.py"
 
       - name: Run core tests
         if: ${{ !cancelled() }}
