@@ -700,6 +700,31 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 // -----
 
+// Contiguous columns plus a zero register basis use vectorized per-lane loads.
+// The return struct contains only the 16 unique values, not 32 logical registers.
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>
+#slice_x = #ttg.slice<{dim = 1, parent = #linear}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @broadcast_registers_columns
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<4xi32>
+  // CHECK: triton_gen.predicated_load {{.*}} -> vector<4xi32>
+  // CHECK-NOT: triton_gen.predicated_load
+  // CHECK: llvm.return %{{.*}} : !llvm.struct<(f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16, f16)>
+  tt.func public @broadcast_registers_columns(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<16xi32, #slice_x>) -> tensor<16x16xf16, #linear> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c16 = arith.constant 16 : i32
+    %c16_i64 = arith.constant 16 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c16], [%c16_i64, %c1_i64] : <f16>, <1x16xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x16xf16>, tensor<16xi32, #slice_x>, i32) -> tensor<16x16xf16, #linear>
+    tt.return %result : tensor<16x16xf16, #linear>
+  }
+}
+
+// -----
+
 // Test 7: this DPAS dot-operand layout uses two addresses per lane.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>

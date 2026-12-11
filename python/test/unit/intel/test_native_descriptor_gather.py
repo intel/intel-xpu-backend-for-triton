@@ -196,8 +196,10 @@ def test_gather_dot(case, y0, device, monkeypatch):
     a, idx, y = _make_case(case, 64, 32, torch.float16, device)
     b = torch.randn(32, 64, device=device, dtype=torch.float16)
     out = torch.empty(64, 64, device=device)
-    _launch_arms(_gather_dot, monkeypatch, _admitted(y0, a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32,
-                 Y0=y0, num_warps=4)
+    k = _launch_arms(_gather_dot, monkeypatch, _admitted(y0, a), out, a, b, idx, y, a.shape[0], a.shape[1], 64, 64, 32,
+                     Y0=y0, num_warps=4)
+    # The gather's packed blocked layout uses per-lane loads before conversion to DotA.
+    assert "SubgroupBitcastShuffle" not in k.asm["llir"]
     ref = _gather_ref(a, idx, y, 32).float() @ b.float()
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
 
@@ -240,10 +242,8 @@ def test_gather_shape_hint(width, hint, block_y, device):
     k = _gather_hint[(1, )](out, src, idx, b, 128, w, 64, hint, 64, block_y, num_warps=4)
     _check_native(k)
     masked_widths = set(_load_widths(k.asm["llir"], masked_only=True))
-    if "SubgroupBitcastShuffle" in k.asm["llir"]:
-        assert masked_widths & {4, 8}
-    else:
-        assert masked_widths == {16}
+    assert "SubgroupBitcastShuffle" not in k.asm["llir"]
+    assert masked_widths == {16}
     g = _gather_ref(src[:, :width], idx, 0, block_y) if width else torch.zeros(64, block_y, device=device,
                                                                                dtype=src.dtype)
     torch.testing.assert_close(out, g.float() @ b.float(), atol=1e-2, rtol=1e-2)
@@ -455,30 +455,31 @@ def test_gather_vnni_fallback(out_of_bounds, device, tmp_path):
 
 
 @pytest.mark.parametrize("cols", [64, 256])
+@pytest.mark.parametrize("warp_size", [16, 32])
 @pytest.mark.parametrize(
     "size_per_thread, warps_per_cta, packed",
     [([1, 2], [1, 4], True), ([2, 2], [1, 4], True), ([2, 2], [4, 1], True), ([2, 1], [4, 1], False)],
     ids=["packed-columns", "packed-rows-and-columns", "packed-rows-and-columns-row-warps", "two-byte-address"],
 )
-def test_gather_issue_9129_9130(size_per_thread, warps_per_cta, packed, cols, device, tmp_path):
-    if 16 not in xpu_properties()["sub_group_sizes"]:
-        pytest.skip("SG16 is not supported")
+def test_gather_issue_9129_9130(size_per_thread, warps_per_cta, packed, warp_size, cols, device, tmp_path):
+    if warp_size not in xpu_properties()["sub_group_sizes"]:
+        pytest.skip(f"SG{warp_size} is not supported")
     x = torch.zeros(16, device=device)
     attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
-    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 16', attrs)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', f'"ttg.threads-per-warp" = {warp_size}', attrs)
     attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 4', attrs)
     ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
     ttgir = ttgir.replace(
         "sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [1, 4]",
-        f"sizePerThread = {size_per_thread}, threadsPerWarp = [1, 16], warpsPerCTA = {warps_per_cta}",
+        f"sizePerThread = {size_per_thread}, threadsPerWarp = [1, {warp_size}], warpsPerCTA = {warps_per_cta}",
     )
     ttgir = (ttgir.replace("64x", f"{cols}x").replace("dense<64>", f"dense<{cols}>").replace(
         "constant 64 : i32", f"constant {cols} : i32").replace("constant 64 : i64", f"constant {cols} : i64").replace(
             "end = 64 : i32", f"end = {cols} : i32").replace("32x", "64x").replace("end = 32 : i32", "end = 64 : i32"))
     path = tmp_path / "gather_issue_9129_9130.ttgir"
     path.write_text(ttgir)
-    k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 4})
-    assert k.metadata.threads_per_warp == 16
+    k = triton.compile(str(path), options={"warp_size": warp_size, "num_warps": 4})
+    assert k.metadata.threads_per_warp == warp_size
     if packed:
         assert "SubgroupBitcastShuffle" not in k.asm["llir"]
 
