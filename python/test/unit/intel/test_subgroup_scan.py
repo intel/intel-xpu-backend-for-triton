@@ -72,9 +72,10 @@ def _fadd(a, b):
     return a + b
 
 
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("M, num_warps", SEAM_PARAMS)
-def test_cumsum_negative_zero(M, num_warps, dtype, device):
+def test_cumsum_negative_zero(M, num_warps, dtype, reverse, device):
     """Float add must not use the hardware scan: it turns a prefix of only -0.0 into +0.0.
 
     IGC seeds the scan with +0.0 and adds each lane's own value to the exclusive prefix, so
@@ -83,9 +84,9 @@ def test_cumsum_negative_zero(M, num_warps, dtype, device):
     """
 
     @triton.jit
-    def kernel(out_ptr, in_ptr, M: tl.constexpr):
+    def kernel(out_ptr, in_ptr, M: tl.constexpr, REVERSE: tl.constexpr):
         offs = tl.arange(0, M)
-        tl.store(out_ptr + offs, tl.associative_scan(tl.load(in_ptr + offs), 0, _fadd))
+        tl.store(out_ptr + offs, tl.associative_scan(tl.load(in_ptr + offs), 0, _fadd, reverse=REVERSE))
 
     cancel = torch.full((M, ), -0.0)
     cancel[M // 3], cancel[M // 3 + 1] = 1.0, -1.0  # -0.0 up to here, then non-zero, then back to zero
@@ -99,10 +100,12 @@ def test_cumsum_negative_zero(M, num_warps, dtype, device):
     for name, x in inputs.items():
         x = x.to(dtype).to(device)
         out = torch.empty_like(x)
-        kernel_ = kernel[(1, )](out, x, M, num_warps=num_warps)
+        kernel_ = kernel[(1, )](out, x, M, reverse, num_warps=num_warps)
         assert not _GROUP_OP.findall(kernel_.asm["llir"]), "float add reached the hardware scan"
         # Not `torch.cumsum`: the CPU kernel seeds with +0.0 itself. numpy folds left to right.
-        ref = torch.from_numpy(np.cumsum(x.float().cpu().numpy(), dtype=np.float32))
+        xs = x.float().cpu().numpy()
+        ref = np.cumsum(xs[::-1] if reverse else xs, dtype=np.float32)
+        ref = torch.from_numpy((ref[::-1] if reverse else ref).copy())
         assert torch.equal(torch.signbit(out.float().cpu()), torch.signbit(ref)), name
         torch.testing.assert_close(out.float().cpu(), ref, atol=0, rtol=0)
 
