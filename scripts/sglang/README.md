@@ -26,15 +26,15 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 
 | Flag | Test files, relative to `sglang/test/` |
 |---|---|
-| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py` |
+| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py`, `registered/kernels/ops/attention/test_compute_position.py` |
 | `--sglang-quant` | `registered/kernels/ops/quantization/test_fp8_kernel.py`, `test_awq_dequant.py`, `registered/kernels/ops/gemm/test_triton_scaled_mm.py` |
 | `--sglang-moe` | `registered/moe/test_fused_moe.py`, `registered/kernels/ops/lora/test_fused_moe_lora_kernel.py` |
 | `--sglang-mamba` | `registered/layers/mamba/test_causal_conv1d.py`, `test_mamba_ssm.py`, `test_mamba_ssm_ssd.py` |
 | `--sglang-gdn` | `registered/attention/test_chunk_gated_delta_rule.py`, `test_gdn_fused_split_head_ratios.py`, `test_gdn_prefill_layout.py`, `registered/kernels/ops/attention/test_gdn_mis_output.py`, `registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py`, `manual/layers/test_fused_sigmoid_mul.py`, `registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py` |
 | `--sglang-kda` | `registered/attention/test_kda_kernels.py` |
 | `--sglang-spec` | `registered/spec/dspark/test_dspark_kernel_parity.py` |
-| `--sglang-memory` | `registered/kernels/ops/memory/test_paged_allocator.py` |
-| `--sglang-diffusion` | `registered/kernels/ops/diffusion/test_layout.py`: `test_cat_pad_channels_last_3d_bitwise`, `test_dup_up3d_add_bitwise` |
+| `--sglang-memory` | `registered/kernels/ops/memory/test_paged_allocator.py`, `test_write_req_to_token_pool.py` |
+| `--sglang-diffusion` | `registered/kernels/ops/diffusion/test_layout.py`: `test_cat_pad_channels_last_3d_bitwise`, `test_dup_up3d_add_bitwise`; `registered/kernels/ops/diffusion/test_rotary_embedding.py` |
 | `--sglang-e2e` | `registered/xpu/test_xpu_basic.py` |
 
 Two things to know before editing this:
@@ -59,9 +59,10 @@ kernels to `kernels/ops/` (RFC #29630), so recheck them after a pin bump.
 | `context_attention_fwd` | `kernels/ops/attention/prefill_attention.py` |
 | `create_flashinfer_kv_indices_triton` | `kernels/ops/attention/kv_indices.py` |
 | `get_num_kv_splits_triton` | `kernels/ops/attention/metadata.py` |
+| `compute_position_kernel` | `kernels/ops/attention/position.py` |
 
-`unittests/dense/test_triton.py` is the second source of coverage for those
-kernels and the only one that reaches `get_num_kv_splits_triton`. Instead of
+`unittests/dense/test_triton.py` is the second source of coverage for the
+first five rows and the only one that reaches `get_num_kv_splits_triton`. Instead of
 calling the kernels directly it drives `RadixAttention` through the real
 `TritonAttnBackend` and compares against HF-style torch reference modules, so it
 also covers the metadata builders, page sizes 1/16/32, CUDA-graph decode,
@@ -73,6 +74,12 @@ Upstream gates it on `torch.cuda.is_available()` and registers it for CUDA and
 ROCm only; `sglang-test-fix.patch` makes the gate, the RNG seeding and the
 capture stream device-agnostic via `get_device_module()` and adds
 `register_xpu_ci`. Those hunks are written to be upstreamable as-is.
+
+No SGLang test checks `compute_position_kernel`, so `sglang-test-fix.patch` adds
+`test_compute_position.py`. It compares `compute_position_triton` exactly with
+`compute_position_torch`, the path non-Triton backends take, for single and
+batched prefills and for cached prefixes with lengths around the kernel's
+512-wide block.
 
 `--sglang-quant`:
 
@@ -189,15 +196,22 @@ and hardcodes `device="cuda"`; `sglang-test-fix.patch` switches both to
 | Kernels | Source |
 |---|---|
 | `alloc_extend_kernel`, `alloc_decode_kernel` | `kernels/ops/memory/allocator.py` |
+| `write_req_to_token_pool_triton` | `kernels/ops/memory/common.py` |
 
-`--sglang-diffusion`, the Wan causal-VAE cache kernels that Wan2.2 T2V/I2V run in
-VAE encode and decode (#9050):
+No SGLang test checks `write_req_to_token_pool_triton`, so `sglang-test-fix.patch`
+adds `test_write_req_to_token_pool.py`. It launches the kernel the way
+`write_cache_indices` does and compares the whole `req_to_token` table, `-1`
+sentinels included, with the loop `write_cache_indices` runs without Triton.
+
+`--sglang-diffusion`, the Wan2.2 T2V/I2V kernels of #9050: the causal-VAE cache
+kernels of VAE encode and decode, and the DiT RoPE:
 
 | Kernels | Source |
 |---|---|
 | `_cat_pad_cl3d` (`cat_pad_channels_last_3d`), `_dup_up3d_add_kernel` (`dup_up3d_add`) | `kernels/ops/diffusion/layout/wan_causal_cache_triton.py` |
+| `_rotary_embedding_kernel` (`apply_rotary_embedding`) | `kernels/ops/diffusion/rope/rotary_triton.py` |
 
-Both tests compare bitwise against the aten chain the kernels replace. The rest
+The two `test_layout.py` tests compare bitwise against the aten chain the kernels replace. The rest
 of `test_layout.py` tests other kernels, outside #9050, and is not run. Some of
 them are CUDA-only (FlashAttention varlen, the CUDA causal-Conv3d JIT, the USP
 head-merge JIT), and the NHWC upsample test hardcodes `"cuda"` although the
@@ -210,9 +224,16 @@ device, the module gate and the RNG seeding device-agnostic, and
 `install-sglang.sh` installs `imageio` and `diffusers` from the diffusion extra,
 which the file's `sglang.multimodal_gen` imports need.
 
+No SGLang test checks `_rotary_embedding_kernel` (upstream only tests the torch
+fallback, on CPU), so `sglang-test-fix.patch` adds `test_rotary_embedding.py`.
+It compares `apply_rotary_embedding` with `apply_rotary_embedding_native` run in
+fp32 for Wan2.2 A14B's 40 heads of 128 (10 per rank at TP=4), and checks that
+`select_impl` kept the Triton kernel.
+
 `--sglang-e2e`. The only suite that runs a real forward pass, so the only one
-that reaches these two - every other suite builds `ForwardBatch` directly and
-passes `positions` in by hand, bypassing `ForwardBatch.init_new`:
+that reaches these two through `ForwardBatch.init_new` and `alloc_for_extend`.
+Their values are checked by `test_compute_position.py` and
+`test_write_req_to_token_pool.py` in the attention and memory suites:
 
 | Kernels | Source |
 |---|---|
@@ -237,15 +258,15 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 32 passed, 3 skipped upstream | 295s |
+| `--sglang-attention` | 35 passed, 3 skipped upstream | 318s |
 | `--sglang-quant` | 4 passed, 173 subtests | 59s |
 | `--sglang-moe` | 10 passed, 408 subtests | 150s |
 | `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |
 | `--sglang-gdn` | `test_chunk_gated_delta_rule.py`: 33 passed, 1 skipped upstream; the other six files: 355 passed, 1 xfailed | 170s |
 | `--sglang-kda` | 16 passed, 7 skipped (6 CUDA-only, 1 ROCm-only) | 1574s |
 | `--sglang-spec` | 1 passed, 19 subtests | 25s |
-| `--sglang-memory` | 2 passed, 120 subtests | 16s |
-| `--sglang-diffusion` | 60 passed | 28s |
+| `--sglang-memory` | 5 passed, 120 subtests | 35s |
+| `--sglang-diffusion` | 63 passed | 50s |
 | `--sglang-e2e` | not measured locally - needs model weights and a server launch | - |
 
 ## Known gaps
@@ -299,15 +320,6 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
   direct `TestKDAPackedDecode` cases. The two `TestKDAPrefillBeyondInt32TokenOffset`
   tests are CUDA-gated upstream: they use `torch.cuda.mem_get_info` and need 20-32
   GiB.
-- **`_rotary_embedding_kernel`** (`kernels/ops/diffusion/rope/rotary_triton.py`,
-  the Wan DiT RoPE, #9050) has no SGLang test to enable: upstream only tests
-  its torch fallback (`unit/utils/test_diffusion_torch_fallback.py`, CPU). The
-  GPU tests that reach `apply_rotary_embedding` only use it as a reference,
-  inside FlashInfer-based (`test_rmsnorm_interleaved_rope.py`) or full-model
-  (`test_model_fast_paths.py`) tests.
-- **e2e is smoke only.** `--sglang-e2e` asserts throughput, not numerics, so a
-  subtly wrong position id or token-pool write still passes. No SGLang test
-  checks those two kernels against a reference.
 - **Other `unittests/` families are still CUDA-gated.** Only `dense/test_triton.py`
   is enabled here. 29 more files under `registered/attention/unittests/` carry the
   same `torch.cuda.is_available()` gate, including the other Triton-backend rows
