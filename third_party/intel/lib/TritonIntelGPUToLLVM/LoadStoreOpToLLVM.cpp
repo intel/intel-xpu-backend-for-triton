@@ -3135,12 +3135,14 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
             .getDescriptorAlignment(desc, /*dim=*/1, yOffset, elemBits);
     // The subgroup bitcast shuffle assumes unpacked loads of at least 4 bytes
     // per address; try the wider chunks first.
-    for (unsigned bytesPerPtr : {8u, 4u})
-      if (auto config = buildFastLayoutConfig(
-              op, resultType, offXTy, llEncoding, offsetsXLLEncoding,
-              valueElemTy, descriptorAlignment, bytesPerPtr);
-          succeeded(config))
-        return std::move(*config);
+    if (!mlir::triton::intel_env::getBoolEnv(
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH"))
+      for (unsigned bytesPerPtr : {8u, 4u})
+        if (auto config = buildFastLayoutConfig(
+                op, resultType, offXTy, llEncoding, offsetsXLLEncoding,
+                valueElemTy, descriptorAlignment, bytesPerPtr);
+            succeeded(config))
+          return std::move(*config);
 
     GatherLayoutConfig layout =
         buildDefaultLayoutConfig(llEncoding, resultType);

@@ -2,6 +2,7 @@
 // COM: Separate checks cover whole functions for forbidden shuffles and branches.
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --cse | FileCheck %s --check-prefixes=PACK,NOBR
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=MASK
+// RUN: env TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH=1 triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=DEFAULT --implicit-check-not=triton_gen.sub_group_bitcast_shuffle
 
 // COM: A column offset of one limits f32 addresses to one element per load.
 // COM: Redistribution would not reduce the load count, so use per-lane loads.
@@ -56,6 +57,9 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32,
   // COM: and lanes without shared memory, even though allocation already ran.
   // CHECK: module attributes {{.*}}ttg.shared = 0 : i32
   // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg32_row_shuffle
+  // DEFAULT-LABEL: llvm.func spir_kernelcc @gather_sg32_row_shuffle
+  // DEFAULT: triton_gen.predicated_load {{.*}} -> i16
+  // DEFAULT: llvm.return
   // CHECK: llvm.select
   // CHECK: llvm.call spir_funccc @_Z17sub_group_shuffleij
   // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi64>
