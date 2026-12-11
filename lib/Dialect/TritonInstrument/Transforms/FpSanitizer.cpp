@@ -10,6 +10,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/IR/FpSanI8DotInterface.h"
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -66,23 +67,68 @@ constexpr int64_t kI8MmaK = 32;
 constexpr llvm::StringLiteral kHomomorphicCastsAttr =
     "triton.instrument.fpsan_homomorphic_casts";
 
-bool supportsI8DotDecomposition(PatternRewriter &rewriter,
-                                IntegerType accElem) {
+// The matrix engine FPSan uses for byte dots. The default is NVIDIA MMAv2;
+// a backend dialect can provide its own through FpSanI8DotInterface.
+struct I8DotTarget {
+  int64_t m = kI8MmaM;
+  int64_t n = kI8MmaN;
+  const FpSanI8DotInterface *backend = nullptr;
+
+  Attribute getResultLayout(MLIRContext *ctx, ArrayRef<int64_t> shape,
+                            int numWarps, ModuleOp module,
+                            ttg::CGAEncodingAttr cgaLayout) const {
+    if (backend)
+      return backend->getI8DotResultLayout(module, shape, numWarps);
+    return ttg::NvidiaMmaEncodingAttr::get(
+        ctx, /*versionMajor=*/2, /*versionMinor=*/0,
+        ttg::getMmaV2WarpsPerCTA(shape, numWarps), cgaLayout,
+        SmallVector<unsigned>{kI8MmaM, kI8MmaN});
+  }
+
+  ttg::DotOperandEncodingAttr getDotOperandLayout(MLIRContext *ctx,
+                                                  unsigned opIdx,
+                                                  Attribute parent) const {
+    if (backend)
+      return cast<ttg::DotOperandEncodingAttr>(
+          backend->getI8DotOperandLayout(opIdx, parent));
+    return ttg::DotOperandEncodingAttr::get(ctx, opIdx, parent,
+                                            IntegerType::get(ctx, 8));
+  }
+};
+
+std::optional<I8DotTarget> getI8DotTarget(PatternRewriter &rewriter,
+                                          IntegerType accElem) {
+  if (!llvm::is_contained({16, 32, 64}, accElem.getWidth()))
+    return std::nullopt;
   auto moduleOp =
       rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
-  // The decomposition emits NVIDIA MMA layouts.
   auto target = moduleOp->getAttrOfType<StringAttr>(ttg::AttrTargetName);
-  if (target && target.getValue().split(':').first != "cuda")
-    return false;
-  return llvm::is_contained({16, 32, 64}, accElem.getWidth());
+  if (!target || target.getValue().split(':').first == "cuda")
+    return I8DotTarget{};
+  // The decomposition emits the layouts of the backend's matrix engine.
+  DialectInterfaceCollection<FpSanI8DotInterface> backends(
+      rewriter.getContext());
+  for (const FpSanI8DotInterface &backend : backends) {
+    if (!backend.supportsI8Dot(moduleOp))
+      continue;
+    auto shape = backend.getI8DotShape(moduleOp);
+    return I8DotTarget{shape[0], shape[1], &backend};
+  }
+  return std::nullopt;
 }
 
-bool canUseI8MmaTile(int64_t m, int64_t n, int numWarps) {
-  return m >= kI8MmaM && n >= kI8MmaN &&
-         (m / kI8MmaM) * (n / kI8MmaN) >= numWarps;
+bool canUseI8MmaTile(const I8DotTarget &target, int64_t m, int64_t n,
+                     int numWarps) {
+  return m >= target.m && n >= target.n &&
+         (m / target.m) * (n / target.n) >= numWarps;
 }
 
-bool supportsI8K(int64_t k, bool scaled, Operation *op) {
+bool supportsI8K(const I8DotTarget &target, int64_t k, bool scaled,
+                 Operation *op) {
+  // The backend engines run K=32 fragments only and do not expand block
+  // scales.
+  if (target.backend)
+    return !scaled && k % kI8MmaK == 0 && ttg::lookupNumCTAs(op) == 1;
   // Block scales are expanded in K=32 groups. Keep clustered descriptors on
   // the existing path, where the K extent per CTA can differ from logical K.
   return k % kI8MmaK == 0 ||
@@ -98,19 +144,20 @@ std::pair<int64_t, int64_t> getMmaEmulationTileShape(PatternRewriter &rewriter,
   int64_t numWarps =
       ttg::lookupNumWarps(rewriter.getInsertionBlock()->getParent());
   bool scaled = isa<tt::DotScaledOp, ttng::TCGen5MMAScaledOp>(op);
-  if (!supportsI8DotDecomposition(rewriter, accElem) ||
-      !supportsI8K(k, scaled, op))
+  auto target = getI8DotTarget(rewriter, accElem);
+  if (!target || !supportsI8K(*target, k, scaled, op))
     return tile;
 
   int64_t registerBudget = std::min(ttng::getContextualMaxNReg(op), 32);
+  int64_t threads = ttg::lookupThreadsPerWarp(rewriter) * numWarps;
   int64_t maxTileArea =
-      registerBudget * 32 * numWarps / (accElem.getWidth() == 64 ? 2 : 1);
-  for (int64_t tileM = kI8MmaM; tileM <= m; tileM *= 2) {
+      registerBudget * threads / (accElem.getWidth() == 64 ? 2 : 1);
+  for (int64_t tileM = target->m; tileM <= m; tileM *= 2) {
     if ((m % tileM) != 0)
       continue;
-    for (int64_t tileN = kI8MmaN; tileN <= n; tileN *= 2) {
+    for (int64_t tileN = target->n; tileN <= n; tileN *= 2) {
       if ((n % tileN) == 0 && tileM <= 2 * tileN && tileN <= 2 * tileM &&
-          canUseI8MmaTile(tileM, tileN, numWarps) &&
+          canUseI8MmaTile(*target, tileM, tileN, numWarps) &&
           tileM * tileN <= maxTileArea &&
           tileM * tileN > tile.first * tile.second)
         tile = {tileM, tileN};
@@ -1547,15 +1594,16 @@ Value unpackPackedFp4Tensor(PatternRewriter &rewriter, Location loc,
 
 Value loadOperandChunk(PatternRewriter &rewriter, Location loc, bool isLhs,
                        const MmaOperandSource &source, Value tileIdx,
-                       Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout,
-                       int64_t packFactor, int64_t chunkK) {
+                       Value kI32, const I8DotTarget &target,
+                       Attribute mmaLayout, int64_t packFactor,
+                       int64_t chunkK) {
   SmallVector<int64_t> logicalShape{
       isLhs ? source.tileType.getShape()[0] : chunkK,
       isLhs ? chunkK : source.tileType.getShape()[1]};
   SmallVector<int64_t> rawShape = logicalShape;
   rawShape[isLhs ? 1 : 0] /= packFactor;
-  auto dotLayout = ttg::DotOperandEncodingAttr::get(
-      rewriter.getContext(), !isLhs, mmaLayout, rewriter.getI8Type());
+  auto dotLayout =
+      target.getDotOperandLayout(rewriter.getContext(), !isLhs, mmaLayout);
   auto rawLayout = ttg::DotOperandEncodingAttr::get(
       rewriter.getContext(), dotLayout.getOpIdx(), dotLayout.getParent(),
       dotLayout.getKWidth() / packFactor);
@@ -1648,11 +1696,11 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
 Value loadOperandPayloadChunk(PatternRewriter &rewriter, Location loc,
                               bool isLhs, const MmaOperandSource &source,
                               const DotScaleConfig &scale, Value tileIdx,
-                              Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout,
-                              int64_t chunkK) {
+                              Value kI32, const I8DotTarget &target,
+                              Attribute mmaLayout, int64_t chunkK) {
   int64_t packFactor = isLhs ? scale.aKPackFactor : scale.bKPackFactor;
   Value chunk = loadOperandChunk(rewriter, loc, isLhs, source, tileIdx, kI32,
-                                 mmaLayout, packFactor, chunkK);
+                                 target, mmaLayout, packFactor, chunkK);
 
   Value payload =
       getMmaOperandPayload(rewriter, loc, chunk, source, isLhs, scale);
@@ -1679,8 +1727,9 @@ Value extractLimb(PatternRewriter &rewriter, Location loc, Value payload,
 }
 
 Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
-                             Value aPayload, Value bPayload,
-                             IntegerType accElem, Value initialAccumulator) {
+                             const I8DotTarget &target, Value aPayload,
+                             Value bPayload, IntegerType accElem,
+                             Value initialAccumulator) {
   auto aPayloadTy = cast<RankedTensorType>(aPayload.getType());
   auto bPayloadTy = cast<RankedTensorType>(bPayload.getType());
   auto workMmaTy = cast<RankedTensorType>(initialAccumulator.getType());
@@ -1703,9 +1752,9 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   auto *ctx = rewriter.getContext();
   auto i8Ty = rewriter.getI8Type();
   auto i32Ty = rewriter.getI32Type();
-  auto mmaLayout = cast<ttg::NvidiaMmaEncodingAttr>(workMmaTy.getEncoding());
-  auto aDotLayout = ttg::DotOperandEncodingAttr::get(ctx, 0, mmaLayout, i8Ty);
-  auto bDotLayout = ttg::DotOperandEncodingAttr::get(ctx, 1, mmaLayout, i8Ty);
+  Attribute mmaLayout = workMmaTy.getEncoding();
+  auto aDotLayout = target.getDotOperandLayout(ctx, 0, mmaLayout);
+  auto bDotLayout = target.getDotOperandLayout(ctx, 1, mmaLayout);
   auto aMmaTy = aPayloadTy.cloneWithEncoding(aDotLayout);
   auto bMmaTy = bPayloadTy.cloneWithEncoding(bDotLayout);
   aPayload = ttg::ConvertLayoutOp::create(rewriter, loc, aMmaTy, aPayload);
@@ -1720,7 +1769,8 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
     return DotI8Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
                            initialAccumulator, true, true);
 
-  if (aLimbs == 2 && bLimbs == 2 && accElem.getWidth() == 32 &&
+  if (!target.backend && aLimbs == 2 && bLimbs == 2 &&
+      accElem.getWidth() == 32 &&
       ttg::lookupNumCTAs(rewriter.getInsertionBlock()->getParentOp()) == 1)
     return DotI16Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
                             initialAccumulator);
@@ -1728,13 +1778,13 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   // Peel register repetitions outside each native IMMA fragment from the
   // largest stride down, then reassemble them in the inverse order.
   SmallVector<std::pair<unsigned, int64_t>> fragmentSplits;
-  auto mmaLinearLayout = mmaLayout.toLinearLayout(workShape);
+  auto mmaLinearLayout = ttg::toLinearLayout(workShape, mmaLayout);
   auto kRegister = StringAttr::get(ctx, "register");
   const auto &registerBases = mmaLinearLayout.getBases().lookup(kRegister);
   for (const auto &basis : llvm::reverse(registerBases)) {
-    if (basis[0] >= kI8MmaM && basis[1] == 0)
+    if (basis[0] >= target.m && basis[1] == 0)
       fragmentSplits.emplace_back(0, basis[0]);
-    else if (basis[0] == 0 && basis[1] >= kI8MmaN)
+    else if (basis[0] == 0 && basis[1] >= target.n)
       fragmentSplits.emplace_back(1, basis[1]);
   }
 
@@ -1849,12 +1899,12 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
 // addition commutes with left shifts, so the final reconstruction is exact.
 Value emitByteLoop(PatternRewriter &rw, Location loc, const MmaOperandSource &a,
                    const MmaOperandSource &b, const DotScaleConfig &scale,
-                   Value mIdx, Value nIdx, int64_t k,
-                   ttg::NvidiaMmaEncodingAttr layout, IntegerType accElem,
-                   Value acc, bool reuseB) {
+                   Value mIdx, Value nIdx, int64_t k, const I8DotTarget &target,
+                   Attribute layout, IntegerType accElem, Value acc,
+                   bool reuseB) {
   auto accTy = cast<RankedTensorType>(acc.getType());
-  int64_t threads =
-      32 * ttg::lookupNumWarps(rw.getInsertionBlock()->getParent());
+  int64_t threads = ttg::lookupThreadsPerWarp(rw) *
+                    ttg::lookupNumWarps(rw.getInsertionBlock()->getParent());
   int64_t registers = llvm::divideCeil(accTy.getNumElements(), threads);
   bool i16Dot =
       accElem.getWidth() == 32 &&
@@ -1884,13 +1934,12 @@ Value emitByteLoop(PatternRewriter &rw, Location loc, const MmaOperandSource &a,
   rw.setInsertionPointToStart(inner.getBody());
   Value idx = inner.getInductionVar();
   Value lhs = loadOperandPayloadChunk(rw, loc, true, a, scale, mIdx, idx,
-                                      layout, chunkK);
+                                      target, layout, chunkK);
   Value rhs = loadOperandPayloadChunk(rw, loc, false, b, scale, nIdx, idx,
-                                      layout, chunkK);
+                                      target, layout, chunkK);
   if (accumulateDiagonals) {
     auto bytes = [&](Value x, unsigned opIdx) -> std::pair<Value, Value> {
-      auto dot = ttg::DotOperandEncodingAttr::get(rw.getContext(), opIdx,
-                                                  layout, rw.getI8Type());
+      auto dot = target.getDotOperandLayout(rw.getContext(), opIdx, layout);
       return {extractLimb(rw, loc, x, dot, 0), extractLimb(rw, loc, x, dot, 1)};
     };
     auto [al, ah] = bytes(lhs, 0);
@@ -1902,7 +1951,7 @@ Value emitByteLoop(PatternRewriter &rw, Location loc, const MmaOperandSource &a,
     Value hi = DotI8Op::create(rw, loc, accTy, ah, bh, args[2], true, true);
     scf::YieldOp::create(rw, loc, ValueRange{lo, mid, hi});
   } else {
-    Value next = emitI8DotDecomposition(rw, loc, lhs, rhs, accElem,
+    Value next = emitI8DotDecomposition(rw, loc, target, lhs, rhs, accElem,
                                         inner.getRegionIterArgs()[0]);
     scf::YieldOp::create(rw, loc, next);
   }
@@ -1965,20 +2014,22 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
     return !scalePtr || (scaleFactor > 0 && ((kI8MmaK % scaleFactor) == 0 ||
                                              (scaleFactor % kI8MmaK) == 0));
   };
+  std::optional<I8DotTarget> i8Target = getI8DotTarget(rewriter, accElem);
   bool canUseI8Decomposition =
-      supportsI8K(k, static_cast<bool>(scale.computeElem),
+      i8Target &&
+      supportsI8K(*i8Target, k, static_cast<bool>(scale.computeElem),
                   rewriter.getInsertionBlock()->getParentOp()) &&
-      supportsI8DotDecomposition(rewriter, accElem) &&
       isScaleK32Aligned(scale.aScalePtr, scale.aScaleFactor) &&
       isScaleK32Aligned(scale.bScalePtr, scale.bScaleFactor) &&
-      canUseI8MmaTile(tileM, tileN, numWarps);
-  ttg::NvidiaMmaEncodingAttr mmaLayout;
+      canUseI8MmaTile(*i8Target, tileM, tileN, numWarps);
+  Attribute mmaLayout;
   if (canUseI8Decomposition) {
-    auto warpsPerCTA = ttg::getMmaV2WarpsPerCTA(accTileTy.getShape(), numWarps);
-    mmaLayout = ttg::NvidiaMmaEncodingAttr::get(
-        rewriter.getContext(), /*versionMajor=*/2, /*versionMinor=*/0,
-        warpsPerCTA, ttg::getCGALayout(accLayout),
-        SmallVector<unsigned>{kI8MmaM, kI8MmaN});
+    mmaLayout = i8Target->getResultLayout(rewriter.getContext(),
+                                          accTileTy.getShape(), numWarps,
+                                          rewriter.getInsertionBlock()
+                                              ->getParentOp()
+                                              ->getParentOfType<ModuleOp>(),
+                                          ttg::getCGALayout(accLayout));
     accTileTy = accTileTy.cloneWithEncoding(mmaLayout);
   }
   auto accTileITy = getScratchStorageType(accTileTy);
@@ -1996,7 +2047,8 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
 
   if (canUseI8Decomposition) {
     sum = emitByteLoop(rewriter, loc, aSource, bSource, scale, mIdxI32, nIdxI32,
-                       k, mmaLayout, accElem, accInit, /*reuseB=*/m > tileM);
+                       k, *i8Target, mmaLayout, accElem, accInit,
+                       /*reuseB=*/m > tileM);
   } else {
     auto aSliceTy = RankedTensorType::get(
         {tileM, 1}, aSource.tileType.getElementType(), accLayout);
@@ -3328,8 +3380,8 @@ static bool shouldPromoteAccumulator(ttng::TCGen5MMAOp op, bool peeled,
       b.getElementTypeBitWidth() == 16 && registers <= 64)
     return false;
   return registers <= ttng::getContextualMaxNReg(op) / 2 &&
-         supportsI8K(a.getShape()[1], false, op) &&
-         canUseI8MmaTile(shape[0], shape[1], warps);
+         supportsI8K(I8DotTarget{}, a.getShape()[1], false, op) &&
+         canUseI8MmaTile(I8DotTarget{}, shape[0], shape[1], warps);
 }
 
 // Recognize a private accumulator by its uses in execution order:
@@ -3411,8 +3463,9 @@ static void promoteMmaAccumulator(PatternRewriter &rw, ttng::TCGen5MMAOp op,
     Value acc = arith::SelectOp::create(rw, loc, op.getUseD(), incoming,
                                         getIntConstantLike(rw, loc, accTy, 0));
     Value zero = arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(0));
-    Value result = emitByteLoop(rw, loc, a, b, {}, zero, zero, k, layout,
-                                rw.getI32Type(), acc, /*reuseB=*/false);
+    Value result = emitByteLoop(rw, loc, a, b, {}, zero, zero, k, I8DotTarget{},
+                                layout, rw.getI32Type(), acc,
+                                /*reuseB=*/false);
     createGlobalScratchBarrier(rw, loc);
     for (auto [barrier, pred] :
          llvm::zip(op.getBarriers(), op.getBarrierPreds()))

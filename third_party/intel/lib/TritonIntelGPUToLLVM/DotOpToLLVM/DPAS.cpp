@@ -9,6 +9,7 @@
 #include "triton/Conversion/MLIRTypes.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
@@ -19,6 +20,7 @@
 using namespace mlir;
 
 namespace ttgi = mlir::triton::gpu::intel;
+using DotI8Op = mlir::triton::instrument::DotI8Op;
 
 namespace {
 
@@ -106,7 +108,10 @@ public:
     unsigned repBatch = repA[0];
     unsigned repM = repA[1], repN = repB[2], repK = repA[2];
 
-    auto dpasType = ttgi::DPASAnalysis<DPASEngineType>::getDPASType(op);
+    // The FPSan byte dot is always an int8 DPAS with an i32 accumulator.
+    DPASEngineType dpasType = DPASEngineType::S32_S32_S8_S8;
+    if constexpr (!std::is_same_v<OpTy, DotI8Op>)
+      dpasType = ttgi::DPASAnalysis<DPASEngineType>::getDPASType(op);
     auto dpasEncoding = cast<DpasEncodingAttr>(DTensorTy.getEncoding());
     // Block scaled DPAS only has an 8-row form, so a scaled dot with M < 8
     // keeps its small-M encoding and is computed with 8-row instructions: A and
@@ -184,7 +189,13 @@ public:
     TritonGEN::PrecisionType APrecision;
     TritonGEN::PrecisionType BPrecision;
 
-    if constexpr (std::is_same<OpTy, DotOp>::value) {
+    if constexpr (std::is_same<OpTy, DotI8Op>::value) {
+      // A and B have independent signedness.
+      APrecision = op.getASigned() ? TritonGEN::PrecisionType::S8
+                                   : TritonGEN::PrecisionType::U8;
+      BPrecision = op.getBSigned() ? TritonGEN::PrecisionType::S8
+                                   : TritonGEN::PrecisionType::U8;
+    } else if constexpr (std::is_same<OpTy, DotOp>::value) {
       [[maybe_unused]] auto isFP8 = [](TritonGEN::PrecisionType precision) {
         return precision == TritonGEN::PrecisionType::F8E5M2 ||
                precision == TritonGEN::PrecisionType::F8E4M3FN;
@@ -231,7 +242,8 @@ public:
       auto RC = IntegerAttr::get(rewriter.getIntegerType(32),
                                  instEncoding.getRepeatCount());
 
-      if constexpr (std::is_same<OpTy, DotOp>::value) {
+      if constexpr (std::is_same<OpTy, DotOp>::value ||
+                    std::is_same<OpTy, DotI8Op>::value) {
         fc.at({b, m, n}) = TritonGEN::MatrixDPASOp::create(
             rewriter, loc, dTy, tb.bitcast(valc, cTy), tb.bitcast(valA, aTy),
             tb.bitcast(valB, bTy), pA, pB, RC);
@@ -726,7 +738,6 @@ private:
     Type bf16Ty = type::bf16Ty(ctx);
     Type i32Ty = type::i32Ty(ctx);
     Type i16Ty = type::i16Ty(ctx);
-    Type s32Ty = IntegerType::get(ctx, 32, IntegerType::Signed);
 
     unsigned threadsPerWarp = layout.getThreadsPerWarp();
     unsigned opsPerChannel = layout.getOpsPerChannel();
@@ -770,7 +781,7 @@ private:
       return {cTy, cTy, aTy, bTy};
     }
     case ttgi::DPASEngineTypeXe2::S32_S32_S8_S8: {
-      Type cTy = vec_ty(s32Ty, elemNumC);
+      Type cTy = vec_ty(i32Ty, elemNumC);
       Type aTy = vec_ty(i16Ty, elemNumA / 2);             // pack 2 i8 to i16.
       Type bTy = vec_ty(i32Ty, elemNumB / opsPerChannel); // pack scalar to i32.
       return {cTy, cTy, aTy, bTy};
@@ -792,7 +803,6 @@ private:
     Type bf16Ty = type::bf16Ty(ctx);
     Type i32Ty = type::i32Ty(ctx);
     Type i16Ty = type::i16Ty(ctx);
-    Type s32Ty = IntegerType::get(ctx, 32, IntegerType::Signed);
 
     unsigned threadsPerWarp = layout.getThreadsPerWarp();
     unsigned opsPerChannel = layout.getOpsPerChannel();
@@ -836,7 +846,7 @@ private:
       return {cTy, cTy, aTy, bTy};
     }
     case ttgi::DPASEngineTypeXe3P::S32_S32_S8_S8: {
-      Type cTy = vec_ty(s32Ty, elemNumC);
+      Type cTy = vec_ty(i32Ty, elemNumC);
       Type aTy = vec_ty(i16Ty, elemNumA / 2);             // pack 2 i8 to i16.
       Type bTy = vec_ty(i32Ty, elemNumB / opsPerChannel); // pack scalar to i32.
       return {cTy, cTy, aTy, bTy};
@@ -1275,6 +1285,11 @@ template LogicalResult
 convertDPAS<DotOp>(DotOp op, DotOp::Adaptor adaptor,
                    TritonIntelGPUToLLVMTypeConverter *typeConverter,
                    ConversionPatternRewriter &rewriter);
+
+template LogicalResult
+convertDPAS<DotI8Op>(DotI8Op op, DotI8Op::Adaptor adaptor,
+                     TritonIntelGPUToLLVMTypeConverter *typeConverter,
+                     ConversionPatternRewriter &rewriter);
 
 template LogicalResult
 convertDPAS<DotScaledOp>(DotScaledOp op, DotScaledOp::Adaptor adaptor,

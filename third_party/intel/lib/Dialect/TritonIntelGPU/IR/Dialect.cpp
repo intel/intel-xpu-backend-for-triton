@@ -10,6 +10,7 @@
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/IR/FpSanI8DotInterface.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/Sys/GetEnv.h"
 
@@ -1179,6 +1180,50 @@ struct TritonIntelGPUVerifyTensorLayoutInterface
 
 //===----------------------------------------------------------------------===//
 
+//===----------------------------------------------------------------------===//
+// FPSan i8 dot on DPAS
+//===----------------------------------------------------------------------===//
+
+struct TritonIntelGPUFpSanI8DotInterface
+    : public triton::instrument::FpSanI8DotInterface {
+  using FpSanI8DotInterface::FpSanI8DotInterface;
+
+  bool supportsI8Dot(ModuleOp module) const override {
+    auto cap = DpasEncodingAttr::getDPASCapability(module);
+    return cap && cap->executionSize == 16 &&
+           TritonGPUDialect::getThreadsPerWarp(module) == 16;
+  }
+
+  std::array<int64_t, 3> getI8DotShape(ModuleOp module) const override {
+    auto cap = *DpasEncodingAttr::getDPASCapability(module);
+    // An i8 DPAS packs four elements per channel: K = systolic depth * 4.
+    return {cap.repeatCount, cap.executionSize, cap.systolicDepth * 4};
+  }
+
+  Attribute getI8DotResultLayout(ModuleOp module, ArrayRef<int64_t> tileShape,
+                                 unsigned numWarps) const override {
+    auto cap = *DpasEncodingAttr::getDPASCapability(module);
+    // Warps first cover M, then N.
+    unsigned warpsM = std::min<unsigned>(
+        numWarps, std::max<int64_t>(tileShape[0] / cap.repeatCount, 1));
+    SmallVector<unsigned> warpsPerCTA = {warpsM, numWarps / warpsM};
+    return DpasEncodingAttr::get(module.getContext(), cap.repeatCount,
+                                 cap.systolicDepth, cap.executionSize,
+                                 /*opsPerChannel=*/4, warpsPerCTA,
+                                 /*repCluster=*/{1, 1},
+                                 TritonGPUDialect::getThreadsPerWarp(module));
+  }
+
+  Attribute getI8DotOperandLayout(unsigned opIdx,
+                                  Attribute resultLayout) const override {
+    // Operand A is packed to i16 for i8 elements, operand B to i32.
+    auto dpas = cast<DpasEncodingAttr>(resultLayout);
+    return DotOperandEncodingAttr::get(dpas.getContext(), opIdx, dpas,
+                                       opIdx == 0 ? dpas.getOpsPerChannel() / 2
+                                                  : dpas.getOpsPerChannel());
+  }
+};
+
 void TritonIntelGPUDialect::initialize() {
   addAttributes<
 #define GET_ATTRDEF_LIST
@@ -1187,6 +1232,7 @@ void TritonIntelGPUDialect::initialize() {
 
   addInterfaces<TritonIntelGPUInferLayoutInterface>();
   addInterfaces<TritonIntelGPUVerifyTensorLayoutInterface>();
+  addInterfaces<TritonIntelGPUFpSanI8DotInterface>();
 
   addOperations<
 #define GET_OP_LIST
