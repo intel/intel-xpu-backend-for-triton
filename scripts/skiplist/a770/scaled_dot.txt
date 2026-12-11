@@ -1,1 +1,15 @@
-python/test/unit/language/test_core.py::test_scaled_dot
+https://github.com/intel/intel-xpu-backend-for-triton/issues/983
+# test_scaled_dot, test_scaled_dot_zero_scale: no DPAS at 32 threads per warp: the FMA path exceeds the PTSS limit
+# (Same issue as test_dot in language test suite)
+python/test/unit/language/test_core.py::test_scaled_dot[r"64-64-64-.*-False-(e4m3|e5m2)-(bf16|fp16)-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"64-64-128-.*-False-(e2m1|e4m3|e5m2)-(bf16|fp16)-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"64-128-128-.*-False-e2m1-bf16-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"128-32-64-.*-False-(e4m3|e5m2)-(bf16|fp16)-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"128-32-128-.*-False-(e2m1|e4m3|e5m2)-(bf16|fp16)-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"128-64-.*-False-(e2m1|e4m3|e5m2)-(bf16|fp16)-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"128-128-.*-False-e2m1-bf16-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot_zero_scale
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9251
+# test_scaled_dot: one near-cancelling element misses the tolerance on the FMA path
+python/test/unit/language/test_core.py::test_scaled_dot[128-128-64-True-False-True-e4m3-fp16-4-16-1]
