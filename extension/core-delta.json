@@ -1,0 +1,486 @@
+{
+  "kinds": {
+    "tests": "tests, CI, tutorials and test helpers: not part of the backend (the extension runs the same test files; testing/pytest_plugin supplies the helpers)",
+    "fork-build": "the in-tree build and packaging of the fork's wheel; the extension builds separately",
+    "windows": "Windows support of the fork's in-tree build; on Windows the extension's core is triton-windows",
+    "bridged": "core changes the backend needs that upstream does not have yet: supplied by a bridge (or the compat layer) and tracked under #8042",
+    "carried": "the fork's additions to core files that the extension provides on its side (no core change needed)",
+    "in-tree-only": "how the in-tree build integrates the backend into core (e.g. the XPU profiler inside libproton); the extension does it another way",
+    "not-needed": "fork changes to core behaviour with no effect on the extension (measured in the out-of-tree comparisons)",
+    "core-feature": "generic features the fork adds to core's own files: the extension, on upstream's core, does not have them, and no merge can bring them; upstream them or accept the difference",
+    "gap": "no out-of-tree equivalent until core changes (tracked under #8042)",
+    "untracked": "fork changes not tracked anywhere yet"
+  },
+  "patterns": {
+    "python/test/*": "tests",
+    "python/tutorials/*": "tests",
+    ".github/*": "tests",
+    "test/*": "tests",
+    "unittest/*": "tests",
+    "python/triton_kernels/*": "tests",
+    "third_party/proton/test/*": "tests",
+    "third_party/proton/tutorials/*": "tests",
+    "third_party/amd/python/test/*": "tests",
+    "third_party/nvidia/unittest/*": "tests",
+    "python/conftest.py": "tests",
+    "python/triton/_internal_testing.py": "tests"
+  },
+  "files": {
+    ".gitignore": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "a4a05b47ae2ce441"
+    },
+    ".pre-commit-config.yaml": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "7ad0fe729ea8daf7"
+    },
+    "CMakeLists.txt": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "b1f1c87b864b90d0"
+    },
+    "LICENSE": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "ef60bc2b2f2596ec"
+    },
+    "RELEASE.md": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "7cbfbd0d451ae81b"
+    },
+    "docs/index.rst": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "f564940c9eb50aec"
+    },
+    "pyproject.toml": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "3b904151a2350e6d"
+    },
+    "python/requirements.txt": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "fd951a16409b4899"
+    },
+    "setup.py": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's wheel, tools and repository metadata",
+      "diff": "9f4169139356cf12"
+    },
+    "bin/CMakeLists.txt": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "core's tools link the backend's libraries by name (TritonIntelTestAnalysis; TritonIntelLLVMIR and TritonIntelGPUIR for triton-llvm-opt); the extension links its own lit drivers",
+      "diff": "eab990d39c7de331"
+    },
+    "python/build_helpers.py": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's download of LLVM and tools (includes a Windows archive suffix)",
+      "diff": "7021f39ef7f3ed63"
+    },
+    "bin/triton-llvm-opt.cpp": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the flags and calls of the backend's LLVM IR passes; the extension compiles this file in place for its lit driver triton-intel-llvm-opt",
+      "diff": "1cd9b39dd76222ae"
+    },
+    "python/triton/experimental/gsan/src/GSan.h": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "1b69138361e4dff6"
+    },
+    "python/triton/experimental/gsan/src/gsan_testing.cc": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "7d84bac2c1d89853"
+    },
+    "python/triton/runtime/cache.py": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "4097ef529d1d44cd"
+    },
+    "third_party/amd/include/hipblas_instance.h": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "bb015513dbfb8698"
+    },
+    "third_party/nvidia/CMakeLists.txt": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "36c2f751f57f082e"
+    },
+    "third_party/nvidia/backend/compiler.py": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "177f721536173b4f"
+    },
+    "third_party/nvidia/backend/driver.c": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "09e4c27e6e77a845"
+    },
+    "third_party/nvidia/include/cublas_instance.h": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "54c8681c76d554d5"
+    },
+    "third_party/nvidia/triton_nvidia.cc": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "bb798c97313477de"
+    },
+    "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionLoops.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "0cc11e495ab7ba5a"
+    },
+    "third_party/proton/csrc/include/Driver/Dispatch.h": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "b2cc98a3edcf0a25"
+    },
+    "third_party/proton/csrc/lib/Driver/GPU/HipApi.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "236c7497fe10c354"
+    },
+    "third_party/proton/csrc/lib/Driver/GPU/HsaApi.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "8ecd23ddd3d1af21"
+    },
+    "third_party/proton/csrc/lib/Driver/GPU/NvtxApi.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "2b6b863182b96ecb"
+    },
+    "third_party/proton/csrc/lib/Driver/GPU/RoctracerApi.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "599f0ac595867a88"
+    },
+    "third_party/proton/csrc/lib/Profiler/Cupti/CuptiProfiler.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "4e9c1819ead9b031"
+    },
+    "third_party/proton/csrc/lib/Driver/CMakeLists.txt": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "06ccc0b21e461031"
+    },
+    "third_party/proton/csrc/lib/Profiler/CMakeLists.txt": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "f37c34c5cadbb498"
+    },
+    "third_party/proton/csrc/include/Data/TraceData.h": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "94d2f87afe883e2f"
+    },
+    "third_party/proton/csrc/include/Data/TreeData.h": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "91cb4aa79ba49289"
+    },
+    "third_party/proton/csrc/lib/Data/TraceData.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "cb86dd53da66c325"
+    },
+    "third_party/proton/csrc/lib/Data/TreeData.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "5dd9966c5e0615b4"
+    },
+    "third_party/proton/csrc/lib/Data/Dump/TreeDataDump.cpp": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "diff": "999116246905f7e9"
+    },
+    "python/src/specialize.cc": {
+      "kind": "carried",
+      "tracking": "#8099",
+      "note": "tensor-descriptor specialization by the backend: the fork's core keys host descriptors with the backend's key, out of tree the backend's launcher compiles a variant with that key when core passed none (third_party/intel/backend/driver.py, off in tree); backends/compiler.py also widens GPUTarget.arch to dict (typing only)",
+      "diff": "7fdeb64324a427de"
+    },
+    "python/triton/backends/compiler.py": {
+      "kind": "carried",
+      "tracking": "#8099",
+      "note": "tensor-descriptor specialization by the backend: the fork's core keys host descriptors with the backend's key, out of tree the backend's launcher compiles a variant with that key when core passed none (third_party/intel/backend/driver.py, off in tree); backends/compiler.py also widens GPUTarget.arch to dict (typing only)",
+      "diff": "6ce73726583b22ab"
+    },
+    "python/triton/compiler/compiler.py": {
+      "kind": "bridged",
+      "tracking": "#8263 #8533",
+      "note": "the backend's binary artifacts (zebin/spv read as bytes, kept with TRITON_STORE_BINARY_ONLY, binary_ext from the metadata) and spvdis in AsmDict (bridge e20); CompileTimer on perf_counter_ns (Windows, #7065). _init_handles is upstream's (the backend completes core's four-argument load_binary call and keeps the build flags a GRF retry selected in its launcher)",
+      "diff": "cbd019cfe874682d"
+    },
+    "python/triton/language/semantic.py": {
+      "kind": "bridged",
+      "tracking": "#8264",
+      "note": "tl.dot with a bf16 accumulator on Intel for bf16 x bf16 and fp8 x fp8 (#8470) (bridge e17, copied at a75aa4e54e4b)",
+      "diff": "6146a77ed24e9fc0"
+    },
+    "python/src/gluon_ir.cc": {
+      "kind": "bridged",
+      "tracking": "#8384",
+      "note": "the DPAS branch of layoutToGluon (compat layer: the backend's converter, layout_from_ir, through core's converter registry when it has one, else a wrapper of get_gluon_layout_from_tensor)",
+      "diff": "dc65b97276b8e047"
+    },
+    "third_party/proton/csrc/Proton.cpp": {
+      "kind": "in-tree-only",
+      "tracking": "#8383",
+      "note": "libproton.start() takes the SYCL queue and the helper library; the separately built profiler takes them from XPUDriver.prepare_proton_session()",
+      "diff": "c099182d332441af"
+    },
+    "python/triton/experimental/gluon/language/__init__.py": {
+      "kind": "carried",
+      "tracking": "#8313",
+      "note": "ttgl.intel (compat layer)",
+      "diff": "d116e487a3e4514f"
+    },
+    "python/triton/tools/disasm.py": {
+      "kind": "carried",
+      "tracking": "#8263",
+      "note": "spvdis: the backend's disassemble_asm (bridge e20)",
+      "diff": "3db5baa04cd39adc"
+    },
+    "third_party/proton/CMakeLists.txt": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "c0b44225c9c2c7bd"
+    },
+    "third_party/proton/common/include/DeviceType.in": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "78bc34e234b6a10f"
+    },
+    "third_party/proton/csrc/include/Profiler/GPUProfiler.h": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "85386e3e2390b5ff"
+    },
+    "third_party/proton/csrc/include/Session/Session.h": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "c329b23b00066758"
+    },
+    "third_party/proton/csrc/lib/Backend/Backend.cpp": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "7a8b4c35695d3788"
+    },
+    "third_party/proton/csrc/lib/Runtime/CMakeLists.txt": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "9278976473530ca7"
+    },
+    "third_party/proton/csrc/lib/Session/Session.cpp": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "91cf7e7a8f240477"
+    },
+    "third_party/proton/proton/profile.py": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "diff": "814105ce432f894e"
+    },
+    "lib/Conversion/TritonGPUToLLVM/CMakeLists.txt": {
+      "kind": "in-tree-only",
+      "tracking": "",
+      "note": "core's TritonGPUToLLVM links TritonIntelGPUTransforms in tree",
+      "diff": "75f26885264adf87"
+    },
+    "include/triton/Analysis/AxisInfo.h": {
+      "kind": "not-needed",
+      "tracking": "",
+      "note": "axis info of pointer-to-tensor values; no kernel of the comparison has one in its TTIR",
+      "diff": "3cd9c1275c8c2c14"
+    },
+    "lib/Dialect/TritonGPU/IR/CMakeLists.txt": {
+      "kind": "not-needed",
+      "tracking": "",
+      "note": "DPAS in a canonicalization of TritonGPU ops (and the Intel tablegen dependency it needs); TTGIR of every compared kernel identical without it",
+      "diff": "94fb8e1282c9bb63"
+    },
+    "lib/Dialect/TritonGPU/IR/Dialect.cpp": {
+      "kind": "not-needed",
+      "tracking": "#2917",
+      "note": "the DPAS dot-operand checks in DotOperandEncodingAttr::verify: invalid IR is accepted without them (lit tritonintelgpu-invalid.mlir)",
+      "diff": "ca026ac851aee2c7"
+    },
+    "python/triton/_compile_warmup_pool.py": {
+      "kind": "core-feature",
+      "tracking": "#8462",
+      "note": "autotune warm-up in worker processes (TRITON_AUTOTUNE_WARMUP_WORKERS); knobs.py only adds its knob",
+      "diff": "e7c4d140349455fc"
+    },
+    "python/triton/knobs.py": {
+      "kind": "core-feature",
+      "tracking": "#8462",
+      "note": "autotune warm-up in worker processes (TRITON_AUTOTUNE_WARMUP_WORKERS); knobs.py only adds its knob",
+      "diff": "029eab28f788000c"
+    },
+    "python/triton/runtime/autotuner.py": {
+      "kind": "core-feature",
+      "tracking": "#8462",
+      "note": "autotune warm-up in worker processes (TRITON_AUTOTUNE_WARMUP_WORKERS); knobs.py only adds its knob",
+      "diff": "0af0daee0a28a039"
+    },
+    "python/triton/experimental/gsan/src/Compat.h": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "diff": "643471d2683df646"
+    },
+    "python/triton/runtime/build.py": {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "the generic Windows/MSVC build support in core's _build (cl/clang-cl command line, the Python libs dir), -std=c++20 for C++ sources, the compiler's output in the RuntimeError; the Intel launcher build is the backend's (third_party/intel/backend/build.py)",
+      "diff": "c11cd3ba2e799cff"
+    },
+    "python/triton/runtime/errors.py": {
+      "kind": "carried",
+      "tracking": "#8472",
+      "note": "the deprecated alias triton.runtime.errors.IntelGPUError until PyTorch's Triton pin update (PyTorch 9664c41 imports it from there); the extension's compat layer provides the same name",
+      "diff": "25f056b2d0bd1ca4"
+    },
+    "README.md": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's README documents Intel environment variables",
+      "diff": "fe5fb438aec4a759"
+    },
+    "docs/conf.py": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's docs version",
+      "diff": "f1232a78e55ef1aa"
+    },
+    "python/triton/__init__.py": {
+      "kind": "fork-build",
+      "tracking": "",
+      "note": "the fork's package version",
+      "diff": "243f5c4339030202"
+    },
+    "bin/RegisterTritonDialects.cpp": {
+      "kind": "in-tree-only",
+      "tracking": "#8552",
+      "note": "triton-opt calls the backend's registerIntelDialectsAndPasses (the extension's triton-intel-opt does it); the Proton Intel lowering registration belongs to Proton's XPU instrumentation mode (#8437, needs #8552)",
+      "diff": "9d1f7064b4f2e5ff"
+    },
+    "lib/Analysis/AxisInfo.cpp": {
+      "kind": "core-feature",
+      "tracking": "#8610",
+      "note": "the fork-only Signedness analysis (Signedness.cpp) and the signed div/rem AxisInfo fix that uses it: upstream's core has neither; the extension compiles Signedness.cpp for the backend's own users (extension/CMakeLists.txt, OOT-WORKAROUND), core's AxisInfo stays upstream's",
+      "diff": "268dbed0e9b35f95"
+    },
+    "lib/Analysis/CMakeLists.txt": {
+      "kind": "core-feature",
+      "tracking": "#8610",
+      "note": "the fork-only Signedness analysis (Signedness.cpp) and the signed div/rem AxisInfo fix that uses it: upstream's core has neither; the extension compiles Signedness.cpp for the backend's own users (extension/CMakeLists.txt, OOT-WORKAROUND), core's AxisInfo stays upstream's",
+      "diff": "667070edf6bab6a5"
+    },
+    "python/triton/_compile_warmup.py": {
+      "kind": "core-feature",
+      "tracking": "#8462",
+      "note": "CI compile-cache warm-up (#8462 family); reads triton.knobs.intel.gen_native_code at import",
+      "diff": "d34ab626ac195086"
+    },
+    "third_party/amd/CMakeLists.txt": {
+      "kind": "windows",
+      "tracking": "",
+      "note": "links Python3::SABIModule for TRITON_STABLE_ABI builds on Windows (b2ee5eeba)",
+      "diff": "f8fe32fc831f1f21"
+    },
+    "third_party/proton/Dialect/CMakeLists.txt": {
+      "kind": "gap",
+      "tracking": "#8552",
+      "note": "Proton's instrumentation mode for XPU (#8437): Intel code in Proton's core files; out of tree needs a core opening (#8552)",
+      "diff": "32f7999578405c18"
+    },
+    "third_party/proton/Dialect/include/Conversion/ProtonGPUToLLVM/CMakeLists.txt": {
+      "kind": "gap",
+      "tracking": "#8552",
+      "note": "Proton's instrumentation mode for XPU (#8437): Intel code in Proton's core files; out of tree needs a core opening (#8552)",
+      "diff": "20d1057e20930e2d"
+    },
+    "third_party/proton/Dialect/lib/ProtonGPUToLLVM/CMakeLists.txt": {
+      "kind": "gap",
+      "tracking": "#8552",
+      "note": "Proton's instrumentation mode for XPU (#8437): Intel code in Proton's core files; out of tree needs a core opening (#8552)",
+      "diff": "20d1057e20930e2d"
+    },
+    "third_party/proton/Dialect/triton_proton.cc": {
+      "kind": "gap",
+      "tracking": "#8552",
+      "note": "Proton's instrumentation mode for XPU (#8437): Intel code in Proton's core files; out of tree needs a core opening (#8552)",
+      "diff": "c3080b9c18507bb2"
+    },
+    "third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp": {
+      "kind": "gap",
+      "tracking": "#8552",
+      "note": "Proton's instrumentation mode for XPU (#8437): Intel code in Proton's core files; out of tree needs a core opening (#8552)",
+      "diff": "88b21966c4c1953c"
+    },
+    "third_party/proton/proton/hooks/instrumentation.py": {
+      "kind": "gap",
+      "tracking": "#8552",
+      "note": "Proton's instrumentation mode for XPU (#8437): Intel code in Proton's core files; out of tree needs a core opening (#8552)",
+      "diff": "cc33a6eca15a5115"
+    },
+    "lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp": {
+      "kind": "not-needed",
+      "tracking": "#9111",
+      "note": "the scan lowering emits its ops in a fixed order, whatever order the C++ compiler evaluates call arguments in (#9111): the same ops, so no effect on the extension (lit tritongpu_scan_op_lowering passes out of tree)",
+      "diff": "5aa4383477312cf9"
+    }
+  }
+}

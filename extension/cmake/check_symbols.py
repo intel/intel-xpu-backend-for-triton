@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Check how an extension module's symbols relate to its core library's.
+
+Usage: check_symbols.py <extension.so> <libtriton.so> [report.txt]
+
+Linking the extension against libtriton (first on the link line) resolves every core, LLVM and MLIR
+symbol libtriton exports to libtriton. What remains defined in both falls in three classes:
+
+* vague-linkage objects (inline variables, template statics, vtables, typeinfo; nm type V/v/u): every
+  library that instantiates a template has its copy, as any upstream plugin does. MLIR's implicit TypeIDs
+  are among them; they are unified by name through FallbackTypeIDResolver::registerImplicitTypeID,
+  which therefore must resolve to libtriton (checked). Function-local singletons (e.g. MLIR side-effect
+  resources) are per library; the report lists them, see docs/symbols.md.
+* strong data (B/D/G/R/S): a second copy of real state. Not allowed, except nanobind's exception
+  typeinfo/vtables (each module carries its own nanobind; exceptions match by type name).
+* functions: duplicated code is harmless and only reported.
+"""
+import collections
+import subprocess
+import sys
+
+VAGUE = set("Vvu")
+STRONG = set("BbDdGgRrSs")
+ALLOWED_STRONG_PREFIX = ("typeinfo for nanobind::", "typeinfo name for nanobind::", "vtable for nanobind::")
+MUST_RESOLVE_TO_CORE = ("mlir::detail::FallbackTypeIDResolver::registerImplicitTypeID(llvm::StringRef)", )
+
+
+def table(lib, defined=True):
+    args = ["nm", "-D", "--defined-only" if defined else "--undefined-only", lib]
+    out = subprocess.run(args, capture_output=True, text=True, check=True).stdout
+    syms = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            syms[parts[-1]] = parts[-2]
+    return syms
+
+
+def demangle(names):
+    out = subprocess.run(["c++filt"], input="\n".join(names), capture_output=True, text=True, check=True).stdout
+    return dict(zip(names, out.splitlines()))
+
+
+def main():
+    ext, core = table(sys.argv[1]), table(sys.argv[2])
+    both = sorted(set(ext) & set(core))
+    dem = demangle(both + sorted(table(sys.argv[1], defined=False)))
+    errors, kinds, singletons = [], collections.Counter(), []
+    for s in both:
+        t, d = ext[s], dem[s]
+        if t in STRONG:
+            kinds["strong data"] += 1
+            if not d.startswith(ALLOWED_STRONG_PREFIX):
+                errors.append(f"strong data symbol defined in both: {d}")
+        elif t in VAGUE:
+            kinds["vague-linkage data"] += 1
+            if d.endswith("::instance") and "guard variable" not in d:
+                singletons.append(d)
+        else:
+            kinds["functions"] += 1
+    defined_names = {dem.get(s, s) for s in ext}
+    for f in MUST_RESOLVE_TO_CORE:
+        if f in defined_names:
+            errors.append(f"must resolve to libtriton but is defined in the extension: {f}")
+    lines = [f"defined in the extension: {len(ext)}; also in libtriton: {len(both)}"]
+    lines += [f"  {k}: {n}" for k, n in sorted(kinds.items())]
+    lines += ["per-library singletons (function-local statics):"] + [f"  {d}" for d in singletons]
+    lines += [f"ERROR {e}" for e in errors]
+    report = "\n".join(lines) + "\n"
+    print("check_symbols: " + report, end="")
+    if len(sys.argv) > 3:
+        open(sys.argv[3], "w").write(report)
+    sys.exit(1 if errors else 0)
+
+
+if __name__ == "__main__":
+    main()

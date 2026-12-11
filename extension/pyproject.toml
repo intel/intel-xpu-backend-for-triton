@@ -1,0 +1,43 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind==2.10.2"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "triton-intel"
+version = "0.1.0.dev0"
+description = "Intel XPU backend for Triton, as an extension of an unmodified Triton core"
+readme = "README.md"
+license = { file = "../LICENSE" }
+requires-python = ">=3.11"
+# The C++ part only works with the core build it was compiled against (the repository's upstream base, see
+# scripts/sources.py): libtriton's C++ symbols have no stable ABI. The build records libtriton's build identity and
+# the package checks it at import, so the dependency names no version (it would have to follow every upstream
+# version bump by hand). On Windows, where upstream ships no wheel, the core is triton-lang/triton-windows.
+dependencies = [
+  "triton; sys_platform != 'win32'",
+  "triton-windows; sys_platform == 'win32'",
+  "pyelftools",
+]
+
+[project.entry-points."triton.backends"]
+intel = "triton_intel.backend"
+
+[project.optional-dependencies]
+tests = ["pytest", "pytest-xdist", "pytest-timeout", "pytest-rerunfailures", "pytest-skip>=0.2.0", "lit",
+         "expecttest", "scipy>=1.7.1", "numpy", "msgpack", "llnl-hatchet", "pandas"]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+cmake.version = ">=3.24"
+ninja.make-fallback = false
+# core's build type for official wheels (wheels.yml sets none, so setup.py's default applies)
+cmake.build-type = "TritonRelBuildWithAsserts"
+# the whole package is installed by CMake: the Python sources, as they are, and the built modules
+wheel.packages = []
+# only the package's own artifacts: the fetched SPIR-V translator and the backend's CMake files install
+# their libraries and tools into the default component
+install.components = ["triton_intel"]
+wheel.exclude = ["**/__pycache__"]
+
+[tool.scikit-build.cmake.define]
+TRITON_INTEL_BUILD_PROTON = { env = "TRITON_INTEL_BUILD_PROTON", default = "ON" }
