@@ -2721,7 +2721,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
                                   const LinearLayout &llEncoding,
                                   const LinearLayout &offsetsXLLEncoding,
                                   Type valueElemTy, unsigned threadsPerWarp) {
-    // Both fast paths read each row offset from one lane, so rows must not vary
+    // Sub-group loads read each row offset from one lane, so rows must not vary
     // across lanes.
     if (!llEncoding.sublayoutIsZero({S("lane")}, {S("dim0")}))
       return failure();
@@ -2764,12 +2764,11 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         threadsPerWarp;
     if (cfg.numElemsPerLoad == 0)
       return failure();
-    // Both fast paths map loaded bytes to registers like a 2D block load, which
-    // holds on hardware only for one element per lane load, and for unpacked
-    // sub-group loads of at least 4 bytes per address.
-    if (cfg.numPtrsPerLoad == threadsPerWarp
-            ? cfg.numElemsPerLoad != 1
-            : cfg.numPackedVals != 1 || cfg.bytesPerPtr < 4)
+    // Only the sub-group load is a fast path, so reject one address per lane.
+    // It maps loaded bytes to registers like a 2D block load, verified on
+    // hardware only for unpacked loads of at least 4 bytes per address.
+    if (cfg.numPtrsPerLoad == threadsPerWarp || cfg.numPackedVals != 1 ||
+        cfg.bytesPerPtr < 4)
       return failure();
 
     FailureOr<LinearLayout> offsetMapping = buildDescriptorGatherOffsetMapping(
@@ -2890,7 +2889,6 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     MLIRContext *ctx = resultType.getContext();
     StringAttr kRegister = S("register");
     StringAttr kLane = S("lane");
-    StringAttr kPtrs = S("ptrs");
     StringAttr kOffIdx = S("offx_idx");
     StringAttr kDim0 = S("dim0");
     StringAttr kDim1 = S("dim1");
@@ -2910,33 +2908,14 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       std::optional<SetVector<unsigned>> regPackedBases =
           std::move(gatherLoadCfg.regPackedBases);
       config.numPtrsPerLoad = gatherLoadCfg.numPtrsPerLoad;
+      assert(config.numPtrsPerLoad != threadsPerWarp &&
+             "fast path must be a sub-group load");
       config.numElemsPerLoad = gatherLoadCfg.numElemsPerLoad;
       config.offMapping = std::move(gatherLoadCfg.offsetMapping);
       unsigned elemBytes =
           std::max(8u, valueElemTy.getIntOrFloatBitWidth()) / 8;
-      config.chunksSpanColumns = config.numPtrsPerLoad == threadsPerWarp
-                                     ? config.numElemsPerLoad > 1
-                                     : gatherLoadCfg.bytesPerPtr > elemBytes;
+      config.chunksSpanColumns = gatherLoadCfg.bytesPerPtr > elemBytes;
 
-      // Validate ptr decomposition on the original ptr-based mapping.
-      auto ptrToOffX = config.offMapping.sublayout({kPtrs}, {kOffIdx});
-      auto ptrToOffY = config.offMapping.sublayout({kPtrs}, {kDim1});
-      unsigned numPtrToOffY =
-          ptrToOffY.removeZeroBasesAlongDim(kPtrs).getInDimSize(kPtrs);
-      unsigned numPtrToOffX =
-          ptrToOffX.removeZeroBasesAlongDim(kPtrs).getInDimSize(kPtrs);
-      assert(numPtrToOffX * numPtrToOffY == config.numPtrsPerLoad &&
-             "invalid ptrToOffMapping");
-
-      if (config.numPtrsPerLoad == threadsPerWarp) {
-        // If the number of pointers for gather load matches the warp size, map
-        // pointers onto lanes so we can use the per-lane load path.
-        auto newMapping =
-            LinearLayout::identity1D(config.offMapping.getInDimSize(kRegister),
-                                     {kRegister}, {kRegister}) *
-            LinearLayout::identity1D(config.numPtrsPerLoad, {kLane}, {kPtrs});
-        config.offMapping = newMapping.compose(config.offMapping);
-      }
       assert(regPackedBases.has_value() &&
              "invalid register bases for packing elems.");
       config.regMapping =
@@ -3174,9 +3153,8 @@ private:
     RankedTensorType descTensorType = descType.getBlockType();
     size_t descRank = descTensorType.getRank();
 
-    // The per-lane and sub-group fast paths are disabled; their code is kept
-    // for a later, measured re-enable. Every gather takes the vectorized path
-    // below.
+    // The sub-group fast path is disabled; its code is kept for a later,
+    // measured re-enable. Every gather takes the vectorized path below.
     constexpr bool kEnableGatherFastPaths = false;
     GatherLayoutConfig layoutConfig = buildLayoutConfig(
         *llEncoding, resultType, *offsetsXLLEncoding, valueElemTy, mod,
