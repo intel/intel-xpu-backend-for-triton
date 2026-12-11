@@ -3699,3 +3699,67 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32}
     tt.return %7 : tensor<4x1024xf16, #blocked>
   }
 }
+
+// -----
+
+// A `16x1xi32` convert with fewer registers than lanes (sub-group size 32) is not a sub-group shuffle on an LTS
+// driver (the LTS IGC miscompiles it, #8970), so it is priced like a shared memory round trip and the producers are
+// rematerialized in the destination layout. Elsewhere it is a cheap shuffle, and the convert stays.
+
+#blocked_lts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1_lts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 8], order = [1, 0]}>
+#sliced_lts = #ttg.slice<{dim = 1, parent = #blocked_lts}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.is_lts} {
+  // CHECK-LABEL: @fewer_registers_than_lanes_lts
+  // CHECK-NOT:     ttg.convert_layout
+  // CHECK:         tt.return
+  tt.func @fewer_registers_than_lanes_lts(%out: !tt.ptr<i32> {tt.divisibility = 16 : i32}) {
+    %c3 = arith.constant dense<3> : tensor<16x1xi32, #blocked_lts>
+    %c8 = arith.constant dense<8> : tensor<16x1xi32, #blocked_lts>
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #sliced_lts>
+    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32, #sliced_lts> -> tensor<16x1xi32, #blocked_lts>
+    %a = arith.divsi %e, %c3 : tensor<16x1xi32, #blocked_lts>
+    %b = arith.remsi %a, %c8 : tensor<16x1xi32, #blocked_lts>
+    %c = arith.muli %b, %c3 : tensor<16x1xi32, #blocked_lts>
+    %d = arith.addi %c, %e : tensor<16x1xi32, #blocked_lts>
+    %f = arith.remsi %d, %c8 : tensor<16x1xi32, #blocked_lts>
+    %cv = ttg.convert_layout %f : tensor<16x1xi32, #blocked_lts> -> tensor<16x1xi32, #blocked1_lts>
+    %g = arith.muli %cv, %cv : tensor<16x1xi32, #blocked1_lts>
+    %h = tt.broadcast %g : tensor<16x1xi32, #blocked1_lts> -> tensor<16x16xi32, #blocked1_lts>
+    %p = tt.splat %out : !tt.ptr<i32> -> tensor<16x16x!tt.ptr<i32>, #blocked1_lts>
+    %q = tt.addptr %p, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_lts>, tensor<16x16xi32, #blocked1_lts>
+    tt.store %q, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_lts>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked_nolts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1_nolts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 8], order = [1, 0]}>
+#sliced_nolts = #ttg.slice<{dim = 1, parent = #blocked_nolts}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @fewer_registers_than_lanes
+  // CHECK:         ttg.convert_layout
+  // CHECK:         tt.return
+  tt.func @fewer_registers_than_lanes(%out: !tt.ptr<i32> {tt.divisibility = 16 : i32}) {
+    %c3 = arith.constant dense<3> : tensor<16x1xi32, #blocked_nolts>
+    %c8 = arith.constant dense<8> : tensor<16x1xi32, #blocked_nolts>
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #sliced_nolts>
+    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32, #sliced_nolts> -> tensor<16x1xi32, #blocked_nolts>
+    %a = arith.divsi %e, %c3 : tensor<16x1xi32, #blocked_nolts>
+    %b = arith.remsi %a, %c8 : tensor<16x1xi32, #blocked_nolts>
+    %c = arith.muli %b, %c3 : tensor<16x1xi32, #blocked_nolts>
+    %d = arith.addi %c, %e : tensor<16x1xi32, #blocked_nolts>
+    %f = arith.remsi %d, %c8 : tensor<16x1xi32, #blocked_nolts>
+    %cv = ttg.convert_layout %f : tensor<16x1xi32, #blocked_nolts> -> tensor<16x1xi32, #blocked1_nolts>
+    %g = arith.muli %cv, %cv : tensor<16x1xi32, #blocked1_nolts>
+    %h = tt.broadcast %g : tensor<16x1xi32, #blocked1_nolts> -> tensor<16x16xi32, #blocked1_nolts>
+    %p = tt.splat %out : !tt.ptr<i32> -> tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>
+    %q = tt.addptr %p, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>, tensor<16x16xi32, #blocked1_nolts>
+    tt.store %q, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>
+    tt.return
+  }
+}

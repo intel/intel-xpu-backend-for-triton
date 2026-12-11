@@ -150,7 +150,15 @@ buildSubGroupTransposeLaneBases(int32_t laneSize) {
 
 } // namespace
 
-bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy) {
+bool isLTS(Operation *op) {
+  auto mod = dyn_cast<ModuleOp>(op);
+  if (!mod)
+    mod = op->getParentOfType<ModuleOp>();
+  return mod && mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName());
+}
+
+bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy,
+                          bool targetsLTS) {
   MLIRContext *ctx = srcTy.getContext();
   StringAttr kRegister = str_attr("register");
   StringAttr kLane = str_attr("lane");
@@ -215,6 +223,11 @@ bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy) {
   // With N >= M.
   int32_t registerInDimSize = conversion->getInDimSize(kRegister);
   int32_t laneOutDimSize = conversion->getOutDimSize(kLane);
+  // The contiguous pattern also matches fewer registers than lanes (e.g. 16x1
+  // at sub-group size 32). The LTS IGC (2.11.43) miscompiles that shuffle
+  // (#8970), so on LTS it goes through shared memory.
+  if (targetsLTS && registerInDimSize < laneOutDimSize)
+    return false;
   return conversion->sublayoutIsZero({kLane}, {kRegister, kLane}) &&
          (conversion->getBases().lookup(kRegister) ==
               buildSubGroupShuffleRegisterBases(registerInDimSize,
@@ -393,8 +406,7 @@ getSubGroupReinterpretPackInfo(MLIRContext *ctx,
 bool cvtIsSubGroupReinterpret(ConvertLayoutOp op) {
   // The sub-group bitcast shuffle operation is lowered to a GenISA intrinsic
   // not implemented by the LTS driver.
-  auto mod = op->getParentOfType<ModuleOp>();
-  if (mod && mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName()))
+  if (isLTS(op))
     return false;
 
   RankedTensorType srcTy = op.getSrc().getType();

@@ -2014,7 +2014,10 @@ static int64_t getConvertCost(
   // full register). Must stay > 0: a zero cost would make every shuffle
   // convert look worth removing and drive over-rematerialization (the `>=`
   // gate in isRematBeneficial; cf. @reduce_cvt2).
-  if (!reordersRegisters && ttgi::cvtIsSubGroupShuffle(srcType, resultType)) {
+  if (!reordersRegisters &&
+      ttgi::cvtIsSubGroupShuffle(
+          srcType, resultType,
+          ttgi::isLTS(convertSrc.getParentRegion()->getParentOp()))) {
     int64_t shuffleBytes =
         getByteCount(convertSrc, /*minElementCount=*/1, /*minBitWidth=*/32);
     cost = SHUFFLE_RATE * shuffleBytes;
