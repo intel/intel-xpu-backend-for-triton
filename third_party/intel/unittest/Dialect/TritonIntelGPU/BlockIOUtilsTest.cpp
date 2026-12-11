@@ -15,6 +15,7 @@
 
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Analysis/AxisInfoExt.h"
+#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
@@ -1806,6 +1807,22 @@ TEST(IsBlockPitchSupportedTest, RuntimePitch) {
   EXPECT_TRUE(isBlockPitchSupported(std::nullopt, true, 64));
   EXPECT_FALSE(isBlockPitchSupported(std::nullopt, true, 32));   // narrow row
   EXPECT_FALSE(isBlockPitchSupported(std::nullopt, false, 128)); // no stride
+}
+
+// The v_blocks limit shared by getBlockIOLoadTileSize and the
+// triton_gen.2Dblockload verifier. The verifier cannot reach the 64-byte row
+// limit, as it checks the row width of all blocks before it calls the helper;
+// block-load-v-blocks-elem-size.mlir reaches it through the lowering.
+TEST(Max2DBlockLoadVBlocksTest, Limits) {
+  // A row of all blocks holds at most 64 bytes.
+  EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(8, 32), 2u);
+  EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(16, 32), 1u);
+  // At most 4 blocks.
+  EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(8, 4), 4u);
+  EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(16, 8), 4u);
+  // At most 2 blocks of 32-bit and 1 block of 64-bit elements.
+  EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(32, 4), 2u);
+  EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(64, 4), 1u);
 }
 
 } // namespace

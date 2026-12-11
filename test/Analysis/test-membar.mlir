@@ -1847,11 +1847,10 @@ tt.func @disjoint_remsi(%cst: !write, %phase: i32) {
 }
 
 // CHECK-LABEL: must_barrier_irreducible_cfg
-// The first cycle is a natural loop: natural_header dominates natural_latch,
-// so its retreating edge is accepted. The later cycle bb1 -> bb2 -> bb1 has two
-// entries from dispatch. Because bb1 does not dominate bb2, that cycle is
-// irreducible. Buffer-index reasoning is disabled for the whole function, so
-// the otherwise-disjoint accesses require a barrier.
+// natural_header dominates natural_latch. The later cycle bb1 -> bb2 -> bb1
+// has two entries from dispatch, so neither block dominates the other.
+// The DFS backedge still invalidates the slot proof and orders the next
+// store after the load. The forward path keeps the proof.
 tt.func @must_barrier_irreducible_cfg(%cst: !write, %phase: i32,
                                       %repeat_natural: i1, %enter_bb1: i1,
                                       %continue: i1) {
@@ -1873,8 +1872,9 @@ tt.func @must_barrier_irreducible_cfg(%cst: !write, %phase: i32,
   %w_off = arith.addi %phase, %c2_i32 : i32
   %w_idx = arith.remsi %w_off, %c3_i32 : i32
   %w_view = ttg.memdesc_index %alloc[%w_idx] : !ttg.memdesc<3x128x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+  // CHECK: ttg.barrier local
   // CHECK: ttg.local_store
-  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NOT: ttg.barrier
   ttg.local_store %cst, %w_view : !write -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
   cf.br ^bb2
 
@@ -2187,8 +2187,53 @@ tt.func @must_barrier_nonzero_wrap_arm(%cst: !write, %phase: i32) {
 !loop_result = tensor<128xi32, #reader>
 !loop_dst = tensor<128x!tt.ptr<i32>, #reader>
 !loop_tile = !ttg.memdesc<128xi32, #shared, #smem, mutable>
+!ring = !ttg.memdesc<4x128xi32, #shared, #smem, mutable>
+!pair = !ttg.memdesc<2x128xi32, #shared, #smem, mutable, 4x128>
+!single = !ttg.memdesc<1x128xi32, #shared, #smem, mutable, 4x128>
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.num-ctas" = 1 : i32} {
+
+// The worker carries two counters one step apart and reduces them modulo
+// three only at the accesses. They stay distinct across the forward branch.
+// The next iteration reads the slot written by this one.
+// CHECK-LABEL: @worker_buffer_indices
+// CHECK: partition0(
+// CHECK: ttg.barrier local
+// CHECK: ttg.local_store
+// CHECK-NOT: ttg.barrier
+// CHECK: ttg.local_load
+tt.func @worker_buffer_indices(%count: i32, %out: !tt.ptr<i32>) {
+  ttg.warp_specialize(%count, %out)
+  default {
+    ttg.warp_yield
+  }
+  partition0(%n: i32, %dst: !tt.ptr<i32>) num_warps(4) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c3 = arith.constant 3 : i32
+    %ring = ttg.local_alloc : () -> !ttg.memdesc<3x128xi32, #shared, #smem, mutable>
+    %offsets = tt.make_range {start = 0 : i32, end = 128 : i32} : !loop_result
+    %base = tt.splat %dst : !tt.ptr<i32> -> !loop_dst
+    %ptrs = tt.addptr %base, %offsets : !loop_dst, !loop_result
+    scf.for %i = %c1 to %n step %c1 iter_args(%prev = %c0) -> i32 : i32 {
+      %value = tt.splat %i : i32 -> !loop_input
+      %write = arith.remsi %i, %c3 : i32
+      %slot = ttg.memdesc_index %ring[%write] : !ttg.memdesc<3x128xi32, #shared, #smem, mutable> -> !loop_tile
+      ttg.local_store %value, %slot : !loop_input -> !loop_tile
+      %ready = arith.cmpi ne, %i, %c1 : i32
+      scf.if %ready {
+        %read = arith.remsi %prev, %c3 : i32
+        %src = ttg.memdesc_index %ring[%read] : !ttg.memdesc<3x128xi32, #shared, #smem, mutable> -> !loop_tile
+        %v = ttg.local_load %src : !loop_tile -> !loop_result
+        tt.store %ptrs, %v : !loop_dst
+      }
+      %next = arith.addi %prev, %c1 : i32
+      scf.yield %next : i32
+    }
+    ttg.warp_return
+  } : (i32, !tt.ptr<i32>) -> ()
+  tt.return
+}
 
 // The read and refill advance together, two slots apart. The other store
 // advances by two and meets the read at slot two on the third iteration.
@@ -2342,6 +2387,30 @@ tt.func @shared_argument_buffer_indices(%first: !ttg.memdesc<2x128xi32, #shared,
   tt.return %disjoint, %overlapping : tensor<128xi32, #reader>, tensor<128xi32, #reader>
 }
 
+// Either store can touch slot one, but they use disjoint slices of the
+// same selected pair. Only the loads exchange data across warps.
+// CHECK-LABEL: @indexed_slices_of_selected_pair
+// CHECK: ttg.local_store
+// CHECK-NEXT: ttg.local_store
+// CHECK-NEXT: ttg.barrier local
+// CHECK-NEXT: {{.*}} = ttg.local_load
+tt.func @indexed_slices_of_selected_pair(%choose: i1, %x: !loop_input, %y: !loop_input) -> (!loop_result, !loop_result) {
+  %c0 = arith.constant 0 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %low = ttg.memdesc_subslice %ring [0, 0] : !ring -> !pair
+  %high = ttg.memdesc_subslice %ring [1, 0] : !ring -> !pair
+  %pair = arith.select %choose, %low, %high : !pair
+  %first = ttg.memdesc_subslice %pair [0, 0] : !pair -> !single
+  %second = ttg.memdesc_subslice %pair [1, 0] : !pair -> !single
+  %a = ttg.memdesc_index %first[%c0] : !single -> !loop_tile
+  %b = ttg.memdesc_index %second[%c0] : !single -> !loop_tile
+  ttg.local_store %x, %a : !loop_input -> !loop_tile
+  ttg.local_store %y, %b : !loop_input -> !loop_tile
+  %u = ttg.local_load %a : !loop_tile -> !loop_result
+  %v = ttg.local_load %b : !loop_tile -> !loop_result
+  tt.return %u, %v : !loop_result, !loop_result
+}
+
 // Different constant indices can name the same slot when their indexed
 // sources have different origins: allocation[1] equals prefix[0].
 // CHECK-LABEL: @shared_buffer_index_shifted_source
@@ -2414,13 +2483,13 @@ tt.func @shared_subslice_shifted_source(%input: tensor<64xi32, #writer>) -> tens
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.num-ctas" = 2 : i32} {
 
-// With the same register and descriptor types, the load reads its local
-// replica but the store writes both CTAs' replicas.
+// The load reads its local replica. The store writes both replicas, but
+// the same warp issues every conflicting access within each CTA.
 // CHECK-LABEL: @shared_replica_load_then_store
 // CHECK: ttg.local_alloc
 // CHECK-NEXT: ttg.barrier warp local
 // CHECK-NEXT: {{.*}}ttg.local_load
-// CHECK-NEXT: ttg.barrier local
+// CHECK-NEXT: ttg.barrier warp local
 // CHECK-NEXT: ttg.local_store
 tt.func @shared_replica_load_then_store(%initial: tensor<256xi32, #writer>, %update: tensor<256xi32, #sharded>) -> tensor<256xi32, #sharded> {
   %slot = ttg.local_alloc %initial : (tensor<256xi32, #writer>) -> !replicas

@@ -1,6 +1,7 @@
 #include "PatternTritonGPUOpToLLVM.h"
 #include "mlir/Dialect/Arith/Utils/Utils.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/SPIRV/IR/SPIRVOps.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -42,7 +43,7 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     if (llvm::is_contained(dims, kLane)) {
       // If the operation is a supported sub-group shuffle, perform via shuffle
       // operations.
-      if (intel::cvtIsSubGroupShuffle(srcTy, dstTy)) {
+      if (intel::cvtIsSubGroupShuffle(srcTy, dstTy, intel::isLTS(op))) {
         performSubGroupShuffle(op, srcLayout, dstLayout, adaptor, rewriter);
         return success();
       }
@@ -83,7 +84,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
   void performSubGroupShuffle(ConvertLayoutOp op, const LinearLayout &srcLayout,
                               const LinearLayout &dstLayout, OpAdaptor adaptor,
                               ConversionPatternRewriter &rewriter) const {
-    assert(intel::cvtIsSubGroupShuffle(op.getSrc().getType(), op.getType()) &&
+    assert(intel::cvtIsSubGroupShuffle(op.getSrc().getType(), op.getType(),
+                                       intel::isLTS(op)) &&
            "Expecting sub-group shuffle");
 
     MLIRContext *ctx = op->getContext();
@@ -360,13 +362,33 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
         b.gep(ptrType, elementType, smemBase, ValueRange{subGroupOffset},
               LLVM::GEPNoWrapFlags::inbounds);
     Value base = subGroupBasePtr;
+    // IGC rejects SIMD32 block writes on 32-byte GRF targets. Lane `l` then
+    // stores element `l` of the row itself, as the block write would, and the
+    // sub-group synchronizes so the per-lane row loads see every lane's stores.
+    bool useBlockWrite = intel::supportsSubGroupBlockIO(mod);
+    auto subGroupBarrier = [&] {
+      spirv::ControlBarrierOp::create(
+          rewriter, loc, spirv::Scope::Subgroup, spirv::Scope::Subgroup,
+          spirv::MemorySemantics::AcquireRelease |
+              spirv::MemorySemantics::WorkgroupMemory);
+    };
     // Store in matrix, transposed
     for (Value val : inVals) {
-      TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
+      if (useBlockWrite) {
+        TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
+      } else {
+        Value lanePtr =
+            b.gep(base.getType(), elementType, base,
+                  ValueRange{subGroupLocalId}, LLVM::GEPNoWrapFlags::inbounds);
+        b.store(val, lanePtr, bytesPerElement);
+      }
       base = b.gep(base.getType(), elementType, base,
                    ArrayRef<LLVM::GEPArg>{rowLength},
                    LLVM::GEPNoWrapFlags::inbounds);
     }
+
+    if (!useBlockWrite)
+      subGroupBarrier();
 
     // Load from matrix, non-trasposed.
 
@@ -415,6 +437,12 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
                 ArrayRef<LLVM::GEPArg>{workItemStride - threadsPerWarp},
                 LLVM::GEPNoWrapFlags::inbounds);
     }
+    // Lanes read rows other lanes wrote; keep a later store from reusing the
+    // buffer before every lane has loaded its rows. This barrier is also what
+    // lets `areSafeToOverlapSubGroupTransposeOps` (Analysis/Membar.cpp) drop
+    // the workgroup barrier between back-to-back transposes at one offset.
+    if (!useBlockWrite)
+      subGroupBarrier();
     return unwrapFromVectors(loc, transposedVecs, rewriter);
   }
 
@@ -637,7 +665,7 @@ struct ConvertLayoutOpGuard : public ConvertOpToLLVMPattern<ConvertLayoutOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto srcTy = op.getSrc().getType();
     auto dstTy = op.getType();
-    assert(!intel::cvtIsSubGroupShuffle(srcTy, dstTy) &&
+    assert(!intel::cvtIsSubGroupShuffle(srcTy, dstTy, intel::isLTS(op)) &&
            "Failed to lower layout conversion through sub-group shuffles");
     assert((op.getForceWarpShuffle() ||
             !intel::cvtIsSubGroupTranspose(srcTy, dstTy)) &&

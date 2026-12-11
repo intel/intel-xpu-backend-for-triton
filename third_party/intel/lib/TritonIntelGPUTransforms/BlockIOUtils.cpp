@@ -1,6 +1,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Analysis/StrideInfo.h"
+#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/Utils/GetEnv.h"
@@ -536,22 +537,10 @@ getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   if (sizeInfo.transpose) {
     vBlocks = 1;
   } else {
-    constexpr int MAX_WIDTH_BYTES = 64;
     unsigned packedElemSizeInBits =
         elemSizeInBits * sizeInfo.numElemPerPackedVal;
-    unsigned totalBytesPerRowPerMatrix =
-        sizeInfo.tileWidth * packedElemSizeInBits / 8;
-    if (totalBytesPerRowPerMatrix > 0) {
-      vBlocks =
-          std::min(vBlocks, static_cast<unsigned>(MAX_WIDTH_BYTES /
-                                                  totalBytesPerRowPerMatrix));
-    }
-    vBlocks = std::min(vBlocks, 4u);
-    // A load reads at most 2 blocks of 32-bit and 1 block of 64-bit elements.
-    if (packedElemSizeInBits == 32)
-      vBlocks = std::min(vBlocks, 2u);
-    else if (packedElemSizeInBits == 64)
-      vBlocks = 1;
+    vBlocks = std::min(vBlocks, TritonGEN::getMax2DBlockLoadVBlocks(
+                                    packedElemSizeInBits, sizeInfo.tileWidth));
     constexpr unsigned GRF_SIZE = 64;
     if (sizeInfo.tileHeight * sizeInfo.tileWidth * packedElemSizeInBits / 8 <
         GRF_SIZE)

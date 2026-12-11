@@ -295,7 +295,13 @@ From `scripts/pytest-utils.sh`:
 
 ### TEST_UNSKIP Mode
 
-Setting `TEST_UNSKIP=true` ignores all skip/xfail decorators and does not load the skip or xfail lists:
+Enabled only by `scripts/test-triton.sh --unskip` (CI: the `enable_unskip` input); exporting
+`TEST_UNSKIP=true` has no effect on the script. In this mode:
+- Skip and xfail list files are not loaded
+- `pytest.skip()` calls in tests under `python/test/` are no-ops (`python/test/conftest.py`);
+  skip, skipif and xfail markers and `pytest.importorskip` still apply
+- Errors are ignored (`TRITON_TEST_IGNORE_ERRORS=true`): failing pytest suites and the `--unit`
+  lit run do not fail the run; `ctest` in `--unit` still does
 - Adds `--timeout=500` per test
 - Adds `--max-worker-restart=500` for crash tolerance
 - Useful for validating which skips are still needed

@@ -12,9 +12,11 @@ import tempfile
 import threading
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 from functools import cached_property, lru_cache
 
 from triton import knobs
+from triton._C.libtriton import getenv_bool
 import triton
 from triton.runtime import _allocation
 from triton.runtime.build import platform_key, _load_module_from_path
@@ -379,18 +381,49 @@ class ArchParser:
                 ctypes.windll.kernel32.FreeLibrary(handle)
 
 
+# The compile metadata of the kernels whose launcher was created on this thread and whose binary is not loaded yet, by
+# kernel name. Core's CompiledKernel._init_handles creates the launcher from the metadata, then calls
+# load_binary(name, kernel, shared, device), which lacks the build flags, the binary kind and the GRF mode the loader
+# needs (see SpirvUtils.load_binary). A launcher made without a load (core raised in between, or retried a failed load
+# hook on a loaded kernel) leaves its record until the next launcher of that name replaces it.
+class _LauncherMetadata(threading.local):
+
+    def __init__(self):
+        self.pending = {}
+
+
+_launcher_metadata = _LauncherMetadata()
+
+
+def _load_binary_args(args):
+    """Return the loader's (name, kernel, shared, build_flags, is_spv, device, max_grf_mode). Core's four-argument call
+    is completed from the metadata this thread's launcher recorded; other forms pass through."""
+    pending = _launcher_metadata.pending
+    if len(args) != 4:
+        pending.pop(args[0] if args else None, None)
+        return args
+    name, kernel, shared, device = args
+    metadata = pending.pop(name, None)
+    if metadata is None:
+        raise RuntimeError(f"load_binary('{name}'): no compile metadata recorded on this thread; create the kernel's "
+                           "launcher (driver.active.launcher_cls) first")
+    max_grf_mode = getattr(metadata, "max_grf_mode", None)
+    # `make_zebin` records its own GRF retry there; cache entries from before it have the result in `build_flags`.
+    build_flags = getattr(metadata, "zebin_build_flags", metadata.build_flags)
+    return name, kernel, shared, build_flags, not metadata.generate_native_code, device, max_grf_mode
+
+
 class SpirvUtils:
 
     def __init__(self, cache_path: str):
         self.shared_library = ctypes.PyDLL(cache_path)
         methods = ("init_devices", "load_binary", "wait_on_sycl_queue", "sycl_queue_memset", "launch",
-                   "build_signature_metadata")
+                   "build_signature_metadata", "get_build_flags")
         for method in methods:
             getattr(self.shared_library, method).restype = ctypes.py_object
             getattr(self.shared_library, method).argtypes = (ctypes.py_object, )
         self.shared_library.get_device_properties.restype = ctypes.py_object
         self.shared_library.get_device_properties.argtypes = (ctypes.c_int, )
-        self.shared_library.get_last_selected_build_flags.restype = ctypes.py_object
 
         self.shared_library.build_signature_metadata.restype = ctypes.py_object
         self.shared_library.build_signature_metadata.argtypes = (ctypes.py_object, )
@@ -403,8 +436,8 @@ class SpirvUtils:
         self.shared_library.set_intel_gpu_error_class(IntelGPUError)
 
     def __getattribute__(self, name):
-        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "get_last_selected_build_flags",
-                    "sycl_queue_memset", "build_signature_metadata", "init_PyKernelArgType"):
+        if name in ("get_device_properties", "init_devices", "wait_on_sycl_queue", "sycl_queue_memset",
+                    "build_signature_metadata", "init_PyKernelArgType", "get_build_flags"):
             shared_library = super().__getattribute__("shared_library")
             return getattr(shared_library, name)
 
@@ -415,19 +448,14 @@ class SpirvUtils:
         return self.shared_library.launch(args)
 
     def load_binary(self, *args):
-        # if we don't use parameter passing in this way,
-        # we will need to rewrite the line in the general part of the code:
-        # driver.active.utils.load_binary(
-        #     self.name, self.kernel, self.metadata.shared,
-        #     self.metadata.build_flags, is_spv, device, max_grf_mode) ->
-        # driver.active.utils.load_binary(
-        #     (self.name, self.kernel, self.metadata.shared,
-        #      self.metadata.build_flags, is_spv, device, max_grf_mode))
+        # Core passes 4 arguments; `_load_binary_args` completes them into the 7-tuple `driver.c` expects
+        # from the compile metadata recorded by `XPULauncher`.
         # PTSS-overflow detection happens at the C level (driver.c
         # tryRaisePTSSOutOfResources): when zeModuleCreate fails and the
         # IGC build log carries a PTSS marker, OutOfResources is raised
         # directly so triton.runtime.autotuner can skip the offending tile.
         # No per-launch overhead on the success path.
+        args = _load_binary_args(args)
         try:
             return self.shared_library.load_binary(args)
         except Exception as e:
@@ -697,6 +725,16 @@ PEAK_DRAM_GBPS = {
 }
 
 
+@lru_cache
+def _load_offline_target():
+    with open(knobs.intel.target_json) as f:
+        offline = json.load(f)
+    props = offline["device_properties"]
+    if "sub_group_sizes" in props:
+        props["sub_group_sizes"] = tuple(props["sub_group_sizes"])
+    return offline
+
+
 class XPUUtils(object):
     _instance = None
 
@@ -730,8 +768,8 @@ class XPUUtils(object):
         self._dram = {}
         self.device_count = mod.init_devices(self.get_sycl_queue())
         self.wait_on_sycl_queue = mod.wait_on_sycl_queue
-        self.get_last_selected_build_flags = mod.get_last_selected_build_flags
         self.sycl_queue_memset = mod.sycl_queue_memset
+        self.get_build_flags = mod.get_build_flags
         self.unload_module = lambda module: None
         self.launch = mod.launch
         self.build_signature_metadata = mod.build_signature_metadata
@@ -826,7 +864,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
     return wrap_handle_tensordesc_impl(launcher, signature, tensordesc_meta, _make_intel_tensordesc_arg)
 
 
-def serialize_args(args, constants, signature, dir_path):
+def serialize_args(args, constants, signature, dir_path, build_flags):
     import torch
     import numbers
     os.makedirs(dir_path, exist_ok=True)
@@ -840,7 +878,7 @@ def serialize_args(args, constants, signature, dir_path):
         binary_ext = "zebin" if is_native_binary else "spv"
         args_dict['binary_name'] = f"{arg.name}.{binary_ext}"
         args_dict['is_native_binary'] = is_native_binary
-        args_dict['build_flags'] = arg.build_flags
+        args_dict['build_flags'] = build_flags
 
     cnt = 0
     args_dict = {"gridX": int(args[cnt]), "gridY": int(args[cnt + 1]), "gridZ": int(args[cnt + 2])}
@@ -897,6 +935,130 @@ def kernel_cache_dir(kernel_hash: str) -> str:
     return cache_dir
 
 
+_MISSING = object()
+_MAX_FACTS_CACHE = 4096  # bounds `by_facts`, which raw descriptor shapes would otherwise grow without limit
+
+
+class _HostDescriptorVariants:
+    """Host-side tensor descriptors on a core that does not key them.
+
+    Core compiles a host `TensorDescriptor` argument for its dtype and block shape only, so its kernel assumes
+    nothing about the descriptor's shape, padding or TF32 rounding and gets no 2D block I/O. On the first launch with
+    new descriptor facts this compiles a variant with the backend's descriptor key (the key the fork's core passes)
+    and launches it through the variant's own launcher. A variant that fails to compile or load is not retried, core's
+    kernel runs instead. Consumers that load core's binary themselves get core's kernel; `warmup()` does not
+    precompile variants, and variant compiles bypass `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`.
+    """
+
+    def __init__(self, src, metadata, paths):
+        from triton.compiler import make_backend
+        self.src, self.metadata, self.paths = src, metadata, paths
+        self._backend = make_backend(metadata.target)
+        self.by_facts = {}  # (shape, padding, round) per descriptor -> variant, None if it failed
+        self.by_key = {}  # backend key per descriptor -> variant, None if it failed
+        self.lock = threading.RLock()
+        self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
+
+    @staticmethod
+    def find(src):
+        """`(arg_path, attr_path)` pairs for unkeyed host descriptor arguments: [] in tree (the fork's core keys
+        them), when every descriptor is already keyed, for non-Triton/variant sources, under TRITON_KERNEL_OVERRIDE,
+        or with TRITON_INTEL_HOST_DESC_VARIANTS=0. Matches core's `specialize.cc`, which keys host descriptors
+        regardless of `do_not_specialize`."""
+        fn = getattr(src, "fn", None)
+        if native.in_libtriton or fn is None or getattr(src, "ext", None) != "ttir":
+            return []
+        # `_intel_desc_variant` prevents recursion if `parse_attr` ever yields no `tt.shape.*`.
+        if getattr(src, "_intel_desc_variant", False) or knobs.compilation.override:
+            return []
+        if not getenv_bool("TRITON_INTEL_HOST_DESC_VARIANTS", True):
+            return []
+        arg_names = getattr(fn, "arg_names", ())
+        name_to_fn_idx = {n: idx for idx, n in enumerate(arg_names)}
+        paths = []
+
+        def visit(ty, arg_path, attr_path):
+            if isinstance(ty, tuple):
+                for j, t in enumerate(ty):
+                    visit(t, arg_path + (j, ), attr_path + (j, ))
+            elif isinstance(ty, str) and ty.startswith("tensordesc"):
+                rank = ty.count(",") + 1
+                paths.append((arg_path, attr_path, rank))
+
+        for sig_idx, (name, ty) in enumerate(src.signature.items()):
+            fn_idx = name_to_fn_idx.get(name, sig_idx)
+            visit(ty, (sig_idx, ), (fn_idx, ))
+        attrs = getattr(src, "attrs", None) or {}
+        # Match RewriteTensorDescriptorToPointer: a descriptor is keyed only when every dimension has
+        # `tt.shape.<d>.divisibility` (e.g. Inductor passes `[["tt.divisibility", 16]]` without shape keys).
+        out = []
+        for arg_p, attr_p, rank in paths:
+            attr_names = {a[0] for a in (attrs.get(attr_p) or ())}
+            if not all(f"tt.shape.{d}.divisibility" in attr_names for d in range(rank)):
+                out.append((arg_p, attr_p))
+        return out
+
+    def select(self, args):
+        descs, facts = [], []
+        for arg_path, _ in self.paths:
+            d = args[arg_path[0]]
+            for j in arg_path[1:]:
+                d = d[j]
+            descs.append(d)
+            # Must mirror every field read by `XPUBackend.get_tensordesc_specialization`, except
+            # block_shape, which is part of the tensordesc type in `src.signature`.
+            facts += (tuple(d.shape), getattr(d, "padding", None), bool(getattr(d, "round_f32_to_tf32", False)))
+        facts = tuple(facts)
+        variant = self.by_facts.get(facts, _MISSING)
+        if variant is _MISSING:
+            key = tuple(self._backend.get_tensordesc_specialization(d) for d in descs)
+            variant = self.by_key.get(key, _MISSING)
+            if variant is _MISSING:
+                with self.lock:
+                    variant = self.by_key.get(key, _MISSING)
+                    if variant is _MISSING:
+                        variant = self.by_key[key] = self._compile(key)
+                    if len(self.by_facts) < _MAX_FACTS_CACHE:
+                        self.by_facts[facts] = variant
+            elif len(self.by_facts) < _MAX_FACTS_CACHE:
+                with self.lock:
+                    if len(self.by_facts) < _MAX_FACTS_CACHE:
+                        self.by_facts[facts] = variant
+        self._last.variant = variant
+        return variant
+
+    def _compile(self, key):
+        from triton.compiler import compile as triton_compile
+        from .compiler import XPUOptions
+        attrs = dict(self.src.attrs or {})
+        for (_, attr_path), k in zip(self.paths, key):
+            attrs[attr_path] = self._backend.parse_attr(k)
+        src = type(self.src)(self.src.fn, self.src.signature, self.src.constants, attrs)
+        src._intel_desc_variant = True
+        # Reconstruct compile options from metadata (JSON turned tuples into lists;
+        # warp_size/num_warps reflect the post-annotation values recorded by the compiler).
+        options = {
+            k: tuple(v) if isinstance(v, list) else v
+            for k, v in self.metadata._asdict().items()
+            if k in XPUOptions.__dataclass_fields__
+        }
+        try:
+            variant = triton_compile(src, target=self.metadata.target, options=options)
+            variant.run  # noqa: B018 - loads the binary now, so that a load failure falls back here too
+        except Exception as e:  # noqa: BLE001 - whatever fails, core's kernel is already loaded and runs instead
+            warnings.warn(f"triton_intel: {self.metadata.name}: no host descriptor variant for {key} "
+                          f"({type(e).__name__}: {e}), running the generic kernel")
+            return None
+        return variant
+
+
+def launched_kernel(kernel):
+    """The kernel the last launch of `kernel` ran on this thread: its host descriptor variant if any, else `kernel`."""
+    variants = getattr(getattr(kernel, "_run", None), "host_desc_variants", None)
+    last = getattr(variants._last, "variant", None) if variants is not None else None
+    return kernel if last is None else last
+
+
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -927,6 +1089,10 @@ class XPULauncher(object):
         self.profile_scratch_align = metadata.profile_scratch_align
         self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
         self._benchmark_state = triton.runtime.driver.active._benchmark_state
+        paths = _HostDescriptorVariants.find(src)
+        self.host_desc_variants = _HostDescriptorVariants(src, metadata, paths) if paths else None
+        # Last, so that a launcher whose construction fails leaves no record.
+        _launcher_metadata.pending[metadata.name] = metadata
 
     def _resolve_dump_dir(self, cache_dir):
         dump_dir_root = knobs.intel.dump_kernel_args_dir
@@ -976,9 +1142,16 @@ class XPULauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
+        if self.host_desc_variants is not None:
+            variant = self.host_desc_variants.select(args)
+            if variant is not None:
+                if launch_metadata is not None:
+                    launch_metadata = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)
+                return variant.run(gridX, gridY, gridZ, stream, variant.function, variant.packed_metadata,
+                                   launch_metadata, launch_enter_hook, launch_exit_hook, *args)
         launched_grf_modes = self._benchmark_state.launched_grf_modes
         if launched_grf_modes is not None:
-            launched_grf_modes.append(_grf_mode_of(kernel_metadata))
+            launched_grf_modes.append(_grf_mode_of(kernel_metadata.grf_mode, _build_flags_of(function)))
         global_scratch = None
         profile_scratch = None
         # Most kernels need no scratch memory; skip the allocator setup on the launch hot path for them.
@@ -1013,7 +1186,8 @@ class XPULauncher(object):
                     f"Triton kernel dump info: kernel_name={kernel_metadata.name}, cache_dir={self.cache_dir}, dump_dir={self.dump_dir}"
                 )
             serialize_args((gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
-                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir)
+                            launch_exit_hook, *args), self.constants, self.signature, self.dump_dir,
+                           _build_flags_of(function))
 
         if self.dump_launch_params:
             # This function does not cover all cases, for example when the arguments are tuple,
@@ -1039,14 +1213,20 @@ def _zero_fill_kernel():
     return _zero_fill
 
 
-def _grf_mode_of(metadata):
+def _build_flags_of(function):
+    """Flags of the build `load_binary` kept for a loaded kernel: a spilling kernel may have been rebuilt with more
+    GRFs, at compile time (zebin) or at load time (SPIR-V)."""
+    return triton.runtime.driver.active.utils.get_build_flags(function)
+
+
+def _grf_mode_of(grf_mode, build_flags):
     """GRF mode a kernel runs in, as a `grf_mode` launch option."""
-    if metadata.grf_mode == "auto":
+    if grf_mode == "auto":
         return "default"  # IGC picks the mode, which is not visible here
-    if metadata.grf_mode != "default":
-        return metadata.grf_mode  # explicit: 128, 160, 192, 256 or 512
+    if grf_mode != "default":
+        return grf_mode  # explicit: 128, 160, 192, 256 or 512
     # The mode of a `default` kernel can still be raised by the large-GRF retry, which sets a build flag.
-    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", metadata.build_flags)
+    match = re.search(r"-cl-intel-(\d+)-GRF-per-thread", build_flags)
     return match.group(1) if match else "default"
 
 
@@ -1077,19 +1257,31 @@ class XPUDriver(DriverBase):
             import torch
             self.get_current_device = torch.xpu.current_device
             self.get_current_stream = lambda idx: torch.xpu.current_stream(idx).sycl_queue
+        if knobs.intel.target_json:  # No device to ask: the recorded one is device 0, and there is no stream.
+            self.get_current_device = lambda: 0
+            self.get_current_stream = lambda idx: 0
         super().__init__()
 
     def __getattr__(self, name):
         # Lazily initialize utils to avoid unnecessary XPU runtime invocations.
         # See https://github.com/intel/intel-xpu-backend-for-triton/issues/624
         if name == "utils":
-            self.utils = XPUUtils()
+            # Compiling for the recorded device needs nothing but its properties, and no XPU runtime. The cache keys
+            # match the GPU's only with TRITON_XPU_GEN_NATIVE_CODE=1: otherwise `parse_options` probes the SPIR-V
+            # JIT through Level Zero, which fails without a GPU, and the `allow_*` options differ.
+            self.utils = (SimpleNamespace(
+                get_device_properties=lambda device: _load_offline_target()["device_properties"])
+                          if knobs.intel.target_json else XPUUtils())
             return self.utils
         else:
             raise AttributeError
 
     @lru_cache
     def _construct_target(self, device):
+        if knobs.intel.target_json:
+            offline = _load_offline_target()
+            return GPUTarget("xpu", offline["arch"], warp_size=offline["warp_size"])
+
         import torch
         from .extension_utils import query_device_facts
 
@@ -1161,6 +1353,8 @@ class XPUDriver(DriverBase):
     def is_active():
         if native.error:  # the backend's C++ module could not be loaded (native.py)
             return False
+        if knobs.intel.target_json:
+            return True
         try:
             import torch
             return torch.xpu.is_available()

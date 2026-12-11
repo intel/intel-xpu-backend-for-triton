@@ -28,6 +28,7 @@ runtime-only dump switch) belongs in `CACHE_NEUTRAL_KNOBS` with a reason, the
 Python-side counterpart of `CACHE_NEUTRAL_ENV_VARS`.
 """
 
+import json
 import os
 
 import pytest
@@ -94,8 +95,10 @@ KNOBS_REFLECTED_IN_OPTIONS = {
 }
 
 # Knobs reflected into `XPUBackend.properties` (`parse_target` folds the
-# queried -- or env-supplied -- device extensions into it).
-KNOBS_REFLECTED_IN_TARGET = {"device_extensions"}
+# queried -- or env-supplied -- device extensions into it). `target_json` replaces
+# the queried device with the one recorded in the file, so it reaches the key
+# through the same target.
+KNOBS_REFLECTED_IN_TARGET = {"device_extensions", "target_json"}
 
 # Knobs that cannot change the compiled kernel, and why.
 CACHE_NEUTRAL_KNOBS = {
@@ -159,6 +162,39 @@ def test_target_properties_are_hashed():
     """Backs `KNOBS_REFLECTED_IN_TARGET`: anything in `properties` is hashed."""
     backend = make_backend(driver.active.get_current_target())
     assert str(backend.properties) in backend.hash()
+
+
+@pytest.mark.skipif(not is_xpu(), reason="needs an XPU target to dump")
+def test_offline_target_matches_the_online_one(tmp_path, monkeypatch):
+    """`TRITON_INTEL_TARGET_JSON` reports the recorded device: same target and backend hash as the real one.
+
+    The compile cache warmed on a runner without a GPU is only hit if both agree.
+    """
+    from triton.backends.intel import driver as intel_driver
+    online = driver.active.get_current_target()
+    online_hash = make_backend(online).hash()
+    path = tmp_path / "target.json"
+    properties = driver.active.utils.get_device_properties(driver.active.get_current_device())
+    path.write_text(json.dumps({"warp_size": online.warp_size, "arch": online.arch, "device_properties": properties}))
+
+    monkeypatch.setenv("TRITON_INTEL_TARGET_JSON", str(path))
+    intel_driver._load_offline_target.cache_clear()
+    try:
+        offline_driver = intel_driver.XPUDriver()
+        offline = offline_driver.get_current_target()
+        assert offline == online
+        assert make_backend(offline).hash() == online_hash
+
+        # The device comes from the file, not from the hardware that is still visible here.
+        path.write_text(
+            json.dumps({
+                "warp_size": online.warp_size, "arch": {**online.arch, "name": "recorded device"}, "device_properties":
+                properties
+            }))
+        intel_driver._load_offline_target.cache_clear()
+        assert intel_driver.XPUDriver().get_current_target().arch["name"] == "recorded device"
+    finally:
+        intel_driver._load_offline_target.cache_clear()
 
 
 @pytest.mark.skipif(not is_xpu(), reason="needs an XPU target to build a backend")

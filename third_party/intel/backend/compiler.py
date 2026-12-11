@@ -12,7 +12,7 @@ from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import OutOfResources
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 from typing import Any, Dict, Tuple, Union
 from types import ModuleType
@@ -54,11 +54,11 @@ class XPUOptions:
     allow_fp8e4nv: bool = False
     allow_fp8e4b15: bool = True
     grf_mode: str = 'default'
-    loop_distribute: bool = knobs.intel.enable_loop_distribution
-    optimize_load_masks: bool = not knobs.intel.disable_optimize_load_masks
-    code_sinking: bool = knobs.intel.enable_code_sinking
-    sub_32_dpas: bool = knobs.intel.enable_sub_32_dpas
-    dynamic_shared_memory: bool = knobs.intel.dynamic_shared_memory
+    loop_distribute: bool = field(default_factory=lambda: knobs.intel.enable_loop_distribution)
+    optimize_load_masks: bool = field(default_factory=lambda: not knobs.intel.disable_optimize_load_masks)
+    code_sinking: bool = field(default_factory=lambda: knobs.intel.enable_code_sinking)
+    sub_32_dpas: bool = field(default_factory=lambda: knobs.intel.enable_sub_32_dpas)
+    dynamic_shared_memory: bool = field(default_factory=lambda: knobs.intel.dynamic_shared_memory)
     use_barrier: bool = False
     # Default TRITON_INTEL_PIPELINE_TILE_BARRIER (on); a kernel option, so it is part of the cache key.
     tile_barrier: bool = True
@@ -394,8 +394,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Width in bytes of one GRF register on this target; see
         # `grf_register_size_for`. A driver- or out-of-tree arch-module-supplied
         # override wins, as for `max_grf_mode`, and is validated here for the
-        # same reason: `RegisterPressureAnalysis` silently falls back to 32 for
-        # anything other than 32 or 64.
+        # same reason: `RegisterPressureAnalysis` and `supportsSubGroupBlockIO`
+        # silently fall back to 32 for anything other than 32 or 64.
         if (grf_register_size := tgt_prop.get('grf_register_size')) is None:
             grf_register_size = grf_register_size_for(dev_prop['sub_group_sizes'])
         dev_prop['grf_register_size'] = grf_register_size
@@ -708,6 +708,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
     def gluon_to_ttgir(self, src, metadata, options):
         mod = src
+        intel.set_grf_register_size(mod, options.grf_register_size)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
@@ -743,6 +744,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if options.is_lts:
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
+        intel.set_grf_register_size(mod, options.grf_register_size)
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
@@ -928,10 +930,12 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                 # metadata["build_flags"] on LTS.
                 retry_grf_mode_list = [""]
 
-            base_build_flags = metadata["build_flags"]
+            # `build_flags` keeps the requested flags, as on SPIR-V, whose GRF retry happens in `load_binary`; the
+            # retry's flags are joined as `load_binary` joins them, so both kinds report the same string.
+            build_flags = metadata["build_flags"]
             for grf_flag in retry_grf_mode_list:
-                metadata["build_flags"] = f"{base_build_flags} {grf_flag}".strip()
-                ocloc_cmd[-1] = metadata["build_flags"] + shader_dump_opt
+                metadata["zebin_build_flags"] = " ".join(flags for flags in (build_flags, grf_flag) if flags)
+                ocloc_cmd[-1] = metadata["zebin_build_flags"] + shader_dump_opt
                 try:
                     subprocess.check_output(ocloc_cmd, stderr=subprocess.STDOUT, text=True)
                     if options.grf_mode == "default":
