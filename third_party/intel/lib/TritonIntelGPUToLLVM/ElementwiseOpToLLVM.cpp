@@ -2257,6 +2257,10 @@ struct AbsFOpConversion
 // into NaN, since the result is `s` or NaN, but a general bf16 fma is not
 // correctly rounded this way: the f32 add rounds once and the bf16 conversion
 // rounds again.
+//
+// A directed rounding mode lowers to the IGC `GenISA.fma.rt{z,n,p}`
+// intrinsics. The SPIR-V translator drops the rounding mode of the
+// constrained FMA intrinsic that the common pattern emits.
 struct FmaOpConversion
     : ElementwiseOpConversionBase<math::FmaOp, FmaOpConversion> {
   using Base = ElementwiseOpConversionBase<math::FmaOp, FmaOpConversion>;
@@ -2267,6 +2271,10 @@ struct FmaOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
+    std::optional<arith::RoundingMode> rounding = op.getRoundingmode();
+    if (rounding && *rounding != arith::RoundingMode::to_nearest_even)
+      return {createDirectedFma(rewriter, elemTy, operands[0], *rounding)};
+
     Value a = operands[0][0], b = operands[0][1], c = operands[0][2];
     bool widenBf16 = elemTy.isBF16() && !mlir::LLVM::intel::hasModuleAttr(
                                             op, SUPPORT_BF16_ARITH());
@@ -2280,6 +2288,38 @@ struct FmaOpConversion
     if (widenBf16)
       res = intel::convertFp32ToBf16(loc, rewriter, res, RoundingMode::RTNE);
     return {res};
+  }
+
+private:
+  // Returns a null value, failing the conversion, for an unsupported type or
+  // mode. The frontend accepts directed modes only for fp32 and fp64.
+  static Value createDirectedFma(ConversionPatternRewriter &rewriter,
+                                 Type elemTy, ArrayRef<Value> args,
+                                 arith::RoundingMode rounding) {
+    if (!elemTy.isF32() && !elemTy.isF64())
+      return {};
+    StringRef suffix;
+    switch (rounding) {
+    case arith::RoundingMode::toward_zero:
+      suffix = "rtz";
+      break;
+    case arith::RoundingMode::downward:
+      suffix = "rtn";
+      break;
+    case arith::RoundingMode::upward:
+      suffix = "rtp";
+      break;
+    default:
+      return {};
+    }
+    std::string funcName =
+        ("llvm.genx.GenISA.fma." + suffix + (elemTy.isF32() ? ".f32" : ".f64"))
+            .str();
+    SmallVector<Type> argTypes(args.size(), elemTy);
+    return gpu::intel::createDeviceFunctionCall(
+               rewriter, funcName, elemTy, argTypes, args, /*paramAttrs=*/{},
+               gpu::intel::noUnwindWillReturnAttrs)
+        .getResult();
   }
 };
 
