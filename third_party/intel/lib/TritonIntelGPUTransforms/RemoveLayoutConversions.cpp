@@ -1423,6 +1423,9 @@ void LayoutRematerialization::rewriteSlice(
   SmallVector<std::tuple<Value, Value>> replacements;
 
   SmallVector<Operation *> deadOps;
+  // Loop results whose slot was only kept alive by the convert being removed,
+  // paired with the result of the slot that replaces them.
+  SmallVector<std::pair<Value, Value>> supersededSlots;
   // Hoisting or remat reuse can legitimately leave the slice empty.
   IRRewriter builder(convertOp.getContext());
   for (Operation *op : opsToRewrite) {
@@ -1462,6 +1465,14 @@ void LayoutRematerialization::rewriteSlice(
         addRematValue(newForOp.getResult(i), enc, newForOp.getResult(newIdx));
         if (argInSlice)
           addRematValue(oldArg, enc, newArg);
+        // The old slot carries the same value as the new one. If the removed
+        // convert was the only in-loop user of its argument, only users after
+        // the loop still need it.
+        if (argInSlice && llvm::all_of(oldArg.getUsers(), [&](Operation *u) {
+              return u == convertOp;
+            }))
+          supersededSlots.emplace_back(newForOp.getResult(i),
+                                       newForOp.getResult(newIdx));
       }
       continue;
     }
@@ -1543,6 +1554,20 @@ void LayoutRematerialization::rewriteSlice(
          "rewritten conversion remains in rematerialization maps");
   for (auto &kv : replacements) {
     builder.replaceAllUsesWith(std::get<0>(kv), std::get<1>(kv));
+  }
+
+  // Do not carry the same value twice, in two layouts: serve the users after
+  // the loop from the new slot through one convert, which leaves the old slot
+  // dead for the loop cleanup. Carrying both made the conversion to LLVM
+  // leave a tensor -> tensor cast chain it could not fold.
+  for (auto [oldResult, newResult] : supersededSlots) {
+    if (oldResult.use_empty())
+      continue;
+    builder.setInsertionPointAfter(newResult.getDefiningOp());
+    auto cvt = ttg::ConvertLayoutOp::create(builder, oldResult.getLoc(),
+                                            oldResult.getType(), newResult);
+    oldResult.replaceUsesWithIf(
+        cvt, [&](OpOperand &use) { return use.getOwner() != cvt; });
   }
 
   for (Operation *op : deadOps)
