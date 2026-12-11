@@ -422,6 +422,50 @@ def test_gather_blocked_address_reordering(warp_size, y, device, tmp_path):
 
 
 @pytest.mark.parametrize("out_of_bounds", [False, True])
+@pytest.mark.parametrize("y", [0, 4])
+def test_gather_interleaved_lanes_fallback(y, out_of_bounds, device, tmp_path, monkeypatch):
+    props = xpu_properties()
+    if 16 not in props["sub_group_sizes"]:
+        pytest.skip("SG16 is not supported")
+    if props["is_lts"]:
+        pytest.skip("the gather fast path is not supported on LTS")
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH", "0")
+    x = torch.zeros(16, device=device)
+    attrs = re.search(r"^module attributes \{(.*)\} \{$", _copy16[(1, )](x, x).asm["ttgir"], re.M).group(1)
+    attrs = re.sub(r'"ttg.threads-per-warp" = \d+', '"ttg.threads-per-warp" = 16', attrs)
+    attrs = re.sub(r'"ttg.num-warps" = \d+', '"ttg.num-warps" = 1', attrs)
+    ttgir = _TTGIR.format(attrs=attrs, yarg="", y="%c0")
+    # Column, row, then column lane bits do not match the fast path's bitcast shuffle.
+    ttgir = ttgir.replace(
+        "#ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [1, 4], order = [1, 0]}>",
+        "#ttg.linear<{register = [[0, 8], [2, 0], [4, 0]], "
+        "lane = [[0, 1], [1, 0], [0, 2], [0, 4]], warp = [], block = []}>",
+    )
+    ttgir = (ttgir.replace("32x", "8x").replace("end = 32 : i32", "end = 8 : i32").replace("64x", "16x").replace(
+        "dense<64>", "dense<16>").replace("constant 64 : i32", "constant 16 : i32").replace(
+            "constant 64 : i64",
+            "constant 16 : i64").replace("end = 64 : i32",
+                                         "end = 16 : i32").replace("%c0 = arith.constant 0 : i32",
+                                                                   f"%c0 = arith.constant {y} : i32"))
+    path = tmp_path / "gather_interleaved_lanes.ttgir"
+    path.write_text(ttgir)
+    k = triton.compile(str(path), options={"warp_size": 16, "num_warps": 1})
+    assert k.metadata.threads_per_warp == 16
+    assert "ttig.descriptor_gather" in k.asm["ttgir"]
+    assert "SubgroupBitcastShuffle" not in k.asm["llir"]
+
+    torch.manual_seed(0)
+    src = torch.randn(256, 16, device=device, dtype=torch.float16)
+    idx = torch.tensor([2, 7, 19, 34, 60, 101, 151, 200], device=device, dtype=torch.int32)
+    if out_of_bounds:
+        idx[1] = -1
+        idx[5] = 256
+    out = torch.full((8, 16), 7.0, device=device, dtype=torch.float16)
+    k[(1, 1, 1)](src, idx, out)
+    assert torch.equal(out.view(torch.int16), _gather_ref(src, idx, y, 16).view(torch.int16))
+
+
+@pytest.mark.parametrize("out_of_bounds", [False, True])
 def test_gather_vnni_fallback(out_of_bounds, device, tmp_path):
     if 32 not in xpu_properties()["sub_group_sizes"]:
         pytest.skip("SG32 is not supported")
