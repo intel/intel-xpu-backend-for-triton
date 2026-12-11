@@ -513,9 +513,9 @@ UNARY_EXTERN_SYMBOLS = {
         ("round", "__ocml_round_f32"),
     ],
     "xpu": [
-        ("tan", "__imf_tanf"),
+        ("tan", "_Z15__spirv_ocl_tanf"),
         ("tanh", "__imf_tanhf"),
-        ("log1p", "__imf_log1pf"),
+        ("log1p", "_Z17__spirv_ocl_log1pf"),
         ("cbrt", "__imf_cbrtf"),
         ("round", "__imf_roundf"),
     ],
