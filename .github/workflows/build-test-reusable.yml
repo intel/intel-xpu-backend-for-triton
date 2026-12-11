@@ -230,7 +230,7 @@ jobs:
     needs: build
     timeout-minutes: 720
     # The AOT compiler (`ocloc`) must come from the same driver stack as on the GPU runners, hence the driver label.
-    runs-on: ${{ fromJson((inputs.runner_label == 'lts' || inputs.driver_version == 'lts') && format('["linux", "lts-cpu", "{0}"]', inputs.runner_version) || format('["linux", "cpu", "rolling", "{0}"]', inputs.runner_version)) }}
+    runs-on: ${{ fromJson(format('["linux", "cpu", "{0}", "{1}"]', (inputs.runner_label == 'lts' || inputs.driver_version == 'lts') && 'lts' || 'rolling', inputs.runner_version)) }}
     env:
       TRITON_XPU_GEN_NATIVE_CODE: 1
     defaults:
