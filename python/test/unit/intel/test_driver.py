@@ -1,15 +1,19 @@
 import collections
 import gc
 import importlib.abc
+import importlib.machinery
 import importlib.metadata
+import importlib.util
 import io
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
+import types
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
@@ -24,12 +28,15 @@ from elftools.elf.elffile import ELFFile
 from triton import knobs
 from triton.runtime.driver import driver
 from triton._internal_testing import xpu_properties
+from triton.backends.intel import driver as intel_driver
 from triton.backends.intel import extension_utils
+from triton.backends.intel import sycl_runtime
 from triton.backends.intel.compiler import REBUILD_SPILL_BYTES_PER_THREAD
 from triton.backends.compiler import GPUTarget
 from triton.backends.intel import build as intel_build
 from triton.backends.intel import compiler as intel_compiler
-from triton.backends.intel.driver import _grf_mode_of, find_sycl_icpx, has_bf16_fpext, has_spirv_2d_block_io
+from triton.backends.intel.driver import (CompilationHelper, _grf_mode_of, find_sycl_icpx, has_bf16_fpext,
+                                          has_spirv_2d_block_io)
 from triton.backends.intel.errors import IntelGPUError
 from triton.runtime.errors import OutOfResources
 
@@ -316,6 +323,827 @@ def test_find_sycl_uses_oneapi_root(monkeypatch, no_icpx, recwarn, tmp_path: pat
     assert str(compiler_root / "include") in include_dir
     assert str(compiler_root / "include" / "sycl") in include_dir
     assert not [str(w.message) for w in recwarn], f"unexpected warnings: {[str(w.message) for w in recwarn]}"
+
+
+def _write_shared_library(path: pathlib.Path, soname: str | None, needed: tuple[str, ...] = ()):
+    """Writes the smallest 64-bit ELF shared library with a soname and needed libraries: just a dynamic section."""
+    base, dynamic_offset = 0x1000, 64 + 2 * 56  # the ELF header, then two program headers
+    names = ([soname] if soname else []) + list(needed)
+    strtab, offsets = b"\0", {}
+    for name in names:
+        offsets[name] = len(strtab)
+        strtab += name.encode() + b"\0"
+    entries = [(1, offsets[name]) for name in needed]  # DT_NEEDED
+    if soname:
+        entries.append((14, offsets[soname]))  # DT_SONAME
+    strtab_offset = dynamic_offset + 16 * (len(entries) + 2)
+    dynamic = struct.pack("<qQ", 5, base + strtab_offset)  # DT_STRTAB
+    for tag, value in entries:
+        dynamic += struct.pack("<qQ", tag, value)
+    dynamic += struct.pack("<qQ", 0, 0)  # DT_NULL
+    size = strtab_offset + len(strtab)
+    header = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 64, 0, 0, 64, 56, 2, 64, 0,
+                                                             0)
+    load = struct.pack("<IIQQQQQQ", 1, 4, 0, base, base, size, size, 0x1000)  # PT_LOAD of the whole file
+    dynamic_header = struct.pack("<IIQQQQQQ", 2, 4, dynamic_offset, base + dynamic_offset, base + dynamic_offset,
+                                 len(dynamic), len(dynamic), 8)  # PT_DYNAMIC
+    path.write_bytes(header + load + dynamic_header + dynamic + strtab)
+
+
+def _write_pe_image(path: pathlib.Path, imports: tuple[str, ...]):
+    """Writes the smallest PE32+ image importing `imports`: one section holding the import directory."""
+    section_rva = section_offset = 0x200
+    directory_size = 20 * (len(imports) + 1)
+    names, name_rvas = b"", []
+    for name in imports:
+        name_rvas.append(section_rva + directory_size + len(names))
+        names += name.encode() + b"\0"
+    directory = b"".join(struct.pack("<IIIII", 1, 0, 0, rva, 1) for rva in name_rvas) + bytes(20)
+    section = directory + names
+    optional = struct.pack("<H", 0x20B) + bytes(110)  # PE32+ magic, then the fixed part up to the directories
+    directories = bytes(8) + struct.pack("<II", section_rva, directory_size) + bytes(8 * 14)  # import is the 2nd
+    optional += directories
+    coff = struct.pack("<HHIIIHH", 0x8664, 1, 0, 0, 0, len(optional), 0x2022)
+    section_header = b".idata\0\0" + struct.pack("<IIIIIIHHI", len(section), section_rva, len(section), section_offset,
+                                                 0, 0, 0, 0, 0x40000040)
+    pe_offset = 0x40
+    headers = b"MZ" + bytes(0x3A) + struct.pack("<I", pe_offset) + b"PE\0\0" + coff + optional + section_header
+    assert len(headers) <= section_offset
+    path.write_bytes(headers.ljust(section_offset, b"\0") + section)
+
+
+def _make_sycl_install(root: pathlib.Path, soname: str, headers: bool = True, wheel: bool = False,
+                       header_version: int = 20250508) -> pathlib.Path:
+    """Lays out a SYCL runtime as oneAPI or, with `wheel`, the `intel-sycl-rt` wheel does, and returns its library.
+
+    `header_version` is the `__SYCL_COMPILER_VERSION` of its headers, the runtime's build date.
+    """
+    library = root / "lib" / soname
+    library.parent.mkdir(parents=True)
+    _write_shared_library(library, soname)
+    if wheel:
+        # A wheel cannot hold symlinks, so `libsycl.so` is a copy.
+        shutil.copyfile(library, library.with_name("libsycl.so"))
+    else:
+        library.with_name("libsycl.so").symlink_to(soname)
+    if headers:
+        (root / "include" / "sycl").mkdir(parents=True)
+        (root / "include" / "sycl" / "sycl.hpp").touch()
+        (root / "include" / "sycl" / "version.hpp").write_text(f"#define __SYCL_COMPILER_VERSION {header_version}\n"
+                                                               f"#define __LIBSYCL_MAJOR_VERSION {soname[-1]}\n")
+    return library
+
+
+def _fake_torch(monkeypatch, tmp_path: pathlib.Path, runtimes: tuple[str | None, ...] | None):
+    """Makes PyTorch's XPU libraries look like they link the SYCL runtimes in `runtimes`, one per library.
+
+    None in `runtimes` is a library linking no SYCL at all; `runtimes=None` is a PyTorch without XPU
+    libraries, e.g. a CPU-only build.
+    """
+    libraries = []
+    for i, runtime in enumerate(runtimes or ()):
+        library = tmp_path / "torch" / "lib" / ["libtorch_xpu.so", "libc10_xpu.so"][i]
+        library.parent.mkdir(parents=True, exist_ok=True)
+        _write_shared_library(library, library.name, ("libc.so.6", ) + ((runtime, ) if runtime else ()))
+        libraries.append(str(library))
+    monkeypatch.setattr(sycl_runtime, "_torch_xpu_libraries", lambda: libraries)
+
+
+def _fake_sycl_setup(monkeypatch, tmp_path: pathlib.Path, torch_runtime: str | None, torch_headers: bool = True,
+                     icpx_soname: str = "libsycl.so.8", icpx_version: int = 20250508, wheel_version: int = 20260331):
+    """An `icpx` on `PATH` next to the `intel-sycl-rt` wheel (SYCL 2026.0, `libsycl.so.9`) of PyTorch's wheels.
+
+    By default `icpx` is from oneAPI 2025.3 (`libsycl.so.8`). PyTorch's libraries link `torch_runtime`
+    (None: PyTorch is not installed or has no XPU support). Returns oneAPI's compiler root as `icpx`
+    reports it, the wheel's root, and the file the fake `icpx` creates when it runs.
+    """
+    # As in oneAPI, `latest` is a symlink.
+    oneapi = tmp_path / "oneapi" / "compiler" / "latest"
+    _make_sycl_install(oneapi.with_name("2025.3"), icpx_soname, header_version=icpx_version)
+    oneapi.symlink_to("2025.3")
+    icpx_ran = tmp_path / "icpx_ran"
+    icpx = oneapi / "bin" / "icpx"
+    icpx.parent.mkdir()
+    icpx.write_text(f"#!/bin/sh\ntouch '{icpx_ran}'\nexit 1\n")
+    icpx.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{icpx.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    monkeypatch.delenv("ONEAPI_ROOT", raising=False)
+
+    wheel_root = tmp_path / "venv"
+    _make_sycl_install(wheel_root, "libsycl.so.9", headers=torch_headers, wheel=True, header_version=wheel_version)
+    monkeypatch.setattr(
+        intel_driver, "_find_sycl_from_wheel", lambda include_dir:
+        (include_dir + ([str(wheel_root / "include")] if torch_headers else []), [str(wheel_root / "lib")]))
+
+    _fake_torch(monkeypatch, tmp_path, None if torch_runtime is None else (torch_runtime, torch_runtime))
+    # No copy of the runtime is loaded, whatever the real PyTorch this test runs with has loaded.
+    _fake_loaded_runtime(monkeypatch, None)
+    return oneapi, wheel_root, icpx_ran
+
+
+def _fake_loaded_runtime(monkeypatch, loaded: pathlib.Path | None):
+    """Makes the copy of PyTorch's runtime the process has loaded look like `loaded` (None: none is)."""
+    monkeypatch.setattr(intel_driver, "_loaded_sycl_runtime", lambda runtime: None if loaded is None else str(loaded))
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("torch_runtime, torch_headers, builds_against", [
+    pytest.param("libsycl.so.9", True, "wheel", id="issue_8200"),
+    pytest.param("libsycl.so.8", True, "oneapi", id="pytorch_links_icpx_runtime"),
+    pytest.param(None, True, "oneapi", id="no_pytorch_xpu"),
+    pytest.param("libsycl.so.9", False, "oneapi", id="no_headers_to_build_against"),
+    pytest.param("libsycl.so.7", True, "oneapi", id="pytorch_runtime_not_installed"),
+])
+def test_find_sycl_prefers_pytorch_runtime(monkeypatch, recwarn, tmp_path: pathlib.Path, torch_runtime, torch_headers,
+                                           builds_against):
+    """Triton's helpers are built against the SYCL runtime PyTorch links.
+
+    PyTorch hands them its `sycl::queue`, so building them against another runtime puts two SYCL
+    runtimes with different ABIs into one process. With PyTorch 2.13 wheels (SYCL 2026.0) and an
+    `icpx` from oneAPI 2025.3 on `PATH`, the first call on the queue segfaulted in
+    `sycl::context::get_devices()`. The runtime is the soname `libtorch_xpu.so` and `libc10_xpu.so`
+    record, read from the files: PyTorch does not look SYCL up at run time.
+    See https://github.com/intel/intel-xpu-backend-for-triton/issues/8200.
+    """
+    oneapi, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime, torch_headers)
+    expected, other = (wheel_root, tmp_path / "oneapi") if builds_against == "wheel" else (oneapi, wheel_root)
+
+    helper = CompilationHelper()
+
+    assert helper.libsycl_dir == [str(expected / "lib")]
+    assert str(expected / "include") in helper.include_dir
+    assert not any(str(other) in d for d in helper.include_dir + helper.library_dir), \
+        f"the other SYCL runtime leaked into the compiler flags: {helper.include_dir + helper.library_dir}"
+    # `icpx` adds its own SYCL to the build, so it may build only against that one.
+    assert helper.use_sycl_compiler == (builds_against == "oneapi")
+    warned = [str(w.message) for w in recwarn]
+    if torch_runtime is not None and builds_against != "wheel" and torch_runtime != "libsycl.so.8":
+        # PyTorch's runtime is known, yet cannot be built against: a possible crash is reported.
+        assert len(warned) == 1 and torch_runtime in warned[0] and "icpx" in warned[0], warned
+    else:
+        assert not warned, f"unexpected warnings: {warned}"
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_find_sycl_with_wheel_without_record(monkeypatch, recwarn, tmp_path: pathlib.Path):
+    """An `intel-sycl-rt` install whose dist-info has no RECORD (`importlib.metadata.files()` is None) is skipped.
+
+    `find_sycl` also looks at the wheel when `icpx` is found, so a missing RECORD must not fail the search.
+    """
+    find_sycl_from_wheel = intel_driver._find_sycl_from_wheel
+    oneapi, _, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime=None)
+    # The real wheel finder, reading the metadata faked below.
+    monkeypatch.setattr(intel_driver, "_find_sycl_from_wheel", find_sycl_from_wheel)
+
+    def metadata(name):
+        if name == "intel-sycl-rt":
+            return {"version": "2026.0.0"}
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "metadata", metadata)
+    monkeypatch.setattr(importlib.metadata, "files", lambda name: None)
+
+    assert intel_driver._find_sycl_from_wheel(["include"]) == (["include"], [])
+    include_dir, sycl_dirs, use_sycl_compiler = intel_driver.find_sycl([])
+    assert sycl_dirs == [str(oneapi / "lib")]
+    assert use_sycl_compiler
+    assert not [str(w.message) for w in recwarn]
+
+
+def _make_windows_sycl_install(root: pathlib.Path, dll: str, header_version: int = 20250508):
+    """Lays out a SYCL runtime on Windows as oneAPI and the wheel do: the import library in `lib`, the DLL in `bin`."""
+    for directory in ("lib", "bin", "include/sycl"):
+        (root / directory).mkdir(parents=True)
+    (root / "lib" / "sycl.lib").touch()
+    (root / "bin" / dll).touch()
+    (root / "include" / "sycl" / "sycl.hpp").touch()
+    (root / "include" / "sycl" / "version.hpp").write_text(f"#define __SYCL_COMPILER_VERSION {header_version}\n")
+
+
+def _fake_windows_sycl_setup(monkeypatch, tmp_path: pathlib.Path, torch_runtime: str, oneapi_dll: str = "sycl8.dll",
+                             oneapi_version: int = 20250508, wheel_version: int = 20250508):
+    """An `icpx.exe` from oneAPI (`oneapi_dll`) and the `intel-sycl-rt` wheel (`sycl9.dll`), on Windows.
+
+    Runs the Windows code on any platform, with PE images for `torch_xpu.dll` and `c10_xpu.dll` that
+    import `torch_runtime`, and no copy of the runtime loaded. Returns oneAPI's root, the wheel's
+    root, the wheel's library directories, and the directories handed to `_add_wheel_dll_directory`.
+    """
+    monkeypatch.setattr(sycl_runtime, "_WINDOWS", True)
+    oneapi, wheel_root = tmp_path / "oneapi" / "compiler" / "latest", tmp_path / "venv"
+    _make_windows_sycl_install(oneapi, oneapi_dll, oneapi_version)
+    _make_windows_sycl_install(wheel_root, "sycl9.dll", wheel_version)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd, *args, **kwargs: str(oneapi / "bin" / "icpx.exe")
+        if cmd == "icpx" else real_which(cmd, *args, **kwargs))
+    monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    monkeypatch.delenv("ONEAPI_ROOT", raising=False)
+    # The wheel's finder on Windows returns the DLL's `bin` and the import library's `lib`.
+    wheel_dirs = [str(wheel_root / "bin"), str(wheel_root / "lib")]
+    monkeypatch.setattr(intel_driver, "_find_sycl_from_wheel", lambda include_dir:
+                        (include_dir + [str(wheel_root / "include")], wheel_dirs))
+    added = []
+    monkeypatch.setattr(intel_driver, "_add_wheel_dll_directory", added.append)
+    libraries = []
+    for name in ("torch_xpu.dll", "c10_xpu.dll"):
+        library = tmp_path / "torch" / "lib" / name
+        library.parent.mkdir(parents=True, exist_ok=True)
+        _write_pe_image(library, ("KERNEL32.dll", torch_runtime, "MSVCP140.dll"))
+        libraries.append(str(library))
+    monkeypatch.setattr(sycl_runtime, "_torch_xpu_libraries", lambda: libraries)
+    monkeypatch.setattr(sycl_runtime, "_windows_module_path", lambda name: None)
+    return oneapi, wheel_root, wheel_dirs, added
+
+
+@pytest.mark.parametrize("torch_runtime, builds_against", [
+    pytest.param("sycl9.dll", "wheel", id="issue_8200"),
+    pytest.param("SYCL8.dll", "oneapi", id="pytorch_links_icpx_runtime"),  # DLL names are case-insensitive
+])
+def test_find_sycl_prefers_pytorch_runtime_on_windows(monkeypatch, recwarn, tmp_path: pathlib.Path, torch_runtime,
+                                                      builds_against):
+    """On Windows the runtime is the `syclN.dll` PyTorch's DLLs import, matched to each installation's DLL."""
+    oneapi, wheel_root, wheel_dirs, added = _fake_windows_sycl_setup(monkeypatch, tmp_path, torch_runtime)
+
+    include_dir, sycl_dirs, use_sycl_compiler = intel_driver.find_sycl([])
+
+    if builds_against == "wheel":
+        assert (sycl_dirs, use_sycl_compiler, added) == (wheel_dirs, False, [wheel_dirs])
+        assert str(wheel_root / "include") in include_dir
+    else:
+        assert (sycl_dirs, use_sycl_compiler, added) == ([os.path.join(str(oneapi), "lib")], True, [])
+    assert not [str(w.message) for w in recwarn]
+
+
+@pytest.mark.parametrize("loaded", ["oneapi", None])
+def test_find_sycl_builds_against_loaded_runtime_on_windows(monkeypatch, recwarn, tmp_path: pathlib.Path, loaded):
+    """On Windows the loaded copy is the process's `syclN.dll` module, which oneAPI keeps in `bin`."""
+    oneapi, _, wheel_dirs, added = _fake_windows_sycl_setup(monkeypatch, tmp_path, "sycl9.dll", oneapi_dll="sycl9.dll",
+                                                            oneapi_version=20260930, wheel_version=20260331)
+    if loaded == "oneapi":
+        monkeypatch.setattr(sycl_runtime, "_windows_module_path", lambda name: str(oneapi / "bin" / "sycl9.dll")
+                            if name.lower() == "sycl9.dll" else None)
+
+    _, sycl_dirs, use_sycl_compiler = intel_driver.find_sycl([])
+
+    if loaded == "oneapi":
+        assert (sycl_dirs, use_sycl_compiler, added) == ([os.path.join(str(oneapi), "lib")], True, [])
+    else:  # the oldest headers of the runtime
+        assert (sycl_dirs, use_sycl_compiler, added) == (wheel_dirs, False, [wheel_dirs])
+    assert not [str(w.message) for w in recwarn]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("icpx_version, builds_against", [
+    pytest.param(20260601, "wheel", id="icpx_newer_than_pytorch_runtime"),
+    pytest.param(20260101, "oneapi", id="icpx_older_than_pytorch_runtime"),
+    pytest.param(20260331, "oneapi", id="same_version"),
+])
+def test_find_sycl_prefers_oldest_headers_of_same_runtime(monkeypatch, recwarn, tmp_path: pathlib.Path, icpx_version,
+                                                          builds_against):
+    """Without a loaded copy to go by, the installation of PyTorch's runtime with the oldest headers is used.
+
+    The DPC++ ABI lets code built against older headers run on a newer `libsycl.so` of the same
+    soname, not the reverse. With `icpx` 2026.2 on `PATH` and PyTorch's `intel-sycl-rt` 2026.0 wheel
+    (both `libsycl.so.9`), helpers built with `icpx`'s headers could run on the older runtime; the
+    wheel's headers are safe with either. The order of discovery decides ties.
+    """
+    oneapi, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9", icpx_soname="libsycl.so.9",
+                                             icpx_version=icpx_version, wheel_version=20260331)
+
+    helper = CompilationHelper()
+
+    expected = wheel_root if builds_against == "wheel" else oneapi
+    assert helper.libsycl_dir == [str(expected / "lib")]
+    assert helper.use_sycl_compiler == (builds_against == "oneapi")
+    assert not [str(w.message) for w in recwarn]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("loaded, torch_headers, newer, builds_against", [
+    pytest.param("oneapi", True, "oneapi", "oneapi", id="setvars_loads_oneapi"),
+    pytest.param("wheel", True, "wheel", "wheel", id="pytorch_loads_wheel"),
+    pytest.param(None, True, "oneapi", "wheel", id="nothing_loaded"),
+    pytest.param("other", True, "oneapi", "wheel", id="loaded_from_elsewhere"),
+    pytest.param("wheel", False, "oneapi", "oneapi", id="loaded_copy_has_no_headers"),
+])
+def test_find_sycl_builds_against_loaded_runtime(monkeypatch, recwarn, tmp_path: pathlib.Path, loaded, torch_headers,
+                                                 newer, builds_against):
+    """The helpers are built against the installation whose copy of PyTorch's runtime the process loaded.
+
+    Only that copy's headers describe the runtime the helpers run on, older or newer than the
+    others. With `icpx` 2026.2 on `PATH` and PyTorch's `intel-sycl-rt` 2026.0 wheel (both
+    `libsycl.so.9`), oneAPI's `setvars.sh` puts its runtime on `LD_LIBRARY_PATH`, which the loader
+    searches before PyTorch's RUNPATH, and the 2026.0 headers do not name CRI. It also sets
+    `ONEAPI_ROOT`, so `icpx` and `ONEAPI_ROOT` hold the same copy, and `icpx` builds against it.
+    When the loaded copy is in no installation with headers, the oldest headers of the soname are used.
+    """
+    versions = (20260930, 20260331) if newer == "oneapi" else (20260331, 20260930)
+    oneapi, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9", torch_headers,
+                                             icpx_soname="libsycl.so.9", icpx_version=versions[0],
+                                             wheel_version=versions[1])
+    monkeypatch.setenv("ONEAPI_ROOT", str(oneapi.parent.parent))
+    copies = {
+        "oneapi": oneapi.resolve() / "lib" / "libsycl.so.9",  # the file the process maps, not `latest`
+        "wheel": wheel_root / "lib" / "libsycl.so.9",
+        "other": _make_sycl_install(tmp_path / "other", "libsycl.so.9"),
+        None: None,
+    }
+    _fake_loaded_runtime(monkeypatch, copies[loaded])
+
+    helper = CompilationHelper()
+
+    expected = oneapi if builds_against == "oneapi" else wheel_root
+    assert helper.libsycl_dir == [str(expected / "lib")]
+    assert str(expected / "include") in helper.include_dir
+    assert helper.use_sycl_compiler == (builds_against == "oneapi")
+    assert not [str(w.message) for w in recwarn]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_find_sycl_with_pytorch_libraries_disagreeing(monkeypatch, recwarn, tmp_path: pathlib.Path):
+    """PyTorch libraries linking different runtimes cannot be followed; the search is unchanged and warns."""
+    oneapi, _, _ = _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9")
+    _fake_torch(monkeypatch, tmp_path, ("libsycl.so.9", "libsycl.so.8"))
+
+    helper = CompilationHelper()
+
+    assert helper.libsycl_dir == [str(oneapi / "lib")]
+    assert helper.use_sycl_compiler
+    warned = [str(w.message) for w in recwarn]
+    assert len(warned) == 1 and "libtorch_xpu.so needs libsycl.so.9" in warned[0] and \
+        "libc10_xpu.so needs libsycl.so.8" in warned[0], warned
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_find_sycl_with_pytorch_library_without_sycl(monkeypatch, recwarn, tmp_path: pathlib.Path):
+    """A PyTorch library that links no SYCL (a CPU build's leftover) does not count against the one that does."""
+    _, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9")
+    _fake_torch(monkeypatch, tmp_path, ("libsycl.so.9", None))
+
+    helper = CompilationHelper()
+
+    assert helper.libsycl_dir == [str(wheel_root / "lib")]
+    assert not [str(w.message) for w in recwarn]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_find_sycl_checks_which_runtime_links(monkeypatch, recwarn, tmp_path: pathlib.Path):
+    """Holding PyTorch's runtime does not make a directory safe to build against.
+
+    Here the wheel's directory also holds a newer runtime, which `libsycl.so` links, so a helper
+    built against it would load that one next to the one PyTorch loads. A dangling `libsycl.so`
+    symlink, left by an uninstall, links nothing at all.
+    """
+    oneapi, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9")
+    lib = wheel_root / "lib"
+    _write_shared_library(lib / "libsycl.so.10", "libsycl.so.10")
+    shutil.copyfile(lib / "libsycl.so.10", lib / "libsycl.so")
+
+    helper = CompilationHelper()
+
+    assert helper.libsycl_dir == [str(oneapi / "lib")]
+    warned = [str(w.message) for w in recwarn]
+    assert len(warned) == 1 and f"{lib} links libsycl.so.10" in warned[0], warned
+
+    (lib / "libsycl.so").unlink()
+    (lib / "libsycl.so").symlink_to("libsycl.so.11")
+    assert sycl_runtime._runtime_in([str(lib)]) is None
+    assert not sycl_runtime._links_runtime([str(lib)], "libsycl.so.9")
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_helper_cache_key_follows_runtime_upgrade_in_place(monkeypatch, request, tmp_path: pathlib.Path):
+    """A cached helper is not reused after the SYCL runtime in the same directory changes.
+
+    `pip install -U` replaces the runtime without moving it, so the directory in the cache key stays
+    the same while the helper built before still needs the old soname.
+    """
+    oneapi, _, _ = _fake_sycl_setup(monkeypatch, tmp_path, None)
+    request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
+
+    def cache_key() -> tuple[list[str], str]:
+        monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
+        intel_driver.get_hasher_common.cache_clear()
+        return intel_driver.COMPILATION_HELPER.libsycl_dir, intel_driver.get_hasher_common().hexdigest()
+
+    dirs_before, key_before = cache_key()
+    lib = oneapi.with_name("2025.3") / "lib"
+    _write_shared_library(lib / "libsycl.so.9", "libsycl.so.9")
+    (lib / "libsycl.so").unlink()
+    (lib / "libsycl.so").symlink_to("libsycl.so.9")
+    dirs_after, key_after = cache_key()
+
+    assert dirs_before == dirs_after == [str(oneapi / "lib")]
+    assert key_before != key_after
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_helper_cache_key_follows_sycl_headers(monkeypatch, request, tmp_path: pathlib.Path):
+    """A cached helper is not reused after the SYCL headers it was built against change.
+
+    Releases of one SYCL major share a soname (`libsycl.so.9` for 2026.0, 2026.1 and 2026.2), so
+    replacing the `intel-sycl-rt` wheel by an older one changes neither the directory nor the soname
+    in the cache key. The helper built against the newer headers would then run on the older runtime,
+    which is the one direction the runtime's ABI does not allow.
+    """
+    oneapi, _, _ = _fake_sycl_setup(monkeypatch, tmp_path, None, icpx_soname="libsycl.so.9", icpx_version=20260930)
+    request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
+
+    def cache_key() -> tuple[list[str], str]:
+        monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
+        intel_driver.get_hasher_common.cache_clear()
+        return intel_driver.COMPILATION_HELPER.libsycl_dir, intel_driver.get_hasher_common().hexdigest()
+
+    dirs_before, key_before = cache_key()
+    assert cache_key() == (dirs_before, key_before)
+    version_header = oneapi.with_name("2025.3") / "include" / "sycl" / "version.hpp"
+    version_header.write_text(version_header.read_text().replace("20260930", "20260331"))
+    dirs_after, key_after = cache_key()
+
+    assert dirs_before == dirs_after == [str(oneapi / "lib")]
+    assert key_before != key_after
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("in_package, recorded", [
+    pytest.param(True, True, id="wheel"),
+    pytest.param(True, False, id="editable"),
+    pytest.param(True, None, id="source_tree"),
+    pytest.param(False, True, id="only_in_metadata"),
+])
+def test_torch_xpu_libraries_found_in_package_first(monkeypatch, tmp_path: pathlib.Path, in_package, recorded):
+    """PyTorch's XPU libraries are looked up in the package's `torch/lib`, and in its metadata only if not there.
+
+    The metadata lists every file the wheel installed, about 15,000 for PyTorch, and reading it took
+    most of the discovery's time; the package lookup checks two paths. It also covers
+    what the metadata does not: an editable install (`pip install -e`, `setup.py develop`) records only
+    the files that redirect to the source tree, and a tree on `PYTHONPATH` has no metadata at all.
+    """
+    package = tmp_path / "src" / "torch"
+    (package / "lib").mkdir(parents=True)
+    (package / "lib" / "libtorch_cpu.so").touch()
+    installed = tmp_path / "site-packages"
+    library_dir = package / "lib" if in_package else installed / "torch" / "lib"
+    library_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("libtorch_xpu.so", "libc10_xpu.so"):
+        _write_shared_library(library_dir / name, name, ("libc.so.6", "libsycl.so.9"))
+
+    read_metadata = []
+
+    def files(name):
+        assert name == "torch"
+        read_metadata.append(name)
+        if recorded is None:
+            raise importlib.metadata.PackageNotFoundError(name)
+        listed = ["__editable__.torch-2.16.0.pth", "torch-2.16.0.dist-info/RECORD"]
+        if recorded:
+            listed += ["torch/lib/libtorch_xpu.so", "torch/lib/libc10_xpu.so"]
+        paths = [importlib.metadata.PackagePath(path) for path in listed]
+        for path in paths:
+            path.dist = types.SimpleNamespace(locate_file=lambda path: installed / path)
+        return paths
+
+    spec = importlib.machinery.ModuleSpec("torch", None, is_package=True)
+    spec.submodule_search_locations = [str(package)]
+    monkeypatch.setattr(importlib.metadata, "files", files)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: spec if name == "torch" else None)
+
+    assert sorted(sycl_runtime._torch_xpu_libraries()) == sorted(
+        str(library_dir / name) for name in ("libtorch_xpu.so", "libc10_xpu.so"))
+    assert read_metadata == ([] if in_package else ["torch"])
+    assert sycl_runtime._torch_sycl_runtime() == "libsycl.so.9"
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_find_sycl_warns_when_pytorch_runtime_is_unreadable(monkeypatch, recwarn, tmp_path: pathlib.Path):
+    """PyTorch has XPU libraries but none tells its SYCL runtime: the search is unchanged, and says so."""
+    oneapi, _, _ = _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9")
+    _fake_torch(monkeypatch, tmp_path, (None, None))
+
+    helper = CompilationHelper()
+
+    assert helper.libsycl_dir == [str(oneapi / "lib")]
+    warned = [str(w.message) for w in recwarn]
+    assert len(warned) == 1 and "libtorch_xpu.so" in warned[0] and "SYCL runtime" in warned[0], warned
+
+
+def test_windows_runtime_next_to_import_library(tmp_path: pathlib.Path):
+    """On Windows the runtime of a SYCL install is the `syclN.dll` beside its import library, or in `bin`.
+
+    The wheel's finder returns both directories; oneAPI's return `lib` only, which holds the import
+    library, while the DLL is in the sibling `bin`.
+    """
+    oneapi = tmp_path / "compiler" / "latest"
+    (oneapi / "lib").mkdir(parents=True)
+    (oneapi / "bin").mkdir()
+    (oneapi / "lib" / "sycl8.lib").touch()
+    assert sycl_runtime._windows_runtime_in(str(oneapi / "lib")) is None
+    for name in ("sycl8.dll", "sycl8d.dll", "sycl-jit.dll", "icx.exe"):
+        (oneapi / "bin" / name).touch()
+    assert sycl_runtime._windows_runtime_in(str(oneapi / "lib")) == "sycl8.dll"
+    assert sycl_runtime._windows_runtime_in(str(oneapi / "bin")) == "sycl8.dll"
+    # Two runtimes in one place: which one `sycl.lib` links cannot be told from the names.
+    (oneapi / "bin" / "sycl9.dll").touch()
+    assert sycl_runtime._windows_runtime_in(str(oneapi / "lib")) is None
+    # A DLL beside the import library wins over the sibling directory.
+    (oneapi / "lib" / "sycl9.dll").touch()
+    assert sycl_runtime._windows_runtime_in(str(oneapi / "lib")) == "sycl9.dll"
+    assert sycl_runtime._windows_runtime_in(str(tmp_path / "missing" / "lib")) is None
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads the libraries mapped into this process")
+def test_elf_dynamic_of_a_real_library():
+    """The ELF reader reads real shared libraries, not only the fakes above: libc's soname is the same everywhere."""
+    with open("/proc/self/maps") as maps:
+        mapped = {
+            fields[5]
+            for fields in (line.split(maxsplit=5) for line in maps.read().splitlines())
+            if len(fields) == 6
+        }
+    libc = next((path for path in mapped if re.fullmatch(r"libc(\.so\.6|-[\d.]+\.so)", os.path.basename(path))), None)
+    if libc is None:
+        pytest.skip(f"no glibc mapped into this process: {sorted(mapped)}")
+
+    soname, needed = sycl_runtime._elf_dynamic(libc)
+    assert soname == "libc.so.6"
+    assert any(name.startswith("ld-linux") for name in needed), needed
+    assert sycl_runtime._soname(libc) == "libc.so.6"
+    assert sycl_runtime._pe_imports(libc) is None
+
+
+def test_pe_imports(tmp_path: pathlib.Path):
+    """The PE reader finds the DLLs a Windows PyTorch's `torch_xpu.dll` imports, among them its SYCL runtime."""
+    image = tmp_path / "torch_xpu.dll"
+    _write_pe_image(image, ("KERNEL32.dll", "sycl9.dll", "c10_xpu.dll"))
+
+    assert sycl_runtime._pe_imports(str(image)) == ["KERNEL32.dll", "sycl9.dll", "c10_xpu.dll"]
+    assert [name for name in sycl_runtime._pe_imports(str(image))
+            if re.fullmatch(r"sycl\d*\.dll", name)] == ["sycl9.dll"]
+    _write_pe_image(image, ())
+    assert sycl_runtime._pe_imports(str(image)) == []
+    (tmp_path / "not_pe.dll").write_bytes(b"\x7fELF" + bytes(64))
+    assert sycl_runtime._pe_imports(str(tmp_path / "not_pe.dll")) is None
+
+
+def test_torch_sycl_runtime_of_installed_pytorch():
+    """The runtime PyTorch links is read from the installed PyTorch's own libraries, without importing it."""
+    libraries = sycl_runtime._torch_xpu_libraries()
+    if not libraries:
+        pytest.skip("the installed PyTorch has no XPU libraries")
+
+    runtime = sycl_runtime._torch_sycl_runtime()
+    assert runtime is not None and re.fullmatch(r"libsycl\.so(\.\d+)*|sycl\d*\.dll", runtime, re.IGNORECASE), runtime
+
+
+def _write_maps(path: pathlib.Path, files: list[str]):
+    """Writes a `/proc/self/maps` that maps each of `files`, after an anonymous mapping."""
+    lines = ["7f0000000000-7f0000001000 rw-p 00000000 00:00 0\n"]
+    lines += [
+        f"7f{i:010x}-7f{i + 1:010x} r-xp 00000000 08:01 {42 + i}                       {file}\n"
+        for i, file in enumerate(files, start=1)
+    ]
+    # The kernel writes file names as the bytes they are, which `os.fsencode` gives back.
+    path.write_bytes(os.fsencode("".join(lines)))
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_loaded_sycl_runtime_reads_process_maps(tmp_path: pathlib.Path):
+    """The loaded runtime is the mapped file whose soname is PyTorch's, whatever the file is called."""
+    loaded = tmp_path / "a" / "lib" / "libsycl.so.9.0.0"
+    older = tmp_path / "b" / "lib" / "libsycl.so.8"
+    libc = tmp_path / "c" / "libc.so.6"
+    for library, soname in ((loaded, "libsycl.so.9"), (older, "libsycl.so.8"), (libc, "libc.so.6")):
+        library.parent.mkdir(parents=True)
+        _write_shared_library(library, soname)
+    maps = tmp_path / "maps"
+    # A library is mapped once per segment.
+    _write_maps(maps, [str(libc), str(loaded), str(loaded), str(older), str(loaded)])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) == os.path.realpath(loaded)
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.8", str(maps)) == os.path.realpath(older)
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.7", str(maps)) is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_loaded_sycl_runtime_is_unknown_with_two_copies(tmp_path: pathlib.Path):
+    """Two mapped files with PyTorch's soname do not tell which one PyTorch uses."""
+    copies = [tmp_path / name / "libsycl.so.9" for name in ("a", "b")]
+    for copy in copies:
+        copy.parent.mkdir()
+        _write_shared_library(copy, "libsycl.so.9")
+    maps = tmp_path / "maps"
+    _write_maps(maps, [str(copy) for copy in copies])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="Windows has no /proc/self/maps")
+def test_loaded_sycl_runtime_ignores_deleted_and_unreadable(tmp_path: pathlib.Path):
+    """A runtime replaced on disk after it was loaded, or maps that cannot be read, tell nothing."""
+    maps = tmp_path / "maps"
+    _write_maps(maps, [str(tmp_path / "x" / "libsycl.so.9") + " (deleted)"])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) is None
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(tmp_path / "missing")) is None
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_loaded_sycl_runtime_reads_file_names_in_any_encoding(tmp_path: pathlib.Path):
+    """A mapped file whose name is not UTF-8, e.g. a Latin-1 one, does not stop the lookup.
+
+    File names are bytes. The runtime is found, as a path that opens, even under such a directory.
+    """
+    latin1 = os.fsdecode(os.fsencode(tmp_path) + b"/caf\xe9")
+    loaded = pathlib.Path(latin1) / "lib" / "libsycl.so.9"
+    loaded.parent.mkdir(parents=True)
+    _write_shared_library(loaded, "libsycl.so.9")
+    maps = tmp_path / "maps"
+    _write_maps(maps, [os.path.join(latin1, "data.bin"), str(loaded)])
+
+    assert sycl_runtime._loaded_sycl_runtime("libsycl.so.9", str(maps)) == os.path.realpath(loaded)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+def test_holds_runtime_file(tmp_path: pathlib.Path):
+    """An installation holds the loaded runtime if its library directory has that very file under the soname."""
+    library = _make_sycl_install(tmp_path / "2025.3", "libsycl.so.9")
+    (tmp_path / "latest").symlink_to("2025.3")  # as oneAPI's `latest`
+    other = _make_sycl_install(tmp_path / "other", "libsycl.so.9")
+
+    assert sycl_runtime._holds_runtime_file([str(tmp_path / "latest" / "lib")], "libsycl.so.9", str(library))
+    assert not sycl_runtime._holds_runtime_file([str(other.parent)], "libsycl.so.9", str(library))
+    assert not sycl_runtime._holds_runtime_file([str(tmp_path / "nope")], "libsycl.so.9", str(library))
+
+
+def test_loaded_sycl_runtime_of_installed_pytorch():
+    """Once PyTorch is imported, its runtime is found among the files the process has loaded."""
+    if not sycl_runtime._torch_xpu_libraries() or not getattr(torch, "xpu", None) or not torch.xpu.is_available():
+        pytest.skip("the installed PyTorch has no XPU support")
+
+    runtime = sycl_runtime._torch_sycl_runtime()
+    loaded = sycl_runtime._loaded_sycl_runtime(runtime)
+
+    assert loaded and os.path.isfile(loaded), loaded
+    if sys.platform.startswith("win"):
+        assert os.path.basename(loaded).lower() == runtime.lower()
+    else:
+        assert sycl_runtime._soname(loaded) == runtime
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("torch_runtime, runs_icpx", [("libsycl.so.9", False), ("libsycl.so.8", True)])
+def test_helpers_built_without_icpx_for_pytorch_runtime(monkeypatch, request, tmp_path: pathlib.Path, torch_runtime,
+                                                        runs_icpx):
+    """Helpers built against PyTorch's SYCL runtime are compiled by the host compiler, not `icpx`.
+
+    `icpx` adds its own SYCL headers and runtime to the build, which need not be PyTorch's.
+    """
+    _, _, icpx_ran = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime)
+    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
+    # `get_hasher_common` caches a hash of the fake helper above.
+    request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("CXX", raising=False)
+
+    # The build fails with either compiler, so no fake runtime is ever loaded; what is checked is
+    # which compiler ran.
+    with pytest.raises(RuntimeError):
+        intel_driver.compile_module_from_src("#error stop after choosing the compiler\n", "sycl_compiler_choice")
+
+    assert icpx_ran.exists() == runs_icpx
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("torch_runtime, explains", [("libsycl.so.9", True), ("libsycl.so.8", False)])
+def test_helpers_explain_why_icpx_is_not_used(monkeypatch, request, tmp_path: pathlib.Path, torch_runtime, explains):
+    """With `icpx` the only C++ compiler, a build that may not use it says why it needs another one."""
+    _, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime)
+    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
+    request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("CXX", raising=False)
+    # Pick the SYCL to build against with `icpx` on `PATH`, then leave the build no compiler at all: only
+    # a SYCL compiler that was passed over is worth explaining.
+    assert intel_driver.COMPILATION_HELPER.use_sycl_compiler is not explains
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd, *args, **kwargs: None
+        if cmd in ("clang++", "g++", "icpx") else real_which(cmd, *args, **kwargs))
+
+    with pytest.raises(RuntimeError, match=r"^Failed to find C\+\+ compiler\.") as error:
+        intel_driver.compile_module_from_src("#error stop after choosing the compiler\n", "sycl_compiler_hint")
+
+    if explains:
+        assert re.fullmatch(
+            r".* A SYCL compiler such as icpx is not used .* built against the SYCL in " +
+            re.escape(str(wheel_root / "lib")) + r",.* need a host C\+\+ compiler .*", str(error.value)), error.value
+    else:
+        assert "is not used" not in str(error.value)
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="host compilers are looked up as on Linux")
+@pytest.mark.parametrize("sycl_compiler", [None, "icpx"])
+@pytest.mark.parametrize("use_sycl_compiler", [True, False])
+def test_build_uses_host_compiler_when_asked(monkeypatch, tmp_path: pathlib.Path, sycl_compiler, use_sycl_compiler):
+    """`use_sycl_compiler=False` makes `_build` use the host C++ compiler, even with a SYCL compiler at hand.
+
+    Also when `TRITON_INTEL_SYCL_COMPILER` names one: the caller has decided, and warned if it ignored it.
+    """
+    compilers = {}
+    for name in ("icpx", "g++"):
+        compiler = tmp_path / "bin" / name
+        compiler.parent.mkdir(exist_ok=True)
+        compiler.write_text(f"#!/bin/sh\ntouch '{tmp_path / name}.ran'\nexit 1\n")
+        compiler.chmod(0o755)
+        compilers[name] = str(compiler)
+    monkeypatch.setattr(intel_build.shutil, "which", lambda name, *a, **k: compilers.get(name))
+    monkeypatch.delenv("CXX", raising=False)
+    if sycl_compiler:
+        monkeypatch.setenv("TRITON_INTEL_SYCL_COMPILER", sycl_compiler)
+    else:
+        monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    source = tmp_path / "helper.c"
+    source.write_text("")
+
+    with pytest.raises(RuntimeError):  # both fake compilers fail
+        intel_build._build("helper", str(source), str(tmp_path), [], [], [], [], use_sycl_compiler=use_sycl_compiler)
+
+    ran = {name for name in ("icpx", "g++") if (tmp_path / f"{name}.ran").exists()}
+    assert ran == ({"icpx"} if use_sycl_compiler else {"g++"})
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("torch_runtime, icpx_installed, warns", [
+    pytest.param("libsycl.so.9", True, True, id="icpx_passed_over"),
+    pytest.param("libsycl.so.8", True, False, id="icpx_used"),
+    pytest.param("libsycl.so.9", False, False, id="icpx_not_installed"),
+])
+def test_find_sycl_warns_when_sycl_compiler_knob_is_not_used(monkeypatch, recwarn, tmp_path: pathlib.Path,
+                                                             torch_runtime, icpx_installed, warns):
+    """`TRITON_INTEL_SYCL_COMPILER` is not ignored silently when PyTorch's runtime rules its compiler out.
+
+    The search warns once, when it chooses, and `_build` then only does as told. A compiler that is
+    not installed was not passed over, so there is nothing to warn about.
+    """
+    _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime)
+    monkeypatch.setenv("TRITON_INTEL_SYCL_COMPILER", "icpx")
+    if not icpx_installed:
+        real_which = shutil.which
+        monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: None
+                            if cmd == "icpx" else real_which(cmd, *args, **kwargs))
+
+    helper = CompilationHelper()
+
+    assert helper.use_sycl_compiler == (torch_runtime == "libsycl.so.8")
+    warned = [str(w.message) for w in recwarn]
+    if warns:
+        assert len(warned) == 1 and "TRITON_INTEL_SYCL_COMPILER=icpx is not used" in warned[0] and \
+            "intel-sycl-rt" in warned[0], warned
+    else:
+        assert not warned, f"unexpected warnings: {warned}"
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("icpx_installed", [True, False])
+def test_find_sycl_warns_about_oneapi_root_only_without_icpx(monkeypatch, recwarn, tmp_path: pathlib.Path,
+                                                             icpx_installed):
+    """Looking at every installation does not warn about a `ONEAPI_ROOT` that `icpx` made irrelevant.
+
+    Without `icpx` half an install there is where SYCL would have come from, as before PyTorch's
+    runtime was taken into account, so that still warns.
+    """
+    _fake_sycl_setup(monkeypatch, tmp_path, "libsycl.so.9")
+    half_install = tmp_path / "half_oneapi"
+    (half_install / "compiler" / "latest" / "lib").mkdir(parents=True)
+    monkeypatch.setenv("ONEAPI_ROOT", str(half_install))
+    if not icpx_installed:
+        real_which = shutil.which
+        monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: None
+                            if cmd == "icpx" else real_which(cmd, *args, **kwargs))
+
+    intel_driver.find_sycl([])
+
+    warned = [w for w in recwarn if "does not provide SYCL" in str(w.message)]
+    if icpx_installed:
+        assert not warned, [str(w.message) for w in warned]
+    else:
+        assert [w.filename for w in warned] == [__file__], [str(w.message) for w in recwarn]
+
+
+@pytest.mark.skipif(sys.platform.startswith("win"), reason="the fixtures are ELF shared libraries")
+@pytest.mark.parametrize("torch_runtime, wheel_chosen", [("libsycl.so.9", True), ("libsycl.so.8", False)])
+def test_find_sycl_adds_wheel_dll_directory_only_when_chosen(monkeypatch, tmp_path: pathlib.Path, torch_runtime,
+                                                             wheel_chosen):
+    """The wheel's `bin` becomes a DLL directory of the process only when the helpers use the wheel."""
+    _, wheel_root, _ = _fake_sycl_setup(monkeypatch, tmp_path, torch_runtime)
+    added = []
+    monkeypatch.setattr(intel_driver, "_add_wheel_dll_directory", added.append)
+
+    _, sycl_dirs, _ = intel_driver.find_sycl([])
+
+    assert added == ([[str(wheel_root / "lib")]] if wheel_chosen else [])
+    assert (sycl_dirs == [str(wheel_root / "lib")]) == wheel_chosen
 
 
 @pytest.mark.parametrize("version, expected", [
