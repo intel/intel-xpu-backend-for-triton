@@ -54,6 +54,37 @@ def test_fast_sin(N, device):
 
 
 @triton.jit
+def exp_kernel(x_ptr, y_ptr, SIZE: tl.constexpr):
+    off = tl.arange(0, SIZE)
+    x = tl.load(x_ptr + off)
+    y = libdevice.exp(x)
+    tl.store(y_ptr + off, y)
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
+def test_exp_native_lowering(device):
+    SIZE = 128
+    dtype = torch.float32
+
+    x = torch.randn((SIZE, ), dtype=dtype, device=device)
+    y = torch.empty((SIZE, ), dtype=dtype, device=device)
+    # Reference via float64 for better precision. Cast on CPU: XPU devices without fp64
+    # hardware support (e.g. A770) would otherwise raise "Required aspect fp64 is not
+    # supported on the device".
+    ref = torch.exp(x.cpu().to(torch.float64)).to(dtype).to(device)
+
+    h = exp_kernel[(1, )](x, y, SIZE=SIZE, num_warps=4, num_ctas=1)
+
+    torch.testing.assert_close(ref, y)
+
+    # Checking TTGIR due to approximation transforms at lower levels of IR
+    # (e.g. math.exp may be lowered to llvm.exp2 in LLIR).
+    ttgir = h.asm["ttgir"]
+    assert "math.exp" in ttgir
+    assert "__imf_exp" not in ttgir
+
+
+@triton.jit
 def exp2_kernel(x_ptr, y_ptr, SIZE: tl.constexpr):
     off = tl.arange(0, SIZE)
     x = tl.load(x_ptr + off)
@@ -82,6 +113,35 @@ def test_exp2_native_lowering(dtype_str, device):
     llvm_suffix = {"float16": "f16", "float32": "f32"}[dtype_str]
     assert f"llvm.exp2.{llvm_suffix}" in llir
     assert "__imf_exp2" not in llir
+
+
+@triton.jit
+def log2_kernel(x_ptr, y_ptr, SIZE: tl.constexpr):
+    off = tl.arange(0, SIZE)
+    x = tl.load(x_ptr + off)
+    y = libdevice.log2(x)
+    tl.store(y_ptr + off, y)
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
+def test_log2_native_lowering(device):
+    SIZE = 128
+    dtype = torch.float32
+
+    x = torch.rand((SIZE, ), dtype=dtype, device=device) + 1e-3
+    y = torch.empty((SIZE, ), dtype=dtype, device=device)
+    # Reference via float64 for better precision. Cast on CPU: XPU devices without fp64
+    # hardware support (e.g. A770) would otherwise raise "Required aspect fp64 is not
+    # supported on the device".
+    ref = torch.log2(x.cpu().to(torch.float64)).to(dtype).to(device)
+
+    h = log2_kernel[(1, )](x, y, SIZE=SIZE, num_warps=4, num_ctas=1)
+
+    torch.testing.assert_close(ref, y)
+
+    llir = h.asm["llir"]
+    assert "llvm.log2.f32" in llir
+    assert "__imf_log2" not in llir
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
