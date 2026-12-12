@@ -247,7 +247,7 @@ jobs:
           .venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}\python\test\unit
-          bash -c "pytest -p triton._compile_warmup -s --tb=line --warmup-only --warmup-workers $(( $NUMBER_OF_PROCESSORS * 60 / 100 )) --device xpu --skip-from-file=../../../scripts/skiplist/${{ inputs.skip_list }}/language.txt --xfail-norun-from-file=../../../scripts/skiplist/${{ inputs.skip_list }}/language.xfail.txt language/ --ignore=language/test_line_info.py --ignore=language/test_subprocess.py"
+          bash -c "pytest -p triton._compile_warmup -s --tb=line --warmup-only --warmup-workers $([int]($env:NUMBER_OF_PROCESSORS * 0.6)) --device xpu --skip-from-file=../../../scripts/skiplist/${{ inputs.skip_list }}/language.txt --xfail-norun-from-file=../../../scripts/skiplist/${{ inputs.skip_list }}/language.xfail.txt language/ --ignore=language/test_line_info.py --ignore=language/test_subprocess.py"
 
       - name: Run core tests
         if: ${{ !cancelled() }}
