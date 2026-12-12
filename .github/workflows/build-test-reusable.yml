@@ -353,7 +353,7 @@ jobs:
           skiplist-name: matmul
           pytest-targets: >-
             language/test_matmul.py
-            -k "not test_mxfp and not test_preshuffle_scale_mxfp_cdna4 or test_mxfp8_mxfp4_matmul"
+            -k "not test_mxfp or test_mxfp8_mxfp4_matmul"
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
           separate-cache: true
 
@@ -696,7 +696,7 @@ jobs:
           skiplist-name: matmul
           pytest-targets: >-
             language/test_matmul.py
-            -k "not test_mxfp and not test_preshuffle_scale_mxfp_cdna4 or test_mxfp8_mxfp4_matmul"
+            -k "not test_mxfp or test_mxfp8_mxfp4_matmul"
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
 
       - name: Run matmul tests
