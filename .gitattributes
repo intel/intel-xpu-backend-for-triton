@@ -1,2 +1,3 @@
 third_party/intel/cmake/3122.patch text eol=lf
 scripts/patch/*.patch text eol=lf
+benchmarks/sycl_tla_kernel/patches/*.patch text eol=lf

@@ -3,11 +3,10 @@ set(CMAKE_CXX_STANDARD 20)
 
 project(TritonBenchmark)
 
-if(NOT WIN32)
-    list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-endif()
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-find_package(Python3 REQUIRED COMPONENTS Development.Module)
+# Without the interpreter, FindPython on Windows can pick another installed Python and name the modules without the ABI tag.
+find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 find_package(Torch REQUIRED)
 find_library(TORCH_PYTHON_LIBRARY torch_python PATH "${TORCH_INSTALL_PREFIX}/lib")
 find_package(SyclTlaLibrary REQUIRED)
