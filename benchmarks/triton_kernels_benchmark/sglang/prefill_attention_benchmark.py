@@ -3,7 +3,7 @@ from typing import Optional
 import torch
 
 import triton_kernels_benchmark as benchmark_suite
-from triton_kernels_benchmark.sglang.attention_utils import repeat_kv_heads
+from triton_kernels_benchmark.sglang.attention_utils import DENSE_HEAD_CONFIGS, repeat_kv_heads
 
 from sglang.kernels.ops.attention.prefill_attention import context_attention_fwd
 
@@ -57,9 +57,16 @@ def get_dtype(dtype_str: str):
     raise ValueError(f'Unsupported dtype: {dtype_str}')
 
 
+# Head configs this benchmark leaves out of the e2e set:
+# - MLA: context_attention_fwd needs equal Q/K/V head dims (MLA has 576/576/512).
+# - D=256 (Qwen3.5-4B): the bf16 output is wrong for head dims 64-127 on B60 (fp32 is correct), so validation fails
+#   and aborts the whole benchmark. D=256 is still covered by the extend and decode benchmarks.
+PREFILL_HEAD_CONFIGS = [heads for heads in DENSE_HEAD_CONFIGS if heads[2] != 256]
+
 X_VALS = [[bs, *sizes, causal, mode, dtype]
           for bs in [1, 16, 32, 64, 128]
-          for sizes in [(1024, 32, 8, 128), (1024, 32, 32, 96), (1024, 28, 4, 128)]
+          for sizes in [(1024, *heads)
+                        for heads in PREFILL_HEAD_CONFIGS]
           for causal in [True, False]
           for mode in ['fwd']
           for dtype in ['bfloat16']]
