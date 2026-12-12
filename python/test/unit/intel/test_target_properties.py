@@ -298,10 +298,11 @@ def test_absent_device_keeps_passed_facts():
 
 def test_find_sycl_dpclang_without_dpclang(monkeypatch):
     # With pkg-config but no dpclang++ the finder must report no SYCL, so `find_sycl` raises its AssertionError.
-    from triton.backends.intel import driver
+    from triton.backends.intel import sycl_runtime
 
-    monkeypatch.setattr(driver.shutil, "which", lambda name: "/usr/bin/pkg-config" if name == "pkg-config" else None)
-    assert driver.find_sycl_dpclang(["inc"]) == (["inc"], [])
+    monkeypatch.setattr(sycl_runtime.shutil, "which", lambda name: "/usr/bin/pkg-config"
+                        if name == "pkg-config" else None)
+    assert sycl_runtime.find_sycl_dpclang(["inc"]) == (["inc"], [])
 
 
 # What a checker that cannot be built (`find_sycl`) or loaded (`ctypes.PyDLL`) raises.
