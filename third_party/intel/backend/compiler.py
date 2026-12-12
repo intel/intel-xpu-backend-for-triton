@@ -790,6 +790,24 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttgpuir.add_mark_fast_math_reassoc_barriers(pm)
         intel.passes.ttgpuir.add_to_llvmir(pm, options.dynamic_shared_memory)
         intel.passes.ttgpuir.add_gen_to_llvm(pm)
+
+        if knobs.compilation.dump_ir_extract_di_local_variables:
+            # Attach variable debug info while each thread's slice of a tensor is still a single struct; the
+            # canonicalizer below folds those structs into scalars. The DI passes must run in separate pass
+            # managers, otherwise they crash without an error message (possibly an MLIR or pybind11 bug).
+            pm.run(mod, 'make_llir.to_llvm')
+            if not knobs.compilation.disable_line_info:
+                pm = ir.pass_manager(mod.context)
+                pm.enable_debug()
+                passes.llvmir.add_di_scope(pm)
+                pm.run(mod, 'make_llir.disable_line_info')
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
+            passes.llvmir.add_di_local_variable(pm)
+            pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
+
         passes.common.add_canonicalizer(pm)
         intel.passes.ttgpuir.add_rewrite_stack_ptr(pm)
         passes.common.add_cse(pm)
@@ -803,24 +821,6 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
         pm.run(mod, 'make_llir')
-
-        if knobs.compilation.dump_ir_extract_di_local_variables:
-            # comments below on why separate it
-            if not knobs.compilation.disable_line_info:
-                pm = ir.pass_manager(mod.context)
-                pm.enable_debug()
-                passes.llvmir.add_di_scope(pm)
-                pm.run(mod, 'make_llir.disable_line_info')
-
-            # insert dbg intrinsic with several DI Attribute including source
-            # var name and type info note: unknown reason for now, but this
-            # pass and add_di_scope has to be run separately, otherwise if we
-            # put them into previous pipline, it trigger a segmentfault without
-            # any error message; could be due to a bug in mlir or pybind11
-            pm = ir.pass_manager(mod.context)
-            pm.enable_debug()
-            passes.llvmir.add_di_local_variable(pm)
-            pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
 
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
         llvm.init_targets()

@@ -1,10 +1,12 @@
 import os
+import re
 
 import pytest
 import torch
 
 import triton
 import triton.language as tl
+from triton._internal_testing import is_xpu
 
 
 @triton.jit
@@ -63,3 +65,44 @@ def test_triton_debuginfo_on(lineInfoKey, diLocalVarKey, hasDbgInfo, device, mon
     add_kernel.device_caches.clear()
     h = add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
     checkDbgInfo(h.asm['llir'], hasDbgInfo)
+
+
+@triton.jit
+def tensor_variable_kernel(x_ptr, out_ptr, BLOCK_SIZE: tl.constexpr):
+    offs = tl.arange(0, BLOCK_SIZE)
+    x = tl.load(x_ptr + offs)
+    acc = x * 2
+    acc = acc + x
+    tl.store(out_ptr + offs, acc)
+
+
+@pytest.mark.skipif(not is_xpu(), reason="uses XPU sub-group sizes")
+@pytest.mark.parametrize("elems_per_thread", [1, 16])
+def test_tensor_variable_debuginfo(elems_per_thread, device, monkeypatch):
+    monkeypatch.setenv("LLVM_EXTRACT_DI_LOCAL_VARIABLES", "1")
+    # GPUTarget.warp_size is a fixed 32 on XPU, so pass the sub-group size explicitly.
+    num_warps, warp_size = 4, 16
+    sizes = triton.runtime.driver.active.get_current_target().arch.get("sub_group_sizes", [])
+    if warp_size not in sizes:
+        pytest.skip("sub-group size 16 is not supported")
+    block = elems_per_thread * num_warps * warp_size
+    x = torch.rand(block, device=device)
+    out = torch.empty_like(x)
+    tensor_variable_kernel.device_caches.clear()
+    h = tensor_variable_kernel[(1, )](x, out, BLOCK_SIZE=block, num_warps=num_warps, warp_size=warp_size)
+    llir = h.asm['llir']
+    torch.testing.assert_close(out, x * 3)
+    for name in ["offs", "x", "acc"]:
+        assert f'!DILocalVariable(name: "{name}"' in llir
+    # A tensor is one array variable with a fragment per element; a single element stays a scalar.
+    assert ("DW_TAG_array_type" in llir) == (elems_per_thread > 1)
+    assert ("DW_OP_LLVM_fragment" in llir) == (elems_per_thread > 1)
+    # Every named variable must be bound to a live value; LLVM degrades the values it cannot track to `poison`.
+    names = dict(re.findall(r'^(!\d+) = !DILocalVariable\(name: "(\w+)"', llir, re.M))
+    values = {}
+    for value, var in re.findall(r'#dbg_value\((.*?), (!\d+), !DIExpression', llir):
+        values.setdefault(names[var], []).append(value)
+    for name in ["offs", "x", "acc"]:
+        assert not all("poison" in value for value in values[name]), f"{name} lost all its values"
+    # The reassigned `acc` keeps a value for each definition: one per element, per definition.
+    assert len(values["acc"]) >= 2 * elems_per_thread
