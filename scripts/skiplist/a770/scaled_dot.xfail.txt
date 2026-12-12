@@ -1,0 +1,3 @@
+# Platform limit on A770: no fp64 support
+python/test/unit/language/test_core.py::test_scaled_dot[r".*-e4m3-4-16-1"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r".*-e5m2-4-16-1"]@regexp

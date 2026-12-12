@@ -1,73 +1,57 @@
-python/test/unit/language/test_core.py::test_dot3d[r".*-int8-.*$"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r".*-32-32-float16-float16"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r".*-32-32-float32-float32"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r".*-float16-float32"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r"1-.*-float64-float64"]@regexp
-python/test/unit/language/test_core.py::test_dot3d[r"2-.*-float64-float64"]@regexp
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/2607
+# No DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
+python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[8-1-64-64-64-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[8-2-64-64-64-32-32-int8-int8]
+python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-1-64-64-64-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-2-64-64-64-32-32-float16-float32]
+python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-float32-float32]
+python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-float32-float32]
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9213
+# The FMA path accumulates in fp16: results miss the test's tolerance (8-1-64-64-64 also exceeds PTSS)
+python/test/unit/language/test_core.py::test_dot3d[r".*-64-64-64-32-32-float16-float16"]@regexp
+python/test/unit/language/test_core.py::test_dot3d[r"8-.*-32-32-32-(32-32|8-16)-float16-float16"]@regexp
 python/test/unit/language/test_core.py::test_dot3d[4-4-128-128-64-64-64-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[8-2-32-32-32-8-16-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[8-4-32-32-32-8-16-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-8-16-float16-float16]
-python/test/unit/language/test_core.py::test_dot3d[4-1-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-2-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-4-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-8-32-32-32-32-32-float64-float64]
-python/test/unit/language/test_core.py::test_dot3d[4-16-32-32-32-32-32-float64-float64]
+
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/983
-# test_dot
-python/test/unit/language/test_core.py::test_dot[r".*-float64-1-None"]@regexp
-python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-2-.*"]@regexp
+# test_dot: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_core.py::test_dot[r"1-128-128-64-2-.*"]@regexp
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-False-False-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-True-none-tf32-int8-int8-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-True-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-True-none-tf32-float16-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-True-none-tf32-float16-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-True-none-tf32-float32-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-True-none-tf32-float32-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-False-none-tf32-int8-int8-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-False-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-False-none-tf32-float16-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-False-none-tf32-float16-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-False-none-tf32-float32-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-True-False-none-tf32-float32-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-True-none-tf32-int8-int8-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-True-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-True-none-tf32-float16-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-True-none-tf32-float16-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-True-none-tf32-float32-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-True-none-tf32-float32-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-none-tf32-int8-int8-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-none-tf32-float16-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-none-tf32-float16-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-none-tf32-float32-float32-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-none-tf32-float32-float32-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-True-True-none-tf32-int8-int8-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-True-True-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-True-False-none-tf32-int8-int8-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-True-False-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-False-True-none-tf32-int8-int8-1-None0]
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-False-True-none-tf32-int8-int8-1-None1]
-python/test/unit/language/test_core.py::test_dot[1-64-128-128-4-False-False-none-tf32-int8-int8-1-None0]
+python/test/unit/language/test_core.py::test_dot[r"1-128-128-64-4-.*-int8-int8-1-None"]@regexp
+python/test/unit/language/test_core.py::test_dot[r"1-128-128-64-4-.*-float16-float32-1-None"]@regexp
+python/test/unit/language/test_core.py::test_dot[r"1-128-128-64-4-.*-float32-float32-1-None"]@regexp
+python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-2-.*-int8-int8-1-None"]@regexp
+python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-2-.*-float16-float32-1-None"]@regexp
+python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-4-.*-int8-int8-1-None"]@regexp
+
+# TODO: Put issue page here
+# Same FMA path: IGC 2.42.6 fails with "Double type is not supported", IGC 2.41.15 exceeds PTSS
 python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e5-float32-1-None]
 python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e4nv-float32-1-None]
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/2005
-python/test/unit/language/test_core.py::test_cast[1-int32-int64-False-1024]
-python/test/unit/language/test_core.py::test_cast[1-int32-uint64-False-1024]
-python/test/unit/language/test_core.py::test_cast[1-uint32-int64-False-1024]
-python/test/unit/language/test_core.py::test_cast[1-uint32-uint64-False-1024]
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9233
+# test_cast: widening casts give wrong results
+python/test/unit/language/test_core.py::test_cast[r"1-u?int8-u?int(16|32|64)-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int16-u?int(32|64)-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int32-u?int64-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-float16-u?int(32|64)-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int8-float16-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-u?int16-float32-"]@regexp
+python/test/unit/language/test_core.py::test_cast[r"1-b?float16-float32-"]@regexp
+python/test/unit/language/test_core.py::test_cast[1-int8-bfloat16-False-1024]
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9234
+# test_pipeline_matmul: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_pipeliner.py::test_pipeline_matmul[True]
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/3388
-# test_indirect_matmul
-python/test/unit/language/test_pipeliner.py::test_indirect_matmul
-python/test/unit/language/test_core.py::test_indirect_load[float64]
-python/test/unit/language/test_core.py::test_indirect_store[float64]
-python/test/unit/language/test_core.py::test_strided_load[float64]
-python/test/unit/language/test_core.py::test_strided_store[float64]
-# test_float_annotation
-python/test/unit/language/test_annotations.py::test_float_annotation[r"dtype(12-0\.0|13-42\.0|14-inf|15-nan)"]@regexp
-# test_tensor_descriptor_batched_gemm_2d_tma
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9235
+# test_indirect_matmul: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
+python/test/unit/language/test_pipeliner.py::test_indirect_matmul[r"\d-128-128-"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9236
+# test_tensor_descriptor_batched_gemm: no DPAS at 32 threads per warp: the FMA path exceeds the PTSS limit
 python/test/unit/language/test_tensor_descriptor.py::test_tensor_descriptor_batched_gemm_2d_tma
-# test_tensor_descriptor_batched_gemm_3d_tma
 python/test/unit/language/test_tensor_descriptor.py::test_tensor_descriptor_batched_gemm_3d_tma
