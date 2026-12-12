@@ -141,6 +141,8 @@ jobs:
     env:
       # Warmup and the real run must both use native code generation: it is part of the compile cache key.
       TRITON_XPU_GEN_NATIVE_CODE: 1
+      # test-triton.sh sets it for the real run and it is part of the cache key, so warmup must match.
+      TRITON_DISABLE_LINE_INFO: 1
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
