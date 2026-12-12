@@ -194,7 +194,12 @@ static LogicalResult verifyDPASCommonRestriction(OpTy op) {
                     precision == tt::TritonGEN::PrecisionType::F8E4M3FN) &&
                    (op.getPb() == tt::TritonGEN::PrecisionType::F8E5M2 ||
                     op.getPb() == tt::TritonGEN::PrecisionType::F8E4M3FN);
-  if (!isBothFP8 && op.getPa() != op.getPb())
+  // The signedness of A and B is independent for int8 DPAS.
+  bool isBothInt8 = (precision == tt::TritonGEN::PrecisionType::U8 ||
+                     precision == tt::TritonGEN::PrecisionType::S8) &&
+                    (bPrecision == tt::TritonGEN::PrecisionType::U8 ||
+                     bPrecision == tt::TritonGEN::PrecisionType::S8);
+  if (!isBothFP8 && !isBothInt8 && op.getPa() != op.getPb())
     return op->emitOpError(
         "expecting precision of matrix A and B to be the same");
 

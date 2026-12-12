@@ -31,6 +31,15 @@ template <typename Op> static LogicalResult verifyIntegerDot(Op op) {
   if (!aEnc || !bEnc)
     return op.emitError("requires dot operand encodings for A and B");
 
+  // Other backends use their own matrix engine layout, which they verify
+  // through their layout interface.
+  auto dEnc = op.getD().getType().getEncoding();
+  if (!isa<ttg::NvidiaMmaEncodingAttr>(dEnc)) {
+    if (!isa<ttg::MmaEncodingTrait>(dEnc) || aEnc.getParent() != dEnc ||
+        bEnc.getParent() != dEnc)
+      return op.emitError("requires NVIDIA MMAv2 operand and result layouts");
+    return success();
+  }
   auto aMma = dyn_cast<ttg::NvidiaMmaEncodingAttr>(aEnc.getParent());
   auto bMma = dyn_cast<ttg::NvidiaMmaEncodingAttr>(bEnc.getParent());
   auto dMma =
@@ -49,9 +58,9 @@ LogicalResult DotI8Op::verify() {
     return failure();
   auto aEnc = cast<ttg::DotOperandEncodingAttr>(getA().getType().getEncoding());
   auto bEnc = cast<ttg::DotOperandEncodingAttr>(getB().getType().getEncoding());
-  auto dMma = cast<ttg::NvidiaMmaEncodingAttr>(getD().getType().getEncoding());
+  auto dEnc = getD().getType().getEncoding();
   auto layoutInterface =
-      cast<tt::DialectInferLayoutInterface>(&dMma.getDialect());
+      cast<tt::DialectInferLayoutInterface>(&dEnc.getDialect());
   return layoutInterface->verifyDotOpEncodingCompatibility(getOperation(), aEnc,
                                                            bEnc);
 }
@@ -66,7 +75,9 @@ LogicalResult DotI16Op::verify() {
   auto a = getA().getType(), b = getB().getType();
   auto aEnc = cast<ttg::DotOperandEncodingAttr>(a.getEncoding());
   auto bEnc = cast<ttg::DotOperandEncodingAttr>(b.getEncoding());
-  auto mma = cast<ttg::NvidiaMmaEncodingAttr>(aEnc.getParent());
+  auto mma = dyn_cast<ttg::NvidiaMmaEncodingAttr>(aEnc.getParent());
+  if (!mma)
+    return emitOpError("expected an NVIDIA MMAv2 layout");
   if (mma.isTuring() || mma.getInstrShape() != ArrayRef<unsigned>({16, 8}))
     return emitOpError("expected an Ampere m16n8 layout");
   if (aEnc.getOpIdx() != 0 || bEnc.getOpIdx() != 1)
