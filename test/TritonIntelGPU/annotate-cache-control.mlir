@@ -639,7 +639,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: Test x — two read-only loads of the same arg at different offsets:
-// COM: they alias each other (per AliasAnalysisTest TwoLoadsSameArgDifferentOffsets)
+// COM: they are cache-hint peers of each other (one pointer root)
 // COM: but no peer has a write effect, so `aliasesWritingPeer` returns false
 // COM: for both. Both loads get .cg.
 
@@ -1000,5 +1000,286 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     %v = tt.load %p : tensor<1024x!tt.ptr<f32>, #blocked1d>
     tt.store %out, %v : tensor<1024x!tt.ptr<f32>, #blocked1d>
     tt.return
+  }
+}
+
+// -----
+
+// COM: Loads through two distinct args and no write: the args may alias each
+// COM: other, but neither load has a writing peer, so both keep `.cg`.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @two_readonly_args_get_cg
+  tt.func public @two_readonly_args_get_cg(%X: tensor<32x!tt.ptr<f32>, #blocked1d>,
+                                           %Y: tensor<32x!tt.ptr<f32>, #blocked1d>) -> (tensor<32xf32, #blocked1d>, tensor<32xf32, #blocked1d>) {
+    // CHECK: tt.load {{.*}}cache_modifier = cg
+    %x = tt.load %X : tensor<32x!tt.ptr<f32>, #blocked1d>
+    // CHECK: tt.load {{.*}}cache_modifier = cg
+    %y = tt.load %Y : tensor<32x!tt.ptr<f32>, #blocked1d>
+    tt.return %x, %y : tensor<32xf32, #blocked1d>, tensor<32xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: Dot operand loads through %aptr and %bptr, and a store through %cptr in
+// COM: the same loop. The alias gate is the distinct-arguments heuristic: a
+// COM: store through another argument does not block, so both loads get
+// COM: evict_last.
+
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [2, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @dot_loads_store_other_arg_in_loop
+  tt.func public @dot_loads_store_other_arg_in_loop(%aptr: tensor<32x32x!tt.ptr<f16>, #dot_a>,
+                                                    %bptr: tensor<32x32x!tt.ptr<f16>, #dot_b>,
+                                                    %cptr: tensor<32x32x!tt.ptr<f32>, #dpas>,
+                                                    %c_init: tensor<32x32xf32, #dpas>,
+                                                    %lb: index, %ub: index, %step: index) {
+    %r = scf.for %i = %lb to %ub step %step iter_args(%c = %c_init) -> tensor<32x32xf32, #dpas> {
+      // CHECK: tt.load {{.*}}eviction_policy = evict_last
+      // CHECK: tt.load {{.*}}eviction_policy = evict_last
+      // CHECK: tt.dot
+      %a = tt.load %aptr : tensor<32x32x!tt.ptr<f16>, #dot_a>
+      %b = tt.load %bptr : tensor<32x32x!tt.ptr<f16>, #dot_b>
+      %d = tt.dot %a, %b, %c : tensor<32x32xf16, #dot_a> * tensor<32x32xf16, #dot_b> -> tensor<32x32xf32, #dpas>
+      tt.store %cptr, %d : tensor<32x32x!tt.ptr<f32>, #dpas>
+      scf.yield %d : tensor<32x32xf32, #dpas>
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// COM: Descriptor dot operand loads with no write in the function get
+// COM: evict_last (contrast for the next case).
+
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [2, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @descriptor_dot_loads_evict_last
+  tt.func public @descriptor_dot_loads_evict_last(%a: !tt.ptr<f16>, %b: !tt.ptr<f16>,
+                                                  %c_init: tensor<32x32xf32, #dpas>,
+                                                  %lb: index, %ub: index, %step: index) -> tensor<32x32xf32, #dpas> {
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %c32_i64 = arith.constant 32 : i64
+    %da = tt.make_tensor_descriptor %a, [%c32_i32, %c32_i32], [%c32_i64, %c1_i64] : <f16>, <32x32xf16>
+    %db = tt.make_tensor_descriptor %b, [%c32_i32, %c32_i32], [%c32_i64, %c1_i64] : <f16>, <32x32xf16>
+    %r = scf.for %i = %lb to %ub step %step iter_args(%c = %c_init) -> tensor<32x32xf32, #dpas> {
+      // CHECK: tt.descriptor_load {{.*}}eviction_policy = evict_last
+      // CHECK: tt.descriptor_load {{.*}}eviction_policy = evict_last
+      %ta = tt.descriptor_load %da[%c0_i32, %c0_i32] : !tt.tensordesc<32x32xf16> -> tensor<32x32xf16, #dot_a>
+      %tb = tt.descriptor_load %db[%c0_i32, %c0_i32] : !tt.tensordesc<32x32xf16> -> tensor<32x32xf16, #dot_b>
+      %d = tt.dot %ta, %tb, %c : tensor<32x32xf16, #dot_a> * tensor<32x32xf16, #dot_b> -> tensor<32x32xf32, #dpas>
+      scf.yield %d : tensor<32x32xf32, #dpas>
+    }
+    tt.return %r : tensor<32x32xf32, #dpas>
+  }
+}
+
+// -----
+
+// COM: As above plus a GEMM epilogue descriptor store through %out after the
+// COM: loop. The alias gate is the distinct-arguments heuristic: a store
+// COM: through another argument does not block, so both loads get evict_last.
+
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [2, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot_a = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+#dot_b = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @descriptor_dot_loads_store_other_arg
+  tt.func public @descriptor_dot_loads_store_other_arg(%a: !tt.ptr<f16>, %b: !tt.ptr<f16>, %out: !tt.ptr<f32>,
+                                                       %c_init: tensor<32x32xf32, #dpas>,
+                                                       %lb: index, %ub: index, %step: index) {
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %c32_i64 = arith.constant 32 : i64
+    %da = tt.make_tensor_descriptor %a, [%c32_i32, %c32_i32], [%c32_i64, %c1_i64] : <f16>, <32x32xf16>
+    %db = tt.make_tensor_descriptor %b, [%c32_i32, %c32_i32], [%c32_i64, %c1_i64] : <f16>, <32x32xf16>
+    %dc = tt.make_tensor_descriptor %out, [%c32_i32, %c32_i32], [%c32_i64, %c1_i64] : <f32>, <32x32xf32>
+    %r = scf.for %i = %lb to %ub step %step iter_args(%c = %c_init) -> tensor<32x32xf32, #dpas> {
+      // CHECK: tt.descriptor_load {{.*}}eviction_policy = evict_last
+      // CHECK: tt.descriptor_load {{.*}}eviction_policy = evict_last
+      // CHECK: tt.dot
+      %ta = tt.descriptor_load %da[%c0_i32, %c0_i32] : !tt.tensordesc<32x32xf16> -> tensor<32x32xf16, #dot_a>
+      %tb = tt.descriptor_load %db[%c0_i32, %c0_i32] : !tt.tensordesc<32x32xf16> -> tensor<32x32xf16, #dot_b>
+      %d = tt.dot %ta, %tb, %c : tensor<32x32xf16, #dot_a> * tensor<32x32xf16, #dot_b> -> tensor<32x32xf32, #dpas>
+      scf.yield %d : tensor<32x32xf32, #dpas>
+    }
+    tt.descriptor_store %dc[%c0_i32, %c0_i32], %r : !tt.tensordesc<32x32xf32>, tensor<32x32xf32, #dpas>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: Impure inline asm declares a write that names no operand. Its only
+// COM: pointer operand is %b, but it also receives %a's address as an i64, so
+// COM: it is a writing peer of the load of %a: no hint.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @impure_asm_with_escaped_address_blocks_cg
+  tt.func public @impure_asm_with_escaped_address_blocks_cg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %b: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    %ia = tt.ptr_to_int %a : tensor<1024x!tt.ptr<f32>, #blocked1d> -> tensor<1024xi64, #blocked1d>
+    %r = tt.elementwise_inline_asm "st.global.b32 [$2], 0;" {constraints = "=r,l,l", packed_element = 1 : i32, pure = false} %b, %ia : tensor<1024x!tt.ptr<f32>, #blocked1d>, tensor<1024xi64, #blocked1d> -> tensor<1024xi32, #blocked1d>
+    // CHECK: tt.load %arg0 :
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %v : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: Contrast: the same asm with no pointer operand is a peer of every op.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @impure_asm_without_pointer_blocks_cg
+  tt.func public @impure_asm_without_pointer_blocks_cg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %b: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    %ia = tt.ptr_to_int %a : tensor<1024x!tt.ptr<f32>, #blocked1d> -> tensor<1024xi64, #blocked1d>
+    %r = tt.elementwise_inline_asm "st.global.b32 [$1], 0;" {constraints = "=r,l", packed_element = 1 : i32, pure = false} %ia : tensor<1024xi64, #blocked1d> -> tensor<1024xi32, #blocked1d>
+    // CHECK: tt.load %arg0 :
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %v : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: The same asm with two pointer operands has no single pointer: it is a
+// COM: peer of every op too.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @impure_asm_with_two_pointers_blocks_cg
+  tt.func public @impure_asm_with_two_pointers_blocks_cg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %b: tensor<1024x!tt.ptr<f32>, #blocked1d>, %c: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    %r = tt.elementwise_inline_asm "st.global.b32 [$1], 0;" {constraints = "=r,l,l", packed_element = 1 : i32, pure = false} %b, %c : tensor<1024x!tt.ptr<f32>, #blocked1d>, tensor<1024x!tt.ptr<f32>, #blocked1d> -> tensor<1024xi32, #blocked1d>
+    // CHECK: tt.load %arg0 :
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %v : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: Impure tt.extern_elementwise declares a write that names no operand:
+// COM: like the asm above, it blocks the hint on the load of %a.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @impure_extern_with_escaped_address_blocks_cg
+  tt.func public @impure_extern_with_escaped_address_blocks_cg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %b: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    %ia = tt.ptr_to_int %a : tensor<1024x!tt.ptr<f32>, #blocked1d> -> tensor<1024xi64, #blocked1d>
+    %r = tt.extern_elementwise %b, %ia {libname = "", libpath = "", pure = false, symbol = "writer"} : (tensor<1024x!tt.ptr<f32>, #blocked1d>, tensor<1024xi64, #blocked1d>) -> tensor<1024xi32, #blocked1d>
+    // CHECK: tt.load %arg0 :
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %v : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: A volatile load declares a write that names no operand, but it writes
+// COM: nothing: under the distinct-arguments heuristic it is not a peer of the
+// COM: load of %a, which keeps its hint. The volatile load itself gets none.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @volatile_load_keeps_cg_on_other_arg
+  tt.func public @volatile_load_keeps_cg_on_other_arg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %b: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> (tensor<1024xf32, #blocked1d>, tensor<1024xf32, #blocked1d>) {
+    // CHECK: tt.load %arg1 {isVolatile = true} :
+    %u = tt.load %b {isVolatile = true} : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    // CHECK: tt.load %arg0 {{.*}}cache_modifier = cg
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %u, %v : tensor<1024xf32, #blocked1d>, tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: A tt.descriptor_store through a descriptor built on %pb resolves to
+// COM: %pb: distinct from %a, so under the distinct-arguments heuristic it
+// COM: does not block the hint on the load of %a.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+#blocked2d = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @descriptor_store_other_arg_keeps_cg
+  tt.func public @descriptor_store_other_arg_keeps_cg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %pb: !tt.ptr<f16>, %w: tensor<32x32xf16, #blocked2d>) -> tensor<1024xf32, #blocked1d> {
+    %c0 = arith.constant 0 : i32
+    %c32 = arith.constant 32 : i32
+    %c32_i64 = arith.constant 32 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %d = tt.make_tensor_descriptor %pb, [%c32, %c32], [%c32_i64, %c1_i64] : <f16>, <32x32xf16>
+    // CHECK: tt.load {{.*}}cache_modifier = cg
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.descriptor_store %d[%c0, %c0], %w : !tt.tensordesc<32x32xf16>, tensor<32x32xf16, #blocked2d>
+    tt.return %v : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: The same with a ttig.descriptor_scatter through %pb.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+#blocked2d = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#slice = #ttg.slice<{dim = 1, parent = #blocked2d}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @ttig_descriptor_scatter_other_arg_keeps_cg
+  tt.func public @ttig_descriptor_scatter_other_arg_keeps_cg(%a: tensor<1024x!tt.ptr<f32>, #blocked1d>, %pb: !tt.ptr<f16>, %xo: tensor<32xi32, #slice>, %w: tensor<32x32xf16, #blocked2d>) -> tensor<1024xf32, #blocked1d> {
+    %c0 = arith.constant 0 : i32
+    %c32 = arith.constant 32 : i32
+    %c32_i64 = arith.constant 32 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %d = tt.make_tensor_descriptor %pb, [%c32, %c32], [%c32_i64, %c1_i64] : <f16>, <1x32xf16>
+    // CHECK: tt.load {{.*}}cache_modifier = cg
+    %v = tt.load %a : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    ttig.descriptor_scatter %d[%xo, %c0], %w : !tt.tensordesc<1x32xf16>, tensor<32xi32, #slice>, i32, tensor<32x32xf16, #blocked2d>
+    tt.return %v : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: The lowering ignores the cache hint of a volatile load (always the
+// COM: plain path with L1UC_L3C), so the load keeps the default policy.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @volatile_load_keeps_default
+  tt.func public @volatile_load_keeps_default(%b: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    // CHECK: tt.load %arg0 {isVolatile = true} :
+    %u = tt.load %b {isVolatile = true} : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %u : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: A noinline callee stores through the argument the caller loads. A
+// COM: tt.call is a writing peer of every op: no hint.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func private @writer(%p: tensor<1024x!tt.ptr<f32>, #blocked1d>) attributes {noinline = true} {
+    %one = arith.constant dense<1.0> : tensor<1024xf32, #blocked1d>
+    tt.store %p, %one : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return
+  }
+  // CHECK-LABEL: @acc_call_writes_same_arg
+  tt.func public @acc_call_writes_same_arg(%ptr: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    tt.call @writer(%ptr) : (tensor<1024x!tt.ptr<f32>, #blocked1d>) -> ()
+    // CHECK: tt.load %arg0 :
+    %0 = tt.load %ptr : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %0 : tensor<1024xf32, #blocked1d>
   }
 }

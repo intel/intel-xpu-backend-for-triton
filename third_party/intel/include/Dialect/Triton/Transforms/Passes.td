@@ -200,11 +200,12 @@ def TritonIntelSimplifySignedArithmetic
 
 def TritonIntelLoopInvariantCodeMotion
     : Pass<"triton-intel-licm", "mlir::ModuleOp"> {
-  let summary = "Core's triton-licm, leaving ops marked tt.no_licm in their loop";
+  let summary = "Core's triton-licm, leaving ops marked tt.no_licm in their loop and loads the loop may clobber";
   let description = [{
     A copy of core's triton-licm (lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp) that does not move
     an op carrying the `tt.no_licm` attribute out of its loop. TritonIntelGPUHoistLayoutConversions stamps that
-    attribute on the layout conversions it decides to leave in place.
+    attribute on the layout conversions it decides to leave in place. A load leaves its loop only when
+    mayClobberGlobalRead reports no op in the loop that may change what it reads.
   }];
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }

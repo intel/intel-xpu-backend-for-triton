@@ -2,7 +2,6 @@
 #define TRITON_INTEL_ANALYSIS_ALIASANALYSIS_H
 
 #include "mlir/IR/Value.h"
-#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -11,31 +10,26 @@ namespace mlir {
 class Operation;
 namespace triton {
 class FuncOp;
-class LoadOp;
-class DescriptorLoadOp;
 } // namespace triton
 } // namespace mlir
 
 namespace mlir::triton::intel {
 
-/// Function-local alias analysis.
-///
-/// For a given memory-effect op, returns all other memory-effect ops in
-/// the same function whose pointer operand may alias the query op's
-/// pointer, in program order. Tracks:
+/// Function-local pointer provenance, and the cache-hint peer query built on
+/// it. Tracks the memory-effect ops of one function:
 ///   - "Modeled" ops with known pointer resolution:
-///     `tt.load/store/atomic_rmw/atomic_cas` and the five
-///     `tt.descriptor_*` ops (base resolved through
-///     `findMakeTensorDescOp`).
+///     `tt.load/store/atomic_rmw/atomic_cas`, the
+///     `tt.descriptor_*` ops and `ttig.descriptor_gather/scatter` (base
+///     resolved through `findMakeTensorDescOp`).
 ///   - Any other op implementing `MemoryEffectOpInterface` with at
 ///     least one `MemoryEffects::Read` or `MemoryEffects::Write`
-///     effect. For these, the pointer is the first pointer-like
-///     operand; if none exists, the op acts as a universal peer
-///     (MayAlias with every tracked op).
+///     effect. For these, the pointer is its pointer-like operand; with
+///     none or more than one, the op has no pointer and is a cache-hint
+///     peer of every tracked op.
 ///
-/// Construct once per `tt::FuncOp`; query per `tt::LoadOp`. Cross-function
-/// aliasing (through call sites) is out of scope — Triton backends inline
-/// before this analysis runs.
+/// Construct once per `tt::FuncOp`, after the last op is created or erased:
+/// later ops are not tracked, and an erased op stays in peer lists. A tt.call
+/// (a noinline callee survives inlining) is tracked as a peer of every op.
 ///
 /// Internally, the analysis runs MLIR's sparse forward dataflow framework to
 /// compute, for every pointer-typed SSA value, either:
@@ -44,35 +38,19 @@ namespace mlir::triton::intel {
 ///   - an "unknown" marker, meaning the origin is opaque (e.g., passes
 ///     through `arith.select`, or any producer not in the passthrough set).
 ///
-/// Two pointers MayAlias iff either has the unknown marker, or their root
-/// sets intersect. An unknown pointer conservatively MayAlias every tracked
-/// pointer.
+/// `getPointerRoots` reports provenance (which arguments a pointer comes
+/// from); distinct roots do not imply NoAlias: distinct entry-block pointer
+/// arguments can point into one buffer.
+/// `getCacheHintPeersAssumingDistinctArgs` is a heuristic for cache hints; see
+/// its comment. To move, hoist or sink a read of global memory, use
+/// `mayClobberGlobalRead`, which builds no analysis.
 ///
-/// If the dataflow solver fails to initialize, every query conservatively
-/// returns the full set of memory-effect ops in the function (minus self).
+/// If the dataflow solver fails, getPointerRoots reports every pointer as
+/// NotTracked and getCacheHintPeersAssumingDistinctArgs returns every other
+/// tracked op.
 class AliasAnalysis {
 public:
   explicit AliasAnalysis(triton::FuncOp func);
-
-  /// Returns all memory-effect ops in the same function whose pointer operand
-  /// may alias `queryOp`'s pointer, in program order. Excludes `queryOp`
-  /// itself. An empty result means no aliasing peer was found.
-  /// `queryOp` must be a tracked op. Tracked ops fall into two categories:
-  ///   1. "Modeled" types — `tt.load`, `tt.store`, `tt.atomic_rmw`,
-  ///      `tt.atomic_cas`, and any `tt.descriptor_*` op.
-  ///   2. Any op implementing `MemoryEffectOpInterface` with a
-  ///      `MemoryEffects::Read` or `MemoryEffects::Write` effect.
-  /// Passing any other op returns an empty ArrayRef.
-  /// Callers use `isa<tt::StoreOp>(op)` / `isa<tt::AtomicRMWOp>(op)` /
-  /// `isa<tt::DescriptorLoadOp>(op)` etc. to classify peers.
-  llvm::ArrayRef<mlir::Operation *>
-  getAliasingMemOps(mlir::Operation *queryOp) const;
-
-  /// Convenience overloads for typed ops.
-  llvm::ArrayRef<mlir::Operation *>
-  getAliasingMemOps(triton::LoadOp loadOp) const;
-  llvm::ArrayRef<mlir::Operation *>
-  getAliasingMemOps(triton::DescriptorLoadOp loadOp) const;
 
   /// Three-state classification of a pointer's origin. The enum makes
   /// `Unknown` vs `NotTracked` impossible to conflate at the call site.
@@ -89,21 +67,39 @@ public:
   /// NotTracked. `Known` means the dataflow solver resolved the pointer to a
   /// non-empty set of entry-block pointer arguments. `Unknown` means the
   /// solver marked the pointer's origin opaque (e.g., `arith.select` fallback).
-  /// `NotTracked` means the pointer was never seeded in the solver (it is not
-  /// a memory-effect op operand). `Unknown` and `NotTracked` are both
+  /// `NotTracked` means no tracked op resolves to the pointer, or the dataflow
+  /// solver failed. `Unknown` and `NotTracked` are both
   /// conservative: a caller that wants "is this pointer known?" should pattern
   /// match on `kind == Known`.
+  /// For a descriptor op whose descriptor resolves to a make_tensor_descriptor,
+  /// the roots are recorded on its base pointer; the descriptor value itself
+  /// is NotTracked.
   PointerRootsResult getPointerRoots(mlir::Value ptr) const;
 
-private:
-  /// Returns true if the snapshots for pointers `a` and `b` may alias.
-  /// Either snapshot being `unknown` (opaque origin or missing from the map)
-  /// forces MayAlias; otherwise their root sets must intersect.
-  bool mayAlias(mlir::Value a, mlir::Value b) const;
+  // Cache-hint heuristic (not sound)
 
-  /// `true` when dataflow initialization failed — forces every query to return
-  /// the full memOps list (minus self). This is a correctness fallback, not
-  /// policy.
+  /// Assumes distinct kernel arguments do not overlap; for cache hints only;
+  /// never use it to justify moving or removing a memory op (use
+  /// mayClobberGlobalRead).
+  /// Returns the tracked ops other than `queryOp` that share a pointer root
+  /// with it, plus every op with no pointer and every op whose pointer has
+  /// Unknown or NotTracked roots. Returns every other tracked op when the
+  /// dataflow solver failed. A `queryOp` not collected at construction gets
+  /// every tracked op, unless it has no memory effect (then nothing).
+  /// An op that declares a global read or write without naming an operand
+  /// (impure inline asm, impure extern_elementwise, tt.print) is a peer of
+  /// every op.
+  llvm::SmallVector<mlir::Operation *>
+  getCacheHintPeersAssumingDistinctArgs(mlir::Operation *queryOp) const;
+
+private:
+  /// Root intersection for getCacheHintPeersAssumingDistinctArgs only: true if
+  /// either pointer has Unknown roots or the root sets intersect. Not an
+  /// aliasing answer.
+  bool mayShareRoots(mlir::Value a, mlir::Value b) const;
+
+  /// `true` when dataflow initialization failed: forces
+  /// getCacheHintPeersAssumingDistinctArgs to return every other tracked op.
   bool pessimizeAll = false;
 
   /// Snapshot of the dataflow lattice element for a tracked pointer.
@@ -111,27 +107,46 @@ private:
     /// Set of root SSA values this pointer may resolve to. Only meaningful
     /// when `unknown == false`.
     llvm::DenseSet<mlir::Value> roots;
-    /// If true, this pointer has opaque/unresolved origin and must be
-    /// treated as MayAlias-everything.
+    /// If true, this pointer has opaque/unresolved origin and shares roots
+    /// with every pointer.
     bool unknown = false;
   };
 
   /// Maps a pointer-typed Value to its lattice snapshot.
   llvm::DenseMap<mlir::Value, RootSnapshot> pointerRoots;
 
-  /// The pointer operand of every tracked memory-effect op in the function.
-  /// Parallel to `memOps`.
+  /// The pointer each op of `memOps` resolves to (`getMemOpPointer`); null for
+  /// an op with no pointer. Parallel to `memOps`.
   llvm::SmallVector<mlir::Value> memOpPtrs;
 
   /// Every memory-effect op in the function, in program order. Parallel to
   /// `memOpPtrs`.
   llvm::SmallVector<mlir::Operation *> memOps;
 
-  /// Memoizes peer sets keyed by the query op. Lazily populated.
-  mutable llvm::DenseMap<mlir::Operation *,
-                         llvm::SmallVector<mlir::Operation *>>
-      resultCache;
+  /// Whether each op of `memOps` declares a global access not bound to an
+  /// operand (see getCacheHintPeersAssumingDistinctArgs). Parallel to `memOps`.
+  llvm::SmallVector<bool> memOpUnboundAccess;
 };
+
+/// Sound: true unless it is proven that moving a read of global memory across
+/// `op`, in either direction (nested regions of `op` included), cannot change
+/// what the read returns, wherever the read points. Use it to move, hoist,
+/// sink or remove reads of global memory. For reads of global memory only: do
+/// not use it to move or stage shared-memory reads (it ignores shared-memory
+/// writes and barriers that order only shared memory).
+///
+/// Clobbers: any write to global memory or an unknown resource; any op
+/// without effect information (tt.call, triton_gen.barrier, unregistered
+/// ops); atomics, whatever their ordering or address; ttg.barrier with
+/// global_read or global_write.
+///
+/// Does not clobber: shared-memory writes; prefetches (ttgi::L2Cache);
+/// non-volatile reads (a volatile tt.load declares a write); ttg.barrier none
+/// or local; triton_gen split barriers, because only the software pipeliner
+/// creates them (SoftwarePipeliner.cpp) and their wait comes before the next
+/// iteration's arrive. A new producer of split barriers for user-visible
+/// ordering (a Python or Gluon API, another pass) must revisit this.
+bool mayClobberGlobalRead(mlir::Operation *op);
 
 } // namespace mlir::triton::intel
 

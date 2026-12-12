@@ -297,6 +297,9 @@ def TritonIntelGPUPipeline : Pass<"tritonintelgpu-pipeline", "mlir::ModuleOp"> {
     prefetch of one dot operand is dropped when the model predicts that demand-loading
     it is faster. The XPU backend passes those facts only when the `prefetch_cost_model`
     option (default `TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL`, off) is set.
+    A load whose address needs a load the loop may clobber, or an op with side effects,
+    gets no prefetch; a loop whose schedule would move a load ahead of an op that may
+    clobber it, or would move another op with side effects, is not pipelined.
     With `tile-barrier`, a pipelined loop nested in a work-group-uniform `scf.for` puts a
     `ttg.barrier none` at the top of that loop's body, so the warps of a persistent kernel
     re-align at every tile instead of drifting apart.
@@ -716,6 +719,12 @@ def TritonIntelGPUAnnotateCacheControl
          feeds a `tt.store` whose destination resolves to an excluded arg, the
          load is skipped even if its own pointer is read-only. This is a
          defensive filter that may be redundant.
+
+    A load is also skipped when a peer from
+    `AliasAnalysis::getCacheHintPeersAssumingDistinctArgs` writes memory. A
+    `tt.call` counts as a write and is a peer of every op, so no load in a
+    function with a `tt.call` is annotated. A volatile `tt.load` is skipped:
+    its lowering ignores the cache hint.
 
     Stores are intentionally left untouched: unlike loads, annotating stores
     with `.cg` on cross-kernel producer/consumer buffers (e.g. layer-norm
