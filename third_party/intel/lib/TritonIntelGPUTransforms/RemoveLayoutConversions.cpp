@@ -1629,8 +1629,11 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // for one per operand and leaves the rest of its slice in both layouts.
     // An operand is available if it is propagated to `layout`, has a remat in
     // it, or is a value whose convert canonicalization folds away: a splat, a
-    // make_range or a splat constant. A remat that does not dominate the user
-    // is a convert that survived its own remat; getValueAs converts the operand
+    // make_range or a splat constant. Like those folds, it looks only at the
+    // operand's definition: for an operand such as muli(splat, splat) the user
+    // is not rewritten, and the slice values it uses are then made in both
+    // layouts, without a convert. A remat that does not dominate the user is a
+    // convert that survived its own remat; getValueAs converts the operand
     // again, and a later CSE merges the two converts.
     // Still propagate through a user whose results already have a remat in
     // `layout`: forwardPropagateRemat does not rewrite it, so its users are
