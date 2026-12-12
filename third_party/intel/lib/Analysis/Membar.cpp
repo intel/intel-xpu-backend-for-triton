@@ -26,12 +26,10 @@ triton::gpu::ConvertLayoutOp dynCastToSubGroupTranspose(Operation *op) {
 /// - Each sub-group reads all the elements it is handling from the same memory
 /// region.
 ///
-/// Data is never shared between sub-groups, and each lowering orders its own
-/// sub-group's accesses (the block-write lowering by itself; the per-lane
-/// SIMD32 lowering on 32-byte GRF targets, performSubGroupTranspose in
-/// ConvertLayoutOpToLLVM.cpp, with sub-group barriers around its row loads), so
-/// executing these operations back-to-back with no workgroup barrier in between
-/// is safe.
+/// Data is never shared between sub-groups, and the lowering orders its own
+/// sub-group's accesses (performSubGroupTranspose in ConvertLayoutOpToLLVM.cpp
+/// puts sub-group barriers around its row loads), so executing these operations
+/// back-to-back with no workgroup barrier in between is safe.
 bool areSafeToOverlapSubGroupTransposeOps(Operation *lhsOp, Operation *rhsOp) {
   // Check both are lowered to sub-group transpose operations.
   auto lhsTranspose = dynCastToSubGroupTranspose(lhsOp);

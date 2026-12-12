@@ -18,14 +18,14 @@ dot elsewhere), an int8 dot on every DPAS target, so the int8 variant is the por
 test checks the compiled IR for the 8-bit transpose and skips when a target does not take it.
 """
 
+import re
+
 import pytest
 import torch
 
 import triton
 import triton.language as tl
 from triton._internal_testing import is_xpu
-
-from .sg_block_io import supports_sg_block_io
 
 # fp4 (E2M1) code -> value; every product of two of these is exact in fp32.
 E2M1 = [0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6]
@@ -67,6 +67,10 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = {warps} : i32, t
 }}
 """
 
+# The sub-group barrier (scope Subgroup, AcquireRelease | WorkgroupMemory) the SLM sub-group transpose puts around
+# its row loads; nothing else in these kernels emits it.
+_SUB_GROUP_BARRIER = "@_Z22__spirv_ControlBarrieriii(i32 3, i32 3, i32 264)"
+
 _TRANSPOSE_DTYPES = {
     "i8": torch.uint8, "i16": torch.int16, "f16": torch.float16, "bf16": torch.bfloat16, "i32": torch.int32, "f32":
     torch.float32
@@ -81,8 +85,9 @@ def test_sub_group_transpose_through_slm(ty, num_warps, warp_size, device, tmp_p
     """Each lane's row of a `warp_size`-wide tile comes back as a column, for every element size.
 
     The copy through local memory must be exact; before the fix the 1- and 2-byte rows were not
-    dword-aligned and lane `l` got its rows shifted by `l % 4` (zero-filled) or `l % 2`. At SIMD32 on 32-byte GRF
-    targets IGC rejects the block writes, so each lane stores its element and the sub-group synchronizes.
+    dword-aligned and lane `l` got its rows shifted by `l % 4` (zero-filled) or `l % 2`. The padded rows are not
+    16-byte aligned either, as sub-group block writes require (#9244), so each lane stores its element and the
+    sub-group synchronizes.
     """
     if warp_size not in triton.runtime.driver.active.get_current_target().arch["sub_group_sizes"]:
         pytest.skip(f"sub-group size {warp_size} is not supported by the device")
@@ -91,10 +96,8 @@ def test_sub_group_transpose_through_slm(ty, num_warps, warp_size, device, tmp_p
     path.write_text(_TRANSPOSE_TTGIR.format(ty=ty, rows=rows, warps=num_warps, w=warp_size))
     kernel = triton.compile(str(path))
     llir = kernel.asm["llir"]
-    if supports_sg_block_io(warp_size):
-        assert "intel_sub_group_block_write" in llir, "the conversion did not take the sub-group transpose"
-    else:
-        assert "intel_sub_group_block_write" not in llir and "__spirv_ControlBarrier" in llir
+    assert _SUB_GROUP_BARRIER in llir, "the conversion did not take the sub-group transpose"
+    assert "intel_sub_group_block_write" not in llir
 
     torch.manual_seed(0)
     dtype = _TRANSPOSE_DTYPES[ty]
@@ -158,8 +161,10 @@ def _unpack(p, dtype):
 
 
 def _takes_8bit_transpose(kernel) -> bool:
-    """Whether the compiled kernel moves its 8-bit A operand through the SLM sub-group transpose."""
-    return "intel_sub_group_block_write_uc" in kernel.asm["llir"]
+    """Whether the compiled kernel moves its 8-bit A operand through the SLM sub-group transpose: 8-bit loads from
+    local memory between the transpose's two sub-group barriers (a vector per row, or LLVM's scalarized form)."""
+    between_barriers = kernel.asm["llir"].split(_SUB_GROUP_BARRIER)[1::2]
+    return any(re.search(r"load (<\d+ x )?i8>?, ptr addrspace\(3\)", s) for s in between_barriers)
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")

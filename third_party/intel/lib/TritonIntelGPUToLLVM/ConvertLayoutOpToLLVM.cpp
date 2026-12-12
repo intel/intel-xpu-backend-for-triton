@@ -362,10 +362,10 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
         b.gep(ptrType, elementType, smemBase, ValueRange{subGroupOffset},
               LLVM::GEPNoWrapFlags::inbounds);
     Value base = subGroupBasePtr;
-    // IGC rejects SIMD32 block writes on 32-byte GRF targets. Lane `l` then
-    // stores element `l` of the row itself, as the block write would, and the
-    // sub-group synchronizes so the per-lane row loads see every lane's stores.
-    bool useBlockWrite = intel::supportsSubGroupBlockIO(mod);
+    // Lane `l` stores element `l` of each row, and the sub-group synchronizes
+    // so the per-lane row loads see every lane's stores. Sub-group block writes
+    // need 16-byte-aligned rows, which the padded pitch of
+    // getSubGroupTransposeRowLength does not give.
     auto subGroupBarrier = [&] {
       spirv::ControlBarrierOp::create(
           rewriter, loc, spirv::Scope::Subgroup, spirv::Scope::Subgroup,
@@ -374,21 +374,16 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     };
     // Store in matrix, transposed
     for (Value val : inVals) {
-      if (useBlockWrite) {
-        TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
-      } else {
-        Value lanePtr =
-            b.gep(base.getType(), elementType, base,
-                  ValueRange{subGroupLocalId}, LLVM::GEPNoWrapFlags::inbounds);
-        b.store(val, lanePtr, bytesPerElement);
-      }
+      Value lanePtr =
+          b.gep(base.getType(), elementType, base, ValueRange{subGroupLocalId},
+                LLVM::GEPNoWrapFlags::inbounds);
+      b.store(val, lanePtr, bytesPerElement);
       base = b.gep(base.getType(), elementType, base,
                    ArrayRef<LLVM::GEPArg>{rowLength},
                    LLVM::GEPNoWrapFlags::inbounds);
     }
 
-    if (!useBlockWrite)
-      subGroupBarrier();
+    subGroupBarrier();
 
     // Load from matrix, non-trasposed.
 
@@ -441,8 +436,7 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     // buffer before every lane has loaded its rows. This barrier is also what
     // lets `areSafeToOverlapSubGroupTransposeOps` (Analysis/Membar.cpp) drop
     // the workgroup barrier between back-to-back transposes at one offset.
-    if (!useBlockWrite)
-      subGroupBarrier();
+    subGroupBarrier();
     return unwrapFromVectors(loc, transposedVecs, rewriter);
   }
 
