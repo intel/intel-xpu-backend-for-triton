@@ -110,7 +110,7 @@ public:
 };
 
 /// Whether `extension` was confirmed usable by a ground-truth probe (see
-/// `compiler.py`'s `has_spirv_capability`/`ocloc_accepts_*`).
+/// `spirv_probes.py`'s `accepts_*`/`ocloc_accepts_*`).
 static bool
 isProbedExtensionAllowed(const std::map<std::string, bool> &probedExtensions,
                          llvm::StringRef extension) {
