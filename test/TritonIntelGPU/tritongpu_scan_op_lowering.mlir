@@ -29,22 +29,44 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 
 // -----
 
+// COM: `arith.addf` keeps the shuffle scan even when the axis fills the sub-group.
+// COM: The hardware add scan seeds with +0.0 and turns a prefix of only -0.0 into
+// COM: +0.0 (intel-xpu-backend-for-triton#9237); every other admitted op is exact.
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @scan_1d_f32_add
+  tt.func public @scan_1d_f32_add(%f : tensor<32xf32, #blocked>) -> tensor<32xf32, #blocked> {
+    // CHECK-NOT: GroupNonUniform
+    // CHECK:     llvm.call spir_funccc @_Z20sub_group_shuffle_upfj
+    %g = "tt.scan" (%f) ({
+    ^bb0(%a: f32, %b: f32):
+      %r = arith.addf %a, %b : f32
+      tt.scan.return %r : f32
+    }) {axis = 0 : i32, reverse = false} : (tensor<32xf32, #blocked>) -> tensor<32xf32, #blocked>
+    // CHECK: llvm.return
+    tt.return %g : tensor<32xf32, #blocked>
+  }
+}
+
+// -----
+
 // COM: `reverse = true` flips the lane order before and after the in-warp phase.
 // COM: A forward inclusive scan between the two flips is the reverse scan.
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32} {
-  // CHECK-LABEL: llvm.func spir_kernelcc @scan_1d_f32_add_reverse
-  tt.func public @scan_1d_f32_add_reverse(%f : tensor<32xf32, #blocked>) -> tensor<32xf32, #blocked> {
+  // CHECK-LABEL: llvm.func spir_kernelcc @scan_1d_f32_mul_reverse
+  tt.func public @scan_1d_f32_mul_reverse(%f : tensor<32xf32, #blocked>) -> tensor<32xf32, #blocked> {
     // SCAN-ON:      [[FLIP:%.*]] = llvm.call spir_funccc @_Z21sub_group_shuffle_xorfj
     // SCAN-ON:      [[SUBGROUP:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // SCAN-ON-NEXT: [[INCLUSIVE:%.*]] = llvm.mlir.constant(1 : i32) : i32
-    // SCAN-ON-NEXT: [[SCANNED:%.*]] = llvm.call spir_funccc @_Z27__spirv_GroupNonUniformFAddiif([[SUBGROUP]], [[INCLUSIVE]], [[FLIP]]) {{.*}} : (i32, i32, f32) -> f32
+    // SCAN-ON-NEXT: [[SCANNED:%.*]] = llvm.call spir_funccc @_Z27__spirv_GroupNonUniformFMuliif([[SUBGROUP]], [[INCLUSIVE]], [[FLIP]]) {{.*}} : (i32, i32, f32) -> f32
     // SCAN-ON:      llvm.call spir_funccc @_Z21sub_group_shuffle_xorfj([[SCANNED]], %{{.*}})
     // SCAN-ON-NOT:  sub_group_shuffle_up
     %g = "tt.scan" (%f) ({
     ^bb0(%a: f32, %b: f32):
-      %r = arith.addf %a, %b : f32
+      %r = arith.mulf %a, %b : f32
       tt.scan.return %r : f32
     }) {axis = 0 : i32, reverse = true} : (tensor<32xf32, #blocked>) -> tensor<32xf32, #blocked>
     // CHECK: llvm.return
