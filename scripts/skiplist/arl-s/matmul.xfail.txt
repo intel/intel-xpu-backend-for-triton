@@ -4,3 +4,5 @@ python/test/unit/language/test_matmul.py::test_lhs_in_tmem
 python/test/unit/language/test_matmul.py::test_lhs_in_tmem_mxfp
 # i4 M-minor join regression is CUDA-specific
 python/test/unit/language/test_matmul.py::test_i4_m_minor_join_bk16_matmul
+# AMD CDNA4-only test: builds cuda tensors, which fail under fake-tensor mode on XPU
+python/test/unit/language/test_matmul.py::test_preshuffle_scale_mxfp_cdna4
