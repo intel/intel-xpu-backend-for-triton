@@ -328,6 +328,50 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     tt.return
   }
 
+  // COM: Indexed by the induction variable of a nested loop itself, as a persistent GEMM's K loop is (issue #8993), and
+  // COM: by that of a nested loop started at the outer induction variable: each inner loop is split.
+  // CHECK-LABEL: tt.func public @nested_iv(
+  // CHECK: scf.for %[[J:[^ ]+]] = %c0_i32
+  // CHECK: scf.for %{{.*}} = %c0_i32 to %[[B0:[^ ]+]] step
+  // CHECK-NOT: tt.load
+  // CHECK: scf.for %{{.*}} = %[[B0]] to %[[B1:[^ ]+]] step
+  // CHECK-NOT: scf.if
+  // CHECK: tt.load
+  // CHECK: arith.select {{.*}} : tensor<64x32xi1
+  // CHECK: scf.for %{{.*}} = %[[B1]] to %c128_i32 step
+  // CHECK-NOT: tt.load
+  // CHECK: scf.for %{{.*}} = %[[J]] to %[[B2:[^ ]+]] step
+  // CHECK-NOT: tt.load
+  // CHECK: scf.for %{{.*}} = %[[B2]] to %[[B3:[^ ]+]] step
+  // CHECK-NOT: scf.if
+  // CHECK: tt.load
+  // CHECK: arith.select {{.*}} : tensor<64x32xi1
+  // CHECK: scf.for %{{.*}} = %[[B3]] to %c128_i32 step
+  // CHECK-NOT: tt.load
+  // CHECK-NOT: scf.for
+  // CHECK: tt.return
+  // MBP-LABEL: tt.func public @nested_iv(
+  // MBP-NOT: tt.descriptor_load {{[^{"]*(\{[^"]*\})?}} : !tt.tensordesc
+  // MBP: tt.return
+  tt.func public @nested_iv(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %pitch: i64 {tt.divisibility = 16 : i32}, %n: i32) {
+    %c1_i64 = arith.constant 1 : i64
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %c67_i32 = arith.constant 67 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %0 = tt.make_tensor_descriptor %base, [%c64_i32, %c67_i32], [%pitch, %c1_i64] : !tt.ptr<f16>, !tt.tensordesc<64x32xf16, #blocked>
+    scf.for %j = %c0_i32 to %n step %c32_i32 : i32 {
+      scf.for %k = %c0_i32 to %c128_i32 step %c32_i32 : i32 {
+        %t = tt.descriptor_load %0[%c0_i32, %k] : !tt.tensordesc<64x32xf16, #blocked> -> tensor<64x32xf16, #blocked>
+      }
+      scf.for %k = %j to %c128_i32 step %c32_i32 : i32 {
+        %t = tt.descriptor_load %0[%c0_i32, %k] : !tt.tensordesc<64x32xf16, #blocked> -> tensor<64x32xf16, #blocked>
+      }
+    }
+    tt.return
+  }
+
   // COM: Not affine, may trap or may wrap, an i64 loop, or the inner loop of a tt.flatten nest (FuseNestedLoops fuses
   // COM: only one inner loop): the loop stays whole and the load merges under a branch.
   // CHECK-LABEL: tt.func public @not_affine(

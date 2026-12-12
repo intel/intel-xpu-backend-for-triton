@@ -108,9 +108,10 @@ bool isDivisible(Value value, int64_t divisor) {
         return isDivisible(forOp.getTiedLoopInit(blockArg)->get(), divisor) &&
                isDivisible(step, divisor);
       }
-      // Nested loops aren't currently handled.
-      if (forOp->template getParentOfType<scf::ForOp>())
-        return false;
+      // The induction variable holds `lb + i * step` on iteration i, so it is
+      // divisible if both are. This holds whether or not the loop is nested:
+      // `lb` and `step` are defined outside this loop, so the recursion moves
+      // outward and checks an enclosing loop's variables by these same rules.
       if (!forOp.getSingleInductionVar())
         return false;
       return isDivisible(forOp.getLowerBound(), divisor) &&
