@@ -957,6 +957,147 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
+// COM: A rank-3 column-only boundary mask, in a layout whose tallest tile takes
+// COM: its rows from the batch dim 0 (height 32) rather than dim 1 (height 2).
+// COM: base_width clamps the contiguous dim either way, so the tile keeps
+// COM: its 32 rows.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1, 2], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 1, 4], order = [2, 0, 1]}>
+#s1 = #ttg.slice<{dim = 1, parent = #blocked}>
+#s2 = #ttg.slice<{dim = 2, parent = #blocked}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: tt.func @col_limit_mask_rank3_batch_rows
+  tt.func @col_limit_mask_rank3_batch_rows(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %col_bound: i32 {tt.divisibility = 16 : i32}) -> tensor<32x2x128xf16, #blocked> {
+    %zero = arith.constant dense<0.000000e+00> : tensor<32x2x128xf16, #blocked>
+    %c256 = arith.constant dense<256> : tensor<32x1x1xi32, #blocked>
+    %c128 = arith.constant dense<128> : tensor<1x2x1xi32, #blocked>
+    %r0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>>
+    %e0a = tt.expand_dims %r0 {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>> -> tensor<32x1xi32, #s2>
+    %e0 = tt.expand_dims %e0a {axis = 2 : i32} : tensor<32x1xi32, #s2> -> tensor<32x1x1xi32, #blocked>
+    %o0 = arith.muli %e0, %c256 : tensor<32x1x1xi32, #blocked>
+    %r1 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32, #ttg.slice<{dim = 0, parent = #s2}>>
+    %e1a = tt.expand_dims %r1 {axis = 0 : i32} : tensor<2xi32, #ttg.slice<{dim = 0, parent = #s2}>> -> tensor<1x2xi32, #s2>
+    %e1 = tt.expand_dims %e1a {axis = 2 : i32} : tensor<1x2xi32, #s2> -> tensor<1x2x1xi32, #blocked>
+    %o1 = arith.muli %e1, %c128 : tensor<1x2x1xi32, #blocked>
+    %r2 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #s1}>>
+    %e2a = tt.expand_dims %r2 {axis = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #s1}>> -> tensor<1x128xi32, #s1>
+    %e2 = tt.expand_dims %e2a {axis = 1 : i32} : tensor<1x128xi32, #s1> -> tensor<1x1x128xi32, #blocked>
+    %b0 = tt.broadcast %o0 : tensor<32x1x1xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %b1 = tt.broadcast %o1 : tensor<1x2x1xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %b2 = tt.broadcast %e2 : tensor<1x1x128xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %off01 = arith.addi %b0, %b1 : tensor<32x2x128xi32, #blocked>
+    %off = arith.addi %off01, %b2 : tensor<32x2x128xi32, #blocked>
+    %ps = tt.splat %p : !tt.ptr<f16> -> tensor<32x2x128x!tt.ptr<f16>, #blocked>
+    %ptr = tt.addptr %ps, %off : tensor<32x2x128x!tt.ptr<f16>, #blocked>, tensor<32x2x128xi32, #blocked>
+    %cb = tt.splat %col_bound : i32 -> tensor<1x1x128xi32, #blocked>
+    %cmp = arith.cmpi slt, %e2, %cb : tensor<1x1x128xi32, #blocked>
+    %mask = tt.broadcast %cmp : tensor<1x1x128xi1, #blocked> -> tensor<32x2x128xi1, #blocked>
+    // CHECK-DAG: %[[PITCH:.*]] = arith.constant 512 : i32
+    // CHECK-DAG: %[[H:.*]] = arith.constant 32 : i32
+    // CHECK: ttig.2d_block_load_from_ptr %{{.*}}, %[[PITCH]], %[[H]], %{{[^ ]*}} {row_major} {ttig.block_io_runtime_col_limit} : (tensor<32x2x128x!tt.ptr<f16>, #blocked>, i32, i32, i32) -> tensor<32x2x128xf16, #blocked>
+    %v = tt.load %ptr, %mask, %zero {ttig.block_io = "row_major"} : tensor<32x2x128x!tt.ptr<f16>, #blocked>
+    tt.return %v : tensor<32x2x128xf16, #blocked>
+  }
+}
+
+// -----
+
+// COM: As above, with a batch-dim predicate (`nb` of unknown divisibility)
+// COM: ANDed in. It is not absorbed: it is forwarded as the mask, and the LLVM
+// COM: lowering sizes its tile with its axis info, which gives dim 0 a
+// COM: constancy of 1. This pass sizes the tile with it too, so both put the
+// COM: rows on dim 1: height 2 with dim 1's pitch (256 bytes), not dim 0's.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1, 2], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 1, 4], order = [2, 0, 1]}>
+#s1 = #ttg.slice<{dim = 1, parent = #blocked}>
+#s2 = #ttg.slice<{dim = 2, parent = #blocked}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: tt.func @col_limit_mask_rank3_batch_pred
+  tt.func @col_limit_mask_rank3_batch_pred(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %col_bound: i32 {tt.divisibility = 16 : i32}, %nb: i32) -> tensor<32x2x128xf16, #blocked> {
+    %zero = arith.constant dense<0.000000e+00> : tensor<32x2x128xf16, #blocked>
+    %c256 = arith.constant dense<256> : tensor<32x1x1xi32, #blocked>
+    %c128 = arith.constant dense<128> : tensor<1x2x1xi32, #blocked>
+    %r0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>>
+    %e0a = tt.expand_dims %r0 {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>> -> tensor<32x1xi32, #s2>
+    %e0 = tt.expand_dims %e0a {axis = 2 : i32} : tensor<32x1xi32, #s2> -> tensor<32x1x1xi32, #blocked>
+    %o0 = arith.muli %e0, %c256 : tensor<32x1x1xi32, #blocked>
+    %r1 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32, #ttg.slice<{dim = 0, parent = #s2}>>
+    %e1a = tt.expand_dims %r1 {axis = 0 : i32} : tensor<2xi32, #ttg.slice<{dim = 0, parent = #s2}>> -> tensor<1x2xi32, #s2>
+    %e1 = tt.expand_dims %e1a {axis = 2 : i32} : tensor<1x2xi32, #s2> -> tensor<1x2x1xi32, #blocked>
+    %o1 = arith.muli %e1, %c128 : tensor<1x2x1xi32, #blocked>
+    %r2 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #s1}>>
+    %e2a = tt.expand_dims %r2 {axis = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #s1}>> -> tensor<1x128xi32, #s1>
+    %e2 = tt.expand_dims %e2a {axis = 1 : i32} : tensor<1x128xi32, #s1> -> tensor<1x1x128xi32, #blocked>
+    %b0 = tt.broadcast %o0 : tensor<32x1x1xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %b1 = tt.broadcast %o1 : tensor<1x2x1xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %b2 = tt.broadcast %e2 : tensor<1x1x128xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %off01 = arith.addi %b0, %b1 : tensor<32x2x128xi32, #blocked>
+    %off = arith.addi %off01, %b2 : tensor<32x2x128xi32, #blocked>
+    %ps = tt.splat %p : !tt.ptr<f16> -> tensor<32x2x128x!tt.ptr<f16>, #blocked>
+    %ptr = tt.addptr %ps, %off : tensor<32x2x128x!tt.ptr<f16>, #blocked>, tensor<32x2x128xi32, #blocked>
+    %cb = tt.splat %col_bound : i32 -> tensor<1x1x128xi32, #blocked>
+    %cmp = arith.cmpi slt, %e2, %cb : tensor<1x1x128xi32, #blocked>
+    %cmask = tt.broadcast %cmp : tensor<1x1x128xi1, #blocked> -> tensor<32x2x128xi1, #blocked>
+    %nbs = tt.splat %nb : i32 -> tensor<32x1x1xi32, #blocked>
+    %bcmp = arith.cmpi slt, %e0, %nbs : tensor<32x1x1xi32, #blocked>
+    %bmask = tt.broadcast %bcmp : tensor<32x1x1xi1, #blocked> -> tensor<32x2x128xi1, #blocked>
+    %mask = arith.andi %bmask, %cmask : tensor<32x2x128xi1, #blocked>
+    // CHECK: %[[BM:.*]] = tt.broadcast %{{.*}} : tensor<32x1x1xi1, #blocked> -> tensor<32x2x128xi1, #blocked>
+    // CHECK: ttig.2d_block_load_from_ptr %{{.*}}, %c256_i32{{[_0-9]*}}, %c2_i32{{[_0-9]*}}, %{{[^,]*}}, %[[BM]], %{{[^ ]*}} {row_major} {ttig.block_io_runtime_col_limit} : (tensor<32x2x128x!tt.ptr<f16>, #blocked>, i32, i32, i32, tensor<32x2x128xi1, #blocked>, tensor<32x2x128xf16, #blocked>) -> tensor<32x2x128xf16, #blocked>
+    %v = tt.load %ptr, %mask, %zero {ttig.block_io = "row_major"} : tensor<32x2x128x!tt.ptr<f16>, #blocked>
+    tt.return %v : tensor<32x2x128xf16, #blocked>
+  }
+}
+
+// -----
+
+// COM: As above, with the batch-dim predicate ANDed with a uniform flag
+// COM: before the broadcast. `collectConjuncts` looks through the broadcast,
+// COM: so the leftover conjuncts are two 32x1x1 values, not of mask type. Each
+// COM: is constant along the broadcast dims 1 and 2, so the tile still puts
+// COM: its rows on dim 1 (height 2, dim 1's 256-byte pitch).
+#blocked = #ttg.blocked<{sizePerThread = [1, 1, 2], threadsPerWarp = [1, 1, 16], warpsPerCTA = [1, 1, 4], order = [2, 0, 1]}>
+#s1 = #ttg.slice<{dim = 1, parent = #blocked}>
+#s2 = #ttg.slice<{dim = 2, parent = #blocked}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: tt.func @col_limit_mask_rank3_narrow_batch_pred
+  tt.func @col_limit_mask_rank3_narrow_batch_pred(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %col_bound: i32 {tt.divisibility = 16 : i32}, %nb: i32, %flag: i1) -> tensor<32x2x128xf16, #blocked> {
+    %zero = arith.constant dense<0.000000e+00> : tensor<32x2x128xf16, #blocked>
+    %c256 = arith.constant dense<256> : tensor<32x1x1xi32, #blocked>
+    %c128 = arith.constant dense<128> : tensor<1x2x1xi32, #blocked>
+    %r0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>>
+    %e0a = tt.expand_dims %r0 {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #s2}>> -> tensor<32x1xi32, #s2>
+    %e0 = tt.expand_dims %e0a {axis = 2 : i32} : tensor<32x1xi32, #s2> -> tensor<32x1x1xi32, #blocked>
+    %o0 = arith.muli %e0, %c256 : tensor<32x1x1xi32, #blocked>
+    %r1 = tt.make_range {end = 2 : i32, start = 0 : i32} : tensor<2xi32, #ttg.slice<{dim = 0, parent = #s2}>>
+    %e1a = tt.expand_dims %r1 {axis = 0 : i32} : tensor<2xi32, #ttg.slice<{dim = 0, parent = #s2}>> -> tensor<1x2xi32, #s2>
+    %e1 = tt.expand_dims %e1a {axis = 2 : i32} : tensor<1x2xi32, #s2> -> tensor<1x2x1xi32, #blocked>
+    %o1 = arith.muli %e1, %c128 : tensor<1x2x1xi32, #blocked>
+    %r2 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #s1}>>
+    %e2a = tt.expand_dims %r2 {axis = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #s1}>> -> tensor<1x128xi32, #s1>
+    %e2 = tt.expand_dims %e2a {axis = 1 : i32} : tensor<1x128xi32, #s1> -> tensor<1x1x128xi32, #blocked>
+    %b0 = tt.broadcast %o0 : tensor<32x1x1xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %b1 = tt.broadcast %o1 : tensor<1x2x1xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %b2 = tt.broadcast %e2 : tensor<1x1x128xi32, #blocked> -> tensor<32x2x128xi32, #blocked>
+    %off01 = arith.addi %b0, %b1 : tensor<32x2x128xi32, #blocked>
+    %off = arith.addi %off01, %b2 : tensor<32x2x128xi32, #blocked>
+    %ps = tt.splat %p : !tt.ptr<f16> -> tensor<32x2x128x!tt.ptr<f16>, #blocked>
+    %ptr = tt.addptr %ps, %off : tensor<32x2x128x!tt.ptr<f16>, #blocked>, tensor<32x2x128xi32, #blocked>
+    %cb = tt.splat %col_bound : i32 -> tensor<1x1x128xi32, #blocked>
+    %cmp = arith.cmpi slt, %e2, %cb : tensor<1x1x128xi32, #blocked>
+    %cmask = tt.broadcast %cmp : tensor<1x1x128xi1, #blocked> -> tensor<32x2x128xi1, #blocked>
+    %nbs = tt.splat %nb : i32 -> tensor<32x1x1xi32, #blocked>
+    %bcmp = arith.cmpi slt, %e0, %nbs : tensor<32x1x1xi32, #blocked>
+    %fs = tt.splat %flag : i1 -> tensor<32x1x1xi1, #blocked>
+    %narrow = arith.andi %bcmp, %fs : tensor<32x1x1xi1, #blocked>
+    %bmask = tt.broadcast %narrow : tensor<32x1x1xi1, #blocked> -> tensor<32x2x128xi1, #blocked>
+    %mask = arith.andi %bmask, %cmask : tensor<32x2x128xi1, #blocked>
+    // CHECK: ttig.2d_block_load_from_ptr %{{.*}}, %c256_i32{{[_0-9]*}}, %c2_i32{{[_0-9]*}}, {{.*}} {row_major} {ttig.block_io_runtime_col_limit}
+    %v = tt.load %ptr, %mask, %zero {ttig.block_io = "row_major"} : tensor<32x2x128x!tt.ptr<f16>, #blocked>
+    tt.return %v : tensor<32x2x128xf16, #blocked>
+  }
+}
+
+// -----
+
 // COM: Env var TRITON_INTEL_ONE_MATRIX_PER_LOAD_BT=1 forces the attribute on
 // COM: all loads, even those without it originally.
 // RUN: env TRITON_INTEL_ONE_MATRIX_PER_LOAD_BT=1 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load | FileCheck %s --check-prefix=ENV-CHECK

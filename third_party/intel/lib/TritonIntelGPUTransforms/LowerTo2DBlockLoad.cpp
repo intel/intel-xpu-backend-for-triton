@@ -19,6 +19,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
+#include <numeric>
 #include <optional>
 
 #define DEBUG_TYPE "tritonintelgpu-lower-to-2d-block-load"
@@ -83,6 +84,38 @@ static Value createZeroSplat(OpBuilder &builder, Location loc,
   Value zeroVal =
       arith::ConstantOp::create(builder, loc, cast<TypedAttr>(zeroAttr));
   return tt::SplatOp::create(builder, loc, tensorTy, zeroVal);
+}
+
+/// Axis info of the mask forwarded for a boundary-check load: the AND of its
+/// leftover conjuncts \p extraPreds, each as `materializeExtraPred` rebuilds
+/// it (broadcast to \p maskTy from its unbroadcast source). The LLVM lowering
+/// sizes its tile with this mask's axis info, so this pass has to as well.
+/// Only the constancy is used for tile sizing: a broadcast dim is constant
+/// across its whole extent, and an AND is constant where both operands are
+/// (the gcd, as in the axis analysis). Returns std::nullopt if a conjunct has
+/// no axis info.
+static std::optional<tt::AxisInfo>
+getExtraPredsAxisInfo(ArrayRef<Value> extraPreds, RankedTensorType maskTy,
+                      tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  unsigned rank = maskTy.getRank();
+  SmallVector<int64_t> constancy(maskTy.getShape());
+  for (Value pred : extraPreds) {
+    Value src = pred;
+    if (src.getType() != maskTy)
+      while (auto bcast = src.getDefiningOp<tt::BroadcastOp>())
+        src = bcast.getSrc();
+    auto srcTy = dyn_cast<RankedTensorType>(src.getType());
+    tt::AxisInfo *info = axisInfoAnalysis.getAxisInfo(src);
+    if (!srcTy || srcTy.getRank() != rank || !info)
+      return std::nullopt;
+    for (unsigned d = 0; d < rank; ++d) {
+      int64_t c = (srcTy.getDimSize(d) == 1) ? maskTy.getDimSize(d)
+                                             : info->getConstancy(d);
+      constancy[d] = std::gcd(constancy[d], c);
+    }
+  }
+  SmallVector<int64_t> ones(rank, 1);
+  return tt::AxisInfo(ones, ones, constancy);
 }
 
 struct TritonIntelGPULowerTo2DBlockLoadPass
@@ -673,11 +706,27 @@ private:
     }
 
     // Retrieve mask axis info to validate tile constraints consistently
-    // with the downstream LLVM lowering. Skipped for a boundary-check mask:
-    // its bounds are handled via base_height/base_width below, not by
-    // clamping the tile.
+    // with the downstream LLVM lowering, which sizes its tile with the axis
+    // info of the mask it receives. For a boundary-check mask that is the AND
+    // of its leftover uniform conjuncts (`extraPreds`, forwarded below), or
+    // none: the bounds themselves become base_height/base_width, not a clamp
+    // on the tile.
+    std::optional<tt::AxisInfo> extraPredsAxisInfo;
+    if (boundaryMask && !boundaryMask->extraPreds.empty()) {
+      extraPredsAxisInfo = getExtraPredsAxisInfo(
+          boundaryMask->extraPreds,
+          cast<RankedTensorType>(op.getMask().getType()), axisInfoAnalysis);
+      if (!extraPredsAxisInfo) {
+        // A conjunct the analysis did not reach: no tile can be proven uniform
+        // along it, so keep the whole mask.
+        LDBG("No axis info for a leftover mask conjunct: " << *op);
+        boundaryMask = std::nullopt;
+      }
+    }
     tt::AxisInfo *maskAxisInfo = nullptr;
-    if (op.getMask() && !boundaryMask)
+    if (boundaryMask)
+      maskAxisInfo = extraPredsAxisInfo ? &*extraPredsAxisInfo : nullptr;
+    else if (op.getMask())
       maskAxisInfo = axisInfoAnalysis.getAxisInfo(op.getMask());
 
     // Whether this load was annotated by the 1D→2D reshape in
