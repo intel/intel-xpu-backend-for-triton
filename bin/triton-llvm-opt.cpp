@@ -54,6 +54,12 @@ static cl::opt<bool> ScalarizePtrVectors(
                    "scalar select cascades"),
     cl::init(false));
 
+static cl::opt<bool> WidenByteOps(
+    "widen-byte-ops",
+    llvm::cl::desc("widen zero-extended chains of i8 and/or/xor/lshr with "
+                   "constants to the extended width"),
+    cl::init(false));
+
 static cl::opt<bool> ExpandSaddOverflow(
     "expand-sadd-overflow",
     llvm::cl::desc("expand llvm.sadd.with.overflow into plain arithmetic"),
@@ -135,6 +141,8 @@ static std::function<Error(Module *)> makeOptimizingPipeline() {
       fpm.addPass(GuardMaskedDivRemPass());
     if (ScalarizePtrVectors)
       fpm.addPass(ScalarizePtrVectorsPass());
+    if (WidenByteOps)
+      fpm.addPass(WidenByteOpsPass());
     if (MergeNVPTXAssertBlocks)
       fpm.addPass(MergeNVPTXAssertBlocksPass());
     if (NVPTXVectorize)

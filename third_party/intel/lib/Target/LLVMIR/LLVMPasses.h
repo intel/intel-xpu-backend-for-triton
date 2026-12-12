@@ -14,6 +14,11 @@ struct ScalarizePtrVectorsPass
   static StringRef name() { return "ScalarizePtrVectorsPass"; }
 };
 
+struct WidenByteOpsPass : OptionalPassInfoMixin<WidenByteOpsPass> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM);
+  static StringRef name() { return "WidenByteOpsPass"; }
+};
+
 struct ExpandSaddWithOverflowPass
     : OptionalPassInfoMixin<ExpandSaddWithOverflowPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);

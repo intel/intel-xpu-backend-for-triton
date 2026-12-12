@@ -476,6 +476,10 @@ void init_triton_intel(py::module_ &m) {
           mpm.addPass(createModuleToFunctionPassAdaptor(std::move(fpm)));
         }
         mpm.addPass(pb.buildPerModuleDefaultPipeline(opt));
+        // After the pipeline, whose InstCombine narrows the ops to i8 again.
+        if (!mlir::triton::intel_env::getBoolEnv(
+                "TRITON_INTEL_DISABLE_WIDEN_BYTE_OPS"))
+          mpm.addPass(createModuleToFunctionPassAdaptor(WidenByteOpsPass()));
         mpm.run(*mod, mam);
       },
       py::arg("mod"), py::arg("opt"), (py::arg("cb").none() = py::none()));
