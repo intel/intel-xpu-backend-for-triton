@@ -265,6 +265,9 @@ jobs:
           Warm python/test/regression regression @('.', '--ignore=test_performance.py')
           Warm python/test/unit language @('language/', '--ignore=language/test_line_info.py', '--ignore=language/test_matmul.py', '--ignore=language/test_subprocess.py', '--ignore=language/test_warp_specialization.py', '-k', 'not test_mxfp and not test_scaled_dot')
           Warm python/test/unit matmul @('language/test_matmul.py', '-k', 'not test_mxfp or test_mxfp8_mxfp4_matmul')
+          Warm python/test/unit scaled_dot @('language/test_core.py', '-k', 'test_scaled_dot')
+          Warm python/test/gluon gluon @('.')
+          Warm python/triton_kernels triton_kernels @('tests', '-k', 'not test_mxfp')
 
       - name: Run core tests
         if: ${{ !cancelled() }}
@@ -305,6 +308,8 @@ jobs:
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           # Disable interactive plot window
           $env:MPLBACKEND = "Agg"
+          # Compile the configs of @triton.autotune kernels in parallel before benchmarking them
+          $env:TRITON_AUTOTUNE_WARMUP_WORKERS = [int]($env:NUMBER_OF_PROCESSORS * 0.6)
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --tutorial
 
