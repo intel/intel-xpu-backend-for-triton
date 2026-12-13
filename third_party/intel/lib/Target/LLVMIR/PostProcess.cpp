@@ -160,14 +160,22 @@ void expandSubByteBitwiseAnd(Module &module) {
 // reads a lane back with extractelement, and tests it against a constant with
 // icmp -- the shape of an "any/all over a comparison" reduction.
 //
+// A whole `<N x i1>` with N<8 is instead bitcast to a scalar iN and compared
+// directly, as for the OR over the elements one thread holds of a tensor
+// `tt.assert` condition or of an `|` reduction:
+// `icmp ne (bitcast <2 x i1> to i2), 0`. Such a scalar is a single lane.
+// IGC 2.42.6 also crashes on it: its PromoteSubByte pass widens the `<2 x i1>`
+// to `<2 x i8>` but keeps the i2, and InstCombine then divides by zero on the
+// illegal bitcast (#9270). Fixed in IGC commit 72b4af8a95 (v2.43.0).
+//
 // Rewrite the whole `bitcast -> extractelement -> icmp eq/ne <const>` chain
-// onto the source i1 lanes so no sub-byte integer type is ever created. Lane j
-// of the <M x iN> value aliases source i1 lanes [j*N, j*N + N); on
-// little-endian (SPIR-V targets) bit i of the lane is source lane j*N + i.
-// `lane == C` is thus the AND over those bits of (bit == the corresponding bit
-// of C), built from i1 and/not; `ne` negates the result. Chains not matching
-// this shape are left untouched (correctness preserved; other shapes are not
-// observed in practice).
+// (without the extractelement for a scalar) onto the source i1 lanes so no
+// sub-byte integer type is ever created. Lane j of the <M x iN> value aliases
+// source i1 lanes [j*N, j*N + N); on little-endian (SPIR-V targets) bit i of
+// the lane is source lane j*N + i. `lane == C` is thus the AND over those bits
+// of (bit == the corresponding bit of C), built from i1 and/not; `ne` negates
+// the result. Chains not matching this shape are left untouched (correctness
+// preserved; other shapes are not observed in practice).
 void expandSubByteVectorBitcast(Module &module) {
   SmallVector<BitCastInst *> bitcasts;
 
@@ -175,43 +183,46 @@ void expandSubByteVectorBitcast(Module &module) {
     for (auto &block : func)
       for (auto &inst : block)
         if (auto *bc = dyn_cast<BitCastInst>(&inst))
-          if (auto *vecTy = dyn_cast<FixedVectorType>(bc->getType()))
-            if (auto *elemTy = dyn_cast<IntegerType>(vecTy->getElementType()))
-              if (elemTy->getBitWidth() < 8)
-                if (auto *srcTy =
-                        dyn_cast<FixedVectorType>(bc->getOperand(0)->getType()))
-                  if (srcTy->getElementType()->isIntegerTy(1))
-                    bitcasts.push_back(bc);
+          if (getSubByteIntElement(bc->getType()))
+            if (auto *srcTy =
+                    dyn_cast<FixedVectorType>(bc->getOperand(0)->getType()))
+              if (srcTy->getElementType()->isIntegerTy(1))
+                bitcasts.push_back(bc);
 
   for (BitCastInst *bc : bitcasts) {
-    unsigned narrowBits =
-        cast<IntegerType>(
-            cast<FixedVectorType>(bc->getType())->getElementType())
-            ->getBitWidth();
+    unsigned narrowBits = getSubByteIntElement(bc->getType())->getBitWidth();
+    bool isScalar = isa<IntegerType>(bc->getType());
     Value *bits = bc->getOperand(0);
 
-    // Every user must be `extractelement <const>` feeding `icmp eq/ne <const>`.
+    // Every user must be `icmp eq/ne <const>`, reached through
+    // `extractelement <const>` for an <M x iN> result.
     struct Rewrite {
       ICmpInst *cmp;
-      ExtractElementInst *extract;
+      ExtractElementInst *extract; // null for a scalar iN result
       uint64_t lane;
     };
     SmallVector<Rewrite> rewrites;
     bool rewritable = true;
     for (User *user : bc->users()) {
-      auto *extract = dyn_cast<ExtractElementInst>(user);
-      auto *idx =
-          extract ? dyn_cast<ConstantInt>(extract->getIndexOperand()) : nullptr;
-      if (!idx || !extract->hasOneUse()) {
-        rewritable = false;
-        break;
+      ExtractElementInst *extract = nullptr;
+      uint64_t lane = 0;
+      if (!isScalar) {
+        extract = dyn_cast<ExtractElementInst>(user);
+        auto *idx = extract ? dyn_cast<ConstantInt>(extract->getIndexOperand())
+                            : nullptr;
+        if (!idx || !extract->hasOneUse()) {
+          rewritable = false;
+          break;
+        }
+        lane = idx->getZExtValue();
+        user = *extract->user_begin();
       }
-      auto *cmp = dyn_cast<ICmpInst>(*extract->user_begin());
+      auto *cmp = dyn_cast<ICmpInst>(user);
       if (!cmp || !cmp->isEquality() || !isa<ConstantInt>(cmp->getOperand(1))) {
         rewritable = false;
         break;
       }
-      rewrites.push_back({cmp, extract, idx->getZExtValue()});
+      rewrites.push_back({cmp, extract, lane});
     }
     if (!rewritable || rewrites.empty())
       continue;
@@ -237,7 +248,8 @@ void expandSubByteVectorBitcast(Module &module) {
     // single-use extractelement, then the bitcast once its last user is gone.
     for (const Rewrite &r : rewrites) {
       r.cmp->eraseFromParent();
-      r.extract->eraseFromParent();
+      if (r.extract)
+        r.extract->eraseFromParent();
     }
     if (bc->use_empty())
       bc->eraseFromParent();

@@ -2260,3 +2260,70 @@ def test_volatile_load_sees_store_from_other_program(cache_modifier, BLOCK, MASK
         node = re.search(rf"^{md.group(1)} = !\{{(.*)\}}$", llir, re.M)
         ops = set(re.findall(r"!\d+", node.group(1))) if node else set()
         assert ops & l1uc and ops & l3c, f"volatile load not L1UC_L3C: {load}"
+
+
+# `bitcast <N x i1> to iN` with N < 8: what LLVM folds the OR over a thread's elements into.
+_SUB_BYTE_I1_BITCAST = re.compile(r"bitcast <\d+ x i1> %[\w.]+ to i[2-7]\b")
+
+
+@triton.jit
+def _or_combine_9270(a, b):
+    return a | b
+
+
+@pytest.mark.parametrize("hot", [None, 0, 1, 63])
+def test_regression_9270_or_reduce_two_elements_per_thread(hot, device):
+    """With two int16 elements per thread, LLVM folds the OR over a thread's
+    two compare results into `icmp ne (bitcast <2 x i1> to i2), 0`. IGC 2.42.6
+    crashes on that bitcast ("Floating point exception", #9270), so the backend
+    rewrites it onto the two i1 lanes. `hot` is the one element over the bound:
+    either element of the first thread, or the second element of the last one.
+    """
+
+    @triton.jit
+    def kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + offs)
+        tl.store(out_ptr, tl.reduce(x > 100, 0, _or_combine_9270).to(tl.int32))
+
+    x = torch.zeros(64, dtype=torch.int16, device=device)
+    if hot is not None:
+        x[hot] = 101
+    out = torch.full((1, ), -1, dtype=torch.int32, device=device)
+    compiled = kernel[(1, )](x, out, BLOCK=64, num_warps=1, warp_size=32)
+    assert out.item() == int(hot is not None)
+    assert "sizePerThread = [2]" in compiled.asm["ttgir"], "no longer two elements per thread"
+    assert "extractelement <2 x i1>" in compiled.asm["llir"], "the OR over the two lanes was not rewritten"
+    assert not _SUB_BYTE_I1_BITCAST.search(compiled.asm["llir"])
+
+
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int64])
+def test_regression_9270_device_assert_two_elements_per_thread(dtype, device):
+    """The bounds check Inductor emits for an indirect index (#9270:
+    AlbertForMaskedLM's embedding), on an index loaded two elements per
+    thread. The assert ORs a thread's two failing elements, which LLVM folds
+    into the same `bitcast <2 x i1> to i2`. Every index is in range, so the
+    assert must not fire.
+    """
+
+    @triton.jit
+    def kernel(idx_ptr, out_ptr, n, BLOCK: tl.constexpr):
+        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        idx = tl.load(idx_ptr + offs, mask)
+        tl.device_assert(((0 <= idx) & (idx < 30000)) | ~mask, "index out of bounds")
+        tl.store(out_ptr + offs, idx, mask)
+
+    # `n` divisible by 16 gives a thread's two elements one mask, so they load as one vector.
+    n = 1024
+    idx = torch.arange(n, dtype=dtype, device=device)
+    out = torch.zeros_like(idx)
+    compiled = kernel[(triton.cdiv(n, 64), )](idx, out, n, BLOCK=64, num_warps=1, warp_size=32, debug=True,
+                                              sanitize_overflow=False)
+    # A stream wait reports a fired device assert; `torch.xpu.synchronize()` does not (see test_debug.py).
+    torch.xpu.current_stream().synchronize()
+    assert torch.equal(out.cpu(), idx.cpu())
+    assert "__devicelib_assert_fail" in compiled.asm["llir"], "the assert was dropped"
+    assert "sizePerThread = [2]" in compiled.asm["ttgir"], "no longer two elements per thread"
+    assert "extractelement <2 x i1>" in compiled.asm["llir"], "the OR over the two lanes was not rewritten"
+    assert not _SUB_BYTE_I1_BITCAST.search(compiled.asm["llir"])
