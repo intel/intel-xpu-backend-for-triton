@@ -83,7 +83,8 @@ static bool writesGlobalMemory(Operation *op) {
 /// on global memory (GlobalMemory or the default resource); effects on other
 /// resources, such as shared memory or a cache, are ignored. Its pointers
 /// are the operands those effects name. An effect that names no operand,
-/// as declared by inline asm, external calls and tt.print, means the op may
+/// as declared by impure inline asm, impure extern_elementwise and tt.print,
+/// means the op may
 /// access any global memory.
 static std::optional<MemOpPointers> getMemOpPointers(Operation *op) {
   return TypeSwitch<Operation *, std::optional<MemOpPointers>>(op)
@@ -339,8 +340,7 @@ AliasAnalysis::getCacheHintPeersAssumingDistinctArgs(Operation *queryOp) const {
   auto queryIt = llvm::find(memOps, queryOp);
   // An op the ctor did not collect into `memOps` (no Read or Write effect
   // declared on global memory, or created after construction) may still touch
-  // memory, so it gets
-  // every tracked op unless it has no memory effect.
+  // memory, so it gets every tracked op unless it has no memory effect.
   if (queryIt == memOps.end()) {
     if (!isMemoryEffectFree(queryOp))
       peers.append(memOps.begin(), memOps.end());

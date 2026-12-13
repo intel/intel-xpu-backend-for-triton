@@ -667,36 +667,6 @@ TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithTwoPointersIsPeer) {
               ::testing::Not(::testing::Contains(loadB.getOperation())));
 }
 
-TEST_F(AliasAnalysisTest, ImpureInlineAsmIsPeer) {
-  // The effects of an impure inline asm are not bound to its pointer operand,
-  // so it is also a peer of a load through another argument.
-  OwningOpRef<ModuleOp> module = createModule();
-  auto ptrType = getPtrType(builder->getI16Type());
-  auto funcOp =
-      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
-  auto loc = builder->getUnknownLoc();
-  auto argA = funcOp.getArgument(0);
-  auto argB = funcOp.getArgument(1);
-
-  auto asmOp = triton::ElementwiseInlineAsmOp::create(
-      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
-      /*constraints=*/"=r,r", /*pure=*/false, /*packed_element=*/1,
-      ValueRange{argA});
-  auto ttgAsmOp = triton::gpu::InlineAsmOp::create(
-      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
-      /*constraints=*/"=r,r", /*pure=*/false, ValueRange{argA});
-  auto loadA = makeLoad(argA);
-  auto loadB = makeLoad(argB);
-
-  mlir::triton::intel::AliasAnalysis analysis(funcOp);
-  auto heuristic = [&](Operation *op) {
-    return analysis.getCacheHintPeersAssumingDistinctArgs(op);
-  };
-  EXPECT_THAT(heuristic(loadA), ::testing::Contains(asmOp.getOperation()));
-  EXPECT_THAT(heuristic(loadB), ::testing::Contains(asmOp.getOperation()));
-  EXPECT_THAT(heuristic(loadB), ::testing::Contains(ttgAsmOp.getOperation()));
-}
-
 TEST_F(AliasAnalysisTest, InterfaceTrackedOpIsLocatedAtEffectOperand) {
   // tt.atomic_store declares its write on its pointer operand.
   OwningOpRef<ModuleOp> module = createModule();
@@ -860,6 +830,9 @@ TEST_F(AliasAnalysisTest, HeuristicUnboundEffectIsUniversalPeer) {
       *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
       /*constraints=*/"=r,r", /*pure=*/false, /*packed_element=*/1,
       ValueRange{arg1});
+  auto ttgAsmOp = triton::gpu::InlineAsmOp::create(
+      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
+      /*constraints=*/"=r,r", /*pure=*/false, ValueRange{arg1});
   auto volatileLoad =
       triton::LoadOp::create(*builder, loc, arg1, /*isVolatile=*/true);
   auto load = makeLoad(arg0);
@@ -868,7 +841,8 @@ TEST_F(AliasAnalysisTest, HeuristicUnboundEffectIsUniversalPeer) {
   auto heuristic = [&](Operation *op) {
     return analysis.getCacheHintPeersAssumingDistinctArgs(op);
   };
-  EXPECT_THAT(heuristic(load), ::testing::ElementsAre(asmOp.getOperation()));
+  EXPECT_THAT(heuristic(load), ::testing::ElementsAre(asmOp.getOperation(),
+                                                      ttgAsmOp.getOperation()));
   EXPECT_THAT(heuristic(asmOp), ::testing::Contains(load.getOperation()));
   EXPECT_THAT(heuristic(volatileLoad),
               ::testing::Not(::testing::Contains(load.getOperation())));
@@ -1334,6 +1308,27 @@ TEST_F(AliasAnalysisTest, MayClobberSharedMemoryWrite) {
   EXPECT_FALSE(mayClobberGlobalRead(localStore));
 }
 
+// An op whose effects are all on shared memory is not tracked, so it is not a
+// cache-hint peer of a global load.
+TEST_F(AliasAnalysisTest, SharedMemoryOnlyOpIsNoCacheHintPeer) {
+  OwningOpRef<ModuleOp> module = parse(R"mlir(
+    #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+    #smem = #ttg.shared_memory
+    tt.func @f(%a: !tt.ptr<f32>, %m: !ttg.memdesc<1xi32, #shared, #smem, mutable>) {
+      %x = tt.load %a : !tt.ptr<f32>
+      %cst = arith.constant dense<1> : tensor<1xi32>
+      ttg.local_store %cst, %m : tensor<1xi32> -> !ttg.memdesc<1xi32, #shared, #smem, mutable>
+      tt.return
+    })mlir");
+  ASSERT_TRUE(module);
+  auto funcOp =
+      cast<triton::FuncOp>(opsOfType<triton::FuncOp>(*module).front());
+  Operation *load = opsOfType<triton::LoadOp>(*module).front();
+  AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getCacheHintPeersAssumingDistinctArgs(load),
+              ::testing::IsEmpty());
+}
+
 TEST_F(AliasAnalysisTest, MayClobberStoreInScfIf) {
   OwningOpRef<ModuleOp> module = parse(R"mlir(
     tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>, %c: i1) {
@@ -1365,8 +1360,8 @@ TEST_F(AliasAnalysisTest, MayClobberLocalBarrierInScfIf) {
   EXPECT_FALSE(mayClobberGlobalRead(ifOp));
 }
 
-// Constructing an AliasAnalysis asserts on an interface-tracked op with two
-// pointer operands; mayClobberGlobalRead builds no analysis and must not abort.
+// Impure inline asm declares a global write that names no operand, so it may
+// clobber any read, whatever pointers it takes.
 TEST_F(AliasAnalysisTest, MayClobberImpureInlineAsm) {
   OwningOpRef<ModuleOp> module = parse(R"mlir(
     tt.func @f(%a: !tt.ptr<f32>, %b: !tt.ptr<f32>) {

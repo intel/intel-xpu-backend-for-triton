@@ -1154,8 +1154,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: The same asm with two pointer operands has no single pointer: it is a
-// COM: peer of every op too.
+// COM: The same asm with two pointer operands: its effects name no operand
+// COM: either, so it is a peer of every op too.
 
 #blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
