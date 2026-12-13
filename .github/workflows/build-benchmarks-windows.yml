@@ -57,6 +57,9 @@ jobs:
       - name: Install PyTorch (wheels)
         run: python -m pip install torch --index-url https://download.pytorch.org/whl/nightly/xpu
 
+      - name: Pin SYCL runtime
+        run: python -m pip install -U intel-sycl-rt==2026.2.0
+
       - name: Build benchmarks wheel
         run: |
           # setvars.bat sets up oneAPI and MSVC for this process only, and puts oneAPI ahead of the venv on PATH.
