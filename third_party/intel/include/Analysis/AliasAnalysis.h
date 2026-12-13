@@ -21,11 +21,13 @@ namespace mlir::triton::intel {
 ///     `tt.load/store/atomic_rmw/atomic_cas`, the
 ///     `tt.descriptor_*` ops and `ttig.descriptor_gather/scatter` (base
 ///     resolved through `findMakeTensorDescOp`).
-///   - Any other op implementing `MemoryEffectOpInterface` with at
-///     least one `MemoryEffects::Read` or `MemoryEffects::Write`
-///     effect. For these, the pointer is its pointer-like operand; with
-///     none or more than one, the op has no pointer and is a cache-hint
-///     peer of every tracked op.
+///   - Any other op implementing `MemoryEffectOpInterface`, through the
+///     Read and Write effects it declares on global memory (GlobalMemory
+///     or the default resource). Its pointers are the operands those
+///     effects name. An effect that names no operand means the op may
+///     access any global memory, so the op is a cache-hint peer of every
+///     tracked op. Ops whose effects are all on other resources, such as
+///     shared memory, are not tracked.
 ///
 /// Construct once per `tt::FuncOp`, after the last op is created or erased:
 /// later ops are not tracked, and an erased op stays in peer lists. A tt.call
@@ -82,13 +84,13 @@ public:
   /// never use it to justify moving or removing a memory op (use
   /// mayClobberGlobalRead).
   /// Returns the tracked ops other than `queryOp` that share a pointer root
-  /// with it, plus every op with no pointer and every op whose pointer has
-  /// Unknown or NotTracked roots. Returns every other tracked op when the
-  /// dataflow solver failed. A `queryOp` not collected at construction gets
-  /// every tracked op, unless it has no memory effect (then nothing).
-  /// An op that declares a global read or write without naming an operand
-  /// (impure inline asm, impure extern_elementwise, tt.print) is a peer of
-  /// every op.
+  /// with it through any pair of their pointers, plus every op with no pointer
+  /// and every op with a pointer that has Unknown or NotTracked roots. Returns
+  /// every other tracked op when the dataflow solver failed. A `queryOp` not
+  /// collected at construction gets every tracked op, unless it has no memory
+  /// effect (then nothing). An op that declares a global read or write without
+  /// naming an operand (impure inline asm, impure extern_elementwise, tt.print)
+  /// is a peer of every op.
   llvm::SmallVector<mlir::Operation *>
   getCacheHintPeersAssumingDistinctArgs(mlir::Operation *queryOp) const;
 
@@ -115,17 +117,14 @@ private:
   /// Maps a pointer-typed Value to its lattice snapshot.
   llvm::DenseMap<mlir::Value, RootSnapshot> pointerRoots;
 
-  /// The pointer each op of `memOps` resolves to (`getMemOpPointer`); null for
-  /// an op with no pointer. Parallel to `memOps`.
-  llvm::SmallVector<mlir::Value> memOpPtrs;
+  /// The pointers through which each op of `memOps` accesses global memory
+  /// (`getMemOpPointers`); empty when the op may access any global memory.
+  /// Parallel to `memOps`.
+  llvm::SmallVector<llvm::SmallVector<mlir::Value, 1>> memOpPtrs;
 
-  /// Every memory-effect op in the function, in program order. Parallel to
+  /// Every tracked op in the function, in program order. Parallel to
   /// `memOpPtrs`.
   llvm::SmallVector<mlir::Operation *> memOps;
-
-  /// Whether each op of `memOps` declares a global access not bound to an
-  /// operand (see getCacheHintPeersAssumingDistinctArgs). Parallel to `memOps`.
-  llvm::SmallVector<bool> memOpUnboundAccess;
 };
 
 /// Sound: true unless it is proven that moving a read of global memory across
