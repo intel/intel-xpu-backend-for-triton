@@ -31,14 +31,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 
 // COM: `arith.addf` keeps the shuffle scan even when the axis fills the sub-group.
 // COM: The hardware add scan seeds with +0.0 and turns a prefix of only -0.0 into
-// COM: +0.0 (intel-xpu-backend-for-triton#9237); every other admitted op is exact.
+// COM: +0.0 (intel-xpu-backend-for-triton#9237); the shuffle scan has no seed, so it keeps the sign of zero.
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @scan_1d_f32_add
   tt.func public @scan_1d_f32_add(%f : tensor<32xf32, #blocked>) -> tensor<32xf32, #blocked> {
-    // CHECK-NOT: GroupNonUniform
-    // CHECK:     llvm.call spir_funccc @_Z20sub_group_shuffle_upfj
+    // CHECK-NOT:     GroupNonUniform
+    // CHECK-COUNT-5: llvm.call spir_funccc @_Z20sub_group_shuffle_upfj
     %g = "tt.scan" (%f) ({
     ^bb0(%a: f32, %b: f32):
       %r = arith.addf %a, %b : f32

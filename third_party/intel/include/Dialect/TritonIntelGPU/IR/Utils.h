@@ -121,8 +121,9 @@ inline FailureOr<Operation *> matchEligibleSubgroupScan(triton::ScanOp op) {
   // scan as an exclusive prefix seeded with `+0.0` plus the lane's own value,
   // so a prefix made only of `-0.0` comes out as `+0.0` instead of the IEEE
   // `-0.0` that `tl.cumsum` gives on CUDA and with `torch.cumsum`
-  // (intel-xpu-backend-for-triton#9237). The shuffle scan is exact. Every other
-  // admitted op has an identity that leaves each value bit-for-bit unchanged.
+  // (intel-xpu-backend-for-triton#9237). The shuffle scan has no seed, so it
+  // keeps the sign of zero. Every other admitted op has an identity that leaves
+  // each value bit-for-bit unchanged.
   if (!isa<arith::AddIOp, arith::MulFOp, arith::MulIOp, arith::MaxSIOp,
            arith::MaxUIOp, arith::MinSIOp, arith::MinUIOp, arith::AndIOp,
            arith::OrIOp, arith::XOrIOp>(*combineOp))
