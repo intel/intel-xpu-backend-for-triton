@@ -122,6 +122,39 @@ void expandSubByteBitReverse(Module &module) {
   }
 }
 
+// IGC 2.42.6 and 2.45 crash on `llvm.ctpop.i2`, which LLVM forms for an `^`
+// over the i1 elements a thread holds:
+// `trunc (ctpop (bitcast <2 x i1> to i2)) to i1` (#9270). Widen every sub-byte
+// ctpop through i32:
+//   zext iN -> i32; ctpop.i32; trunc i32 -> iN
+// Handles scalar iN and <K x iN> vectors uniformly.
+void expandSubByteCtpop(Module &module) {
+  SmallVector<CallInst *> calls;
+
+  for (auto &func : module)
+    for (auto &block : func)
+      for (auto &inst : block)
+        if (auto *call = dyn_cast<CallInst>(&inst))
+          if (auto *callee = call->getCalledFunction())
+            if (callee->getIntrinsicID() == Intrinsic::ctpop)
+              if (getSubByteIntElement(call->getType()))
+                calls.push_back(call);
+
+  for (CallInst *call : calls) {
+    IRBuilder<> builder(call);
+    Type *narrowTy = call->getType();
+    Type *wideTy = getWideTypeForNarrow(narrowTy, builder);
+
+    Value *zext = builder.CreateZExt(call->getArgOperand(0), wideTy);
+    Value *pop32 = builder.CreateIntrinsic(Intrinsic::ctpop, {wideTy}, {zext},
+                                           /*FMFSource=*/nullptr);
+    Value *result = builder.CreateTrunc(pop32, narrowTy);
+
+    call->replaceAllUsesWith(result);
+    call->eraseFromParent();
+  }
+}
+
 // SPV_INTEL_int4 does not permit OpBitwiseAnd on sub-byte OpTypeInt. Widen
 // through i32:
 //   zext iN -> i32 (both operands); and i32; trunc i32 -> iN
@@ -151,6 +184,34 @@ void expandSubByteBitwiseAnd(Module &module) {
   }
 }
 
+// The value of `bitcast <K x i1> %bits to ty` (ty = iN or <M x iN>, N<8),
+// built without the bitcast: bit i of lane j is source lane j*N + i, assembled
+// in i8 (zext, shl, or) and truncated to iN.
+static Value *buildSubByteFromLanes(IRBuilder<> &builder, Value *bits,
+                                    Type *ty) {
+  IntegerType *narrowTy = getSubByteIntElement(ty);
+  unsigned narrowBits = narrowTy->getBitWidth();
+  auto buildLane = [&](unsigned j) {
+    Value *acc = nullptr;
+    for (unsigned i = 0; i < narrowBits; ++i) {
+      Value *bit = builder.CreateZExt(
+          builder.CreateExtractElement(bits, uint64_t(j * narrowBits + i)),
+          builder.getInt8Ty());
+      if (i)
+        bit = builder.CreateShl(bit, i);
+      acc = acc ? builder.CreateOr(acc, bit) : bit;
+    }
+    return builder.CreateTrunc(acc, narrowTy);
+  };
+  auto *vecTy = dyn_cast<FixedVectorType>(ty);
+  if (!vecTy)
+    return buildLane(0);
+  Value *vec = PoisonValue::get(vecTy);
+  for (unsigned j = 0; j < vecTy->getNumElements(); ++j)
+    vec = builder.CreateInsertElement(vec, buildLane(j), uint64_t(j));
+  return vec;
+}
+
 // Eliminate sub-byte integer types (iN, N<8, N!=4) before SPIR-V translation.
 //
 // Such types would require SPV_INTEL_arbitrary_precision_integers to be
@@ -160,13 +221,12 @@ void expandSubByteBitwiseAnd(Module &module) {
 // reads a lane back with extractelement, and tests it against a constant with
 // icmp -- the shape of an "any/all over a comparison" reduction.
 //
-// A whole `<N x i1>` with N<8 is instead bitcast to a scalar iN and compared
-// directly, as for the OR over the elements one thread holds of a tensor
-// `tt.assert` condition or of an `|` reduction:
-// `icmp ne (bitcast <2 x i1> to i2), 0`. Such a scalar is a single lane.
-// IGC 2.42.6 also crashes on it: its PromoteSubByte pass widens the `<2 x i1>`
-// to `<2 x i8>` but keeps the i2, and InstCombine then divides by zero on the
-// illegal bitcast (#9270). Fixed in IGC commit 72b4af8a95 (v2.43.0).
+// LLVM also folds an OR over the i1 elements a thread holds (a tensor
+// `tt.assert` condition, an `|` reduction) into
+// `icmp ne (bitcast <N x i1> to iN), 0`. The scalar is one lane. IGC 2.42.6
+// crashes on it: its PromoteSubByte pass widens the `<2 x i1>` to `<2 x i8>`
+// but keeps the i2, and InstCombine then divides by zero on the illegal bitcast
+// (#9270). Fixed in IGC commit 72b4af8a95 (v2.43.0).
 //
 // Rewrite the whole `bitcast -> extractelement -> icmp eq/ne <const>` chain
 // (without the extractelement for a scalar) onto the source i1 lanes so no
@@ -174,8 +234,12 @@ void expandSubByteBitwiseAnd(Module &module) {
 // source i1 lanes [j*N, j*N + N); on little-endian (SPIR-V targets) bit i of
 // the lane is source lane j*N + i. `lane == C` is thus the AND over those bits
 // of (bit == the corresponding bit of C), built from i1 and/not; `ne` negates
-// the result. Chains not matching this shape are left untouched (correctness
-// preserved; other shapes are not observed in practice).
+// the result.
+//
+// A bitcast with any other user, such as the `ctpop` LLVM forms for an `^`
+// over a thread's elements, is replaced by its value built from the same bits
+// in i8 and truncated to iN. The value keeps its sub-byte type, but no bitcast
+// from i1 lanes is left: IGC 2.45 still crashes on one that feeds a `ctpop`.
 void expandSubByteVectorBitcast(Module &module) {
   SmallVector<BitCastInst *> bitcasts;
 
@@ -194,8 +258,8 @@ void expandSubByteVectorBitcast(Module &module) {
     bool isScalar = isa<IntegerType>(bc->getType());
     Value *bits = bc->getOperand(0);
 
-    // Every user must be `icmp eq/ne <const>`, reached through
-    // `extractelement <const>` for an <M x iN> result.
+    // The compares are rewritten if every user is `icmp eq/ne <const>`,
+    // reached through `extractelement <const>` for an <M x iN> result.
     struct Rewrite {
       ICmpInst *cmp;
       ExtractElementInst *extract; // null for a scalar iN result
@@ -206,6 +270,7 @@ void expandSubByteVectorBitcast(Module &module) {
     for (User *user : bc->users()) {
       ExtractElementInst *extract = nullptr;
       uint64_t lane = 0;
+      User *cmpUser = user;
       if (!isScalar) {
         extract = dyn_cast<ExtractElementInst>(user);
         auto *idx = extract ? dyn_cast<ConstantInt>(extract->getIndexOperand())
@@ -215,16 +280,23 @@ void expandSubByteVectorBitcast(Module &module) {
           break;
         }
         lane = idx->getZExtValue();
-        user = *extract->user_begin();
+        cmpUser = *extract->user_begin();
       }
-      auto *cmp = dyn_cast<ICmpInst>(user);
+      auto *cmp = dyn_cast<ICmpInst>(cmpUser);
       if (!cmp || !cmp->isEquality() || !isa<ConstantInt>(cmp->getOperand(1))) {
         rewritable = false;
         break;
       }
       rewrites.push_back({cmp, extract, lane});
     }
-    if (!rewritable || rewrites.empty())
+    if (!rewritable) {
+      // Any other user reads the value built from the lanes instead.
+      IRBuilder<> b(bc);
+      bc->replaceAllUsesWith(buildSubByteFromLanes(b, bits, bc->getType()));
+      bc->eraseFromParent();
+      continue;
+    }
+    if (rewrites.empty())
       continue;
 
     for (const Rewrite &r : rewrites) {
@@ -245,7 +317,8 @@ void expandSubByteVectorBitcast(Module &module) {
     }
 
     // Erase the replaced chain in dependency order: compare, then its
-    // single-use extractelement, then the bitcast once its last user is gone.
+    // single-use extractelement, if any, then the bitcast once its last user
+    // is gone.
     for (const Rewrite &r : rewrites) {
       r.cmp->eraseFromParent();
       if (r.extract)
@@ -472,6 +545,8 @@ void postProcessLLVMIR(llvm::Module &mod) {
   expandSubByteBitwiseAnd(mod);
 
   expandSubByteVectorBitcast(mod);
+  // IGC also crashes on a sub-byte `ctpop` (#9270).
+  expandSubByteCtpop(mod);
 
   // IGC and LLVM disagree on the memory layout of `<N x i1>`.
   legalizeI1VectorMemory(mod);
@@ -491,6 +566,12 @@ PreservedAnalyses ExpandSaddWithOverflowPass::run(Module &M,
 PreservedAnalyses ExpandSubByteBitReversePass::run(Module &M,
                                                    ModuleAnalysisManager &) {
   mlir::triton::intel::expandSubByteBitReverse(M);
+  return PreservedAnalyses::none();
+}
+
+PreservedAnalyses ExpandSubByteCtpopPass::run(Module &M,
+                                              ModuleAnalysisManager &) {
+  mlir::triton::intel::expandSubByteCtpop(M);
   return PreservedAnalyses::none();
 }
 

@@ -1,10 +1,13 @@
 import pathlib
 import re
+import signal
+import sys
 
 import pytest
 import torch
 import triton
 import triton.language as tl
+from triton._internal_testing import run_in_process
 from triton.language.extra import libdevice
 from triton.runtime.errors import OutOfResources
 
@@ -2263,7 +2266,18 @@ def test_volatile_load_sees_store_from_other_program(cache_modifier, BLOCK, MASK
 
 
 # `bitcast <N x i1> to iN` with N < 8: what LLVM folds the OR over a thread's elements into.
-_SUB_BYTE_I1_BITCAST = re.compile(r"bitcast <\d+ x i1> %[\w.]+ to i[2-7]\b")
+# A bitcast of i1 lanes to a sub-byte integer, and a call of a sub-byte `ctpop`: IGC crashes on both (#9270).
+_SUB_BYTE_I1_BITCAST = re.compile(r"bitcast <\d+ x i1> %[\w.]+ to (i[2-7]\b|<\d+ x i[2-7]>)")
+_SUB_BYTE_CTPOP_CALL = re.compile(r"call [^\n]*@llvm\.ctpop\.(v\d+)?i[2-7]\(")
+# XPU device-side asserts abort the process: SIGABRT on POSIX; on Windows STATUS_STACK_BUFFER_OVERRUN, or
+# STATUS_BREAKPOINT for some executed asserts (see test_debug.py).
+_XPU_ASSERT_EXIT_CODES = (0xC0000409, 0x80000003) if sys.platform == "win32" else (-signal.SIGABRT, )
+_XPU_ASSERT_EXIT_CODE_RE = "|".join(map(str, _XPU_ASSERT_EXIT_CODES))
+
+
+def _skip_without_sub_group_size_32():
+    if 32 not in triton.runtime.driver.active.get_current_target().arch["sub_group_sizes"]:
+        pytest.skip("sub-group size 32 is not supported by the device")
 
 
 @triton.jit
@@ -2271,30 +2285,72 @@ def _or_combine_9270(a, b):
     return a | b
 
 
-@pytest.mark.parametrize("hot", [None, 0, 1, 63])
-def test_regression_9270_or_reduce_two_elements_per_thread(hot, device):
-    """With two int16 elements per thread, LLVM folds the OR over a thread's
-    two compare results into `icmp ne (bitcast <2 x i1> to i2), 0`. IGC 2.42.6
-    crashes on that bitcast ("Floating point exception", #9270), so the backend
-    rewrites it onto the two i1 lanes. `hot` is the one element over the bound:
-    either element of the first thread, or the second element of the last one.
+@triton.jit
+def _xor_combine_9270(a, b):
+    return a ^ b
+
+
+@pytest.mark.parametrize("hot", [[], [0], [1], [0, 1], [-1]])
+@pytest.mark.parametrize("block", [64, 128, 256])
+@pytest.mark.parametrize("op", ["or", "xor"])
+def test_regression_9270_bool_reduce_per_thread(op, block, hot, device):
+    """An `|` or `^` reduction of an int16 compare at BLOCK // 32 elements per thread. At two elements, LLVM folds a
+    thread's part of the `|` into `icmp ne (bitcast <2 x i1> to i2), 0`, and of the `^` into
+    `trunc (ctpop (bitcast <2 x i1> to i2)) to i1`. At four, the `^` reads lane 0 of a `bitcast <4 x i1> to <2 x i2>`
+    the same way. IGC crashes on these bitcasts and on a sub-byte `ctpop` ("Floating point exception", #9270), so the
+    backend rewrites them onto the i1 lanes. At eight elements no sub-byte type forms. `hot` lists the elements over
+    the bound: the first thread's first two elements, alone and together, and the last element.
     """
+    _skip_without_sub_group_size_32()
 
     @triton.jit
-    def kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
+    def kernel(x_ptr, out_ptr, BLOCK: tl.constexpr, OP: tl.constexpr):
         offs = tl.arange(0, BLOCK)
         x = tl.load(x_ptr + offs)
-        tl.store(out_ptr, tl.reduce(x > 100, 0, _or_combine_9270).to(tl.int32))
+        if OP == "or":
+            r = tl.reduce(x > 100, 0, _or_combine_9270)
+        else:
+            r = tl.reduce(x > 100, 0, _xor_combine_9270)
+        tl.store(out_ptr, r.to(tl.int32))
 
-    x = torch.zeros(64, dtype=torch.int16, device=device)
-    if hot is not None:
-        x[hot] = 101
+    x = torch.zeros(block, dtype=torch.int16, device=device)
+    x[hot] = 101
     out = torch.full((1, ), -1, dtype=torch.int32, device=device)
-    compiled = kernel[(1, )](x, out, BLOCK=64, num_warps=1, warp_size=32)
-    assert out.item() == int(hot is not None)
-    assert "sizePerThread = [2]" in compiled.asm["ttgir"], "no longer two elements per thread"
-    assert "extractelement <2 x i1>" in compiled.asm["llir"], "the OR over the two lanes was not rewritten"
-    assert not _SUB_BYTE_I1_BITCAST.search(compiled.asm["llir"])
+    compiled = kernel[(1, )](x, out, BLOCK=block, OP=op, num_warps=1, warp_size=32)
+    assert out.item() == (int(len(hot) > 0) if op == "or" else len(hot) % 2)
+    per_thread = block // 32
+    assert f"sizePerThread = [{per_thread}]" in compiled.asm["ttgir"], "the elements per thread changed"
+    llir = compiled.asm["llir"]
+    if per_thread == 2:
+        assert "extractelement <2 x i1>" in llir, "the bitcast of the two lanes was not rewritten"
+    if op == "xor" and per_thread < 8:
+        assert re.search(r"trunc i8 %[\w.]+ to i2\b", llir), "the ctpop's operand was not built from the lanes"
+        assert "@llvm.ctpop.i32(" in llir, "the sub-byte ctpop was not widened"
+    assert not _SUB_BYTE_I1_BITCAST.search(llir)
+    assert not _SUB_BYTE_CTPOP_CALL.search(llir)
+
+
+@triton.jit
+def _bounds_check_kernel_9270(idx_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    idx = tl.load(idx_ptr + offs, mask)
+    tl.device_assert(((0 <= idx) & (idx < 30000)) | ~mask, "index out of bounds")
+    tl.store(out_ptr + offs, idx, mask)
+
+
+def _run_bounds_check_9270(dtype, bad, device):
+    # `n` divisible by 16 gives a thread's two elements one mask, so they load as one vector.
+    n = 1024
+    idx = torch.arange(n, dtype=dtype, device=device)
+    if bad is not None:
+        idx[bad] = 30000
+    out = torch.zeros_like(idx)
+    compiled = _bounds_check_kernel_9270[(triton.cdiv(n, 64), )](idx, out, n, BLOCK=64, num_warps=1, warp_size=32,
+                                                                 debug=True, sanitize_overflow=False)
+    # A stream wait reports a fired device assert; `torch.xpu.synchronize()` does not (see test_debug.py).
+    torch.xpu.current_stream().synchronize()
+    return idx, out, compiled
 
 
 @pytest.mark.parametrize("dtype", [torch.int16, torch.int64])
@@ -2305,25 +2361,22 @@ def test_regression_9270_device_assert_two_elements_per_thread(dtype, device):
     into the same `bitcast <2 x i1> to i2`. Every index is in range, so the
     assert must not fire.
     """
-
-    @triton.jit
-    def kernel(idx_ptr, out_ptr, n, BLOCK: tl.constexpr):
-        offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-        mask = offs < n
-        idx = tl.load(idx_ptr + offs, mask)
-        tl.device_assert(((0 <= idx) & (idx < 30000)) | ~mask, "index out of bounds")
-        tl.store(out_ptr + offs, idx, mask)
-
-    # `n` divisible by 16 gives a thread's two elements one mask, so they load as one vector.
-    n = 1024
-    idx = torch.arange(n, dtype=dtype, device=device)
-    out = torch.zeros_like(idx)
-    compiled = kernel[(triton.cdiv(n, 64), )](idx, out, n, BLOCK=64, num_warps=1, warp_size=32, debug=True,
-                                              sanitize_overflow=False)
-    # A stream wait reports a fired device assert; `torch.xpu.synchronize()` does not (see test_debug.py).
-    torch.xpu.current_stream().synchronize()
+    _skip_without_sub_group_size_32()
+    idx, out, compiled = _run_bounds_check_9270(dtype, None, device)
     assert torch.equal(out.cpu(), idx.cpu())
     assert "__devicelib_assert_fail" in compiled.asm["llir"], "the assert was dropped"
     assert "sizePerThread = [2]" in compiled.asm["ttgir"], "no longer two elements per thread"
     assert "extractelement <2 x i1>" in compiled.asm["llir"], "the OR over the two lanes was not rewritten"
     assert not _SUB_BYTE_I1_BITCAST.search(compiled.asm["llir"])
+
+
+@pytest.mark.parametrize("bad", [0, 1, 1023])
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int64])
+def test_regression_9270_device_assert_fires_two_elements_per_thread(dtype, bad, device):
+    """The same bounds check with one index out of range: either element of the
+    first thread, or the last element. The rewritten OR over a thread's two
+    elements must still fire the assert, which aborts the process.
+    """
+    _skip_without_sub_group_size_32()
+    with pytest.raises(RuntimeError, match=rf"exited with code ({_XPU_ASSERT_EXIT_CODE_RE}) "):
+        run_in_process(_run_bounds_check_9270, (dtype, bad, device))
