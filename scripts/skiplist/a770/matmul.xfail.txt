@@ -10,3 +10,5 @@ python/test/unit/language/test_matmul.py::test_simple_matmul[False-4-1-32-32-32-
 python/test/unit/language/test_matmul.py::test_simple_matmul[False-8-1-32-32-32-4-float64-float64]
 python/test/unit/language/test_matmul.py::test_simple_matmul[True-4-1-32-32-32-4-float64-float64]
 python/test/unit/language/test_matmul.py::test_simple_matmul[True-8-1-32-32-32-4-float64-float64]
+# AMD CDNA4-only test, not applicable to XPU
+python/test/unit/language/test_matmul.py::test_preshuffle_scale_mxfp_cdna4
