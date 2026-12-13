@@ -125,6 +125,15 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.block_io_anchor";
     }
 
+    /// Get the name of the attribute holding the dim whose runtime stride is
+    /// the pitch of a `ttig.block_io` load that LowerTo2DBlockLoad need not
+    /// check: MaterializeBlockPointer checked it before the loop nest the load
+    /// is in (and versioned the nest on the check), or proved it valid at
+    /// compile time (`tl.multiple_of` and `tl.assume`).
+    static constexpr llvm::StringRef getBlockIOCheckedPitchDimAttrName() {
+      return "ttig.block_io_checked_pitch_dim";
+    }
+
     /// Get the name of the attribute marking a `ttig.2d_block_load_from_ptr`
     /// (or prefetch) whose `base_height` is a runtime row-limit bound, not a
     /// fixed per-message tile height (see ttgi::matchRowLimitMask).
