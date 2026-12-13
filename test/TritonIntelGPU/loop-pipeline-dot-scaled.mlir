@@ -16,7 +16,7 @@
 #linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [16, 0], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[32, 0], [64, 0], [0, 0], [0, 0]], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, ttg.target = "xpu", "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_2d_block_io, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_subgroup_matrix_multiply_accumulate_bf8, ttig.support_subgroup_scaled_matrix_multiply_accumulate} {
   // CHECK-LABEL: tt.func public @dot_scaled_only(
-  // CHECK-SAME:      %[[DESC_A:.*]]: !tt.tensordesc<128x64xf8E4M3FN>, %[[DESC_B:.*]]: !tt.tensordesc<128x64xf8E4M3FN>, %[[OFF_M:.*]]: i32, %[[OFF_N:.*]]: i32, %{{.*}}: i32, %[[SCALE_A:.*]]: tensor<128x2xi8, #linear>, %[[SCALE_B_PTR:.*]]: tensor<128x2x!tt.ptr<i8>, #linear{{[0-9]*}}>)
+  // CHECK-SAME:      %[[DESC_A:.*]]: !tt.tensordesc<128x64xf8E4M3FN>, %[[DESC_B:.*]]: !tt.tensordesc<128x64xf8E4M3FN>, %[[OFF_M:.*]]: i32, %[[OFF_N:.*]]: i32, %{{.*}}: i32, %[[SCALE_A:.*]]: tensor<128x2xi8, #linear>, %[[SCALE_B_PTR:.*]]: tensor<128x2x!tt.ptr<i8>, #linear1>)
   // COM: Two iterations ahead for each operand before the loop:
   // CHECK:         ttig.descriptor_prefetch %[[DESC_A]][%[[OFF_M]], {{.*}}] {ttig.block_io = "row_major"} : !tt.tensordesc<128x64xf8E4M3FN>
   // CHECK:         ttig.descriptor_prefetch %[[DESC_B]][%[[OFF_N]], {{.*}}] {ttig.block_io = "row_major"} : !tt.tensordesc<128x64xf8E4M3FN>

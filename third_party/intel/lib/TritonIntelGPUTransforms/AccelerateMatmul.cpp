@@ -314,8 +314,8 @@ static bool emulatedMixedFp4FitsRegisters(tt::DotScaledOp op, ModuleOp mod,
 // isEmulatedMixedFp4ScaledDot) is reused enough. Every warp along M loads and
 // decodes all of its B columns, and a decoded B operand is reused only for the
 // rows of its warp, while the decomposition loads and decodes B once per
-// work-group and shares it through shared memory. With 2D block loads of B (a
-// tensor descriptor) this costs less than the emulation gains. With a load of B
+// work-group and shares it through shared memory. With B loaded from a tensor
+// descriptor this costs less than the emulation gains. With a load of B
 // from a tensor of pointers the emulated dot is up to 1.4x slower on BMG unless
 // each decoded B operand feeds at least 4 DPAS along M.
 // \p rows: the rows of the result that a warp holds.
@@ -616,10 +616,6 @@ public:
 
     RankedTensorType newRetType = oldRetType.cloneWithEncoding(dpasEnc);
 
-    // Convert accumulator.
-    TensorValue oldAcc = op.getC();
-    auto newAcc = ttg::ConvertLayoutOp::create(rewriter, oldAcc.getLoc(),
-                                               newRetType, oldAcc);
     // Operand A is packed to i16 for scalar types < 16 bits.
     // Operand B is packed to i32.
     auto newAEncoding = ttg::DotOperandEncodingAttr::get(
@@ -641,6 +637,10 @@ public:
           oldBType.getContext(), std::move(*packedLayout)));
     }
 
+    // Convert the accumulator and the operands, after the last match failure.
+    TensorValue oldAcc = op.getC();
+    auto newAcc = ttg::ConvertLayoutOp::create(rewriter, oldAcc.getLoc(),
+                                               newRetType, oldAcc);
     a = ttg::ConvertLayoutOp::create(rewriter, a.getLoc(), newAType, a);
     b = ttg::ConvertLayoutOp::create(rewriter, b.getLoc(), newBType, b);
 
@@ -1908,9 +1908,10 @@ void foldTransposeIntoProducers(ModuleOp mod) {
 // Transposes those candidates, so that the region is folded as without the
 // emulation; they are decomposed.
 void transposeFoldedEmulationCandidates(ModuleOp mod) {
-  // Transposing a candidate can bring another one into a region; the bound
-  // only guards the compile time.
-  for (unsigned round = 0; round < 4; ++round) {
+  // Transposing a candidate can bring another one into a region. A transposed
+  // candidate has its scale on A, so it is not collected again and the loop
+  // ends.
+  while (true) {
     SmallVector<tt::DotScaledOp> candidates;
     forEachFoldRoots(
         mod, [&](ArrayRef<tt::TransOp> roots,

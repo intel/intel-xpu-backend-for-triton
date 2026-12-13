@@ -2,6 +2,7 @@
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=NEG
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=DPAS
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=NOSCALE
+// RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=ORDER
 
 // COM: bf16 x mxfp4 tt.dot_scaled on a target without block-scaled DPAS, with the operand and scale layouts that
 // COM: AccelerateMatmul gives it: A has the bf16 DPAS operand layout, B the layout of the bf16 B operand with each pair
@@ -39,6 +40,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, ttg.tar
   // DPAS-COUNT-16: triton_gen.dpas {{.*}} {pa = bf16, pb = bf16, rc = 8} : (vector<8xf32>, vector<8xi16>, vector<8xi32>) -> vector<8xf32>
   // DPAS-NOT: triton_gen.dpas
   // DPAS: llvm.return
+  // COM: A B operand is decoded one DPAS ahead of its use, not all of them before the first DPAS: decode multiplies
+  // COM: follow a DPAS.
+  // ORDER-LABEL: llvm.func spir_kernelcc @emulated_bf16_fp4_dot_scaled(
+  // ORDER: triton_gen.dpas
+  // ORDER: llvm.fmul {{%.*}}, {{%.*}} {triton_gen.keep_fp_math} : f32
+  // ORDER: triton_gen.dpas
+  // ORDER: llvm.return
   tt.func public @emulated_bf16_fp4_dot_scaled(%a: tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>, %b: tensor<32x128xi8, #linear>, %sb: tensor<128x2xi8, #linear1>, %c: tensor<128x128xf32, #mma>) -> tensor<128x128xf32, #mma> {
     %d = tt.dot_scaled %a, %b scale %sb, %c lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<32x128xi8, #linear>, tensor<128x2xi8, #linear1> -> tensor<128x128xf32, #mma>
     tt.return %d : tensor<128x128xf32, #mma>

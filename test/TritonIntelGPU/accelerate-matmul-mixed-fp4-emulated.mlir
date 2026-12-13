@@ -53,6 +53,30 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
     tt.return %result : tensor<128x128xf32, #blocked>
   }
 
+  // COM: Only a K-packed mxfp4 operand is emulated: packed along N, the same dot keeps the decomposition.
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4_n_packed(
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: ttg.fp4_to_fp
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: tt.return
+  tt.func @dot_scaled_bf16_fp4_n_packed(%a: tensor<128x64xbf16, #blocked2>, %b: tensor<64x64xi8, #blocked>, %scale_b: tensor<128x2xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false, rhs_k_pack = false} : tensor<128x64xbf16, #blocked2> * tensor<64x64xi8, #blocked>, tensor<128x2xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
+  // COM: With a scale on the 16-bit operand too, the dot keeps the decomposition.
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4_a_scale(
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: ttg.fp4_to_fp
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: tt.return
+  tt.func @dot_scaled_bf16_fp4_a_scale(%a: tensor<128x64xbf16, #blocked2>, %scale_a: tensor<128x2xi8, #blocked1>, %b: tensor<32x128xi8, #blocked>, %scale_b: tensor<128x2xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x64xbf16, #blocked2>, tensor<128x2xi8, #blocked1> * tensor<32x128xi8, #blocked>, tensor<128x2xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
   // COM: mxfp4 x bf16 is not emulated: it keeps the decomposition, and is not transposed (its scale is on A).
   // CHECK-LABEL: tt.func @dot_scaled_fp4_bf16(
   // CHECK: ttg.fp4_to_fp
@@ -216,6 +240,25 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
     %o = tt.dot_scaled %p, %w scale %scale_w, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<64x128xf32, #blocked>
     tt.return %o : tensor<64x128xf32, #blocked>
   }
+
+  // COM: The result feeds A of a bf16 x mxfp4 dot that does not fit (64x256: its accumulator takes 128 registers per
+  // COM: warp). That dot is transposed, after which the first one feeds B, gets other warps and does not fit either:
+  // COM: a second round transposes it too.
+  // CHECK-LABEL: tt.func @chained_bf16_fp4_second_round(
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: ttg.fp4_to_fp
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: ttg.fp4_to_fp
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: tt.return
+  tt.func @chained_bf16_fp4_second_round(%a: tensor<64x128xbf16, #blocked>, %b: tensor<64x128xi8, #blocked>, %scale_b: tensor<128x4xi8, #blocked1>, %w: tensor<64x256xi8, #blocked>, %scale_w: tensor<256x4xi8, #blocked1>) -> tensor<64x256xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x128xf32, #blocked>
+    %cst2 = arith.constant dense<0.000000e+00> : tensor<64x256xf32, #blocked>
+    %s = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<64x128xf32, #blocked>
+    %p = arith.truncf %s : tensor<64x128xf32, #blocked> to tensor<64x128xbf16, #blocked>
+    %o = tt.dot_scaled %p, %w scale %scale_w, %cst2 lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x128xbf16, #blocked> * tensor<64x256xi8, #blocked>, tensor<256x4xi8, #blocked1> -> tensor<64x256xf32, #blocked>
+    tt.return %o : tensor<64x256xf32, #blocked>
+  }
 }
 
 // -----
@@ -291,6 +334,21 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
   tt.func @tall_b_from_descriptor(%a: tensor<128x128xbf16, #blocked2>, %b_desc: !tt.tensordesc<64x32xi8>, %scale_b: tensor<32x4xi8, #blocked1>) -> tensor<128x32xf32, #blocked> {
     %c0_i32 = arith.constant 0 : i32
     %b = tt.descriptor_load %b_desc[%c0_i32, %c0_i32] : !tt.tensordesc<64x32xi8> -> tensor<64x32xi8, #blocked>
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x32xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x128xbf16, #blocked2> * tensor<64x32xi8, #blocked>, tensor<32x4xi8, #blocked1> -> tensor<128x32xf32, #blocked>
+    tt.return %result : tensor<128x32xf32, #blocked>
+  }
+
+  // COM: B loaded from pointers and converted to another layout: decomposed too.
+  // CHECK-LABEL: tt.func @tall_b_from_converted_pointers(
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot %
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: tt.return
+  tt.func @tall_b_from_converted_pointers(%a: tensor<128x128xbf16, #blocked2>, %b_ptrs: tensor<64x32x!tt.ptr<i8>, #blocked2>, %scale_b: tensor<32x4xi8, #blocked1>) -> tensor<128x32xf32, #blocked> {
+    %b0 = tt.load %b_ptrs : tensor<64x32x!tt.ptr<i8>, #blocked2>
+    %b = ttg.convert_layout %b0 : tensor<64x32xi8, #blocked2> -> tensor<64x32xi8, #blocked>
     %cst = arith.constant dense<0.000000e+00> : tensor<128x32xf32, #blocked>
     %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x128xbf16, #blocked2> * tensor<64x32xi8, #blocked>, tensor<32x4xi8, #blocked1> -> tensor<128x32xf32, #blocked>
     tt.return %result : tensor<128x32xf32, #blocked>
