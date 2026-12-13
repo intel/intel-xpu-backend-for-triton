@@ -730,15 +730,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-// Test no barriers are inserted when back to back transpositions are performed.
+// Test no workgroup barrier is inserted when back to back transpositions are performed: the sub-group barrier after
+// the first transposition's row loads orders them before the second transposition's stores.
 
 #blocked = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [2, 2], order = [0, 1]}>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @test_back_to_back
-  // CHECK-NOT: barrier
   tt.func @test_back_to_back(%arg0: tensor<32x64xf32, #blocked>, %arg1: tensor<32x64xf32, #blocked>) -> (tensor<32x64xf32, #blocked1>, tensor<32x64xf32, #blocked1>) {
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK:           llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK-NOT:       {{_Z7barrierj|llvm.store}}
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK:           llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<32x64xf32, #blocked> -> tensor<32x64xf32, #blocked1>
     %1 = ttg.convert_layout %arg1 : tensor<32x64xf32, #blocked> -> tensor<32x64xf32, #blocked1>
     tt.return %0, %1 : tensor<32x64xf32, #blocked1>, tensor<32x64xf32, #blocked1>
@@ -934,7 +949,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// Test no barrier is introduced between transpositions with two contiguous rows.
+// Test no workgroup barrier is introduced between transpositions with two contiguous rows: the sub-group barrier
+// after the first transposition's row loads orders them before the second transposition's stores.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [16, 1], warpsPerCTA = [4, 2], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [16, 2], threadsPerWarp = [1, 16], warpsPerCTA = [4, 2], order = [0, 1]}>
@@ -942,7 +958,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_2_cont_back_2_back(
   tt.func @test_2_cont_back_2_back(%arg0: tensor<64x64xf32, #blocked>, %arg1: tensor<64x64xf32, #blocked>) -> (tensor<64x64xf32, #blocked1>, tensor<64x64xf32, #blocked1>) {
-    // CHECK-NOT: barrier
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK:           llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK-NOT:       {{_Z7barrierj|llvm.store}}
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-NOT:       _Z7barrierj
+    // CHECK:           llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<64x64xf32, #blocked> -> tensor<64x64xf32, #blocked1>
     %1 = ttg.convert_layout %arg1 : tensor<64x64xf32, #blocked> -> tensor<64x64xf32, #blocked1>
     tt.return %0, %1 : tensor<64x64xf32, #blocked1>, tensor<64x64xf32, #blocked1>

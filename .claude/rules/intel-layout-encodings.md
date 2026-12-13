@@ -304,6 +304,9 @@ When source and destination layouts differ by a transpose:
 1. **Store phase**: Each thread stores its elements to SLM at `row * rowLength + col`
    - `rowLength = getSubGroupTransposeRowLength(threadsPerWarp, bytesPerElement)` (padding for
      bank conflicts and dword-aligned rows, see "Bank Conflict Avoidance via Padding")
-   - Uses `SubGroupBlockWriteOp` for efficient writes
-2. **Load phase**: Each thread loads back in the transposed order using vectorized loads
+   - Each lane stores its own element of every row (per-lane `llvm.store`, not
+     `SubGroupBlockWriteOp`: the padded rows are not 16-byte aligned, which block writes require, #9244)
+2. **Load phase**: Each thread loads back in the transposed order using vectorized loads, between two
+   sub-group barriers (`__spirv_ControlBarrier`, scope Subgroup), so back-to-back transposes need no
+   workgroup barrier
 3. Supports both 8/16/32/64-bit integer elements and bitcastable float types
