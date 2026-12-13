@@ -220,7 +220,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // COM: scalar_arm_tpw32: with 32 lanes, lane 16 starts the next row.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [2, 2], repCluster = [2, 2], A = [16, 16], B = [16, 32], C = [16, 32]}>
 #x = #ttg.slice<{dim = 1, parent = #dpas}>
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   tt.func public @scalar_arm_tpw32(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<32xi32, #x>, %arg2: tensor<32x64xbf16, #dpas>) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i64 = arith.constant 1 : i64
@@ -266,7 +266,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 // COM: fast_tpw32: with 32 lanes, each run's 2 registers are 32 columns apart (64 wide).
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #xb = #ttg.slice<{dim = 1, parent = #blocked}>
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   tt.func public @fast_tpw32(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<4xi32, #xb>, %arg2: tensor<4x64xbf16, #blocked>) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i64 = arith.constant 1 : i64
@@ -281,4 +281,49 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
 
 // CHECK-LABEL: llvm.func spir_kernelcc @fast_tpw32
 // CHECK:       llvm.mlir.constant(64 : i64) : i64
+// CHECK:       triton_gen.sub_group_block_write {{.*}} : !llvm.ptr<1>, vector<2xi16>
 // CHECK:       llvm.mlir.constant(32 : i64) : i64
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#xb = #ttg.slice<{dim = 1, parent = #blocked}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+  tt.func public @fast_tpw32_no_grf64(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<4xi32, #xb>, %arg2: tensor<4x64xbf16, #blocked>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %c4096_i32 = arith.constant 4096 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c128_i64 = arith.constant 128 : i64
+    %desc = tt.make_tensor_descriptor %arg0, [%c4096_i32, %c128_i32], [%c128_i64, %c1_i64] : <bf16>, <1x64xbf16>
+    ttig.descriptor_scatter %desc[%arg1, %c0_i32], %arg2 : !tt.tensordesc<1x64xbf16>, tensor<4xi32, #xb>, i32, tensor<4x64xbf16, #blocked>
+    tt.return
+  }
+}
+
+// CHECK-LABEL: llvm.func spir_kernelcc @fast_tpw32_no_grf64
+// CHECK-NOT:   triton_gen.sub_group_block_write
+// CHECK:       triton_gen.predicated_store
+// CHECK-NOT:   triton_gen.sub_group_block_write
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#xb = #ttg.slice<{dim = 1, parent = #blocked}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.support_2d_block_io, ttig.grf_register_size = 32 : i32} {
+  tt.func public @fast_tpw32_grf32_with_2d_block_io(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: tensor<4xi32, #xb>, %arg2: tensor<4x64xbf16, #blocked>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %c4096_i32 = arith.constant 4096 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c128_i64 = arith.constant 128 : i64
+    %desc = tt.make_tensor_descriptor %arg0, [%c4096_i32, %c128_i32], [%c128_i64, %c1_i64] : <bf16>, <1x64xbf16>
+    ttig.descriptor_scatter %desc[%arg1, %c0_i32], %arg2 : !tt.tensordesc<1x64xbf16>, tensor<4xi32, #xb>, i32, tensor<4x64xbf16, #blocked>
+    tt.return
+  }
+}
+
+// CHECK-LABEL: llvm.func spir_kernelcc @fast_tpw32_grf32_with_2d_block_io
+// CHECK-NOT:   triton_gen.sub_group_block_write
+// CHECK:       triton_gen.predicated_store
+// CHECK-NOT:   triton_gen.sub_group_block_write

@@ -1122,7 +1122,8 @@ bool LayoutPropagation::rewriteDescriptorStoreOp(
 }
 
 // The scatter takes the analysis encoding only if that layout admits sub-group
-// block writes; otherwise the caller converts both operands back.
+// block writes on this target; otherwise the caller converts both operands
+// back.
 bool LayoutPropagation::rewriteDescriptorScatterOp(
     ttgi::DescriptorScatterOp scatterOp) {
   Value src = scatterOp.getSrc();
@@ -1140,7 +1141,9 @@ bool LayoutPropagation::rewriteDescriptorScatterOp(
     return false;
   RankedTensorType newSrcType =
       scatterOp.getSrc().getType().cloneWithEncoding(targetEncoding);
-  if (!ttgi::getScatterBlockWriteRuns(newSrcType))
+  if (!ttg::intel::supportsSubGroupBlockIO(
+          scatterOp->getParentOfType<ModuleOp>()) ||
+      !ttgi::getScatterBlockWriteRuns(newSrcType))
     return false;
 
   scatterOp.getSrcMutable().assign(getValueAs(src, targetEncoding));
@@ -1591,9 +1594,40 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // multiple times, producing incorrect results (e.g., double-counting).
     if (!canBeRemat(user))
       continue;
-    if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-        user->hasTrait<OpTrait::Elementwise>())
-      setEncoding(values, user->getResults(), layout, changed, user);
+    if (!user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() &&
+        !user->hasTrait<OpTrait::Elementwise>())
+      continue;
+    // Rewriting a user whose other operands are not available in `layout`
+    // converts each of them, so propagating into it trades the user's convert
+    // for one per operand and leaves the rest of its slice in both layouts.
+    // An operand is available if it is propagated to `layout`, has a remat in
+    // it, or is a value whose convert canonicalization folds away: a splat, a
+    // make_range or a splat constant. Like those folds, it looks only at the
+    // operand's definition: for an operand such as muli(splat, splat) the user
+    // is not rewritten, and the slice values it uses are then made in both
+    // layouts, without a convert. A remat that does not dominate the user is a
+    // convert that survived its own remat; getValueAs converts the operand
+    // again, and a later CSE merges the two converts.
+    // Still propagate through a user whose results already have a remat in
+    // `layout`: forwardPropagateRemat does not rewrite it, so its users are
+    // still propagated.
+    auto isAvailable = [&](Value operand) {
+      if (!isa<RankedTensorType>(operand.getType()) ||
+          values.lookup(operand) == layout || getRematValue(operand, layout))
+        return true;
+      Operation *def = operand.getDefiningOp();
+      if (isa_and_nonnull<tt::SplatOp, tt::MakeRangeOp>(def))
+        return true;
+      auto cst = dyn_cast_or_null<arith::ConstantOp>(def);
+      return cst && isa<SplatElementsAttr>(cst.getValue());
+    };
+    auto hasRemat = [&](Value result) {
+      return static_cast<bool>(getRematValue(result, layout));
+    };
+    if (!llvm::all_of(user->getOperands(), isAvailable) &&
+        !llvm::all_of(user->getResults(), hasRemat))
+      continue;
+    setEncoding(values, user->getResults(), layout, changed, user);
   }
   return changed;
 }
@@ -2011,7 +2045,10 @@ static int64_t getConvertCost(
   // full register). Must stay > 0: a zero cost would make every shuffle
   // convert look worth removing and drive over-rematerialization (the `>=`
   // gate in isRematBeneficial; cf. @reduce_cvt2).
-  if (!reordersRegisters && ttgi::cvtIsSubGroupShuffle(srcType, resultType)) {
+  if (!reordersRegisters &&
+      ttgi::cvtIsSubGroupShuffle(
+          srcType, resultType,
+          ttgi::isLTS(convertSrc.getParentRegion()->getParentOp()))) {
     int64_t shuffleBytes =
         getByteCount(convertSrc, /*minElementCount=*/1, /*minBitWidth=*/32);
     cost = SHUFFLE_RATE * shuffleBytes;

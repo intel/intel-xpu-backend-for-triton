@@ -49,7 +49,7 @@ on:
         type: boolean
         default: false
       enable_unskip:
-        description: Ignore pytest.skip
+        description: Ignore pytest.skip, skip and xfail lists, pytest and lit errors
         type: boolean
         default: false
       runner_version:
@@ -173,7 +173,7 @@ jobs:
             skiplist="--skip-list $GITHUB_WORKSPACE/scripts/skiplist/default"
           fi
 
-          TRITON_TEST_CMD="bash -x scripts/test-triton.sh --skip-pip-install --warning-reports --skip-pytorch-install --reports-dir $GITHUB_WORKSPACE/reports ${{ inputs.ignore_errors && '--ignore-errors' || '' }} $skiplist"
+          TRITON_TEST_CMD="bash -x scripts/test-triton.sh --skip-pip-install --warning-reports --skip-pytorch-install --reports-dir $GITHUB_WORKSPACE/reports ${{ inputs.ignore_errors && '--ignore-errors' || '' }} ${{ inputs.enable_unskip && '--unskip' || '' }} $skiplist"
           echo "command=$TRITON_TEST_CMD" | tee -a $GITHUB_OUTPUT
           echo "TRITON_TEST_CMD=$TRITON_TEST_CMD" | tee -a $GITHUB_ENV
 
@@ -229,10 +229,8 @@ jobs:
     if: ${{ inputs.warmup_on_cpu }}
     needs: build
     timeout-minutes: 720
-    # The AOT compiler (`ocloc`) must come from the same driver stack as on the GPU runners. `cpu` runners include the
-    # LTS ones (`lts-cpu`) and labels cannot exclude them, so the rolling driver is pinned to one `cpu` runner by name.
-    # FIXME: Replace it with a label for rolling CPU runners.
-    runs-on: ${{ fromJson((inputs.runner_label == 'lts' || inputs.driver_version == 'lts') && format('["linux", "lts-cpu", "{0}"]', inputs.runner_version) || '["cpu", "name:triton-idc-3"]') }}
+    # The AOT compiler (`ocloc`) must come from the same driver stack as on the GPU runners, hence the driver label.
+    runs-on: ${{ fromJson(format('["linux", "cpu", "{0}", "{1}"]', (inputs.runner_label == 'lts' || inputs.driver_version == 'lts') && 'lts' || 'rolling', inputs.runner_version)) }}
     env:
       TRITON_XPU_GEN_NATIVE_CODE: 1
     defaults:
@@ -309,9 +307,13 @@ jobs:
           echo "TRITON_INTEL_TARGET_JSON=$GITHUB_WORKSPACE/xpu-target.json" | tee -a $GITHUB_ENV
           echo "TRITON_CI_COMPILE_TRACE_DIR=$RUNNER_TEMP/triton-ci-compile-trace" | tee -a $GITHUB_ENV
 
+      # A mismatch fails this job (red) but not the workflow: the GPU jobs then warm the cache themselves.
       - name: Check the driver stack matches the GPU runner
         run: |
-          python scripts/dump_xpu_target.py --check "$TRITON_INTEL_TARGET_JSON"
+          python scripts/dump_xpu_target.py --check "$TRITON_INTEL_TARGET_JSON" || {
+            echo "::warning::The driver stack of this CPU runner differs from the GPU runner, the GPU jobs warm the compile cache themselves"
+            exit 1
+          }
 
       - name: Warm regression compile cache
         uses: ./.github/actions/warm-compile-cache
@@ -482,8 +484,9 @@ jobs:
     needs:
       - build
       - warmup-cache
-    # warmup-cache is skipped when warmup_on_cpu is false
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.warmup-cache.result != 'failure' }}
+    # warmup-cache is skipped when warmup_on_cpu is false. When it fails (e.g. the CPU runner's driver stack differs
+    # from the GPU runner's), the job stays red but does not block the tests: they warm the cache on the GPU runner.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -493,6 +496,8 @@ jobs:
     env:
       TRITON_XPU_GEN_NATIVE_CODE: 1
       PYTEST_ADDOPTS: "-p triton._compile_warmup"
+      # Use the cache warmed on the CPU runner only if that job succeeded, otherwise warm it here
+      WARMUP_ON_CPU: ${{ inputs.warmup_on_cpu && needs.warmup-cache.result == 'success' }}
     defaults:
       run:
         shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
@@ -577,7 +582,7 @@ jobs:
 
       # Each suite has its own artifact (see the warmup-cache job): a job downloads only the ones it runs.
       - name: Select compile caches for the suite
-        if: ${{ inputs.warmup_on_cpu }}
+        if: ${{ env.WARMUP_ON_CPU == 'true' }}
         run: |
           case "${{ matrix.loop.suite }}" in
             minicore_gluon) phases="regression intel${{ inputs.driver_version == 'rolling' && ' gluon' || '' }}" ;;
@@ -592,14 +597,14 @@ jobs:
 
       # `pattern` is matched with minimatch, so `name-{a,b}` selects the artifacts of several suites.
       - name: Download compile cache warmed on CPU
-        if: ${{ inputs.warmup_on_cpu }}
+        if: ${{ env.WARMUP_ON_CPU == 'true' }}
         uses: actions/download-artifact@v8
         with:
           pattern: ${{ env.WARMUP_ARTIFACTS }}
           path: ${{ runner.temp }}/warmup
 
       - name: Install compile cache warmed on CPU
-        if: ${{ inputs.warmup_on_cpu }}
+        if: ${{ env.WARMUP_ON_CPU == 'true' }}
         run: |
           cache_dir="$(python -c 'import triton; print(triton.knobs.cache.dir)')"
           rm -rf "$cache_dir" "$TRITON_CI_COMPILE_TRACE_DIR"
@@ -643,7 +648,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --proton
 
       - name: Warm regression compile cache
-        if: matrix.loop.suite == 'minicore_gluon' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'minicore_gluon' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/test/regression
@@ -652,7 +657,7 @@ jobs:
           ignore-errors: ${{ inputs.ignore_errors || inputs.enable_unskip }}
 
       - name: Warm intel compile cache
-        if: matrix.loop.suite == 'minicore_gluon' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'minicore_gluon' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/test/unit
@@ -666,7 +671,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --minicore
 
       - name: Warm language compile cache
-        if: matrix.loop.suite == 'language_and_scaled_dot' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'language_and_scaled_dot' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/test/unit
@@ -684,7 +689,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --language
 
       - name: Warm matmul compile cache
-        if: matrix.loop.suite == 'rest' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'rest' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/test/unit
@@ -700,7 +705,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --matmul
 
       - name: Warm scaled_dot compile cache
-        if: matrix.loop.suite == 'language_and_scaled_dot' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'language_and_scaled_dot' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/test/unit
@@ -719,7 +724,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --debug
 
       - name: Warm gluon compile cache
-        if: matrix.loop.suite == 'minicore_gluon' && inputs.driver_version == 'rolling' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'minicore_gluon' && inputs.driver_version == 'rolling' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/test/gluon
@@ -738,7 +743,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --interpreter
 
       - name: Warm Triton Kernels compile cache
-        if: matrix.loop.suite == 'triton-kernels' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'triton-kernels' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/triton_kernels
@@ -759,7 +764,7 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --tutorial --tutorial06-run-mode skip
 
       - name: Warm Flash Attention tutorials compile cache
-        if: matrix.loop.suite == 'rest' && !inputs.warmup_on_cpu
+        if: matrix.loop.suite == 'rest' && env.WARMUP_ON_CPU != 'true'
         uses: ./.github/actions/warm-compile-cache
         with:
           working-directory: python/test/tutorials
@@ -794,7 +799,7 @@ jobs:
   reports:
     name: Reports
     needs: integration-tests
-    # Explicit condition: the implicit success() would skip this job because warmup-cache (an ancestor) can be skipped
+    # Explicit condition: the implicit success() would skip this job because warmup-cache (an ancestor) can be skipped or fail
     if: ${{ !cancelled() && needs.integration-tests.result == 'success' }}
     uses: ./.github/workflows/reports-reusable.yml
     with:
@@ -827,3 +832,4 @@ jobs:
         with:
           jobs: ${{ toJSON(needs) }}
           allowed-skips: warmup-cache
+          allowed-failures: warmup-cache
