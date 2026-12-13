@@ -1,8 +1,7 @@
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm | FileCheck %s
 
-// COM: Each lane stores its element of every row, since the padded rows are not 16-byte aligned, as sub-group block
-// COM: writes require (#9244). The sub-group synchronizes before and after the per-lane row loads
-// COM: (scope Subgroup = 3, AcquireRelease | WorkgroupMemory = 264).
+// COM: Rows are 16-byte aligned, as sub-group block writes require (#9244). The sub-group synchronizes before
+// COM: and after the per-lane row loads (scope Subgroup = 3, AcquireRelease | WorkgroupMemory = 264).
 
 // Basic 16x16 transpose test
 
@@ -20,24 +19,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(288 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 2> : i16, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[18]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 2> : i16, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(18 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi16>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi16>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -57,24 +55,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(288 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 2> : i16, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[18]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 2> : i16, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(18 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi16>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi16>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -94,24 +91,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -130,24 +126,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(320 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 1> : i8, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[20]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 1> : i8, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(20 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi8>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi8>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -165,24 +160,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i64
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i64
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 8> : i64, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_ulPU3AS3mm(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 8> : i64, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_ulPU3AS3mm(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_ulPU3AS3mm(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i64
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 8> : !llvm.ptr<3> -> vector<16xi64>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi64>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -201,24 +195,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i64
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i64
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 8> : i64, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_ulPU3AS3mm(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 8> : i64, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_ulPU3AS3mm(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_ulPU3AS3mm(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i64
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 8> : !llvm.ptr<3> -> vector<16xi64>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi64>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -238,24 +231,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(320 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 1> : i8, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[20]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 1> : i8, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(20 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi8>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi8>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -284,24 +276,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -330,24 +321,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -376,24 +366,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -422,24 +411,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -467,24 +455,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -513,24 +500,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -559,24 +545,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(272 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(256 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 15 more stores:
-    // CHECK-COUNT-15:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-15:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -606,24 +591,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
     // COM: Offset is double as before as we have double the rows.
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(544 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(512 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 31 more stores:
-    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-31:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -653,24 +637,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
     // COM: Offset is double as before as we have double the rows.
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(544 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(512 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 31 more stores:
-    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-31:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -700,24 +683,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
     // COM: Offset is double as before as we have double the rows.
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(544 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(512 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 31 more stores:
-    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-31:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(17 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -740,18 +722,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: llvm.func spir_kernelcc @test_back_to_back
   tt.func @test_back_to_back(%arg0: tensor<32x64xf32, #blocked>, %arg1: tensor<32x64xf32, #blocked>) -> (tensor<32x64xf32, #blocked1>, tensor<32x64xf32, #blocked1>) {
     // CHECK-NOT:       _Z7barrierj
-    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-COUNT-32:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK-NOT:       _Z7barrierj
     // CHECK:           llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii
     // CHECK-NOT:       _Z7barrierj
-    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK-NOT:       {{_Z7barrierj|llvm.store}}
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
     // CHECK-NOT:       _Z7barrierj
-    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-COUNT-32:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK-NOT:       _Z7barrierj
     // CHECK:           llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<32x64xf32, #blocked> -> tensor<32x64xf32, #blocked1>
@@ -779,28 +761,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
     // COM: Offset changes with increased number of columns:
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1056 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1024 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[33]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[32]
     // COM: Check there are 31 more stores:
-    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-31:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(33 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(32 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           %[[VAL_62:.*]] = llvm.getelementptr inbounds %[[VAL_61]][1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, vector<16xi32>
-    // CHECK:           llvm.load %[[VAL_62]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_62]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           %[[VAL_63:.*]] = llvm.getelementptr inbounds %[[VAL_62]][1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, vector<16xi32>
-    // CHECK:           %[[VAL_64:.*]] = llvm.getelementptr inbounds %[[VAL_63]][1024] : (!llvm.ptr<3>) -> !llvm.ptr<3>, i32
+    // CHECK:           %[[VAL_64:.*]] = llvm.getelementptr inbounds %[[VAL_63]][992] : (!llvm.ptr<3>) -> !llvm.ptr<3>, i32
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -813,8 +794,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-// Test transposition of sub-dword elements with sub-group size 32: rows are padded to a dword
-// multiple (36 bytes for i8, 68 for i16) and both per-lane row loads carry the dword alignment (#8749).
+// Test transposition of sub-dword elements with sub-group size 32: rows are not padded (32 bytes for i8, 64 for
+// i16) and both per-lane row loads carry the 16-byte alignment (#8749, #9244).
 
 #blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
@@ -830,26 +811,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
     // COM: 32 rows of 36 bytes per sub-group:
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1152 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1024 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 1> : i8, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[36]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[32]
     // COM: Check there are 31 more stores:
-    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 1> : i8, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-31:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(36 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(32 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi8>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi8>
     // CHECK:           %[[VAL_62:.*]] = llvm.getelementptr inbounds %[[VAL_61]][1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, vector<16xi8>
-    // CHECK:           llvm.load %[[VAL_62]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi8>
+    // CHECK:           llvm.load %[[VAL_62]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi8>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -868,26 +848,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
     // COM: 32 rows of 34 elements (68 bytes) per sub-group:
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1088 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1024 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 2> : i16, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[34]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[32]
     // COM: Check there are 31 more stores:
-    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 2> : i16, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-31:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_usPU3AS3tt(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(34 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(32 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi16>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi16>
     // CHECK:           %[[VAL_62:.*]] = llvm.getelementptr inbounds %[[VAL_61]][1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, vector<16xi16>
-    // CHECK:           llvm.load %[[VAL_62]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi16>
+    // CHECK:           llvm.load %[[VAL_62]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi16>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -916,27 +895,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
     // COM: Offset changes with increased number of columns:
-    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(544 : i64) : i64
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(512 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           %[[LANE_PTR:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_39]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.store %{{.*}}, %[[LANE_PTR]] <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(%[[VAL_42]]
     // COM: Check offset:
-    // CHECK:           llvm.getelementptr inbounds %{{.*}}[17]
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
     // COM: Check there are 31 more stores:
-    // CHECK-COUNT-31:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
-    // CHECK-NOT:       llvm.store
+    // CHECK-COUNT-31:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(34 : i64) : i64
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(32 : i64) : i64
     // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
     // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_61]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           %[[VAL_62:.*]] = llvm.getelementptr inbounds %[[VAL_61]][1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, vector<16xi32>
-    // CHECK:           %[[VAL_64:.*]] = llvm.getelementptr inbounds %[[VAL_62]][1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, i32
-    // CHECK:           llvm.load %[[VAL_64]] <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK:           %[[VAL_64:.*]] = llvm.getelementptr inbounds %[[VAL_62]][0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, i32
+    // CHECK:           llvm.load %[[VAL_64]] <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -959,18 +937,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_2_cont_back_2_back(
   tt.func @test_2_cont_back_2_back(%arg0: tensor<64x64xf32, #blocked>, %arg1: tensor<64x64xf32, #blocked>) -> (tensor<64x64xf32, #blocked1>, tensor<64x64xf32, #blocked1>) {
     // CHECK-NOT:       _Z7barrierj
-    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-COUNT-32:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK-NOT:       _Z7barrierj
     // CHECK:           llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii
     // CHECK-NOT:       _Z7barrierj
-    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK-NOT:       {{_Z7barrierj|llvm.store}}
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
     // CHECK-NOT:       _Z7barrierj
-    // CHECK-COUNT-32:  llvm.store %{{.*}}, %{{.*}} <alignment = 4> : i32, !llvm.ptr<3>
+    // CHECK-COUNT-32:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
     // CHECK-NOT:       _Z7barrierj
     // CHECK:           llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<64x64xf32, #blocked> -> tensor<64x64xf32, #blocked1>
@@ -1002,7 +980,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
-// COM: SIMD32 without a known GRF size, where IGC would also reject block writes, takes the same per-lane path.
+// COM: IGC rejects SIMD32 block writes with 32-byte GRF registers, and Triton falls back to the per-lane path when the
+// COM: size is unknown, as here: each lane stores its element of the row, then the sub-group synchronizes before and
+// COM: after the per-lane row loads (scope Subgroup = 3, AcquireRelease | WorkgroupMemory = 264).
 
 #blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
@@ -1021,7 +1001,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -1040,7 +1020,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi8>
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 16> : !llvm.ptr<3> -> vector<16xi8>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -1057,7 +1037,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi16>
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 16> : !llvm.ptr<3> -> vector<16xi16>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -1069,7 +1049,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
-// COM: So does the same module with an explicit 32-byte GRF and the 2D block IO flag.
+// COM: The same module with an explicit 32-byte GRF and the 2D block IO flag still takes the fallback.
 
 #blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
@@ -1083,7 +1063,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
-    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<3> -> vector<16xi32>
+    // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
     // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
     // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32

@@ -42,9 +42,8 @@ bool cvtIsSubGroupReinterpret(ConvertLayoutOp op);
 bool isValidElementTypeForSubGroupTranspose(Type type);
 /// Return the number of elements per row of the local-memory matrix a sub-group
 /// transpose goes through, for a sub-group of `threadsPerWarp` work-items and
-/// `bytesPerElement`-byte elements. Rows hold one element per work-item plus
-/// padding; the padding keeps lanes reading a column on different banks and,
-/// for elements narrower than a dword, keeps every row dword-aligned.
+/// `bytesPerElement`-byte elements. Rows hold one element per work-item,
+/// padded only if needed to keep every row 16-byte aligned.
 unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
                                        unsigned bytesPerElement);
 

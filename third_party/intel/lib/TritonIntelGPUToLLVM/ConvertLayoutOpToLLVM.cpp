@@ -342,8 +342,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     int numRows = inVals.size();
     int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
     unsigned bytesPerElement = elementType.getIntOrFloatBitWidth() / 8;
-    // Padded rows: bank conflicts and, for sub-dword elements, dword alignment
-    // of the per-lane row loads below.
+    // 16-byte-aligned rows, for the block writes and the per-lane row loads
+    // below.
     int rowLength =
         intel::getSubGroupTransposeRowLength(threadsPerWarp, bytesPerElement);
     Type offsetType = getTypeConverter()->getIndexType();
@@ -362,10 +362,11 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
         b.gep(ptrType, elementType, smemBase, ValueRange{subGroupOffset},
               LLVM::GEPNoWrapFlags::inbounds);
     Value base = subGroupBasePtr;
-    // Lane `l` stores element `l` of each row, and the sub-group synchronizes
-    // so the per-lane row loads see every lane's stores. Sub-group block writes
-    // need 16-byte-aligned rows, which the padded pitch of
-    // getSubGroupTransposeRowLength does not give.
+    // IGC rejects SIMD32 block writes on 32-byte GRF targets. Lane `l` then
+    // stores element `l` of the row itself, as the block write would. Either
+    // way the sub-group synchronizes so the per-lane row loads see every lane's
+    // stores (#9244).
+    bool useBlockWrite = intel::supportsSubGroupBlockIO(mod);
     auto subGroupBarrier = [&] {
       spirv::ControlBarrierOp::create(
           rewriter, loc, spirv::Scope::Subgroup, spirv::Scope::Subgroup,
@@ -374,10 +375,14 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     };
     // Store in matrix, transposed
     for (Value val : inVals) {
-      Value lanePtr =
-          b.gep(base.getType(), elementType, base, ValueRange{subGroupLocalId},
-                LLVM::GEPNoWrapFlags::inbounds);
-      b.store(val, lanePtr, bytesPerElement);
+      if (useBlockWrite) {
+        TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
+      } else {
+        Value lanePtr =
+            b.gep(base.getType(), elementType, base,
+                  ValueRange{subGroupLocalId}, LLVM::GEPNoWrapFlags::inbounds);
+        b.store(val, lanePtr, bytesPerElement);
+      }
       base = b.gep(base.getType(), elementType, base,
                    ArrayRef<LLVM::GEPArg>{rowLength},
                    LLVM::GEPNoWrapFlags::inbounds);
@@ -409,13 +414,12 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     VectorType vecType = vec_ty(elementType, vecLoadWidth);
     assert(threadsPerWarp % vecLoadWidth == 0 &&
            "Column must be loadable with N loads");
-    // The row pitch only guarantees the per-lane row loads 4-byte alignment, or
-    // 8-byte for 8-byte elements (scratch buffers start 128-byte aligned).
-    // State it, rather than let LLVM assume the vector type's natural
-    // alignment of 16 to 128 bytes: with the former 17- and 34-byte rows of 8-
-    // and 16-bit elements, that over-claim read wrong data on CRI, PVC and BMG
-    // (#8749).
-    unsigned loadAlignment = std::max(4u, bytesPerElement);
+    // The row pitch guarantees the per-lane row loads 16-byte alignment
+    // (scratch buffers start 128-byte aligned). State it, rather than let LLVM
+    // assume the vector type's natural alignment of up to 128 bytes: with the
+    // former 17- and 34-byte rows of 8- and 16-bit elements, that over-claim
+    // read wrong data on CRI, PVC and BMG (#8749).
+    unsigned loadAlignment = 16;
     assert((rowLength * bytesPerElement) % loadAlignment == 0 &&
            "Row pitch must keep the per-lane loads aligned");
     for (unsigned i = 0; i < rowsPerThread; ++i) {
