@@ -1043,11 +1043,14 @@ run_sglang_attention_tests() {
   # against HF-style torch references, and is the only thing here that covers
   # get_num_kv_splits_triton. sglang-test-fix.patch makes it device-agnostic.
   # test_fp4_indexer.py is left out: it imports sgl_kernel, which is not installed.
+  # test_compute_position.py is added by sglang-test-fix.patch: no SGLang test
+  # checks compute_position_kernel.
   TRITON_TEST_SUITE=sglang_attention \
     run_pytest_command -vvv \
       test/registered/attention/test_create_kvindices.py \
       test/registered/attention/test_triton_attention_kernels.py \
-      test/registered/attention/unittests/dense/test_triton.py
+      test/registered/attention/unittests/dense/test_triton.py \
+      test/registered/kernels/ops/attention/test_compute_position.py
 }
 
 run_sglang_quant_tests() {
@@ -1151,10 +1154,12 @@ run_sglang_memory_tests() {
 
   enter_sglang_test_env
   # Paged KV allocator kernels (alloc_extend_kernel, alloc_decode_kernel) against
-  # a scalar oracle. sglang-test-fix.patch makes the test device-agnostic.
+  # a scalar oracle. sglang-test-fix.patch makes the test device-agnostic, and
+  # adds test_write_req_to_token_pool.py: no SGLang test checks that kernel.
   TRITON_TEST_SUITE=sglang_memory \
     run_pytest_command -vvv \
-      test/registered/kernels/ops/memory/test_paged_allocator.py
+      test/registered/kernels/ops/memory/test_paged_allocator.py \
+      test/registered/kernels/ops/memory/test_write_req_to_token_pool.py
 }
 
 run_sglang_diffusion_tests() {
@@ -1165,10 +1170,13 @@ run_sglang_diffusion_tests() {
   enter_sglang_test_env
   # Wan causal-VAE cache kernels (Wan2.2 VAE encode/decode).
   # Only these tests of test_layout.py: the rest of the file covers CUDA-only kernels.
+  # Wan DiT RoPE: test_rotary_embedding.py is added by sglang-test-fix.patch, as
+  # no SGLang test checks _rotary_embedding_kernel.
   TRITON_TEST_SUITE=sglang_diffusion \
     run_pytest_command -vvv \
       test/registered/kernels/ops/diffusion/test_layout.py::test_cat_pad_channels_last_3d_bitwise \
-      test/registered/kernels/ops/diffusion/test_layout.py::test_dup_up3d_add_bitwise
+      test/registered/kernels/ops/diffusion/test_layout.py::test_dup_up3d_add_bitwise \
+      test/registered/kernels/ops/diffusion/test_rotary_embedding.py
 }
 
 run_sglang_e2e_tests() {
@@ -1178,9 +1186,9 @@ run_sglang_e2e_tests() {
 
   enter_sglang_test_env
   # The only suite that runs a real forward pass, so the only one that reaches
-  # compute_position_kernel and write_req_to_token_pool_triton: every other suite
-  # builds ForwardBatch directly and passes positions in by hand. Launches a
-  # server and downloads weights, unlike the kernel suites.
+  # compute_position_kernel and write_req_to_token_pool_triton through the
+  # serving path; their values are checked in the attention and memory suites.
+  # Launches a server and downloads weights, unlike the kernel suites.
   TRITON_TEST_SUITE=sglang_e2e \
     run_pytest_command -vvv \
       test/registered/xpu/test_xpu_basic.py

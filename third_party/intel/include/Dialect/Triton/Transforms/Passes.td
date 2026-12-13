@@ -29,7 +29,8 @@ def TritonRewriteTensorDescriptorToPointer : Pass</*cli-arg*/"triton-intel-rewri
            "keep native descriptor gathers only in the measured tile classes">,
   ];
 
-  let dependentDialects = ["mlir::triton::TritonDialect"];
+  let dependentDialects = ["mlir::triton::TritonDialect", "mlir::scf::SCFDialect",
+                           "mlir::arith::ArithDialect"];
 }
 
 def TritonIntelRemoveMasks

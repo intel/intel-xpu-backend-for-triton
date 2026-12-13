@@ -12,7 +12,8 @@ constexpr unsigned invalidSize = -1;
 unsigned allocationAnalysisScratchSizeFn(gpu::ConvertLayoutOp convertLayout) {
   RankedTensorType srcTy = convertLayout.getSrc().getType();
   RankedTensorType dstTy = convertLayout.getResult().getType();
-  if (gpu::intel::cvtIsSubGroupShuffle(srcTy, dstTy))
+  if (gpu::intel::cvtIsSubGroupShuffle(srcTy, dstTy,
+                                       gpu::intel::isLTS(convertLayout)))
     return 0;
   // A forced warp shuffle is never lowered through SLM; leave its sizing to
   // the default analysis.

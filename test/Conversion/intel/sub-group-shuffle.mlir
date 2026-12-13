@@ -402,3 +402,55 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     tt.return %0 : tensor<32xf16, #ttg.slice<{dim = 1, parent = #blocked1}>>
   }
 }
+
+// -----
+
+// Registers >= lanes on an LTS driver: still a sub-group shuffle (only fewer registers than lanes is affected).
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 1], warpsPerCTA = [2, 1], order = [0, 1]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 1], order = [0, 1]}>
+#sliced = #ttg.slice<{dim = 1, parent = #blocked}>
+#sliced1 = #ttg.slice<{dim = 1, parent = #blocked1}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.is_lts} {
+  // CHECK-LABEL:     llvm.func spir_kernelcc @test_non_sliced_multi_register_multi_warp_lts
+  // CHECK-COUNT-64:    llvm.call spir_funccc @_Z17sub_group_shuffleij
+  tt.func @test_non_sliced_multi_register_multi_warp_lts(%arg0: tensor<128xi32, #sliced>) -> tensor<128xi32, #sliced1> {
+    %0 = ttg.convert_layout %arg0 : tensor<128xi32, #sliced> -> tensor<128xi32, #sliced1>
+    tt.return %0 : tensor<128xi32, #sliced1>
+  }
+}
+
+// -----
+
+// Fewer registers than sub-group lanes (16 elements, sub-group size 32): on an
+// LTS driver the IGC miscompiles the shuffle, so the conversion goes through
+// shared memory.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 8], order = [1, 0]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.is_lts} {
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_fewer_registers_than_lanes_lts(
+  // CHECK-NOT:       llvm.call spir_funccc @_Z17sub_group_shuffle
+  tt.func @test_fewer_registers_than_lanes_lts(%arg0: tensor<16x1xi32, #blocked>) -> tensor<16x1xi32, #blocked1> {
+    %0 = ttg.convert_layout %arg0 : tensor<16x1xi32, #blocked> -> tensor<16x1xi32, #blocked1>
+    tt.return %0 : tensor<16x1xi32, #blocked1>
+  }
+}
+
+// -----
+
+// The same conversion on a non-LTS driver is still a sub-group shuffle.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 8], order = [1, 0]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_fewer_registers_than_lanes(
+  // CHECK:           llvm.call spir_funccc @_Z17sub_group_shuffleij(
+  tt.func @test_fewer_registers_than_lanes(%arg0: tensor<16x1xi32, #blocked>) -> tensor<16x1xi32, #blocked1> {
+    %0 = ttg.convert_layout %arg0 : tensor<16x1xi32, #blocked> -> tensor<16x1xi32, #blocked1>
+    tt.return %0 : tensor<16x1xi32, #blocked1>
+  }
+}

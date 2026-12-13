@@ -22,9 +22,15 @@ std::optional<SubGroupReinterpretPackInfo>
 getSubGroupReinterpretPackInfo(MLIRContext *ctx,
                                const LinearLayout &conversion);
 
+/// Return whether the module enclosing `op` (or `op` itself, if it is a module)
+/// is compiled for an LTS driver.
+bool isLTS(Operation *op);
 /// Return whether the layout conversion from `srcTy` to `dstTy` can be
-/// performed as a sub-group shuffle.
-bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy);
+/// performed as a sub-group shuffle. `targetsLTS` is whether the module targets
+/// an LTS driver (see `isLTS`); every caller of one conversion must pass the
+/// same value, so that allocation, cost model and lowering agree.
+bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy,
+                          bool targetsLTS);
 /// Return whether the layout conversion from `srcTy` to `dstTy` can be
 /// performed as a sub-group transpose through local memory.
 bool cvtIsSubGroupTranspose(RankedTensorType srcTy, RankedTensorType dstTy);
