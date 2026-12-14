@@ -2265,8 +2265,7 @@ def test_volatile_load_sees_store_from_other_program(cache_modifier, BLOCK, MASK
         assert ops & l1uc and ops & l3c, f"volatile load not L1UC_L3C: {load}"
 
 
-# `bitcast <N x i1> to iN` with N < 8: what LLVM folds the OR over a thread's elements into.
-# A bitcast of i1 lanes to a sub-byte integer, and a call of a sub-byte `ctpop`: IGC crashes on both (#9270).
+# A sub-byte bitcast of i1 lanes and a sub-byte `ctpop` call: the forms IGC fails on (#9270).
 _SUB_BYTE_I1_BITCAST = re.compile(r"bitcast <\d+ x i1> %[\w.]+ to (i[2-7]\b|<\d+ x i[2-7]>)")
 _SUB_BYTE_CTPOP_CALL = re.compile(r"call [^\n]*@llvm\.ctpop\.(v\d+)?i[2-7]\(")
 # XPU device-side asserts abort the process: SIGABRT on POSIX; on Windows STATUS_STACK_BUFFER_OVERRUN, or
@@ -2290,16 +2289,17 @@ def _xor_combine_9270(a, b):
     return a ^ b
 
 
+@triton.jit
+def _and_combine_9270(a, b):
+    return a & b
+
+
 @pytest.mark.parametrize("hot", [[], [0], [1], [0, 1], [-1]])
 @pytest.mark.parametrize("block", [64, 128, 256])
-@pytest.mark.parametrize("op", ["or", "xor"])
+@pytest.mark.parametrize("op", ["or", "xor", "and"])
 def test_regression_9270_bool_reduce_per_thread(op, block, hot, device):
-    """An `|` or `^` reduction of an int16 compare at BLOCK // 32 elements per thread. At two elements, LLVM folds a
-    thread's part of the `|` into `icmp ne (bitcast <2 x i1> to i2), 0`, and of the `^` into
-    `trunc (ctpop (bitcast <2 x i1> to i2)) to i1`. At four, the `^` reads lane 0 of a `bitcast <4 x i1> to <2 x i2>`
-    the same way. IGC crashes on these bitcasts and on a sub-byte `ctpop` ("Floating point exception", #9270), so the
-    backend rewrites them onto the i1 lanes. At eight elements no sub-byte type forms. `hot` lists the elements over
-    the bound: the first thread's first two elements, alone and together, and the last element.
+    """An `|`, `^` or `&` reduction of an int16 compare at BLOCK // 32 elements per thread: 2, 4 or 8. `hot` lists
+    the elements over the bound: the first thread's first two elements, alone and together, and the last element.
     """
     _skip_without_sub_group_size_32()
 
@@ -2309,15 +2309,17 @@ def test_regression_9270_bool_reduce_per_thread(op, block, hot, device):
         x = tl.load(x_ptr + offs)
         if OP == "or":
             r = tl.reduce(x > 100, 0, _or_combine_9270)
-        else:
+        elif OP == "xor":
             r = tl.reduce(x > 100, 0, _xor_combine_9270)
+        else:
+            r = tl.reduce(x <= 100, 0, _and_combine_9270)
         tl.store(out_ptr, r.to(tl.int32))
 
     x = torch.zeros(block, dtype=torch.int16, device=device)
     x[hot] = 101
     out = torch.full((1, ), -1, dtype=torch.int32, device=device)
     compiled = kernel[(1, )](x, out, BLOCK=block, OP=op, num_warps=1, warp_size=32)
-    assert out.item() == (int(len(hot) > 0) if op == "or" else len(hot) % 2)
+    assert out.item() == {"or": int(len(hot) > 0), "xor": len(hot) % 2, "and": int(not hot)}[op]
     per_thread = block // 32
     assert f"sizePerThread = [{per_thread}]" in compiled.asm["ttgir"], "the elements per thread changed"
     llir = compiled.asm["llir"]

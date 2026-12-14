@@ -4,7 +4,7 @@
 ; <const> (through extractelement for a vector) is rewritten onto the source i1
 ; lanes, so no sub-byte integer type reaches the SPIR-V translator. A bitcast
 ; with any other user is replaced by its value built from the lanes in i8, so
-; no bitcast from i1 lanes is left.
+; no sub-byte bitcast from i1 lanes is left.
 
 ; "any of the first two lanes set": icmp ne <lane0>, 0 lowers to
 ; not((not bit0) and (not bit1)), i.e. bit0 or bit1, over the source i1 lanes.
@@ -196,6 +196,14 @@ define i1 @scalar_compare_with_value_from_lanes(<3 x i1> %bits, i3 %x) {
   %bc = bitcast <3 x i1> %bits to i3
   %eq = icmp eq i3 %bc, %x
   ret i1 %eq
+}
+
+; A bitcast with no users is erased too.
+; CHECK-LABEL: @unused_bitcast_erased
+define void @unused_bitcast_erased(<2 x i1> %bits) {
+; CHECK-NEXT:  ret void
+  %bc = bitcast <2 x i1> %bits to i2
+  ret void
 }
 
 ; A scalar of 8 bits or more is not a sub-byte type and is left untouched.

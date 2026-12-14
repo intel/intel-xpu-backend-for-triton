@@ -122,12 +122,13 @@ void expandSubByteBitReverse(Module &module) {
   }
 }
 
-// IGC 2.42.6 and 2.45 crash on `llvm.ctpop.i2`, which LLVM forms for an `^`
-// over the i1 elements a thread holds:
-// `trunc (ctpop (bitcast <2 x i1> to i2)) to i1` (#9270). Widen every sub-byte
-// ctpop through i32:
+// IGC does not compile OpBitCount on an integer narrower than 8 bits. LLVM
+// forms `ctpop.i2` for an `^` over the i1 elements a thread holds (#9270).
+// Widen every sub-byte ctpop through i32:
 //   zext iN -> i32; ctpop.i32; trunc i32 -> iN
 // Handles scalar iN and <K x iN> vectors uniformly.
+// TODO(#9280): remove once the IGC versions CI uses compile a sub-byte
+// OpBitCount.
 void expandSubByteCtpop(Module &module) {
   SmallVector<CallInst *> calls;
 
@@ -212,35 +213,30 @@ static Value *buildSubByteFromLanes(IRBuilder<> &builder, Value *bits,
   return vec;
 }
 
-// Eliminate sub-byte integer types (iN, N<8, N!=4) before SPIR-V translation.
+// Remove every `bitcast <K x i1> to iN` and `to <M x iN>` with N < 8. LLVM
+// forms them when it folds a reduction over the i1 elements a thread holds (an
+// any/all over a comparison, a tensor `tt.assert` condition, an `^`). IGC
+// crashes on many of them: 2.42.6 on `<2 x i1>` to `i2` (#9270; fixed in IGC
+// commit 72b4af8a95, v2.43.0), and 2.42.6 and 2.45 on `<M x i2>` and
+// `<M x i3>` results and on an `i2` or `i3` whose value reaches a `ctpop`
+// (#9280).
 //
-// Such types would require SPV_INTEL_arbitrary_precision_integers to be
-// represented as OpTypeInt in SPIR-V, but IGC does not support that extension.
-// They appear when the LLVM optimizer packs several i1 lanes (e.g. the results
-// of a vector fcmp) into a narrow integer via `bitcast <K x i1> to <M x iN>`,
-// reads a lane back with extractelement, and tests it against a constant with
-// icmp -- the shape of an "any/all over a comparison" reduction.
+// - If every user is `icmp eq/ne <const>`, through a constant-index
+//   extractelement for a vector, the compares are rewritten onto the i1 lanes
+//   and no sub-byte type is left. Lane j of the result is source lanes
+//   [j*N, j*N + N), bit i from lane j*N + i (little-endian). `lane == C` is
+//   the AND over those lanes, each negated where C has a 0 bit, and `ne` is
+//   its negation.
+// - Otherwise the bitcast is replaced by its value built from the lanes in i8
+//   (zext, shl, or) and truncated to iN. The iN stays, but no sub-byte bitcast
+//   from i1 lanes is left.
 //
-// LLVM also folds an OR over the i1 elements a thread holds (a tensor
-// `tt.assert` condition, an `|` reduction) into
-// `icmp ne (bitcast <N x i1> to iN), 0`. The scalar is one lane. IGC 2.42.6
-// crashes on it: its PromoteSubByte pass widens the `<2 x i1>` to `<2 x i8>`
-// but keeps the i2, and InstCombine then divides by zero on the illegal bitcast
-// (#9270). Fixed in IGC commit 72b4af8a95 (v2.43.0).
-//
-// Rewrite the whole `bitcast -> extractelement -> icmp eq/ne <const>` chain
-// (without the extractelement for a scalar) onto the source i1 lanes so no
-// sub-byte integer type is ever created. Lane j of the <M x iN> value aliases
-// source i1 lanes [j*N, j*N + N); on little-endian (SPIR-V targets) bit i of
-// the lane is source lane j*N + i. `lane == C` is thus the AND over those bits
-// of (bit == the corresponding bit of C), built from i1 and/not; `ne` negates
-// the result.
-//
-// A bitcast with any other user, such as the `ctpop` LLVM forms for an `^`
-// over a thread's elements, is replaced by its value built from the same bits
-// in i8 and truncated to iN. The value keeps its sub-byte type, but no bitcast
-// from i1 lanes is left: IGC 2.45 still crashes on one that feeds a `ctpop`.
+// TODO(#9280): remove once the IGC versions CI uses compile these bitcasts.
 void expandSubByteVectorBitcast(Module &module) {
+  // The lane order above assumes the little-endian layout of SPIR-V targets.
+  if (!module.getDataLayout().isLittleEndian())
+    return;
+
   SmallVector<BitCastInst *> bitcasts;
 
   for (auto &func : module)
@@ -296,8 +292,6 @@ void expandSubByteVectorBitcast(Module &module) {
       bc->eraseFromParent();
       continue;
     }
-    if (rewrites.empty())
-      continue;
 
     for (const Rewrite &r : rewrites) {
       uint64_t cst = cast<ConstantInt>(r.cmp->getOperand(1))->getZExtValue();
@@ -544,8 +538,8 @@ void postProcessLLVMIR(llvm::Module &mod) {
   expandSubByteBitReverse(mod);
   expandSubByteBitwiseAnd(mod);
 
+  // IGC fails on sub-byte bitcasts of i1 vectors and on a sub-byte `ctpop`.
   expandSubByteVectorBitcast(mod);
-  // IGC also crashes on a sub-byte `ctpop` (#9270).
   expandSubByteCtpop(mod);
 
   // IGC and LLVM disagree on the memory layout of `<N x i1>`.
