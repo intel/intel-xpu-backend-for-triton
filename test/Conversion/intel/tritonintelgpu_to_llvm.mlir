@@ -150,11 +150,13 @@ module attributes {"ttg.threads-per-warp" = 16 : i32, "ttg.num-warps" = 4 : i32}
 
 module attributes {"ttg.threads-per-warp" = 16 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @warp_barrier
+  // LLVM-LABEL: @warp_barrier
   tt.func public @warp_barrier() {
-    // CHECK: [[EXEC:%.*]] = llvm.mlir.constant(3 : i32) : i32
-    // CHECK-NEXT: [[MEM:%.*]] = llvm.mlir.constant(3 : i32) : i32
-    // CHECK-NEXT: [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
-    // CHECK-NEXT: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[EXEC]], [[MEM]], [[SEM]]) {convergent, no_unwind, will_return} : (i32, i32, i32) -> ()
+    // CHECK: triton_gen.barrier {mem_fence = Local}
+    // LLVM: [[EXEC:%.*]] = llvm.mlir.constant(2 : i32) : i32
+    // LLVM-NEXT: [[MEM:%.*]] = llvm.mlir.constant(2 : i32) : i32
+    // LLVM-NEXT: [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // LLVM-NEXT: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[EXEC]], [[MEM]], [[SEM]]) {convergent, no_unwind, will_return} : (i32, i32, i32) -> ()
     ttg.barrier warp local
     // CHECK-NEXT: llvm.return
     tt.return
