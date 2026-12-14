@@ -192,8 +192,7 @@ programIdStepsAllowRelayout(tt::DescriptorLoadOp op,
 // For values the contract says nothing about - the load/store index - use
 // isDescriptorIndexAligned instead, which refuses an unknown divisibility.
 static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
-                                Value v, unsigned divisor,
-                                bool trustUnknown = true) {
+                                Value v, unsigned divisor) {
   if (divisor == 1)
     return true;
   if (matchPattern(v, m_Constant()))
@@ -201,8 +200,6 @@ static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
   const tt::AxisInfo *info = axisInfo.getAxisInfo(v);
   int64_t div = info ? info->getDivisibility(0) : 1;
   if (div == 1) {
-    if (!trustUnknown)
-      return false;
     LDBG("Divisibility unknown; trusting the target make_tensor_descriptor "
          "alignment contract for runtime value (divisor="
          << divisor << "): " << v);
@@ -214,12 +211,10 @@ static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
 // Batch dimensions contribute to the base both through descriptor indices and
 // through layout offsets for dimensions retained in the result.
 template <typename OpType>
-static bool
-areDescriptorBatchStridesAligned(OpType op, RankedTensorType tensorType,
-                                 const tt::intel::DescriptorDefinitions &defs,
-                                 unsigned shapeRank,
-                                 tt::intel::ModuleAxisInfoAnalysis &axisInfo,
-                                 unsigned alignment, bool trustUnknown) {
+static bool areDescriptorBatchStridesAligned(
+    OpType op, RankedTensorType tensorType,
+    const tt::intel::DescriptorDefinitions &defs, unsigned shapeRank,
+    tt::intel::ModuleAxisInfoAnalysis &axisInfo, unsigned alignment) {
   unsigned tensorRank = tensorType.getRank();
   unsigned descRank = op.getDesc().getType().getBlockType().getRank();
   unsigned elementWidth =
@@ -236,8 +231,8 @@ areDescriptorBatchStridesAligned(OpType op, RankedTensorType tensorType,
         tt::intel::isConstant(op.getIndices()[d], 0))
       continue;
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp m) {
-          return isDescriptorAligned(axisInfo, m.getStrides()[d], strideDivisor,
-                                     trustUnknown);
+          return isDescriptorAligned(axisInfo, m.getStrides()[d],
+                                     strideDivisor);
         }))
       return false;
   }
@@ -420,25 +415,9 @@ private:
     // strides to preserve its 4-byte alignment independently of row pitch.
     constexpr unsigned baseAlignment = 4;
     if (!areDescriptorBatchStridesAligned(op, tensorType, defs, rank,
-                                          axisInfoAnalysis, baseAlignment,
-                                          true)) {
+                                          axisInfoAnalysis, baseAlignment)) {
       LDBG("Batch stride is not " << baseAlignment << "-byte aligned: " << *op);
       return;
-    }
-
-    // With relaxed pitch and compensation, conservatively preserve the largest
-    // packed read granule. CRI skips this guard because it needs no base
-    // compensation.
-    if (rank > 2 && ttgi::get2DBlockIOPitchAlignment(op) == 4 &&
-        ttgi::needs2DBlockIOAlignmentCompensation(op)) {
-      if (!defs.allSatisfy([&](tt::MakeTensorDescOp d) {
-            return isDescriptorAligned(axisInfoAnalysis, d.getBase(), 8, false);
-          }) ||
-          !areDescriptorBatchStridesAligned(op, tensorType, defs, rank,
-                                            axisInfoAnalysis, 8, false)) {
-        LDBG("Compensated base may not preserve packed alignment: " << *op);
-        return;
-      }
     }
 
     if (!satisfies2DBlockReadAlignment(op, axisInfoAnalysis)) {

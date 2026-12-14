@@ -1,9 +1,9 @@
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-materialize-block-pointer | FileCheck %s
 
 #blocked1d = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_2d_block_io, ttig.2d_block_io_pitch_alignment = 4 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 4 : i32, ttig.2d_block_io_pitch_alignment = 4 : i32} {
   // CHECK-LABEL: @xe3p_reshape_pitch
-  tt.func @xe3p_reshape_pitch(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %v: tensor<64xf16, #blocked1d>) {
+  tt.func @xe3p_reshape_pitch(%base: !tt.ptr<f16> {tt.divisibility = 4 : i32}, %v: tensor<64xf16, #blocked1d>) {
     %idx = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32, #blocked1d>
     %width = arith.constant dense<32> : tensor<64xi32, #blocked1d>
     %stride = arith.constant dense<2540> : tensor<64xi32, #blocked1d>
@@ -21,7 +21,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
-// COM: A 4-byte logical base can use legacy base compensation.
+// COM: Materialization accepts a 4-byte logical base for legacy compensation.
 #blocked1d = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: @legacy_reshape_base_alignment
