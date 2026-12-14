@@ -10,8 +10,6 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Intrinsics.h"
-#include <type_traits>
-#include <utility>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -301,33 +299,6 @@ getMmaOperands(Location loc, ConversionPatternRewriter &rewriter, int batch,
           llvm::to_vector(accumulators.slice(offset, numMmaRets))};
 }
 
-// TODO (akhilgoe): LLVM added an optional `kind` attribute to nvvm.mma.sync and
-// a matching getIntrinsicID parameter. This is similar to
-// 499fef53942f7b879700e3e8e4518cb2d77aaadc. Drop this fallback in the next
-// update. Keeping this now to avoid breaking current and future builds with
-// different LLVM versions.
-template <typename OpT, typename = void> struct HasMmaKind : std::false_type {};
-template <typename OpT>
-struct HasMmaKind<OpT, std::void_t<decltype(std::declval<OpT &>().getKind())>>
-    : std::true_type {};
-
-template <typename OpT>
-static llvm::Intrinsic::ID getMmaIntrinsicID(OpT mma, ArrayRef<int64_t> shape) {
-  if constexpr (HasMmaKind<OpT>::value)
-    return OpT::getIntrinsicID(shape[0], shape[1], shape[2], mma.getB1Op(),
-                               mma.getIntOverflowBehavior(), mma.getKind(),
-                               mma.getLayoutA(), mma.getLayoutB(),
-                               *mma.getMultiplicandAPtxType(),
-                               *mma.getMultiplicandBPtxType(),
-                               mma.accumPtxType(), mma.resultPtxType());
-  else
-    return OpT::getIntrinsicID(shape[0], shape[1], shape[2], mma.getB1Op(),
-                               mma.getIntOverflowBehavior(), mma.getLayoutA(),
-                               mma.getLayoutB(), *mma.getMultiplicandAPtxType(),
-                               *mma.getMultiplicandBPtxType(),
-                               mma.accumPtxType(), mma.resultPtxType());
-}
-
 static void declareConvergentMma(Operation *mma, llvm::Intrinsic::ID intrinsic,
                                  ConversionPatternRewriter &rewriter) {
   // The pinned LLVM MMA intrinsics omit convergence. Their typed NVVM ops
@@ -341,7 +312,10 @@ static void declareConvergentMma(Operation *mma, llvm::Intrinsic::ID intrinsic,
 
 static void declareConvergentMma(NVVM::MmaOp mma, ArrayRef<int64_t> shape,
                                  ConversionPatternRewriter &rewriter) {
-  auto intrinsic = getMmaIntrinsicID(mma, shape);
+  auto intrinsic = NVVM::MmaOp::getIntrinsicID(
+      shape[0], shape[1], shape[2], mma.getB1Op(), mma.getIntOverflowBehavior(),
+      mma.getLayoutA(), mma.getLayoutB(), *mma.getMultiplicandAPtxType(),
+      *mma.getMultiplicandBPtxType(), mma.accumPtxType(), mma.resultPtxType());
   declareConvergentMma(mma.getOperation(), intrinsic, rewriter);
 }
 
