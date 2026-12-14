@@ -11,10 +11,13 @@ import sysconfig
 from triton import knobs
 
 
-def _find_cxx() -> tuple[str, bool]:
+def _find_cxx(use_sycl_compiler: bool) -> tuple[str, bool]:
     """The C++ compiler to build with, and whether it is the SYCL compiler."""
     csycl = knobs.intel.sycl_compiler and shutil.which(knobs.intel.sycl_compiler)
     csycl = csycl or shutil.which("icpx") or shutil.which("dpclang++")
+    if not use_sycl_compiler:
+        # The caller asked for the host C++ compiler: a SYCL compiler adds its own SYCL to the build.
+        csycl = None
     cxx = os.environ.get("CXX")
     cxx = cxx and shutil.which(cxx)
     if not cxx:
@@ -32,10 +35,10 @@ def _is_msvc(cxx: str) -> bool:
 
 
 def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_dirs: list[str], libraries: list[str],
-           ccflags: list[str]) -> str:
+           ccflags: list[str], use_sycl_compiler: bool = True) -> str:
     if impl := knobs.build.impl:
         return impl(name, src, srcdir, library_dirs, include_dirs, libraries)
-    cxx, is_sycl = _find_cxx()
+    cxx, is_sycl = _find_cxx(use_sycl_compiler)
     so = os.path.join(srcdir, f"{name}{sysconfig.get_config_var('EXT_SUFFIX')}")
     scheme = sysconfig.get_default_scheme()
     # Debian's custom scheme, see `triton.runtime.build._build`.

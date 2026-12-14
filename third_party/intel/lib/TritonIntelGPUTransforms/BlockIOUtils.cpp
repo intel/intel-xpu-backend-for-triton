@@ -55,8 +55,8 @@ bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
 // getFinalValue now stops at such an argument, and the dataflow analysis -
 // which trusts tt.divisibility hints - must still agree; being a conjunction it
 // can only refuse more. isDivisible is kept rather than replaced because
-// it also refuses a nested-loop induction variable that the analysis would
-// admit, so dropping it would widen the gate; it is not kept for soundness.
+// it also refuses forms the analysis would admit (an arith.shli, for one), so
+// dropping it would widen the gate; it is not kept for soundness.
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                               Value v, unsigned divisor) {
   // Note for future callers: an unknown divisibility is reported as 1, so
@@ -254,10 +254,20 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   // We already get the basic tile shape in packing values.
   // To increase the tile shape along each lane dimension.
   bool vnni = false;
+  bool lanesSpanRows = false;
   for (const std::vector<int> &base : basesOfLane) {
     if (!validateBase(base))
       break; // break if the lane bases are not trivial.
     int dim = getFirstNonZeroDim(base);
+    // Only non-interleaved lane tile growth is supported: grow the entire
+    // fast-changing dimension first, then grow the row dimension without
+    // returning to the first dimension. For example, column-row-column lane
+    // bits can describe a dense tile, but do not match block IO's delivery
+    // order. The per-dimension stride and density checks below do not reject
+    // that interleaving, so check the dimension order explicitly here.
+    if (dim == fastChangeDim && lanesSpanRows)
+      return BlockIOTileSizeInfo::unknown();
+    lanesSpanRows |= dim != fastChangeDim;
     if (tileShape[dim] != base[dim]) {
       if (numElemPerPackedVal == 1) {
         // There is no register packing yet.
@@ -1566,9 +1576,9 @@ std::optional<RowLimitMaskInfo> matchRowLimitMask(Value mask, Value other,
 
 /// Whether \p v is a multiple of \p divisor: a constant by its value, a null
 /// one being a bare `arange`'s zero base. A scalar needs both checks, as in
-/// `isDescriptorIndexAligned`: the dataflow analysis trusts `tt.divisibility`
-/// hints, and `isDivisible` refuses some induction variables the analysis
-/// admits, so the conjunction only refuses more than either alone.
+/// `isDescriptorIndexAligned`: `isDivisible` refuses some forms the analysis
+/// admits (an `arith.shli`, for one), so the conjunction only refuses more
+/// than either alone.
 static bool
 isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
                      triton::intel::ModuleAxisInfoAnalysis &axisInfo) {

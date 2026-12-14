@@ -4,7 +4,6 @@ import json
 import re
 import sys
 import hashlib
-import shutil
 import ctypes
 import subprocess
 import sysconfig
@@ -27,6 +26,9 @@ from triton.backends.driver import DriverBase, TensorDescABI, decompose_descript
 from triton.backends.driver import expand_signature, get_kernel_argument_layout, wrap_handle_tensordesc_impl
 from . import native
 from .errors import IntelGPUError
+from .sycl_runtime import _soname, _sycl_header_version, find_sycl
+# Re-exported: callers look the finders up in the driver.
+from .sycl_runtime import find_sycl_dpclang, find_sycl_icpx  # noqa: F401
 
 # A hard-coded cache version that can be updated when we know that the cached file is invalid and
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
@@ -40,163 +42,6 @@ ARG_KERNEL = None
 ARG_TUPLE = None
 
 
-def _find_sycl_from_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The SYCL of the `icpx` on `PATH`: only the compiler knows where its runtime and headers are."""
-    include_dir = include_dir.copy()
-    icpx_path = shutil.which("icpx")
-    if not icpx_path:
-        return include_dir, []
-    compiler_root = os.path.abspath(f"{icpx_path}/../..")
-    include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-    return include_dir, [os.path.join(compiler_root, "lib")]
-
-
-def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The SYCL of the compiler under `ONEAPI_ROOT`, if the variable names an install that has one."""
-    include_dir = include_dir.copy()
-    oneapi_root = os.getenv("ONEAPI_ROOT")
-    if not oneapi_root:
-        return include_dir, []
-    # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
-    # installed here (a VTune-only install has no `compiler` directory at all). Check that both
-    # paths exist before returning them.
-    # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
-    compiler_root = os.path.join(oneapi_root, "compiler", "latest")
-    sycl_dir = os.path.join(compiler_root, "lib")
-    if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
-        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-        return include_dir, [sycl_dir]
-    if os.path.isdir(compiler_root):
-        # A compiler directory with only half of SYCL in it is not something a normal install
-        # leaves behind, and the SYCL found below may be a different version than the one
-        # meant to be used, so do not skip it silently.
-        warnings.warn(
-            f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
-            "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
-            # Point at the caller of `find_sycl_icpx`, as before it called this function.
-            stacklevel=3,
-        )
-    return include_dir, []
-
-
-def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The SYCL of the `intel-sycl-rt` wheel, which PyTorch's XPU wheels depend on."""
-    include_dir = include_dir.copy()
-    try:
-        sycl_rt = importlib.metadata.metadata("intel-sycl-rt")
-    except importlib.metadata.PackageNotFoundError:
-        return include_dir, []
-
-    if sycl_rt.get("version", "0.0.0").startswith("2024"):
-        return include_dir, []
-
-    sycl_dirs = []
-    for f in importlib.metadata.files("intel-sycl-rt"):
-        # sycl/sycl.hpp and sycl/CL/sycl.hpp results in both folders
-        # being add: include and include/sycl.
-        if "sycl.hpp" in f.name:
-            include_dir += [str(f.locate().parent.parent.resolve())]
-        if any(map(lambda el: el in f.name, ("libsycl.so", "sycl.lib"))):
-            sycl_dir = f.locate().parent.resolve()
-            if os.name == "nt":
-                # for sycl8.dll loading on Windows
-                dll_path = sycl_dir.parent.joinpath("bin")
-                sycl_dirs.append(str(dll_path))
-                _ = os.add_dll_directory(str(dll_path))
-            sycl_dirs.append(str(sycl_dir))
-
-    return include_dir, sycl_dirs
-
-
-def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The first SYCL found among `icpx` on `PATH`, `ONEAPI_ROOT` and the `intel-sycl-rt` wheel."""
-    for finder in (_find_sycl_from_icpx, _find_sycl_from_oneapi_root):
-        found_include_dir, sycl_dirs = finder(include_dir)
-        if sycl_dirs:
-            return found_include_dir, sycl_dirs
-    return _find_sycl_from_wheel(include_dir)
-
-
-def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    include_dir = include_dir.copy()
-
-    if not shutil.which("pkg-config"):
-        return include_dir, []
-
-    dpclang = shutil.which(knobs.intel.sycl_compiler if knobs.intel.sycl_compiler else "dpclang++")
-    if dpclang is None:
-        return include_dir, []
-    cmd = [dpclang, "-E", "-dM", "-"]
-
-    major = None
-    try:
-        result = subprocess.run(cmd, input="", capture_output=True, text=True, check=True)
-        for line in result.stdout.splitlines():
-            if "__dpcpp_major__" in line:
-                # The line looks like: "#define __dpcpp_major__ 7"
-                parts = line.split()
-                if len(parts) >= 3:
-                    major = int(parts[-1])
-                    break
-    except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
-        return include_dir, []
-
-    if major is None:
-        return include_dir, []
-
-    package_name = f"sycl-dpcpp-{major}"
-    sycl_dirs = []
-    try:
-        cflags_I_res = subprocess.run(
-            ["pkg-config", "--cflags-only-I", package_name],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip().split()
-        include_dir += [flag[2:] for flag in cflags_I_res if flag.startswith("-I") and len(flag) > 2]
-
-        libs_L_res = subprocess.run(
-            ["pkg-config", "--libs-only-L", package_name],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip().split()
-        sycl_dirs = [flag[2:] for flag in libs_L_res if flag.startswith("-L") and len(flag) > 2]
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-
-    return include_dir, sycl_dirs
-
-
-def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """
-    Looks for the sycl library in known places.
-
-    Arguments:
-      include_dir: list of include directories to pass to compiler.
-
-    Returns:
-      enriched include_dir and libsycl.so location.
-
-    Raises:
-      AssertionError: if library was not found.
-    """
-
-    sycl_dirs = []
-    csycl = knobs.intel.sycl_compiler
-    if not csycl or csycl == "icpx":
-        include_dir, sycl_dirs = find_sycl_icpx(include_dir)
-    if len(sycl_dirs) == 0 and (not csycl or csycl.startswith("dpclang")):
-        include_dir, sycl_dirs = find_sycl_dpclang(include_dir)
-    if len(sycl_dirs) == 0:
-        raise AssertionError("sycl headers not found, please install `icpx` compiler, "
-                             "or provide `ONEAPI_ROOT` environment "
-                             "or install `intel-sycl-rt>=2025.0.0` wheel"
-                             "or instal `dpclang` compiler (experimental)")
-
-    return include_dir, sycl_dirs
-
-
 class CompilationHelper:
     _library_dir: list[str]
     _include_dir: list[str]
@@ -206,6 +51,7 @@ class CompilationHelper:
         self._library_dir = None
         self._include_dir = None
         self._libsycl_dir = None
+        self._use_sycl_compiler = None
         self.libraries = ['sycl', 'ze_loader']
 
     @property
@@ -220,7 +66,7 @@ class CompilationHelper:
         include_dir = [os.path.join(ze_root, "include")]
 
         library_dir = []
-        include_dir, self._libsycl_dir = find_sycl(include_dir)
+        include_dir, self._libsycl_dir, self._use_sycl_compiler = find_sycl(include_dir)
         if self._libsycl_dir:
             library_dir += self._libsycl_dir
         if os.name == "nt":
@@ -258,6 +104,11 @@ class CompilationHelper:
     def libsycl_dir(self) -> list[str]:
         self._compute_compilation_options_lazy
         return self._libsycl_dir
+
+    @cached_property
+    def use_sycl_compiler(self) -> bool:
+        self._compute_compilation_options_lazy
+        return self._use_sycl_compiler
 
 
 COMPILATION_HELPER = CompilationHelper()
@@ -449,33 +300,6 @@ class ExtensionUtils:
                 ctypes.windll.kernel32.FreeLibrary(handle)
 
 
-class SpirvProbeUtils:
-    """Ground-truth probe for whether a SPIR-V capability is accepted by the driver's own JIT."""
-
-    def __init__(self, cache_path: str):
-        self.shared_library = ctypes.PyDLL(cache_path)
-        self.shared_library.probe_spirv_module.restype = ctypes.py_object
-        self.shared_library.probe_spirv_module.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t)
-
-    def probe_spirv_module(self, device_id: int, spirv: bytes) -> bool | None:
-        return self.shared_library.probe_spirv_module(device_id, spirv, len(spirv))
-
-    if os.name != 'nt':
-
-        def __del__(self):
-            if hasattr(self, "shared_library"):
-                handle = self.shared_library._handle
-                self.shared_library.dlclose.argtypes = (ctypes.c_void_p, )
-                self.shared_library.dlclose(handle)
-    else:
-
-        def __del__(self):
-            if hasattr(self, "shared_library"):
-                handle = self.shared_library._handle
-                ctypes.windll.kernel32.FreeLibrary.argtypes = (ctypes.c_uint64, )
-                ctypes.windll.kernel32.FreeLibrary(handle)
-
-
 _VERSION_PATTERN = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:\+(\d+))?')
 
 
@@ -542,6 +366,14 @@ def get_hasher_common(eventless_submit: bool = True):
     # share the same cache entry and load an incompatible .so.
     if COMPILATION_HELPER.libsycl_dir:
         hasher.update(str(COMPILATION_HELPER.libsycl_dir).encode("utf-8"))
+        # The directory stays when the runtime in it is upgraded in place (`pip install -U`), but the
+        # helper is linked against one soname, so it must be rebuilt then.
+        for sycl_dir in COMPILATION_HELPER.libsycl_dir:
+            hasher.update(str(_soname(os.path.join(sycl_dir, "libsycl.so"))).encode("utf-8"))
+        # Releases of one SYCL major share a soname, and a runtime only runs code built against its
+        # own headers or older ones. So a helper must also be rebuilt when the headers change under
+        # the same directory and soname, e.g. when `intel-sycl-rt` is replaced by an older release.
+        hasher.update(str(_sycl_header_version(COMPILATION_HELPER.include_dir)).encode("utf-8"))
     if eventless_submit:
         hasher.update("eventless_submit=True".encode("utf-8"))
     return hasher
@@ -585,8 +417,19 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
                 else:
                     extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
 
-            so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
-                        COMPILATION_HELPER.libraries, ccflags=extra_compiler_args)
+            try:
+                so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
+                            COMPILATION_HELPER.libraries, ccflags=extra_compiler_args,
+                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
+            except RuntimeError as error:
+                if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
+                    raise
+                # Otherwise the error does not say why the SYCL compiler that is installed was not used.
+                raise RuntimeError(
+                    f"{error} A SYCL compiler such as icpx is not used for Triton's SYCL helpers: they are built "
+                    f"against the SYCL in {os.pathsep.join(COMPILATION_HELPER.libsycl_dir)}, which is not that "
+                    "compiler's own (Triton picks the SYCL that fits the runtime PyTorch links), so they need a "
+                    "host C++ compiler such as g++ or clang++.") from error
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
@@ -599,9 +442,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
         return SpirvUtils(cache_path)
     if name == 'extension_utils_impl':
         return ExtensionUtils(cache_path)
-    if name == 'spirv_probes_impl':
-        return SpirvProbeUtils(cache_path)
-    if name == 'proton_utils':
+    if name in ('spirv_probes_impl', 'proton_utils'):
         return cache_path
 
     return _load_module_from_path(name, cache_path)
