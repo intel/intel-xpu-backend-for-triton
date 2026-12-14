@@ -2084,8 +2084,10 @@ static int64_t getConvertCost(
 /// Compute the set of values in \p slice that are transitively used outside
 /// the slice (excluding uses by \p convertOp). Values used only within the
 /// slice are "slice-only" and don't contribute to rematerialization cost.
-static SetVector<Value> getNonSliceOnlyValues(const SetVector<Value> &slice,
-                                              ttg::ConvertLayoutOp convertOp) {
+static SetVector<Value>
+getNonSliceOnlyValues(const SetVector<Value> &slice,
+                      ttg::ConvertLayoutOp convertOp,
+                      const SetVector<Value> *movedBoundary = nullptr) {
   SetVector<Operation *> sliceOps;
   for (Value v : slice)
     if (Operation *op = v.getDefiningOp())
@@ -2096,6 +2098,10 @@ static SetVector<Value> getNonSliceOnlyValues(const SetVector<Value> &slice,
     for (auto &use : v.getUses()) {
       auto *user = use.getOwner();
       if (user == convertOp || sliceOps.contains(user))
+        continue;
+      // The outside uses of a moved boundary value are redirected to a convert
+      // of the new value, so they keep nothing of the old slice alive.
+      if (movedBoundary && movedBoundary->contains(v))
         continue;
       nonSliceOnlyValues.insert(v);
       break;
@@ -2136,8 +2142,11 @@ static unsigned getCostFactor(Value result, Attribute rematEncoding) {
 static bool isRematBeneficial(
     ttg::ConvertLayoutOp convertOp, const SetVector<Value> &slice,
     const DenseMap<Value, Attribute> &layout, int64_t newCvtCost,
-    DenseMap<std::pair<Type, Attribute>, int64_t> &convertCostCache) {
-  auto nonSliceOnlyValues = getNonSliceOnlyValues(slice, convertOp);
+    DenseMap<std::pair<Type, Attribute>, int64_t> &convertCostCache,
+    const SetVector<Value> *movedBoundary = nullptr,
+    bool *vetoedGatherLoad = nullptr) {
+  auto nonSliceOnlyValues =
+      getNonSliceOnlyValues(slice, convertOp, movedBoundary);
 
   SetVector<Operation *> sliceOps;
   for (Value v : slice)
@@ -2147,6 +2156,7 @@ static bool isRematBeneficial(
   int64_t convertLayoutCost = getConvertCost(
       convertOp.getSrc(), convertOp.getType().getEncoding(), convertCostCache);
   int64_t rematerialisationCost = newCvtCost;
+  bool duplicatesGatherLoad = false;
 
   for (Operation *op : sliceOps) {
     auto dialect = op->getDialect();
@@ -2177,6 +2187,33 @@ static bool isRematBeneficial(
     if (!isOpUsedOutsideSlice)
       continue;
 
+    // `block_io` makes a load look free to canBeRemat because a 2D block
+    // message would be shared with the original. When the new layout does not
+    // pass the 2D block tile validation the clone lowers to a gather and reads
+    // the tile a second time (issue #9092): keep the convert instead.
+    if (auto descLoad = dyn_cast<tt::DescriptorLoadOp>(op);
+        descLoad &&
+        op->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName())) {
+      Value result = descLoad.getResult();
+      auto loadTy = cast<RankedTensorType>(result.getType());
+      auto it = layout.find(result);
+      if (it != layout.end())
+        loadTy = loadTy.cloneWithEncoding(it->second);
+      auto enc = dyn_cast_if_present<ttg::DistributedEncodingTrait>(
+          loadTy.getEncoding());
+      unsigned rank = loadTy.getRank();
+      if (enc && rank >= 2 &&
+          !ttgi::validate2DBlockLoadTile(
+              enc.toLinearLayout(loadTy.getShape()), rank - 1,
+              loadTy.getElementTypeBitWidth(), loadTy,
+              op->hasAttr(
+                  ttgi::TritonIntelGPUDialect::getOneMatrixPerLoadAttrName()),
+              /*maskAxisInfo=*/nullptr, /*innerRowDimOnly=*/true)) {
+        duplicatesGatherLoad = true;
+        continue;
+      }
+    }
+
     if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp,
             ttgi::DescriptorGatherOp, ttg::LocalLoadOp>(op)) {
       for (Value result : op->getResults())
@@ -2198,7 +2235,16 @@ static bool isRematBeneficial(
     DBGS() << "  rematerialisation cost: " << rematerialisationCost << "\n";
   });
 
-  return convertLayoutCost >= rematerialisationCost;
+  bool beneficial = convertLayoutCost >= rematerialisationCost;
+  // Cloning a gather load is never worth it, whatever the cost model says. Tell
+  // the caller when that was the only thing standing in the way.
+  if (duplicatesGatherLoad) {
+    LDBG("  skipped rematerialization: duplicates a gather load");
+    if (vetoedGatherLoad)
+      *vetoedGatherLoad = beneficial;
+    return false;
+  }
+  return beneficial;
 }
 
 /// Check whether rematerializing \p slice with the target layouts in \p layout
@@ -2243,6 +2289,45 @@ static bool rematDegradesLoad(const SetVector<Value> &slice,
   }
 
   return false;
+}
+
+/// Collect the values of \p slice that are used outside it, when those are all
+/// small enough to convert back to their own layout for a few cents, so that
+/// the slice can be moved to the new layout rather than cloned next to the old
+/// one (\p cost receives what the converts cost). Returns false when the slice
+/// cannot be moved: it has control flow or an already rematerialized value, or
+/// a value that leaves it is too large (or the whole result is unused).
+static bool getMovableBoundary(
+    const SetVector<Value> &slice, const DenseMap<Value, Attribute> &layout,
+    const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
+    ttg::ConvertLayoutOp convertOp,
+    DenseMap<std::pair<Type, Attribute>, int64_t> &convertCostCache,
+    SetVector<Value> &boundary, int64_t &cost) {
+  // A boundary value this large would trade the clone for a bigger convert.
+  constexpr int64_t MaxBoundaryBytes = 1024;
+  if (!existingRemats.empty())
+    return false;
+  SetVector<Operation *> sliceOps;
+  for (Value v : slice) {
+    Operation *op = v.getDefiningOp();
+    if (!op || op->getNumRegions() != 0 && !isa<tt::ReduceOp>(op))
+      return false;
+    if (isa<scf::SCFDialect>(op->getDialect()))
+      return false;
+    sliceOps.insert(op);
+  }
+  for (Value v : slice) {
+    bool usedOutside = llvm::any_of(v.getUsers(), [&](Operation *user) {
+      return user != convertOp && !sliceOps.contains(user);
+    });
+    if (!usedOutside)
+      continue;
+    if (getByteCount(v) > MaxBoundaryBytes || !layout.lookup(v))
+      return false;
+    boundary.insert(v);
+    cost += getConvertCost(v, layout.lookup(v), convertCostCache);
+  }
+  return !boundary.empty();
 }
 
 void LayoutRematerialization::backwardRematerialization(
@@ -2318,10 +2403,27 @@ void LayoutRematerialization::backwardRematerialization(
   }
 
   // 3. Determine whether rematerialisation is beneficial.
+  SetVector<Value> movedBoundary;
+  bool vetoedGatherLoad = false;
   if (!isRematBeneficial(convertOp, slice, layout, /*newCvtCost=*/0,
-                         convertCostCache)) {
-    LDBG("  skipped rematerialization");
-    return;
+                         convertCostCache, /*movedBoundary=*/nullptr,
+                         &vetoedGatherLoad)) {
+    // Only where cloning was ruled out because it would duplicate a gather
+    // load (otherwise the cost model has already weighed the convert and
+    // found it cheaper): the slice may still move. When only small values
+    // leave it, convert those back to their old layout and let the old slice
+    // die instead of keeping it next to the new one.
+    int64_t boundaryCost = 0;
+    if (!vetoedGatherLoad ||
+        !getMovableBoundary(slice, layout, existingRemats, convertOp,
+                            convertCostCache, movedBoundary, boundaryCost) ||
+        !isRematBeneficial(convertOp, slice, layout, boundaryCost,
+                           convertCostCache, &movedBoundary)) {
+      LDBG("  skipped rematerialization");
+      return;
+    }
+    LDBG("  moving the slice, converting " << movedBoundary.size()
+                                           << " boundary values back");
   }
 
   LLVM_DEBUG({
@@ -2331,10 +2433,28 @@ void LayoutRematerialization::backwardRematerialization(
   });
 
   // Compute external-use analysis before rewriteSlice mutates slice.
-  auto nonSliceOnlyValues = getNonSliceOnlyValues(slice, convertOp);
+  auto nonSliceOnlyValues =
+      getNonSliceOnlyValues(slice, convertOp, &movedBoundary);
+  SmallPtrSet<Operation *, 16> oldSliceOps;
+  for (Value v : slice)
+    if (Operation *op = v.getDefiningOp())
+      oldSliceOps.insert(op);
 
   // 4. Rewrite the slice.
   rewriteSlice(slice, layout, existingRemats, convertOp);
+
+  // Hand the outside users of the moved values a convert of the new value.
+  for (Value old : movedBoundary) {
+    Value newV = getRematValue(old, layout.lookup(old));
+    assert(newV && "moved boundary value has no remat");
+    OpBuilder builder(newV.getDefiningOp());
+    builder.setInsertionPointAfter(newV.getDefiningOp());
+    auto cvt = ttg::ConvertLayoutOp::create(builder, old.getLoc(),
+                                            old.getType(), newV);
+    old.replaceUsesWithIf(cvt.getResult(), [&](OpOperand &use) {
+      return use.getOwner() != cvt && !oldSliceOps.contains(use.getOwner());
+    });
+  }
 
   // Build forward propagation candidates using pre-rewrite analysis.
   DenseMap<Value, Attribute> forwardPropagateCandidates;
