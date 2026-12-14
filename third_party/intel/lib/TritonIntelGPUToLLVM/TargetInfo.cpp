@@ -15,7 +15,6 @@
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENMemorySpace.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/SPIRV/IR/SPIRVOps.h"
 #include "llvm/Support/ErrorHandling.h"
 
 #include <limits>
@@ -185,10 +184,8 @@ void TargetInfo::clusterBarrier(Location loc, RewriterBase &rewriter,
 }
 
 void TargetInfo::warpSync(Location loc, RewriterBase &rewriter) const {
-  spirv::ControlBarrierOp::create(rewriter, loc, spirv::Scope::Subgroup,
-                                  spirv::Scope::Subgroup,
-                                  spirv::MemorySemantics::AcquireRelease |
-                                      spirv::MemorySemantics::WorkgroupMemory);
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  b.barrier(triton::gpu::AddrSpace::Local);
 }
 
 Value TargetInfo::getClusterCTAId(RewriterBase &rewriter, Location loc) const {

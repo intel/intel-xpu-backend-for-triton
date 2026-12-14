@@ -911,8 +911,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   tt.func @convert_blocked_to_blocked_ptr(%src:tensor<32x!tt.ptr<f32>, #blocked0>) {
     // CHECK: llvm.ptrtoint
     // CHECK: llvm.store
-    // CHECK: [[EXEC:%.*]] = llvm.mlir.constant(3 : i32) : i32
-    // CHECK-NEXT: [[MEM:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK: [[EXEC:%.*]] = llvm.mlir.constant(2 : i32) : i32
+    // CHECK-NEXT: [[MEM:%.*]] = llvm.mlir.constant(2 : i32) : i32
     // CHECK-NEXT: [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // CHECK-NEXT: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[EXEC]], [[MEM]], [[SEM]]) {{.*}} : (i32, i32, i32) -> ()
     // CHECK: llvm.inttoptr
