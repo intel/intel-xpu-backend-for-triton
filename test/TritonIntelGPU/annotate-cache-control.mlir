@@ -1266,7 +1266,8 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: A noinline callee stores through the argument the caller loads. A
-// COM: tt.call is a writing peer of every op: no hint.
+// COM: tt.call is a writing peer of the ops sharing a root with its pointer
+// COM: operands: no hint.
 
 #blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
@@ -1279,6 +1280,51 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
   tt.func public @acc_call_writes_same_arg(%ptr: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
     tt.call @writer(%ptr) : (tensor<1024x!tt.ptr<f32>, #blocked1d>) -> ()
     // CHECK: tt.load %arg0 :
+    %0 = tt.load %ptr : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %0 : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: The callee stores through another argument than the one the caller
+// COM: loads. The call shares no root with the load: the load keeps cg.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func private @writer(%p: tensor<1024x!tt.ptr<f32>, #blocked1d>) attributes {noinline = true} {
+    %one = arith.constant dense<1.0> : tensor<1024xf32, #blocked1d>
+    tt.store %p, %one : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return
+  }
+  // CHECK-LABEL: @acc_call_writes_other_arg
+  tt.func public @acc_call_writes_other_arg(%ptr: tensor<1024x!tt.ptr<f32>, #blocked1d>, %out: tensor<1024x!tt.ptr<f32>, #blocked1d>) -> tensor<1024xf32, #blocked1d> {
+    tt.call @writer(%out) : (tensor<1024x!tt.ptr<f32>, #blocked1d>) -> ()
+    // CHECK: tt.load %arg0 {{.*}}cache_modifier = cg
+    %0 = tt.load %ptr : tensor<1024x!tt.ptr<f32>, #blocked1d>
+    tt.return %0 : tensor<1024xf32, #blocked1d>
+  }
+}
+
+// -----
+
+// COM: The call gets a descriptor of another argument: its pointer is the
+// COM: descriptor's base, which shares no root with the load: the load keeps cg.
+
+#blocked1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func private @desc_writer(%d: !tt.tensordesc<1024xf32>) attributes {noinline = true} {
+    %c0_i32 = arith.constant 0 : i32
+    %one = arith.constant dense<1.0> : tensor<1024xf32, #blocked1d>
+    tt.descriptor_store %d[%c0_i32], %one : !tt.tensordesc<1024xf32>, tensor<1024xf32, #blocked1d>
+    tt.return
+  }
+  // CHECK-LABEL: @acc_call_writes_other_arg_desc
+  tt.func public @acc_call_writes_other_arg_desc(%ptr: tensor<1024x!tt.ptr<f32>, #blocked1d>, %out: !tt.ptr<f32>, %n: i32) -> tensor<1024xf32, #blocked1d> {
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %out, [%n], [%c1_i64] : <f32>, <1024xf32>
+    tt.call @desc_writer(%desc) : (!tt.tensordesc<1024xf32>) -> ()
+    // CHECK: tt.load %arg0 {{.*}}cache_modifier = cg
     %0 = tt.load %ptr : tensor<1024x!tt.ptr<f32>, #blocked1d>
     tt.return %0 : tensor<1024xf32, #blocked1d>
   }

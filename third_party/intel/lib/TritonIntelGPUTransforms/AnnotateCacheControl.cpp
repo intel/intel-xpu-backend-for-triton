@@ -154,7 +154,8 @@ static bool isPointerArgRooted(Value ptr, const tti::AliasAnalysis &alias) {
 
 /// Returns true iff `op` is a write-effect memory op with respect to the
 /// cache-control policy: any `tt.store`, `tt.atomic_*`, their descriptor
-/// counterparts, a `tt.call` (a noinline callee may write any memory), or any
+/// counterparts, a `tt.call` (a noinline callee may write what it is passed;
+/// it peers only the ops sharing a root with its pointer operands), or any
 /// op implementing `MemoryEffectOpInterface` with a `MemoryEffects::Write`
 /// effect. Other ops without an effect interface are not counted.
 ///

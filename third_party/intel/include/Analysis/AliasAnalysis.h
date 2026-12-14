@@ -31,7 +31,8 @@ namespace mlir::triton::intel {
 ///
 /// Construct once per `tt::FuncOp`, after the last op is created or erased:
 /// later ops are not tracked, and an erased op stays in peer lists. A tt.call
-/// (a noinline callee survives inlining) is tracked as a peer of every op.
+/// (a noinline callee survives inlining) is tracked through its pointer-like
+/// operands, a descriptor through its base; a call with none is not tracked.
 ///
 /// Internally, the analysis runs MLIR's sparse forward dataflow framework to
 /// compute, for every pointer-typed SSA value, either:

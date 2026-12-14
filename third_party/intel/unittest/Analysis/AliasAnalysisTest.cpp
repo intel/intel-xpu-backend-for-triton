@@ -944,28 +944,43 @@ TEST_F(AliasAnalysisTest, TtigDescriptorGatherResolvedToBase) {
       ::testing::ElementsAre(storeB.getOperation()));
 }
 
-TEST_F(AliasAnalysisTest, CallIsUniversalPeer) {
-  // A tt.call has no effect interface; a noinline callee may touch any memory,
-  // so the heuristic makes the call a peer of every op, whatever it is passed.
+TEST_F(AliasAnalysisTest, CallPeersOnlyItsPointerOperands) {
+  // A noinline callee reaches global memory only through the pointers it is
+  // passed, so the heuristic makes the call a peer of the ops sharing a root
+  // with its pointer operands, not of every op.
   OwningOpRef<ModuleOp> module = createModule();
   auto ptrType = getPtrType(builder->getF32Type());
-  auto funcOp =
-      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto funcOp = createFunctionWithReturn(*module, "test_func",
+                                         {ptrType, ptrType, ptrType});
   auto loc = builder->getUnknownLoc();
   auto arg0 = funcOp.getArgument(0);
   auto arg1 = funcOp.getArgument(1);
+  auto arg2 = funcOp.getArgument(2);
 
+  auto value = arith::ConstantOp::create(*builder, loc, builder->getI32Type(),
+                                         builder->getI32IntegerAttr(1));
   auto call = triton::CallOp::create(*builder, loc, StringRef("callee"),
-                                     TypeRange{}, ValueRange{arg1});
-  auto load = makeLoad(arg0);
+                                     TypeRange{}, ValueRange{arg1, value});
+  triton::CallOp::create(*builder, loc, StringRef("callee2"), TypeRange{},
+                         ValueRange{value});
+  auto loadOther = makeLoad(arg0);
+  auto loadSame = makeLoad(arg1);
+  auto loadThird = makeLoad(arg2);
 
   mlir::triton::intel::AliasAnalysis analysis(funcOp);
   EXPECT_THAT(
-      analysis.getCacheHintPeersAssumingDistinctArgs(load.getOperation()),
+      analysis.getCacheHintPeersAssumingDistinctArgs(loadOther.getOperation()),
+      ::testing::IsEmpty());
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(loadSame.getOperation()),
       ::testing::ElementsAre(call.getOperation()));
   EXPECT_THAT(
       analysis.getCacheHintPeersAssumingDistinctArgs(call.getOperation()),
-      ::testing::ElementsAre(load.getOperation()));
+      ::testing::ElementsAre(loadSame.getOperation()));
+  // A call with no pointer operand is not tracked, so it is no load's peer.
+  EXPECT_THAT(
+      analysis.getCacheHintPeersAssumingDistinctArgs(loadThird.getOperation()),
+      ::testing::IsEmpty());
 }
 
 TEST_F(AliasAnalysisTest, QueryCreatedAfterConstructionGetsEveryTrackedOp) {

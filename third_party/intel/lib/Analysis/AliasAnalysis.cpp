@@ -76,8 +76,12 @@ static bool writesGlobalMemory(Operation *op) {
 /// except a !tt.tensordesc kernel argument, its own Known root
 /// (setToEntryState), distinct from every pointer argument.
 ///
-/// A tt.call has no pointers: a noinline callee survives inlining and may
-/// access any memory.
+/// A tt.call's pointers are its pointer-like operands, a descriptor resolved
+/// to its base as above. This assumes the callee (noinline, so it survives
+/// inlining) reaches global memory only through the pointers it is passed,
+/// not through a pointer it loads or an integer address, as distinct
+/// arguments are assumed not to overlap. A call with no such operand is not
+/// tracked.
 ///
 /// Any other op is tracked through the Read and Write effects it declares
 /// on global memory (GlobalMemory or the default resource); effects on other
@@ -87,22 +91,38 @@ static bool writesGlobalMemory(Operation *op) {
 /// means the op may
 /// access any global memory.
 static std::optional<MemOpPointers> getMemOpPointers(Operation *op) {
+  auto descPointer = [](Value desc) -> Value {
+    if (std::optional<tt::MakeTensorDescOp> d =
+            tt::intel::findMakeTensorDescOp(desc))
+      return d->getBase();
+    // Couldn't resolve to a unique MakeTensorDescOp: keep the op alive by
+    // returning the descriptor itself as an opaque sentinel.
+    return desc;
+  };
   return TypeSwitch<Operation *, std::optional<MemOpPointers>>(op)
       .Case<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(
           [](auto op) { return MemOpPointers{op.getPtr()}; })
       .Case<tt::DescriptorLoadOp, tt::DescriptorStoreOp, tt::DescriptorGatherOp,
             tt::DescriptorScatterOp, tt::DescriptorReduceOp,
             ttgi::DescriptorGatherOp, ttgi::DescriptorScatterOp>(
-          [](auto op) -> MemOpPointers {
-            Value desc = op.getDesc();
-            if (std::optional<tt::MakeTensorDescOp> d =
-                    tt::intel::findMakeTensorDescOp(desc))
-              return {d->getBase()};
-            // Couldn't resolve to a unique MakeTensorDescOp — keep the op
-            // alive by returning the descriptor itself as an opaque sentinel.
-            return {desc};
+          [&](auto op) -> MemOpPointers {
+            return {descPointer(op.getDesc())};
           })
-      .Case<tt::CallOp>([](auto) { return MemOpPointers{}; })
+      .Case<tt::CallOp>([&](tt::CallOp call) -> std::optional<MemOpPointers> {
+        MemOpPointers ptrs;
+        for (Value operand : call.getOperands()) {
+          if (!isPointerLike(operand.getType()))
+            continue;
+          Value ptr = isa<tt::TensorDescType>(operand.getType())
+                          ? descPointer(operand)
+                          : operand;
+          if (!llvm::is_contained(ptrs, ptr))
+            ptrs.push_back(ptr);
+        }
+        if (ptrs.empty())
+          return std::nullopt;
+        return ptrs;
+      })
       .Default([](Operation *op) -> std::optional<MemOpPointers> {
         auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
         if (!memEffects)

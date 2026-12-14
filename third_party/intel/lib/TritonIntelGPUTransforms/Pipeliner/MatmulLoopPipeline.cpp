@@ -721,10 +721,24 @@ static void addOps(scf::ForOp forOp, int stage,
   }
 }
 
+/// True if createSchedule emits `op` with its slice ahead of the other
+/// last-stage ops, unless scheduleKeepsLoadOrder keeps it in place.
+static bool isEarlyLoad(Operation &op) {
+  // A tt.load that is not of a tensor of pointers is not prefetched and could
+  // be used by prefetchOp dependencies (typically `advanceOp`). As prefetchOp
+  // dependencies are assigned to stage 0, this type of loads must not be
+  // explicitly assigned to stage `numStages - 1`.
+  if (auto loadOp = dyn_cast<tt::LoadOp>(op))
+    return isa<RankedTensorType>(loadOp.getPtr().getType());
+  return isa<tt::DescriptorLoadOp>(op);
+}
+
 /// Create the schedule for a matmul loop. This is ad hoc based on how we know
-/// matmul loops should be pipelined and is not a generic scheduler.
+/// matmul loops should be pipelined and is not a generic scheduler. The loads
+/// in `loadsInPlace` keep their place among the last-stage ops.
 static std::vector<std::pair<Operation *, unsigned>>
-createSchedule(scf::ForOp forOp, int numStages) {
+createSchedule(scf::ForOp forOp, int numStages,
+               const DenseSet<Operation *> &loadsInPlace) {
   SmallVector<Operation *> prefetchOps;
   SmallVector<Operation *> loadOps;
   // Find the prefetch/load ops that will go respectively in stage 0 and stage
@@ -732,16 +746,7 @@ createSchedule(scf::ForOp forOp, int numStages) {
   for (Operation &op : forOp.getBody()->without_terminator()) {
     if (isa<ttgi::PrefetchOp, ttgi::DescriptorPrefetchOp>(op))
       prefetchOps.emplace_back(&op);
-    if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
-      // Loads that are neither tensors nor pointers to tensor are not
-      // prefetched and could be used by prefetchOp dependencies
-      // (typically `advanceOp`).
-      // As prefetchOp dependencies are assigned to stage 0, this type of loads
-      // must not be explicitely assigned to stage `numStages - 1`.
-      if (isa<RankedTensorType>(loadOp.getPtr().getType()))
-        loadOps.emplace_back(&op);
-    }
-    if (isa<tt::DescriptorLoadOp>(op))
+    if (isEarlyLoad(op) && !loadsInPlace.contains(&op))
       loadOps.emplace_back(&op);
   }
 
@@ -862,17 +867,21 @@ static void rematerializeBoundaryMask(scf::ForOp forOp, tt::LoadOp loadOp) {
 /// True if the schedule createSchedule builds for `forOp` keeps every load
 /// behind the ops that may clobber it and moves no op with side effects
 /// other than a load (a volatile load is ordered as a load). Ops the
-/// schedule moves ahead of others: each candidate's slice through iter_args
-/// (its prefetch's stages 0 and 1) and the slice of every load createSchedule
-/// emits ahead of the other last-stage ops. Once these are loads or
-/// effect-free, their order among themselves does not matter, so a load can
-/// only move ahead of an op outside this set that comes before it in the
-/// body. A prefetch already in the body has its slice moved like a
-/// candidate's prefetch, so it gets the candidates' check and its slice is in
-/// this set.
+/// schedule moves ahead of others: each candidate's prefetch slice through
+/// iter_args (stages 0 and 1) and the slice of every early load
+/// (isEarlyLoad) that createSchedule emits ahead of the other last-stage
+/// ops. Once these are loads or effect-free, their order among themselves
+/// does not matter, so a load can only move ahead of an op outside this set
+/// that comes before it in the body. A prefetch already in the body has its
+/// slice moved like a candidate's prefetch, so it gets the candidates' check
+/// and its slice is in this set. An early load that comes after the first op
+/// that stays in place and may clobber a global read goes into
+/// `loadsInPlace` instead: it keeps its place, and its prefetch, which only
+/// fills the cache, still runs ahead.
 static bool scheduleKeepsLoadOrder(scf::ForOp forOp, int numStages,
                                    ArrayRef<PrefetchCandidate> candidates,
-                                   std::optional<bool> &bodyMayClobber) {
+                                   std::optional<bool> &bodyMayClobber,
+                                   DenseSet<Operation *> &loadsInPlace) {
   DenseSet<Operation *> moved;
   for (Operation &op : forOp.getBody()->without_terminator()) {
     if (!isa<ttgi::PrefetchOp, ttgi::DescriptorPrefetchOp>(op))
@@ -885,18 +894,35 @@ static bool scheduleKeepsLoadOrder(scf::ForOp forOp, int numStages,
   }
 
   for (const PrefetchCandidate &candidate : candidates)
-    addDep(candidate.op, moved, /*includeArg=*/true);
-  // The loads createSchedule puts in loadOps.
-  for (Operation &op : forOp.getBody()->without_terminator()) {
-    auto loadOp = dyn_cast<tt::LoadOp>(op);
-    if ((loadOp && isa<RankedTensorType>(loadOp.getPtr().getType())) ||
-        isa<tt::DescriptorLoadOp>(op))
-      addDep(&op, moved, /*includeArg=*/false);
-  }
+    addOperandDeps(candidate.op, moved, /*includeArg=*/true);
 
-  // The first op that stays in place and may clobber a global read: every
-  // moved load after it would move ahead of it.
+  // Early loads after the first op that stays in place and may clobber a
+  // global read keep their place, unless a prefetch slice moves them; the
+  // check below then rejects the loop. The others move with their slices,
+  // which come before them in the body, so they hold no such op.
+  SmallVector<Operation *> earlyLoads;
   Operation *firstClobber = nullptr;
+  for (Operation &op : forOp.getBody()->without_terminator()) {
+    if (isEarlyLoad(op)) {
+      if (!firstClobber || moved.contains(&op)) {
+        earlyLoads.push_back(&op);
+        continue;
+      }
+      LDBG("Keeping in place: " << op << " comes after " << *firstClobber);
+      loadsInPlace.insert(&op);
+      continue;
+    }
+    if (!firstClobber && !moved.contains(&op) &&
+        tt::intel::mayClobberGlobalRead(&op))
+      firstClobber = &op;
+  }
+  for (Operation *op : earlyLoads)
+    addDep(op, moved, /*includeArg=*/false);
+
+  // With the slices above moved, the first op that stays in place and may
+  // clobber a global read is the same: every moved load after it would move
+  // ahead of it.
+  firstClobber = nullptr;
   for (Operation &op : forOp.getBody()->without_terminator()) {
     if (!moved.contains(&op)) {
       if (!firstClobber && tt::intel::mayClobberGlobalRead(&op))
@@ -931,7 +957,9 @@ bool ttgi::preProcessLoopAndGetSchedule(scf::ForOp &forOp, int numStages,
     LDBG("No loads to pipeline");
     return false;
   }
-  if (!scheduleKeepsLoadOrder(forOp, numStages, candidates, bodyMayClobber))
+  DenseSet<Operation *> loadsInPlace;
+  if (!scheduleKeepsLoadOrder(forOp, numStages, candidates, bodyMayClobber,
+                              loadsInPlace))
     return false;
 
   LLVM_DEBUG({
@@ -975,7 +1003,7 @@ bool ttgi::preProcessLoopAndGetSchedule(scf::ForOp &forOp, int numStages,
   // 3. Create the final schedule for the kernel loop. This will dictate the
   // stages and order of operations to the pipeline expander.
   std::vector<std::pair<Operation *, unsigned>> schedule =
-      createSchedule(forOp, numStages);
+      createSchedule(forOp, numStages, loadsInPlace);
 
   // 4. Fill out the pipeline options.
   options.getScheduleFn =
