@@ -314,8 +314,9 @@ static void declareConvergentMma(NVVM::MmaOp mma, ArrayRef<int64_t> shape,
                                  ConversionPatternRewriter &rewriter) {
   auto intrinsic = NVVM::MmaOp::getIntrinsicID(
       shape[0], shape[1], shape[2], mma.getB1Op(), mma.getIntOverflowBehavior(),
-      mma.getLayoutA(), mma.getLayoutB(), *mma.getMultiplicandAPtxType(),
-      *mma.getMultiplicandBPtxType(), mma.accumPtxType(), mma.resultPtxType());
+      mma.getKind(), mma.getLayoutA(), mma.getLayoutB(),
+      *mma.getMultiplicandAPtxType(), *mma.getMultiplicandBPtxType(),
+      mma.accumPtxType(), mma.resultPtxType());
   declareConvergentMma(mma.getOperation(), intrinsic, rewriter);
 }
 
