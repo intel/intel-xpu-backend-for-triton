@@ -1,21 +1,11 @@
-"""Unit test for `get_max_grf_mode()`'s "cri" vs. everything-else GRF policy.
+"""Unit test for the deprecated `get_max_grf_mode()` / `get_grf_modes()` lookups.
 
 https://github.com/intel/intel-xpu-backend-for-triton/issues/8074
 
-`get_max_grf_mode()` is the single source of truth `parse_target` calls to
-populate `dev_prop['max_grf_mode']`, from which every consumer (the ocloc
-auto-large-GRF retry, `driver.c`'s JIT retry, and the `ttig.max_grf_mode`
-module attribute read by `RegisterPressureAnalysis`) reaches it as
-`opt.max_grf_mode` rather than re-deriving it. A driver- or out-of-tree
-arch-module-supplied override participates via `parse_target`'s own
-`tgt_prop.get('max_grf_mode', get_max_grf_mode(tgt_prop))` call -- the same
-`tgt_prop.get(key, default)` idiom every other per-target capability in that
-function uses, so it is not this function's own concern and has no dedicated
-test here, matching its siblings. Before this test existed, nothing pinned
-the actual policy ("512" on "cri", "256" everywhere else): the one hardcoded
-assertion of "256" elsewhere in the suite (`test_native_code_generation.py`)
-is `@pytest.mark.xfail(is_xpu_cri())`, i.e. inert on exactly the target this
-policy treats differently.
+Both read the `GRF_MODES` table in the Intel backend's compiler.py, the same
+table `parse_target` uses for `properties['grf_modes']` and
+`properties['max_grf_mode']`. These tests pin the policy ("512" on "cri",
+"256" everywhere else) for out-of-tree callers of the old functions.
 
 Pure `dict -> str`, no device access, so this needs no XPU and no `device`
 fixture.

@@ -35,6 +35,8 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "whether DPAS instruction with BF8 support is available">,
     Option<"supportBlockScaleDPAS", "support-block-scale-dpas", "bool", /*default*/"false",
            "whether Block Scale DPAS instruction is available">,
+    Option<"supportBlockScaleDPASWithFP4", "support-block-scale-dpas-fp4", "bool", /*default*/"false",
+           "whether Block Scale DPAS instruction with FP4 (E2M1) support is available">,
     Option<"supportBF16Conversion", "support-bf16-conversion", "bool", /*default*/"false",
            "whether BF16 conversion instruction is available">,
     Option<"supportF4Conversion", "support-f4-conversion", "bool", /*default*/"false",
@@ -77,7 +79,12 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
     Option<"maxGRFMode", "max-grf-mode", "std::string", /*default*/"\"\"",
            "largest GRF mode (\"128\", \"256\" or \"512\") the backend's automatic escalation "
            "paths target for the device; empty (the default) means unknown, so the module "
-           "attribute is left unstamped and RegisterPressureAnalysis's own fallback applies">
+           "attribute is left unstamped and AccelerateMatmul's own fallback applies">,
+    Option<"grfRegisterSize", "grf-register-size", "unsigned", /*default*/"0",
+           "width in bytes of one GRF register on the device (32 or 64); 0 (the default) "
+           "means unknown, so the module attribute is left unstamped and "
+           "getGRFRegisterSizeBytes's 32-byte fallback applies (read by "
+           "RegisterPressureAnalysis and supportsSubGroupBlockIO)">
   ];
 }
 

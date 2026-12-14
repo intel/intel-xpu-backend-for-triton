@@ -43,6 +43,11 @@ struct TritonAnnotateModule
           ttgi::TritonIntelGPUDialect::getSupportBlockScaleDPASAttrName(),
           builder.getUnitAttr());
 
+    if (supportBlockScaleDPASWithFP4)
+      mod->setAttr(ttgi::TritonIntelGPUDialect::
+                       getSupportBlockScaleDPASWithFP4AttrName(),
+                   builder.getUnitAttr());
+
     if (supportBF16Conversion)
       mod->setAttr(
           ttgi::TritonIntelGPUDialect::getSupportBFloat16ConversionAttrName(),
@@ -72,6 +77,10 @@ struct TritonAnnotateModule
     if (!maxGRFMode.empty())
       mod->setAttr(ttgi::TritonIntelGPUDialect::getMaxGRFModeAttrName(),
                    builder.getStringAttr(maxGRFMode));
+
+    if (grfRegisterSize != 0)
+      mod->setAttr(ttgi::TritonIntelGPUDialect::getGRFRegisterSizeAttrName(),
+                   builder.getI32IntegerAttr(grfRegisterSize));
 
     if (support16BitAtomics)
       mod->setAttr(

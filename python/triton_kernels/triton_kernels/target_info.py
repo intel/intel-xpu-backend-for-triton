@@ -7,8 +7,6 @@ from triton.language.target_info import (
     is_hip,
     is_hip_cdna3,
     is_hip_cdna4,
-    is_xpu,
-    is_xpu_cri,
     is_hip_cdna5,
 )
 
@@ -21,7 +19,6 @@ __all__ = [
     "has_native_mxfp",
     "is_cuda",
     "is_hip",
-    "is_xpu",
     "is_hip_cdna3",
     "is_hip_cdna4",
     "is_xpu",
@@ -29,6 +26,19 @@ __all__ = [
     "is_hip_cdna5",
     "num_sms",
 ]
+
+
+@triton.constexpr_function
+def is_xpu():
+    target = tl.target_info.current_target()
+    return target is not None and target.backend == "xpu"
+
+
+# Deprecated: prefer the backend's properties or the compiled kernel's attributes.
+@triton.constexpr_function
+def is_xpu_cri():
+    target = tl.target_info.current_target()
+    return target is not None and target.backend == 'xpu' and target.arch["arch"] == 'cri'
 
 
 @triton.constexpr_function

@@ -13,6 +13,7 @@
 #include "Utils/LLVMIntr.h"
 #include "Utils/Mangling.h"
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENMemorySpace.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 
 #include <limits>
 #include <numeric>
@@ -42,7 +43,12 @@ Value TargetInfo::ballot(RewriterBase &rewriter, Location loc, Type type,
   Value threadId = getThreadId(rewriter, loc);
   int numThreadPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
   Value laneId = b.and_(threadId, b.i32_val(numThreadPerWarp - 1));
-  Value reduced_val = b.shl(b.select(cmp, b.i32_val(1), b.i32_val(0)), laneId);
+  // No call takes more than one argument that creates an op, so that the order
+  // of the ops does not depend on the order in which C++ evaluates arguments.
+  Value zero = b.i32_val(0);
+  Value one = b.i32_val(1);
+  Value bit = b.select(cmp, one, zero);
+  Value reduced_val = b.shl(bit, laneId);
   for (int offs = 1; offs < numThreadPerWarp; offs = offs << 1) {
     Value other_val = LLVM::intel::shuffleXor(loc, rewriter, reduced_val, offs);
     reduced_val = b.or_(reduced_val, other_val);
@@ -86,8 +92,11 @@ Value TargetInfo::getGlobalTimer(RewriterBase &rewriter, Location loc) const {
   int64_t coreClockRate = clockRateAttr.getInt();
   int64_t nsPerMs = 1000000;
   int64_t g = std::gcd(nsPerMs, coreClockRate);
-  return b.udiv(b.mul(ticks, b.i64_val(nsPerMs / g)),
-                b.i64_val(coreClockRate / g));
+  // No call takes more than one argument that creates an op, so that the order
+  // of the ops does not depend on the order in which C++ evaluates arguments.
+  Value den = b.i64_val(coreClockRate / g);
+  Value num = b.mul(ticks, b.i64_val(nsPerMs / g));
+  return b.udiv(num, den);
 }
 
 StringRef TargetInfo::getAtomicSyncScope(MemSyncScope scope) const {
@@ -230,9 +239,30 @@ Value TargetInfo::shuffleXor(RewriterBase &rewriter, Location loc, Value val,
   return LLVM::intel::shuffleXor(loc, rewriter, val, i);
 }
 
-Value TargetInfo::shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                            int i) const {
-  return LLVM::intel::shuffleUp(loc, rewriter, val, i);
+std::pair<Value, Value> TargetInfo::shuffleUp(RewriterBase &rewriter,
+                                              Location loc, Value val,
+                                              int delta) const {
+  // The SPIR-V lowering of `gpu.shuffle` does not compute its `valid` result,
+  // so derive the bounds predicate from the lane id.
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  // No call takes more than one argument that creates an op, as in ballot.
+  Value bound = b.i32_val(delta);
+  Value laneId = getLaneId(rewriter, loc);
+  Value sourceInBounds = b.icmp_sge(laneId, bound);
+  return {LLVM::intel::shuffleUp(loc, rewriter, val, delta), sourceInBounds};
+}
+
+std::pair<Value, Value> TargetInfo::shuffleDown(RewriterBase &rewriter,
+                                                Location loc, Value val,
+                                                int delta) const {
+  // As for shuffleUp, derive the bounds predicate from the lane id.
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  unsigned warpSize = triton::gpu::lookupThreadsPerWarp(rewriter);
+  // No call takes more than one argument that creates an op, as in ballot.
+  Value bound = b.i32_val(warpSize - delta);
+  Value laneId = getLaneId(rewriter, loc);
+  Value sourceInBounds = b.icmp_ult(laneId, bound);
+  return {LLVM::intel::shuffleDown(loc, rewriter, val, delta), sourceInBounds};
 }
 
 Value TargetInfo::shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
@@ -341,9 +371,9 @@ bool TargetInfo::warpScan(RewriterBase &rewriter, Location loc,
     return false;
 
   // The builtin walks the lanes in lane order. A full-sub-group scan axis
-  // implies unit thread stride for every layout `ScanLoweringHelper::
-  // isSupported` admits today, but gate on it rather than assert, so widening
-  // that set cannot silently start scanning the wrong lanes in a release build.
+  // implies unit thread stride for every layout `BlockedScanLayout::get`
+  // admits today, but gate on it rather than assert, so widening that set
+  // cannot silently start scanning the wrong lanes in a release build.
   if (threadStride != 1)
     return false;
 

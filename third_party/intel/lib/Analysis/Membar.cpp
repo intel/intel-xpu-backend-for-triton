@@ -1,5 +1,6 @@
 #include "intel/include/Analysis/Membar.h"
 #include "intel/include/Analysis/Utility.h"
+#include "triton/Analysis/Membar/SmemModel.h"
 
 namespace mlir::intel {
 namespace {
@@ -25,9 +26,12 @@ triton::gpu::ConvertLayoutOp dynCastToSubGroupTranspose(Operation *op) {
 /// - Each sub-group reads all the elements it is handling from the same memory
 /// region.
 ///
-/// As there is no need to synchronize work-items in the same sub-group and we
-/// know data won't be shared between sub-groups, executing these operations
-/// back-to-back with no barriers in between is safe.
+/// Data is never shared between sub-groups, and each lowering orders its own
+/// sub-group's accesses (the block-write lowering by itself; the per-lane
+/// SIMD32 lowering on 32-byte GRF targets, performSubGroupTranspose in
+/// ConvertLayoutOpToLLVM.cpp, with sub-group barriers around its row loads), so
+/// executing these operations back-to-back with no workgroup barrier in between
+/// is safe.
 bool areSafeToOverlapSubGroupTransposeOps(Operation *lhsOp, Operation *rhsOp) {
   // Check both are lowered to sub-group transpose operations.
   auto lhsTranspose = dynCastToSubGroupTranspose(lhsOp);
@@ -48,12 +52,12 @@ bool areSafeToOverlapSubGroupTransposeOps(Operation *lhsOp, Operation *rhsOp) {
          rhsTranspose->getAttr("allocation.offset");
 }
 } // namespace
-bool membarFilter(Operation *lhsOp, Operation *rhsOp, bool /*lhsOpIsRead*/,
-                  bool /*rhsOpIsRead*/, Allocation *allocation,
-                  const AllocationSlice &, const AllocationSlice &) {
+bool membarFilter(const triton::membar::SMemAccess &source,
+                  const triton::membar::SMemAccess &sink,
+                  Allocation & /*allocation*/) {
   // For now, we only check these aren't layout conversions implemented as the
   // same sub-group transposition.
-  assert(lhsOp && rhsOp && "Expecting valid operations");
-  return areSafeToOverlapSubGroupTransposeOps(lhsOp, rhsOp);
+  assert(source.issuer && sink.issuer && "Expecting valid operations");
+  return areSafeToOverlapSubGroupTransposeOps(source.issuer, sink.issuer);
 }
 } // namespace mlir::intel

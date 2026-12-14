@@ -1190,3 +1190,109 @@ def test_issue7491(device):
     roundtrip_kernel[(1, )](x, y, 1)
 
     assert y.item() == x.to(torch.float16).float().item()
+
+
+def test_issue8970(device):
+    """Depthwise conv2d backward-weight (Inductor template) with two `16x1xi32` layout conversions in the loop.
+
+    They have fewer registers than lanes at sub-group size 32 and were miscompiled by IGC on LTS drivers
+    (IGC 2.11.43) when lowered as sub-group shuffles; they must go through shared memory instead.
+    """
+
+    @triton.jit
+    def conv2d_bwd_weight_kernel(X, dY, out_ptr0):
+        KERNEL_H: tl.constexpr = 3
+        KERNEL_W: tl.constexpr = 3
+        PADDING_H: tl.constexpr = 1
+        PADDING_W: tl.constexpr = 1
+        STRIDE_H: tl.constexpr = 2
+        STRIDE_W: tl.constexpr = 2
+        DILATION_H: tl.constexpr = 1
+        DILATION_W: tl.constexpr = 1
+        GROUPS: tl.constexpr = 128
+        BLOCK_M: tl.constexpr = 512
+        BLOCK_N: tl.constexpr = 16
+        BLOCK_K: tl.constexpr = 16
+
+        BATCH = 2
+        IN_C = 128
+        IN_H = 16
+        IN_W = 16
+        OUT_C = 128
+        OUT_H = 8
+        OUT_W = 8
+
+        stride_xn = 32768
+        stride_xc = 1
+        stride_xh = 2048
+        stride_xw = 128
+
+        stride_dyn = 8192
+        stride_dyc = 1
+        stride_dyh = 1024
+        stride_dyw = 128
+
+        m0 = tl.program_id(0) * BLOCK_M
+        oc = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        group = tl.program_id(2)
+        GROUP_IN_C = IN_C // GROUPS
+        GROUP_OUT_C = OUT_C // GROUPS
+
+        X_base = X + group * GROUP_IN_C * stride_xc
+        dY_base = dY + group * GROUP_OUT_C * stride_dyc
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        K_TOTAL = BATCH * OUT_H * OUT_W
+        for k in range(0, K_TOTAL, BLOCK_K):
+            idx_k = k + tl.arange(0, BLOCK_K)
+            n = (idx_k // (OUT_H * OUT_W)).to(tl.int32)
+            rem = idx_k % (OUT_H * OUT_W)
+            yh = (rem // OUT_W).to(tl.int32)
+            yw = (rem % OUT_W).to(tl.int32)
+
+            m = (m0 + tl.arange(0, BLOCK_M)).to(tl.int32)
+            ic = (m // (KERNEL_H * KERNEL_W)).to(tl.int32)
+            ij = m % (KERNEL_H * KERNEL_W)
+            i = (ij // KERNEL_W).to(tl.int32)
+            j = (ij % KERNEL_W).to(tl.int32)
+
+            xh = yh[:, None] * STRIDE_H - PADDING_H + i[None, :] * DILATION_H
+            xw = yw[:, None] * STRIDE_W - PADDING_W + j[None, :] * DILATION_W
+
+            x_ptrs = X_base + n[:, None] * stride_xn + ic[None, :] * stride_xc + xh * stride_xh + xw * stride_xw
+            mask_x = ((n[:, None] < BATCH) & (ic[None, :] < GROUP_IN_C) & (xh >= 0) & (xh < IN_H) & (xw >= 0) &
+                      (xw < IN_W))
+            matrix_x = tl.trans(tl.load(x_ptrs, mask=mask_x, other=0.0))
+
+            dy_ptrs = dY_base + n[:, None] * stride_dyn + oc[
+                None, :] * stride_dyc + yh[:, None] * stride_dyh + yw[:, None] * stride_dyw
+            mask_dy = (n[:, None] < BATCH) & (oc[None, :] < GROUP_OUT_C) & (yh[:, None] < OUT_H) & (yw[:, None] < OUT_W)
+            matrix_dy = tl.load(dy_ptrs, mask=mask_dy, other=0.0)
+
+            acc += tl.dot(matrix_x, matrix_dy, allow_tf32=False)
+
+        m = m0 + tl.arange(0, BLOCK_M)
+        ic = m // (KERNEL_H * KERNEL_W)
+        ij = m % (KERNEL_H * KERNEL_W)
+        i = ij // KERNEL_W
+        j = ij % KERNEL_W
+
+        out_oc = oc + group * GROUP_OUT_C
+        mask = (ic[:, None] < GROUP_IN_C) & (oc[None, :] < GROUP_OUT_C)
+        offs = j[:, None] + 3 * i[:, None] + 9 * out_oc[None, :]
+        tl.store(out_ptr0 + tl.broadcast_to(offs, [BLOCK_M, BLOCK_N]), acc, mask)
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 128, 16, 16).contiguous(memory_format=torch.channels_last)
+    dy = torch.randn(2, 128, 8, 8).contiguous(memory_format=torch.channels_last)
+    w = torch.randn(128, 1, 3, 3, dtype=torch.float64, requires_grad=True)
+
+    out = torch.nn.functional.conv2d(x.double(), w, stride=2, padding=1, groups=128)
+    out.backward(dy.double())
+    ref = w.grad.float()
+
+    xd, dyd = x.to(device), dy.to(device)
+    o = torch.empty(128, 1, 3, 3, dtype=torch.float32, device=device)
+    conv2d_bwd_weight_kernel[(1, 1, 128)](xd, dyd, o, num_warps=8, num_stages=1)
+    torch.testing.assert_close(o.cpu(), ref, rtol=1e-3, atol=3e-4)

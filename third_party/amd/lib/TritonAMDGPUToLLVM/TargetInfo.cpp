@@ -4,6 +4,9 @@
 #include "amd/lib/TritonAMDGPUToLLVM/AsyncUtility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/IRMapping.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
@@ -15,6 +18,10 @@ void registerTargetInfo() {
   TargetInfoBase::registerFactory("hip", [](ModuleOp moduleOp) {
     return std::make_unique<TargetInfo>(getAMDArch(moduleOp));
   });
+}
+
+void registerROCDLDialect(DialectRegistry &registry) {
+  registry.insert<ROCDL::ROCDLDialect>();
 }
 
 namespace {
@@ -125,20 +132,6 @@ Value printfPromoteValue(RewriterBase &rewriter, Value value, bool isSigned) {
 }
 } // namespace
 
-llvm::AMDGPU::GPUKind TargetInfo::getGPUKind() const {
-  return llvm::AMDGPU::parseArchAMDGCN(getArch());
-}
-
-int TargetInfo::getSharedMemoryBanks() const {
-  switch (getISAFamily()) {
-  case ISAFamily::CDNA5:
-  case ISAFamily::CDNA4:
-    return 64;
-  default:
-    return 32;
-  }
-}
-
 Value TargetInfo::getClusterCTAId(RewriterBase &rewriter, Location loc) const {
   if (triton::gpu::lookupNumCTAs(&rewriter.getInsertionBlock()->front()) == 1)
     return arith::ConstantIntOp::create(rewriter, loc, 0, 32);
@@ -233,8 +226,9 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
   // writes: within a workgroup they are already ordered (the waves share one
   // L1, or one L0 in CU mode). The release fence of a GPU or system scope
   // atomic waits only for the issuing wave's writes, so writes other waves
-  // still have in flight could become visible after the atomic.
-  if (scope == MemSyncScope::CTA)
+  // still have in flight could become visible after the atomic. In WGP mode
+  // the waves sit on two CUs, so even a workgroup-scope release must wait.
+  if (scope == MemSyncScope::CTA && !isWgpMode())
     return;
   switch (getISAFamily()) {
   case ISAFamily::CDNA2:
@@ -277,6 +271,23 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
     return;
   }
   }
+}
+
+void TargetInfo::acquireAfterAtomicBarrier(Location loc,
+                                           RewriterBase &rewriter) const {
+  // The atomic's acquire invalidated only the issuing wave's L0. In WGP mode
+  // the other waves may run on the other CU, whose L0 can still hold stale
+  // lines; a workgroup acquire invalidates it (buffer_gl0_inv on gfx10/11,
+  // global_inv scope:SCOPE_SE on gfx12). With one L0 per workgroup the
+  // issuing wave's invalidate already covers every wave.
+  if (!isWgpMode())
+    return;
+  auto fence =
+      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
+                            /*syncscope=*/"workgroup");
+  Attribute globalMMRA =
+      rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
+  fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
 }
 
 void TargetInfo::clusterBarrier(Location loc, RewriterBase &rewriter,
@@ -358,9 +369,28 @@ Value TargetInfo::shuffleXor(RewriterBase &rewriter, Location loc, Value val,
   return LLVM::AMD::shuffleXor(loc, rewriter, val, i, getISAFamily());
 }
 
-Value TargetInfo::shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                            int i) const {
-  return LLVM::AMD::shuffleUp(loc, rewriter, val, i, getISAFamily());
+std::pair<Value, Value> TargetInfo::shuffleUp(RewriterBase &rewriter,
+                                              Location loc, Value val,
+                                              int delta) const {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value laneId = getLaneId(rewriter, loc);
+  Value offset = b.i32_val(delta);
+  Value sourceInBounds = b.icmp_sge(laneId, offset);
+  Value index = b.select(sourceInBounds, b.sub(laneId, offset), laneId);
+  return {shuffleIdx(rewriter, loc, val, index), sourceInBounds};
+}
+
+std::pair<Value, Value> TargetInfo::shuffleDown(RewriterBase &rewriter,
+                                                Location loc, Value val,
+                                                int delta) const {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value laneId = getLaneId(rewriter, loc);
+  auto mod = rewriter.getBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  unsigned warpSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
+  Value source = b.add(laneId, b.i32_val(delta));
+  Value sourceInBounds = b.icmp_ult(source, b.i32_val(warpSize));
+  Value index = b.select(sourceInBounds, source, laneId);
+  return {shuffleIdx(rewriter, loc, val, index), sourceInBounds};
 }
 
 Value TargetInfo::shuffleIdx(RewriterBase &rewriter, Location loc, Value val,

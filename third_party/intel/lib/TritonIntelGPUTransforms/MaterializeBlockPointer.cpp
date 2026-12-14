@@ -6,6 +6,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -45,8 +46,9 @@ namespace {
 /// cannot correctly handle the [H,W] register-strides-rows encoding produced
 /// by the 1D->2D reshape rewrites.
 static bool isBlockIOForAllLayoutsExplicitlyDisabled() {
-  auto enableBlockIOForAllLayout = tt::tools::isEnvValueBool(
-      tt::tools::getStrEnv("TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
+  auto enableBlockIOForAllLayout =
+      tt::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+          "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
   return enableBlockIOForAllLayout.has_value() &&
          !enableBlockIOForAllLayout.value();
 }
@@ -202,34 +204,6 @@ static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
     return true;
   }
   return div % divisor == 0;
-}
-
-// Check a descriptor's load/store-time index in the stride-one dimension.
-// Unlike isDescriptorAligned (base pointer / pitch), an unknown divisibility
-// must refuse here: make_tensor_descriptor makes no alignment promise about the
-// indices, so there is no contract to fall back on. ttgi::isDivisible alone was
-// once unsound because tt::intel::getFinalValue resolved an scf.for iteration
-// argument to its init operand without looking at the yielded update, so an
-// index initialized to zero and advanced by an odd step was proved from the
-// zero and an odd offsetX reached the 2D block message (issue #7990).
-// getFinalValue now stops at such an argument, and the dataflow analysis -
-// which trusts tt.divisibility hints - must still agree; being a conjunction it
-// can only refuse more. ttgi::isDivisible is kept rather than replaced because
-// it also refuses a nested-loop induction variable that the analysis would
-// admit, so dropping it would widen the gate; it is not kept for soundness.
-static bool
-isDescriptorIndexAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo, Value v,
-                         unsigned divisor) {
-  // Note for future callers: an unknown divisibility is reported as 1, so
-  // calling this with divisor == 1 degrades it to a no-op. That is the correct
-  // answer at that divisor - everything is 1-aligned - but it is not a check.
-  const tt::AxisInfo *info = axisInfo.getAxisInfo(v);
-  int64_t div = info ? info->getDivisibility(0) : 1;
-  if (div % divisor != 0) {
-    LDBG("Index " << v << " has divisibility " << div << ", need " << divisor);
-    return false;
-  }
-  return ttgi::isDivisible(tt::intel::getFinalValue(v), divisor);
 }
 
 // Folding a leading index into the base keeps it 4-byte aligned, as every 2D
@@ -609,6 +583,27 @@ private:
                   StringAttr::get(op.getContext(),
                                   ttgi::stringifyBlockIOMode(
                                       ttgi::BlockIOMode::ColumnMajor)));
+
+    // Drop tt.flatten on the loop defining a runtime pitch for a nested load,
+    // or fusion moves the stride into an scf.if and loses the pitch (#8687).
+    // A volatile or .cv load never becomes a 2D block load, and a row too
+    // narrow for a runtime pitch can't take one, so neither load drops it.
+    if constexpr (std::is_same_v<OpType, tt::LoadOp>)
+      if (contiguousDim && strideInfo && !ttgi::isVolatileOrCVLoad(op))
+        if (Value pitch = strideInfo->getStrideValue(
+                *contiguousDim == rank - 1 ? rank - 2 : rank - 1)) {
+          Type elemTy =
+              cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
+          int64_t rowBytes = tensorTy.getDimSize(*contiguousDim) *
+                             getIntOrFloatOrPtrBitWidth(elemTy) / 8;
+          auto outer = pitch.getParentRegion()->getParentOfType<scf::ForOp>();
+          auto inner = op->template getParentOfType<scf::ForOp>();
+          // Same check as LowerTo2DBlockLoad for a runtime pitch.
+          if (outer && inner && outer->isProperAncestor(inner) &&
+              ttgi::isBlockPitchSupported(std::nullopt,
+                                          /*hasRuntimeStride=*/true, rowBytes))
+            outer->removeAttr("tt.flatten");
+        }
   }
 
   /// A 2D block message carries a single predicate for the whole tile, so
@@ -639,8 +634,10 @@ private:
   /// gaining a real 2D block read. For the same reason the bypass is skipped
   /// when LowerTo2DBlockLoad would reject the row pitch
   /// (`ttgi::isBlockPitchSupported`) or the column bound's granularity
-  /// (`ttgi::colLimitIsHWCompatible`). Stores aren't covered: nothing
-  /// downstream consumes a store-side bound.
+  /// (`ttgi::colLimitIsHWCompatible`). A `tt::StoreOp` is also permitted along
+  /// a dim of constancy below 2 where its mask's bound lets
+  /// StoreOpToBlockIOConversion clamp the surface instead
+  /// (`ttgi::matchStoreBoundaryClamp`); the lowering may still refuse.
   template <typename OpType>
   bool maskPermitsBlockTile(OpType op,
                             tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
@@ -696,6 +693,16 @@ private:
     // outright and clamps each tile dimension to the constancy along it.
     for (unsigned dim : {rank - 2, rank - 1}) {
       int64_t constancy = maskAxisInfo->getConstancy(dim);
+      if constexpr (std::is_same_v<OpType, tt::StoreOp>) {
+        if (constancy < 2 && contiguousDim &&
+            isStoreSurfaceClamped(op, dim, axisInfoAnalysis, strideInfo, rank,
+                                  *contiguousDim)) {
+          LDBG("Mask constancy along dim "
+               << dim << " is " << constancy
+               << ", but the store's surface is clamped along it");
+          continue;
+        }
+      }
       if (constancy < 2 || !llvm::isPowerOf2_64(constancy)) {
         LDBG("Mask constancy along dim " << dim << " is " << constancy
                                          << ", which degenerates the 2D block "
@@ -704,6 +711,31 @@ private:
       }
     }
     return true;
+  }
+
+  /// Whether the mask and constant pitch of \p op let
+  /// StoreOpToBlockIOConversion clamp its surface along \p dim. The lowering
+  /// still checks the tile in the store's final layout, unknown here, and may
+  /// refuse.
+  static bool
+  isStoreSurfaceClamped(tt::StoreOp op, unsigned dim,
+                        tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                        tt::intel::StrideInfo *strideInfo, unsigned rank,
+                        unsigned contiguousDim) {
+    if (rank != 2)
+      return false;
+    unsigned pitchDim = (contiguousDim == rank - 1) ? rank - 2 : rank - 1;
+    int64_t stride = strideInfo ? strideInfo->getStride(pitchDim) : -1;
+    unsigned elemBits = getIntOrFloatOrPtrBitWidth(
+        cast<RankedTensorType>(op.getValue().getType()).getElementType());
+    std::optional<int64_t> pitchBytes;
+    if (stride > 0)
+      pitchBytes = stride * elemBits / 8;
+    if (!ttgi::isBlockPitchSupported(pitchBytes, /*hasRuntimeStride=*/false, 0))
+      return false;
+    ttgi::StoreBoundaryClamp clamp = ttgi::matchStoreBoundaryClamp(
+        op, contiguousDim, pitchBytes, axisInfoAnalysis);
+    return dim == contiguousDim ? clamp.col.has_value() : clamp.row.has_value();
   }
 
   /// Look through cast wrappers (index_cast, extui, extsi, trunci, etc.)
@@ -1366,7 +1398,7 @@ private:
     // Analyze the load/store-time index in the stride-one dimension to ensure
     // it satisfies HW constraints.
     Value offset = op.getIndices()[strideOneDimVal];
-    if (!isDescriptorIndexAligned(axisInfoAnalysis, offset, divisor)) {
+    if (!ttgi::isDescriptorIndexAligned(axisInfoAnalysis, offset, divisor)) {
       LLVM_DEBUG({
         llvm::dbgs() << "descriptor index does not satisfy HW constraints: ";
         offset.printAsOperand(llvm::dbgs(), {});

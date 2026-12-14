@@ -2,6 +2,7 @@ import torch
 import pytest
 import triton
 import triton.language as tl
+from triton._internal_testing import xpu_properties
 
 
 @triton.jit
@@ -72,7 +73,7 @@ def test_convert_int_to_bf16_rounding(src_dtype, device):
 
 
 def test_convert_fp64_to_bf16_overflow(device):
-    if not triton.runtime.driver.active.get_current_target().arch["has_fp64"]:
+    if not xpu_properties()["has_fp64"]:
         pytest.xfail("float64 not supported on current xpu hardware")
     # Finite values that overflow f32 still round to bf16 inf; inf and NaN stay as they are.
     f32_max = torch.finfo(torch.float32).max

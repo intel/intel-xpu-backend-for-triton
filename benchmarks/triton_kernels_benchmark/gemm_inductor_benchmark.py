@@ -195,11 +195,11 @@ def _splitk(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, config: TileConfi
 
 def _streamk(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, config: TileConfig) -> None:
     """One Stream-K GEMM, launched as `gemm_streamk_benchmark.matmul` does but with the given tile."""
-    from triton_kernels_benchmark.gemm_streamk_benchmark import first_wave, full_tiles, zero_streamk_tiles
+    from triton_kernels_benchmark.gemm_streamk_benchmark import first_wave, full_tiles, num_xe_cores, zero_streamk_tiles
 
     m, k = a.shape
     n = b.shape[1]
-    programs = torch.xpu.get_device_capability(0)["gpu_subslice_count"]
+    programs = num_xe_cores()
     iters_per_tile = triton.cdiv(k, BLOCK_K)
     total_tiles = triton.cdiv(m, config.block_m) * triton.cdiv(n, config.block_n)
     streamk_tiles = total_tiles % programs

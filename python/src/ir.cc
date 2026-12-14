@@ -12,11 +12,15 @@
 #include <nanobind/stl/vector.h>
 #include <optional>
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -32,7 +36,6 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Transforms/LocationSnapshot.h"
 
-#include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -269,6 +272,15 @@ py::list getTensorDescMetadata(ModuleOp &mod) {
 void init_triton_ir(py::module_ &m) {
   using ret = py::rv_policy;
   using namespace nanobind::literals;
+
+  py::enum_<ReportValidity>(m, "REPORT_VALIDITY")
+      .value("NONE", ReportValidity::NONE)
+      .value("PER_16B_FP32", ReportValidity::PER_16B_FP32)
+      .value("PER_16B_FP16", ReportValidity::PER_16B_FP16)
+      .value("PER_16B_FP8", ReportValidity::PER_16B_FP8)
+      .value("PER_16B_FP4", ReportValidity::PER_16B_FP4)
+      .value("PER_ELEM_1B", ReportValidity::PER_ELEM_1B)
+      .export_values();
 
   py::enum_<PaddingOption>(m, "PADDING_OPTION")
       .value("PAD_ZERO", PaddingOption::PAD_ZERO)
@@ -1892,9 +1904,22 @@ void init_triton_ir(py::module_ &m) {
            [](TritonOpBuilder &self, Value &val) -> Value {
              return self.create<math::AbsIOp>(val);
            })
-      .def("create_reduce",
-           [](TritonOpBuilder &self, std::vector<Value> operands, int axis)
-               -> OpState { return self.create<ReduceOp>(operands, axis); })
+      .def(
+          "create_reduce",
+          [](TritonOpBuilder &self, std::vector<Value> operands, int axis,
+             const std::string &inThreadReduction) -> OpState {
+            auto mode = symbolizeInThreadReduction(inThreadReduction);
+            if (!mode)
+              throw py::value_error(
+                  "in_thread_reduction must be 'tree' or 'sequential'");
+            auto policy =
+                *mode == InThreadReduction::TREE
+                    ? InThreadReductionAttr{}
+                    : InThreadReductionAttr::get(self.getContext(), *mode);
+            return self.create<ReduceOp>(operands, axis, policy);
+          },
+          py::arg("operands"), py::arg("axis"),
+          py::arg("in_thread_reduction") = "tree")
       .def("create_reduce_ret",
            [](TritonOpBuilder &self, py::args args) -> OpState {
              llvm::SmallVector<Value> return_values;
@@ -2006,6 +2031,10 @@ void init_triton_ir(py::module_ &m) {
       .def("create_fpsan_barrier",
            [](TritonOpBuilder &self, Value &input) -> Value {
              return self.create<FpSanBarrierOp>(input.getType(), input);
+           })
+      .def("create_fpsan_compact_exp2",
+           [](TritonOpBuilder &self, Value &input) -> Value {
+             return self.create<FpSanCompactExp2Op>(input.getType(), input);
            })
       .def("create_fpsan_homomorphic_cast",
            [](TritonOpBuilder &self, Value &input, Type &dstType) -> Value {

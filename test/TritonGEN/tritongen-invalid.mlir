@@ -1,5 +1,25 @@
 // RUN: triton-opt -split-input-file -verify-diagnostics %s
 
+module attributes {"ttg.threads-per-warp" = 16 : i32} {
+llvm.func @invalid_genisa_row_store(%ptr: !llvm.ptr<1>, %width: i32, %height: i32, %pitch: i32, %x: i32, %y: i32, %value: vector<8xi16>) {
+  // expected-error @+1 {{'triton_gen.2Dblockstore' op invalid GenISA row-oriented store payload}}
+  triton_gen.2Dblockstore %ptr, %width, %height, %pitch, %x, %y, %value {elem_size_in_bits = 16, tile_width = 32, tile_height = 8, v_blocks = 1, cache_control = Default} {triton_gen.genisa_row_layout} : (!llvm.ptr<1>, i32, i32, i32, i32, i32, vector<8xi16>)
+  llvm.return
+}
+}
+
+// -----
+
+module attributes {"ttg.threads-per-warp" = 32 : i32} {
+llvm.func @invalid_genisa_row_store_sg32(%ptr: !llvm.ptr<1>, %width: i32, %height: i32, %pitch: i32, %x: i32, %y: i32, %value: vector<16xi16>) {
+  // expected-error @+1 {{'triton_gen.2Dblockstore' op invalid GenISA row-oriented store payload}}
+  triton_gen.2Dblockstore %ptr, %width, %height, %pitch, %x, %y, %value {elem_size_in_bits = 16, tile_width = 32, tile_height = 8, v_blocks = 1, cache_control = Default} {triton_gen.genisa_row_layout} : (!llvm.ptr<1>, i32, i32, i32, i32, i32, vector<16xi16>)
+  llvm.return
+}
+}
+
+// -----
+
 llvm.func @triton_gen.duplicated_cache_controls(%arg0: !llvm.ptr) {
   // expected-error @+1 {{'triton_gen.decoration_cache_controls' cannot specify more than one cache control decoration of the same nature for the same cache level}}
   %0 = llvm.load %arg0 {triton_gen.DecorationCacheControlINTEL = #triton_gen.decoration_cache_control<#triton_gen.load_cache_control<0, Uncached, 0>, #triton_gen.load_cache_control<0, Cached, 0>>} : !llvm.ptr -> i32
@@ -216,6 +236,22 @@ llvm.func @matrix_2Dblockload(%ptr : !llvm.ptr, %base_width : i32, %base_height 
 llvm.func @matrix_2Dblockload(%ptr : !llvm.ptr, %base_width : i32, %base_height : i32, %base_pitch : i32, %x : i32, %y : i32) {
   // expected-error @+1 {{'triton_gen.2Dblockload' op expecting elem_size_in_bits * tile_width * v_blocks <= 512}}
   %0 = triton_gen.2Dblockload %ptr, %base_width, %base_height, %base_pitch, %x, %y {elem_size_in_bits=16, tile_width=32, tile_height=8, v_blocks=4, transpose=false, vnni_transform=false, cache_control=Default} : (!llvm.ptr, i32, i32, i32, i32, i32) -> vector<32xi16>
+  llvm.return
+}
+
+// -----
+
+llvm.func @matrix_2Dblockload(%ptr : !llvm.ptr, %base_width : i32, %base_height : i32, %base_pitch : i32, %x : i32, %y : i32) {
+  // expected-error @+1 {{'triton_gen.2Dblockload' op v_blocks for 32 bit elements should be at most 2}}
+  %0 = triton_gen.2Dblockload %ptr, %base_width, %base_height, %base_pitch, %x, %y {elem_size_in_bits=32, tile_width=4, tile_height=8, v_blocks=4, transpose=false, vnni_transform=false, cache_control=Default} : (!llvm.ptr, i32, i32, i32, i32, i32) -> vector<4xi32>
+  llvm.return
+}
+
+// -----
+
+llvm.func @matrix_2Dblockload(%ptr : !llvm.ptr, %base_width : i32, %base_height : i32, %base_pitch : i32, %x : i32, %y : i32) {
+  // expected-error @+1 {{'triton_gen.2Dblockload' op v_blocks for 64 bit elements should be at most 1}}
+  %0 = triton_gen.2Dblockload %ptr, %base_width, %base_height, %base_pitch, %x, %y {elem_size_in_bits=64, tile_width=4, tile_height=8, v_blocks=2, transpose=false, vnni_transform=false, cache_control=Default} : (!llvm.ptr, i32, i32, i32, i32, i32) -> vector<2xi64>
   llvm.return
 }
 

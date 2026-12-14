@@ -1,4 +1,7 @@
 #include "PatternTritonGPUOpToLLVM.h"
+#include "mlir/Dialect/Arith/Utils/Utils.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/SPIRV/IR/SPIRVOps.h"
 
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -40,13 +43,15 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     if (llvm::is_contained(dims, kLane)) {
       // If the operation is a supported sub-group shuffle, perform via shuffle
       // operations.
-      if (intel::cvtIsSubGroupShuffle(srcTy, dstTy)) {
+      if (intel::cvtIsSubGroupShuffle(srcTy, dstTy, intel::isLTS(op))) {
         performSubGroupShuffle(op, srcLayout, dstLayout, adaptor, rewriter);
         return success();
       }
       // If the operation is a supported sub-group transposition, perform via
-      // SLM.
-      if (intel::cvtIsSubGroupTranspose(srcTy, dstTy)) {
+      // SLM. A forced warp shuffle has no SLM allocated (lowerings create it
+      // after the allocation analysis ran), so it must stay in registers.
+      if (!op.getForceWarpShuffle() &&
+          intel::cvtIsSubGroupTranspose(srcTy, dstTy)) {
         performSubGroupTranspose(op, srcLayout, dstLayout, adaptor, rewriter);
         return success();
       }
@@ -79,7 +84,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
   void performSubGroupShuffle(ConvertLayoutOp op, const LinearLayout &srcLayout,
                               const LinearLayout &dstLayout, OpAdaptor adaptor,
                               ConversionPatternRewriter &rewriter) const {
-    assert(intel::cvtIsSubGroupShuffle(op.getSrc().getType(), op.getType()) &&
+    assert(intel::cvtIsSubGroupShuffle(op.getSrc().getType(), op.getType(),
+                                       intel::isLTS(op)) &&
            "Expecting sub-group shuffle");
 
     MLIRContext *ctx = op->getContext();
@@ -335,9 +341,11 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
 
     int numRows = inVals.size();
     int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
-    // Add an element that won't be accessed at the end of the row to avoid bank
-    // conflicts.
-    int rowLength = threadsPerWarp + 1;
+    unsigned bytesPerElement = elementType.getIntOrFloatBitWidth() / 8;
+    // Padded rows: bank conflicts and, for sub-dword elements, dword alignment
+    // of the per-lane row loads below.
+    int rowLength =
+        intel::getSubGroupTransposeRowLength(threadsPerWarp, bytesPerElement);
     Type offsetType = getTypeConverter()->getIndexType();
     unsigned offsetBitWidth = offsetType.getIntOrFloatBitWidth();
     Value subGroupId = getValueOrCreateCastToIndexLike(
@@ -354,18 +362,38 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
         b.gep(ptrType, elementType, smemBase, ValueRange{subGroupOffset},
               LLVM::GEPNoWrapFlags::inbounds);
     Value base = subGroupBasePtr;
+    // IGC rejects SIMD32 block writes on 32-byte GRF targets. Lane `l` then
+    // stores element `l` of the row itself, as the block write would, and the
+    // sub-group synchronizes so the per-lane row loads see every lane's stores.
+    bool useBlockWrite = intel::supportsSubGroupBlockIO(mod);
+    auto subGroupBarrier = [&] {
+      spirv::ControlBarrierOp::create(
+          rewriter, loc, spirv::Scope::Subgroup, spirv::Scope::Subgroup,
+          spirv::MemorySemantics::AcquireRelease |
+              spirv::MemorySemantics::WorkgroupMemory);
+    };
     // Store in matrix, transposed
     for (Value val : inVals) {
-      TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
+      if (useBlockWrite) {
+        TritonGEN::SubGroupBlockWriteOp::create(rewriter, loc, base, val);
+      } else {
+        Value lanePtr =
+            b.gep(base.getType(), elementType, base,
+                  ValueRange{subGroupLocalId}, LLVM::GEPNoWrapFlags::inbounds);
+        b.store(val, lanePtr, bytesPerElement);
+      }
       base = b.gep(base.getType(), elementType, base,
                    ArrayRef<LLVM::GEPArg>{rowLength},
                    LLVM::GEPNoWrapFlags::inbounds);
     }
 
+    if (!useBlockWrite)
+      subGroupBarrier();
+
     // Load from matrix, non-trasposed.
 
-    // Each work-item will load a row (but the last garbage element) and go to
-    // the next row it needs to handle.
+    // Each work-item will load a row (but the padding at its end) and go to the
+    // next row it needs to handle.
 
     int32_t workItemStride =
         numContiguousRows == 1 ? rowLength * threadsPerWarp : rowLength;
@@ -386,9 +414,19 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     VectorType vecType = vec_ty(elementType, vecLoadWidth);
     assert(threadsPerWarp % vecLoadWidth == 0 &&
            "Column must be loadable with N loads");
+    // The row pitch only guarantees the per-lane row loads 4-byte alignment, or
+    // 8-byte for 8-byte elements (scratch buffers start 128-byte aligned).
+    // State it, rather than let LLVM assume the vector type's natural
+    // alignment of 16 to 128 bytes: with the former 17- and 34-byte rows of 8-
+    // and 16-bit elements, that over-claim read wrong data on CRI, PVC and BMG
+    // (#8749).
+    unsigned loadAlignment = std::max(4u, bytesPerElement);
+    assert((rowLength * bytesPerElement) % loadAlignment == 0 &&
+           "Row pitch must keep the per-lane loads aligned");
     for (unsigned i = 0; i < rowsPerThread; ++i) {
       for (unsigned j = 0; j < threadsPerWarp; j += vecLoadWidth) {
-        transposedVecs.push_back(b.load(vecType, workItemBasePtr));
+        transposedVecs.push_back(
+            b.load(vecType, workItemBasePtr, loadAlignment));
         workItemBasePtr =
             b.gep(workItemBasePtr.getType(), vecType, workItemBasePtr,
                   ArrayRef<LLVM::GEPArg>{1}, LLVM::GEPNoWrapFlags::inbounds);
@@ -399,6 +437,12 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
                 ArrayRef<LLVM::GEPArg>{workItemStride - threadsPerWarp},
                 LLVM::GEPNoWrapFlags::inbounds);
     }
+    // Lanes read rows other lanes wrote; keep a later store from reusing the
+    // buffer before every lane has loaded its rows. This barrier is also what
+    // lets `areSafeToOverlapSubGroupTransposeOps` (Analysis/Membar.cpp) drop
+    // the workgroup barrier between back-to-back transposes at one offset.
+    if (!useBlockWrite)
+      subGroupBarrier();
     return unwrapFromVectors(loc, transposedVecs, rewriter);
   }
 
@@ -621,9 +665,10 @@ struct ConvertLayoutOpGuard : public ConvertOpToLLVMPattern<ConvertLayoutOp> {
                   ConversionPatternRewriter &rewriter) const override {
     auto srcTy = op.getSrc().getType();
     auto dstTy = op.getType();
-    assert(!intel::cvtIsSubGroupShuffle(srcTy, dstTy) &&
+    assert(!intel::cvtIsSubGroupShuffle(srcTy, dstTy, intel::isLTS(op)) &&
            "Failed to lower layout conversion through sub-group shuffles");
-    assert(!intel::cvtIsSubGroupTranspose(srcTy, dstTy) &&
+    assert((op.getForceWarpShuffle() ||
+            !intel::cvtIsSubGroupTranspose(srcTy, dstTy)) &&
            "Failed to lower layout conversion through sub-group transpose");
     assert(
         !intel::cvtIsSubGroupReinterpret(op) &&

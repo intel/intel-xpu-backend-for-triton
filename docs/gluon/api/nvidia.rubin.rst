@@ -9,6 +9,7 @@ NVIDIA Rubin
     :template: autosummary/gluon-module.rst
 
     async_copy
+    bulk
     clc
     cluster
     gdc
@@ -24,6 +25,7 @@ NVIDIA Rubin
     add4
     allocate_tensor_memory
     async_store
+    fence_async_global
     fence_async_shared
     fma2
     fma4
