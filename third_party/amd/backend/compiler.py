@@ -477,6 +477,11 @@ class HIPBackend(BaseBackend):
         return f"hip:{options.arch}"
 
     def parse_options(self, opts) -> Any:
+        # The GSan allocator supports HIP, but the device runtime and
+        # instrumentation enablement are WIP.
+        if is_enabled(opts, "gsan"):
+            raise ValueError("GSan instrumentation support on the AMD backend is WIP")
+
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if is_enabled(opts, "consan"):
             opts["debug"] = True
@@ -528,13 +533,12 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def is_within_2gb(arg):
-        MAX_INT_32 = 2**31 - 1
         if hasattr(arg, "ptr_range"):
-            return arg.ptr_range() <= MAX_INT_32
+            return arg.ptr_range() <= amd.DEFAULT_BUFFER_SIZE_BYTES
         # Recognize torch.Tensor subclasses without importing torch during compilation.
         is_torch_tensor = any(cls.__module__ == "torch" and cls.__qualname__ == "Tensor" for cls in type(arg).__mro__)
         if is_torch_tensor and hasattr(arg, "untyped_storage"):
-            return arg.untyped_storage().size() <= MAX_INT_32
+            return arg.untyped_storage().size() <= amd.DEFAULT_BUFFER_SIZE_BYTES
         return False
 
     @staticmethod

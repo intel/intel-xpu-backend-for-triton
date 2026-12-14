@@ -2,6 +2,7 @@ import expecttest
 import math
 import pytest
 import re
+import triton
 from dataclasses import replace
 
 from triton.backends.compiler import GPUTarget
@@ -1264,7 +1265,7 @@ def test_rubin_namespace_extends_blackwell():
     assert rubin.TensorMemoryLayout is blackwell.TensorMemoryLayout
     assert rubin.allocate_tensor_memory is blackwell.allocate_tensor_memory
     assert rubin.tcgen05_mma_scaled is blackwell.tcgen05_mma_scaled
-    assert rubin.tma is blackwell.tma
+    assert rubin.tma is not blackwell.tma
     assert rubin.cluster is blackwell.cluster
     assert rubin.mbarrier is not blackwell.mbarrier
     assert rubin.mbarrier.allocate_mbarrier is blackwell.mbarrier.allocate_mbarrier
@@ -1447,6 +1448,40 @@ def _packed_arith_scalar_frontend_kernel(typed_scalar: ttgl.constexpr):
 def test_packed_arith_scalar_broadcast_frontend(typed_scalar):
     module = run_parser(_packed_arith_scalar_frontend_kernel, *make_args(typed_scalar), target=BLACKWELL_TARGET)
     assert "ttng.packed_arith fma" in module.str_nodebug()
+
+
+@pytest.mark.parametrize("dtype, ir_dtype", [(ttgl.float16, "f16"), (ttgl.bfloat16, "bf16"), (ttgl.float32, "f32"),
+                                             (ttgl.float64, "f64")])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_exp2_preserves_input_type(dtype, ir_dtype, scalar):
+
+    @gluon.jit
+    def kernel(dtype: ttgl.constexpr, scalar: ttgl.constexpr):
+        if scalar:
+            value = ttgl.full((), 1.0, dtype)
+        else:
+            layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+            value = ttgl.full([128], 1.0, dtype, layout)
+        result = ttgl.exp2(value)
+        ttgl.static_assert(result.type == value.type)
+
+    module = run_parser(kernel, args=(dtype, scalar), target=BLACKWELL_TARGET)
+    exp = [line for line in module.str_nodebug().splitlines() if "math.exp2" in line]
+    assert len(exp) == 1
+    assert f": {ir_dtype}" in exp[0] if scalar else f"tensor<128x{ir_dtype}," in exp[0]
+
+
+@pytest.mark.parametrize("dtype", [ttgl.int32, ttgl.float8e5])
+def test_exp2_rejects_unsupported_input_type(dtype):
+
+    @gluon.jit
+    def kernel(dtype: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+        value = ttgl.full([128], 1, dtype, layout)
+        ttgl.exp2(value)
+
+    with pytest.raises(CompilationError, match="Expected dtype"):
+        run_parser(kernel, args=(dtype, ), target=BLACKWELL_TARGET)
 
 
 @pytest.mark.parametrize("dtype, value, ir_dtype", [(ttgl.float16, 1.0, "f16"), (ttgl.bfloat16, 1.0, "bf16"),
@@ -1873,6 +1908,103 @@ def async_tma_kernel(input_desc, XBLOCK: ttgl.constexpr):
 
     tma.async_store(input_desc, [0, 0], smem)
     tma.store_wait(0, deps=[smem])
+
+
+@gluon.jit
+def rubin_tma_validity_kernel(input_desc, XBLOCK: ttgl.constexpr, cache_policy: ttgl.constexpr,
+                              report_validity: ttgl.constexpr):
+    smem = ttgl.allocate_shared_memory(input_desc.dtype, [XBLOCK, XBLOCK], input_desc.layout)
+    bar = ttgl.allocate_shared_memory(ttgl.int64, [1], rubin.mbarrier.MBarrierLayout())
+    rubin.mbarrier.init(bar, count=1)
+
+    rubin.mbarrier.expect(bar, input_desc.block_type.nbytes)
+    rubin.tma.async_load(input_desc, [0, 0], bar, smem, report_validity=report_validity, cache_policy=cache_policy)
+    if report_validity == "none":
+        rubin.mbarrier.wait(bar, 0)
+    else:
+        done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
+        _ = done & valid
+        rubin.mbarrier.wait(bar, 0, phase_type="conditional")
+
+    rubin.mbarrier.invalidate(bar)
+
+
+@pytest.mark.parametrize("cache_policy",
+                         [None, rubin.CachePolicy(l2=rubin.FractionalEvictionPolicy("evict_first", 1.0))])
+@pytest.mark.parametrize("dtype, report_validity, expected", [
+    (ttgl.float4e2m1x2, "auto", "per_16B_fp4"),
+    (ttgl.float8e4nv, "auto", "per_16B_fp8"),
+    (ttgl.float8e5, "auto", "per_16B_fp8"),
+    (ttgl.float8e4b15, "auto", "per_16B_fp8"),
+    (ttgl.float16, "auto", "per_16B_fp16"),
+    (ttgl.bfloat16, "auto", "per_16B_fp16"),
+    (ttgl.float32, "auto", "per_16B_fp32"),
+    (ttgl.uint8, "full", "per_elem_1B"),
+    (ttgl.float4e2m1x2, "full", "per_elem_1B"),
+    (ttgl.float32, "full", "per_elem_1B"),
+    (ttgl.uint8, "none", None),
+])
+def test_rubin_tma_validity_ir(cache_policy, dtype, report_validity, expected):
+    input = MockTensor(dtype, (1024, 1024))
+    xblock = 128
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=dtype.primitive_bitwidth, rank=2)
+    input_desc = TensorDescriptor.from_tensor(input, [xblock, xblock], shared_layout)
+
+    mod = run_parser(
+        rubin_tma_validity_kernel,
+        *make_args(input_desc, xblock, cache_policy, report_validity, num_warps=4),
+        target=RUBIN_TARGET,
+    )
+    ir = anonymize_ir(mod.str_nodebug())
+    if expected is None:
+        assert "reportValidity" not in ir
+    else:
+        assert f"reportValidity = {expected}" in ir
+    if cache_policy is not None:
+        assert "cachePolicy = #ttng.cache_policy<l2_primary = evict_first" in ir
+    if expected is not None:
+        assert ir.count("ttng.barrier_test_wait_report") == 1
+        assert "arith.xori" in ir and "arith.andi" in ir
+        assert "ttng.wait_barrier" in ir and ", conditional :" in ir
+
+
+@pytest.mark.parametrize(
+    "dtype, report_validity, error",
+    [(dtype, "auto", 'report_validity="auto" does not support descriptor dtype')
+     for dtype in (ttgl.int8, ttgl.uint8, ttgl.int16, ttgl.int32, ttgl.float8e8m0fnu)] +
+    [(ttgl.float16, mode, "Unsupported report_validity")
+     for mode in ("per_16B_fp4", "per_16B_fp8", "per_16B_fp16", "per_16B_fp32", "per_elem_1B", "invalid")])
+def test_rubin_tma_validity_rejects_unsupported(dtype, report_validity, error):
+    input = MockTensor(dtype, (1024, 1024))
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=dtype.primitive_bitwidth, rank=2)
+    input_desc = TensorDescriptor.from_tensor(input, [128, 128], shared_layout)
+    with pytest.raises(CompilationError) as exc:
+        run_parser(
+            rubin_tma_validity_kernel,
+            *make_args(input_desc, 128, None, report_validity, num_warps=4),
+            target=RUBIN_TARGET,
+        )
+    assert error in str(exc.value.__cause__)
+
+
+@gluon.jit
+def rubin_mbarrier_test_wait_validity_multicta_kernel():
+    bar = ttgl.allocate_shared_memory(
+        ttgl.int64,
+        [1],
+        rubin.mbarrier.MBarrierLayout(),
+    )
+    _ = rubin.mbarrier.test_wait_validity(bar, 0)
+
+
+def test_rubin_mbarrier_test_wait_validity_rejects_multicta():
+    with pytest.raises(CompilationError) as exc:
+        run_parser(
+            rubin_mbarrier_test_wait_validity_multicta_kernel,
+            *make_args(num_ctas=2),
+            target=RUBIN_TARGET,
+        )
+    assert "mbarrier.test_wait_validity is only supported when num_ctas == 1" in str(exc.value.__cause__)
 
 
 @pytest.mark.parametrize("target", [HOPPER_TARGET, BLACKWELL_TARGET])
@@ -2391,6 +2523,69 @@ def reduce_kernel(out):
     ttgl.static_assert(pairs[1].type.layout == ttgl.SliceLayout(0, layout))
     result = scalar + s1 + pairs[0] + pairs[1]
     ttgl.store(out + ttgl.arange(0, 16, s0.type.layout), result)
+
+
+@pytest.mark.parametrize("policy", ["tree", "sequential", "invalid"])
+@pytest.mark.parametrize("op", ["reduce", "tuple_reduce"])
+@pytest.mark.parametrize("axis,keep_dims", [(1, True), (None, False)])
+def test_reduction_in_thread_policy(policy, op, axis, keep_dims):
+
+    @gluon.jit
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def tuple_combine(a, b, c, d):
+        return a + c, b + d
+
+    @gluon.jit
+    def kernel(X, POLICY: ttgl.constexpr, AXIS: ttgl.constexpr, KEEP: ttgl.constexpr, OP: ttgl.constexpr):
+        x = ttgl.load(X + ttgl.arange(0, 128)).reshape((4, 32))
+        if OP == "reduce":
+            ttgl.reduce(x, AXIS, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+        else:
+            ttgl.reduce((x, x), AXIS, tuple_combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+
+    args = (MockTensor(ttgl.int32), policy, axis, keep_dims, op)
+    if policy == "invalid":
+        with pytest.raises(CompilationError) as exc:
+            run_parser(kernel, args=args)
+        cause = exc.value
+        while cause.__cause__ is not None:
+            cause = cause.__cause__
+        assert "in_thread_reduction must be 'tree' or 'sequential'" in str(cause)
+    else:
+        module = run_parser(kernel, args=args)
+        assert module.verify()
+        ir = module.str_nodebug()
+        if policy == "tree":
+            assert "in_thread_reduction" not in ir
+        else:
+            assert "in_thread_reduction = 1 : i32" in ir
+
+
+@pytest.mark.parametrize("policy", ["tree", "sequential"])
+@pytest.mark.parametrize("target", [HOPPER_TARGET, RUBIN_TARGET, HIP_TARGET_CDNA3, HIP_TARGET_CDNA4, HIP_TARGET_RDNA4])
+def test_reduction_in_thread_policy_compile_only(policy, target):
+
+    @gluon.jit
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def kernel(X, Y, POLICY: ttgl.constexpr, WARP_SIZE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [WARP_SIZE], [4], [0])
+        x = ttgl.load(X + ttgl.arange(0, 2048, layout))
+        result = ttgl.reduce(x.to(ttgl.float32), 0, combine, in_thread_reduction=POLICY)
+        ttgl.store(Y, result)
+
+    source = gluon.GluonASTSource(kernel, {"X": "*fp16", "Y": "*fp32", "POLICY": "constexpr", "WARP_SIZE": "constexpr"},
+                                  {"POLICY": policy, "WARP_SIZE": target.warp_size})
+    compiled = triton.compile(source, target=target)
+    if policy == "tree":
+        assert "in_thread_reduction" not in compiled.asm["ttgir"]
+    else:
+        assert "in_thread_reduction = 1 : i32" in compiled.asm["ttgir"]
 
 
 @pytest.mark.parametrize("target", ALL_TARGETS)

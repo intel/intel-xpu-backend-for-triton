@@ -93,7 +93,7 @@ def test_tdesc_load_zero_padding(M, N, dtype_str, device, tmp_path: pathlib.Path
             %cN_i32 = arith.constant {N} : i32
             %c0_i32 = arith.constant 0 : i32
 
-            // Source descriptor with shape (M-1)x(N-1) — last row/col out of bounds
+            // Source descriptor with shape (M-1)x(N-1) - last row/col out of bounds
             %src_desc = tt.make_tensor_descriptor %arg0, [%cM_minus1, %cN_minus1], [%stride_i64, %c1_i64]
                         : !tt.ptr<{ty}>, !tt.tensordesc<{M}x{N}x{ty}, #blocked>
 

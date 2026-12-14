@@ -30,6 +30,10 @@ if (NOT oneDNNLibrary_FOUND)
     # Build oneDNN as a subdirectory so the dnnl target is available.
     set(DNNL_CPU_RUNTIME "SEQ" CACHE STRING "" FORCE)
     set(DNNL_GPU_RUNTIME "SYCL" CACHE STRING "" FORCE)
+    if(WIN32)
+        # Keep dnnl.dll next to the .pyd files; Windows does not use INSTALL_RPATH.
+        set(CMAKE_INSTALL_BINDIR "." CACHE STRING "" FORCE)
+    endif()
     set(DNNL_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(DNNL_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(ONEDNN_BUILD_GRAPH OFF CACHE BOOL "" FORCE)

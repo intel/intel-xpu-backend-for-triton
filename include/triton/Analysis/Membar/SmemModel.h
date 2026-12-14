@@ -17,6 +17,7 @@
 //     │       ├── exit               Kind          Exposed to later ops
 //     │       │                                    None | Read | Write
 //     │       ├── isMBarrier         bool          Mbarrier protocol access
+//     │       ├── completion         Completion    How the access finishes
 //     │       ├── warpLayout         const SMemWarpLayout*  Warp per element
 //     │       ├── issuer             Operation*    Op that issued this access
 //     │       ├── footprint          const BufferRegionFootprint*
@@ -100,8 +101,6 @@ namespace triton::membar {
 
 struct FixedSync;
 
-enum class Conflict { None, AfterRebind, Always };
-
 struct SMemWarpLayout {
   Type descriptor;
   LinearLayout elementToWarp;
@@ -118,9 +117,12 @@ struct SMemAccess {
   bool exitCrossCTA = false;
   // A transfer can signal a counter and access a separate payload.
   bool isMBarrier = false;
+  // How the access finishes, independently of whether it touches a counter.
+  enum class Completion : uint8_t { Synchronous, MBarrier, OtherAsync };
+  Completion completion = Completion::Synchronous;
   // A synchronous access can have a unique issuing warp for each element.
   const SMemWarpLayout *warpLayout = nullptr;
-  // Only the backend barrier filter should inspect this operation.
+  // Null for implicit scratch, which is synchronous.
   Operation *issuer = nullptr;
   // The footprint covers every possible origin across loop iterations,
   // retaining the memory space, CTA, partition, subview and padding.
@@ -133,17 +135,16 @@ struct SMemAccess {
   // The caller supplies physical storage in its own coordinate system.
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
                                    RelativeAddress relative);
-  bool sameWarp(const SMemAccess &sink) const;
-  bool hasStorageHazard(const SMemAccess &sink, AllocationOrigin origin,
+  bool sameWarp(const SMemAccess &sink, bool rebound) const;
+  bool hasStorageHazard(const SMemAccess &sink, ViewFilter filter = {},
                         Operation *sourceAllocation = nullptr) const;
-  Conflict conflict(const SMemAccess &sink, const MembarFilterFn &filter,
-                    Allocation &allocation) const;
+  bool conflicts(const SMemAccess &sink, const MembarFilterFn &filter,
+                 Allocation &allocation, bool rebound) const;
   auto operator<=>(const SMemAccess &) const = default;
 };
 
 struct SMemData {
   // Shared bytes the operation reads or writes, including implicit scratch.
-  // A guard or a call summary can include accesses from several operations.
   SmallVector<SMemAccess, 0> accesses;
   // What the issuing threads leave pending and what earlier work they need
   // to observe.
@@ -154,12 +155,15 @@ struct SMemData {
   // GSan publishes the matching counter's global shadow.
   const BufferRegionFootprint *shadowCounter = nullptr;
 
-  void merge(const SMemData &other);
   bool operator==(const SMemData &) const = default;
 };
 
 bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
+bool isOpaqueCall(Operation *op);
+
+/// Completion decrements the transaction count in bytes.
+bool completesTransactions(Operation *op);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {
@@ -180,8 +184,7 @@ public:
   }
 
 private:
-  const SMemWarpLayout *getWarpLayout(Operation *op,
-                                      const MemoryAccess &access);
+  const SMemWarpLayout *getWarpLayout(Operation *op);
   bool isRegionLocal(Value value);
   bool mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses);
   ThreadEffects getThreadEffects(Operation *op, bool hasScratch,

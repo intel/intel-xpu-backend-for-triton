@@ -108,6 +108,13 @@ repos:
       entry: '\b_C\.libtriton\.intel\b|\bfrom\s+triton\._C\.libtriton\s+import\s+[^#\n]*\bintel\b'
       files: ^(python|third_party/intel|benchmarks|scripts|utils)/.*\.py$
 
+    # The Intel knobs are in third_party/intel/backend/knobs.py, which installs them as `triton.knobs.intel`.
+    - id: no-intel-knobs-in-core
+      name: No Intel knobs in core's knobs.py
+      language: pygrep
+      entry: 'TRITON_(?:INTEL|XPU)_|TORCHINDUCTOR_USE_FAST_MATH|TRITON_USE_SPIRV_BACKEND|\b(?:intel_knobs|IntelTool|env_intel_tool|_env_fast_math)\b|^intel\s*[:=]'
+      files: ^python/triton/knobs\.py$
+
   - repo: https://github.com/pycqa/pylint
     rev: v3.3.6
     hooks:

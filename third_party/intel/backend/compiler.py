@@ -7,12 +7,13 @@ from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext,
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
-from .spirv_probes import accepts_long_vector, accepts_maximum_registers, accepts_subgroup_bitcast_shuffle
+from .spirv_probes import (accepts_long_vector, accepts_maximum_registers, accepts_subgroup_bitcast_shuffle,
+                           probe_target_capabilities)
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import OutOfResources
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import functools
 from typing import Any, Dict, Tuple, Union
 from types import ModuleType
@@ -54,11 +55,11 @@ class XPUOptions:
     allow_fp8e4nv: bool = False
     allow_fp8e4b15: bool = True
     grf_mode: str = 'default'
-    loop_distribute: bool = knobs.intel.enable_loop_distribution
-    optimize_load_masks: bool = not knobs.intel.disable_optimize_load_masks
-    code_sinking: bool = knobs.intel.enable_code_sinking
-    sub_32_dpas: bool = knobs.intel.enable_sub_32_dpas
-    dynamic_shared_memory: bool = knobs.intel.dynamic_shared_memory
+    loop_distribute: bool = field(default_factory=lambda: knobs.intel.enable_loop_distribution)
+    optimize_load_masks: bool = field(default_factory=lambda: not knobs.intel.disable_optimize_load_masks)
+    code_sinking: bool = field(default_factory=lambda: knobs.intel.enable_code_sinking)
+    sub_32_dpas: bool = field(default_factory=lambda: knobs.intel.enable_sub_32_dpas)
+    dynamic_shared_memory: bool = field(default_factory=lambda: knobs.intel.dynamic_shared_memory)
     use_barrier: bool = False
     # Default TRITON_INTEL_PIPELINE_TILE_BARRIER (on); a kernel option, so it is part of the cache key.
     tile_barrier: bool = True
@@ -320,6 +321,14 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             # driver runs the same query. Queried facts win over the caller's keys, as on the driver path.
             tgt_prop = {**tgt_prop, **query_device_facts(tgt_prop.get('device_id'))}
         dev_prop = {}
+
+        # Capabilities the target doesn't report are probed against whichever side consumes the SPIR-V: `ocloc` when
+        # AOT compilation is requested via knobs, otherwise the driver's JIT. (A per-kernel `generate_native_code`
+        # option isn't known at this point.)
+        native = bool(knobs.intel.gen_native_code or knobs.intel.dump_shader_info)
+        is_lts = self.is_lts(tgt_prop.get('driver_version'))
+        probed = tgt_prop | probe_target_capabilities(tgt_prop, self.device_arch, native, is_lts)
+
         dev_prop['name'] = tgt_prop.get('name', 'xpu')
         dev_prop['device_arch'] = self.device_arch
         dev_prop['device_id'] = tgt_prop.get('device_id')
@@ -333,26 +342,25 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         dev_prop['sub_group_sizes'] = tgt_prop.get('sub_group_sizes', None)
         dev_prop['has_fp64'] = tgt_prop.get('has_fp64', None)
         dev_prop['local_mem_size'] = tgt_prop.get('local_mem_size', None)
-        dev_prop['has_subgroup_matrix_multiply_accumulate_bfloat8'] = tgt_prop.get(
-            'has_subgroup_matrix_multiply_accumulate_bfloat8', False)
+        dev_prop['has_subgroup_matrix_multiply_accumulate_bfloat8'] = probed[
+            'has_subgroup_matrix_multiply_accumulate_bfloat8']
         dev_prop['has_subgroup_matrix_multiply_accumulate_tensor_float32'] = tgt_prop.get(
             'has_subgroup_matrix_multiply_accumulate_tensor_float32', False)
-        dev_prop['has_16bit_atomics'] = tgt_prop.get('has_16bit_atomics', False)
+        dev_prop['has_16bit_atomics'] = probed['has_16bit_atomics']
         dev_prop['has_2d_block_io'] = tgt_prop.get('has_2d_block_io', False)
-        is_lts = self.is_lts(tgt_prop.get('driver_version'))
         dev_prop['has_bfloat16_arithmetic'] = tgt_prop.get('has_bfloat16_arithmetic', not is_lts)
         dev_prop['has_bfloat16_conversion'] = tgt_prop.get('has_bfloat16_conversion', False)
         dev_prop['has_predicated_io'] = tgt_prop.get('has_predicated_io', not is_lts)
         dev_prop['has_subgroup_matrix_multiply_accumulate'] = tgt_prop.get('has_subgroup_matrix_multiply_accumulate',
                                                                            False)
-        dev_prop['has_subgroup_scaled_matrix_multiply_accumulate'] = tgt_prop.get(
-            'has_subgroup_scaled_matrix_multiply_accumulate', False)
+        dev_prop['has_subgroup_scaled_matrix_multiply_accumulate'] = probed[
+            'has_subgroup_scaled_matrix_multiply_accumulate']
         dev_prop['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] = tgt_prop.get(
             'has_subgroup_scaled_matrix_multiply_accumulate_fp4', False)
-        dev_prop['has_f4_conversions'] = tgt_prop.get('has_f4_conversions', False)
-        dev_prop['has_f8_conversions'] = tgt_prop.get('has_f8_conversions', False)
-        dev_prop['has_256b_prefetch'] = tgt_prop.get('has_256b_prefetch', False)
-        # Same Xe3P+ gate as 256B prefetch pending separate driver prop.
+        dev_prop['has_f4_conversions'] = probed['has_f4_conversions']
+        dev_prop['has_f8_conversions'] = probed['has_f8_conversions']
+        dev_prop['has_256b_prefetch'] = probed['has_256b_prefetch']
+        # Not probed: follows a target-reported 256B prefetch only (Xe3P+ gate), pending a separate driver prop.
         dev_prop['has_256b_load_store'] = tgt_prop.get('has_256b_prefetch', False)
         dev_prop['has_rounded_divide_sqrt'] = tgt_prop.get('has_rounded_divide_sqrt', not is_lts)
         dev_prop['has_sigmoid'] = tgt_prop.get('has_sigmoid', False)
@@ -394,8 +402,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Width in bytes of one GRF register on this target; see
         # `grf_register_size_for`. A driver- or out-of-tree arch-module-supplied
         # override wins, as for `max_grf_mode`, and is validated here for the
-        # same reason: `RegisterPressureAnalysis` silently falls back to 32 for
-        # anything other than 32 or 64.
+        # same reason: `RegisterPressureAnalysis` and `supportsSubGroupBlockIO`
+        # silently fall back to 32 for anything other than 32 or 64.
         if (grf_register_size := tgt_prop.get('grf_register_size')) is None:
             grf_register_size = grf_register_size_for(dev_prop['sub_group_sizes'])
         dev_prop['grf_register_size'] = grf_register_size
@@ -430,12 +438,13 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # otherwise the installed driver's own JIT via Level Zero.
         native = options.generate_native_code
         device_id = self.properties["device_id"]
-        options.allow_long_vector = accepts_long_vector(native, self.device_arch, device_id)
+        driver_version = self.target.arch.get("driver_version")
+        options.allow_long_vector = accepts_long_vector(native, self.device_arch, device_id, driver_version)
         # `accepts_maximum_registers` returns True for LTS (but should return False)
-        options.allow_maximum_registers = (not options.is_lts
-                                           and accepts_maximum_registers(native, self.device_arch, device_id))
+        options.allow_maximum_registers = (not options.is_lts and accepts_maximum_registers(
+            native, self.device_arch, device_id, driver_version))
         options.allow_subgroup_bitcast_shuffle = (not options.is_lts and accepts_subgroup_bitcast_shuffle(
-            native, self.device_arch, device_id))
+            native, self.device_arch, device_id, driver_version))
         # Like the probes above: `ocloc` consumes the SPIR-V of an AOT compile, the driver that of a JIT one.
         ocloc_version = get_ocloc_version() if native else None
         options.has_spirv_2d_block_io = (has_spirv_2d_block_io(ocloc_version)
@@ -708,6 +717,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
     def gluon_to_ttgir(self, src, metadata, options):
         mod = src
+        intel.set_grf_register_size(mod, options.grf_register_size)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
@@ -743,6 +753,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if options.is_lts:
             intel.set_is_lts(mod)
         # Set for every input, including Gluon and `.ttgir`, which bypass `make_ttgir`.
+        intel.set_grf_register_size(mod, options.grf_register_size)
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
@@ -928,10 +939,12 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                 # metadata["build_flags"] on LTS.
                 retry_grf_mode_list = [""]
 
-            base_build_flags = metadata["build_flags"]
+            # `build_flags` keeps the requested flags, as on SPIR-V, whose GRF retry happens in `load_binary`; the
+            # retry's flags are joined as `load_binary` joins them, so both kinds report the same string.
+            build_flags = metadata["build_flags"]
             for grf_flag in retry_grf_mode_list:
-                metadata["build_flags"] = f"{base_build_flags} {grf_flag}".strip()
-                ocloc_cmd[-1] = metadata["build_flags"] + shader_dump_opt
+                metadata["zebin_build_flags"] = " ".join(flags for flags in (build_flags, grf_flag) if flags)
+                ocloc_cmd[-1] = metadata["zebin_build_flags"] + shader_dump_opt
                 try:
                     subprocess.check_output(ocloc_cmd, stderr=subprocess.STDOUT, text=True)
                     if options.grf_mode == "default":

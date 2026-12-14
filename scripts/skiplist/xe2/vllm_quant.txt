@@ -1,2 +1,7 @@
 # SYCL dynamic_scaled_fp8_quant (vllm-xpu-kernels) turns an all-zero input's zero scale into NaN, so the output saturates to 448 instead of 0: https://github.com/intel/intel-xpu-backend-for-triton/issues/8680
 tests/kernels/quantization/test_fp8_quant.py::test_dynamic_per_tensor_fp8_quant_all_zero
+
+# INT8 scaled_mm accuracy regression on BMG: https://github.com/intel/intel-xpu-backend-for-triton/issues/9209
+tests/kernels/quantization/test_triton_scaled_mm.py::test_scaled_mm[True-False-False-in_dtype0-out_dtype0-512-20486-1024]
+tests/kernels/quantization/test_triton_scaled_mm.py::test_scaled_mm[False-True-False-in_dtype0-out_dtype0-512-20486-1024]
+tests/kernels/quantization/test_triton_scaled_mm.py::test_scaled_mm[False-False-True-in_dtype0-out_dtype0-512-20486-1024]
