@@ -40,3 +40,9 @@ echo "Applying PyTorch patches in $REPO_ROOT"
 # `import torch` finds the oneAPI DLLs on PATH. Drop once upstream fixes it.
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/9177
 apply_patch patch/202206.patch
+
+# Triton's CompiledKernel gained an RLock (`_init_lock`) and a launcher in `_run`/`_launcher`
+# (triton-lang/triton#13087). TritonCompileResult.__getstate__ copies kernel.__dict__, so
+# pickling a precompiled template choice fails with "cannot pickle '_thread.RLock' object".
+# Drop once PyTorch handles these fields upstream.
+apply_patch patch/compiled-kernel-init-lock.patch
