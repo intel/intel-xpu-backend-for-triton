@@ -71,6 +71,13 @@ pytest() {
                 "--timeout=${TRITON_TEST_TIMEOUT:-500}"
                 "--max-worker-restart=500"
             )
+            # The signal method can't interrupt a test blocked in a native call (test_08_grouped_gemm on A770);
+            # TRITON_TEST_TIMEOUT_METHOD=thread ends the process there and prints the stacks.
+            if [[ -n "${TRITON_TEST_TIMEOUT_METHOD:-}" ]]; then
+                pytest_extra_args+=(
+                    "--timeout-method=$TRITON_TEST_TIMEOUT_METHOD"
+                )
+            fi
         fi
     fi
 

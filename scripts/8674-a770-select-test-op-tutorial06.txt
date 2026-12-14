@@ -1,0 +1,9 @@
+# Select file for the A770 unskip runs of #8674 (build-test-gpu.yml select_from_file input),
+# for suites "rest triton-kernels"; each job runs only the lines of its own suite.
+# - All 8544 ids of triton_kernels test_matmul.py::test_op (scripts/skiplist/a770/triton_kernels.txt);
+#   the pilot (8674-a770-select-test-op-pilot.txt) showed they fit in one run.
+# - test_06_fused_attention[default] of scripts/skiplist/a770/tutorials.txt; it runs in the fa_only step.
+#   [fp8_only] and [skip_fp8] are judged from it. test_08_grouped_gemm is left out: it hangs.
+# Run with test_timeout=14400 and test_timeout_method=thread.
+python/triton_kernels/tests/test_matmul.py::test_op
+python/test/tutorials/test_tutorials.py::test_06_fused_attention[default]

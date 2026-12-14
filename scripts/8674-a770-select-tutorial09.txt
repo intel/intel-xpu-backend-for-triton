@@ -1,0 +1,4 @@
+# Select file for the A770 unskip runs of #8674 (build-test-gpu.yml select_from_file input), for suites "rest":
+# test_09_persistent_matmul of scripts/skiplist/a770/tutorials.txt, alone, so that a hang can't cost the
+# result of another test. Run with test_timeout=14400 and test_timeout_method=thread.
+python/test/tutorials/test_tutorials.py::test_09_persistent_matmul

@@ -51,6 +51,10 @@ on:
         description: Per-test timeout in seconds for unskip runs with a select file, empty for 500
         type: string
         default: ""
+      test_timeout_method:
+        description: pytest-timeout method (signal or thread) for unskip runs with a select file, empty for the default
+        type: string
+        default: ""
       use_pyenv_python:
         description: Use Python built with pyenv
         type: boolean
@@ -83,5 +87,6 @@ jobs:
       select_from_file: ${{ inputs.select_from_file }}
       suites: ${{ inputs.suites }}
       test_timeout: ${{ inputs.test_timeout }}
+      test_timeout_method: ${{ inputs.test_timeout_method }}
       use_pyenv_python: ${{ inputs.use_pyenv_python || false }}
       warmup_on_cpu: ${{ inputs.warmup_on_cpu || false }}

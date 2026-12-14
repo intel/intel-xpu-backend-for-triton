@@ -64,6 +64,10 @@ on:
         description: Per-test timeout in seconds for unskip runs with a select file, empty for 500
         type: string
         default: ""
+      test_timeout_method:
+        description: pytest-timeout method (signal or thread) for unskip runs with a select file, empty for the default
+        type: string
+        default: ""
       runner_version:
         description: Runner label for version
         type: string
@@ -87,6 +91,7 @@ env:
   TRITON_DISABLE_LINE_INFO: 1
   TEST_UNSKIP: ${{ inputs.enable_unskip }}
   TRITON_TEST_TIMEOUT: ${{ inputs.test_timeout }}
+  TRITON_TEST_TIMEOUT_METHOD: ${{ inputs.test_timeout_method }}
   # Increase this value to reset cache
   PIP_CACHE_NUMBER: 1
   # Number of shards for the suites listed in PARALLEL_SUITES
