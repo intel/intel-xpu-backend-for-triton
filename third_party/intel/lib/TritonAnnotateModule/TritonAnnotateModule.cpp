@@ -82,6 +82,10 @@ struct TritonAnnotateModule
       mod->setAttr(ttgi::TritonIntelGPUDialect::getGRFRegisterSizeAttrName(),
                    builder.getI32IntegerAttr(grfRegisterSize));
 
+    if (defaultGRFCount != 0)
+      mod->setAttr(ttgi::TritonIntelGPUDialect::getDefaultGRFCountAttrName(),
+                   builder.getI32IntegerAttr(defaultGRFCount));
+
     if (support16BitAtomics)
       mod->setAttr(
           ttgi::TritonIntelGPUDialect::getSupport16BitAtomicsAttrName(),

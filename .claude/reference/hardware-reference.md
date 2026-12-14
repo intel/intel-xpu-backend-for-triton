@@ -39,10 +39,10 @@ Total Size is per hardware thread: registers × register width.
 | Mode | Registers | Total Size (32 B / 64 B registers) | Threads per XVE | Build Flag |
 |------|-----------|------------|-----------------|------------|
 | Small GRF (128) | 128 | 4 KB / 8 KB | 8 (max occupancy) | `-cl-intel-128-GRF-per-thread` |
-| GRF (160, CRI only) | 160 | 10 KB (64 B) | Reduced (not measured) | None (SPIR-V execution mode only) |
-| GRF (192, CRI only) | 192 | 12 KB (64 B) | Reduced (not measured) | None (SPIR-V execution mode only) |
+| GRF (160, CRI only) | 160 | 10 KB (64 B) | 8 | None (SPIR-V execution mode only) |
+| GRF (192, CRI only) | 192 | 12 KB (64 B) | 8 | None (SPIR-V execution mode only) |
 | Large GRF (256) | 256 | 8 KB / 16 KB | 4 (halved occupancy) | `-cl-intel-256-GRF-per-thread` |
-| XLarge GRF (512, CRI only) | 512 | 32 KB (64 B) | 2 (quartered occupancy) | `-cl-intel-512-GRF-per-thread` |
+| XLarge GRF (512, CRI only) | 512 | 32 KB (64 B) | 4 | `-cl-intel-512-GRF-per-thread` |
 | Auto Large GRF | Auto | Auto | Auto | `-cl-intel-enable-auto-large-GRF-mode` |
 
 The GRF modes a target accepts (besides `'default'` and `'auto'`) and the
@@ -59,6 +59,13 @@ are deprecated lookups on the same table. Off LTS an explicit mode is requested
 through the kernel's `SPV_INTEL_maximum_registers` execution mode rather than
 the build flags above; `'160'` and `'192'` have no build flag and are therefore
 rejected on LTS.
+
+Threads per XVE for each GRF count come from IGC's public tables
+(`visa/include/VRTModeTable.h`, `visa/G4_Kernel.cpp`), restated per `device_arch`
+in `GRF_THREADS_PER_EU` in `compiler.py`: no device query reports them.
+`default_grf_count_for` takes the largest count with 128 GRF's threads per XVE,
+192 on CRI and 128 elsewhere, as `properties['default_grf_count']`: the GRF count
+the register-pressure passes budget a `'default'` or `'auto'` kernel for.
 
 ### Supported Subgroup Sizes (typical)
 | Architecture | Subgroup Sizes |
@@ -102,6 +109,7 @@ Capabilities queried via Level Zero and set as module attributes:
 | `has_256b_prefetch` | `ttig.support_prefetch_256b` | 256-byte 2D block prefetch |
 | `max_grf_mode` (derived from `GRF_MODES`, `properties['max_grf_mode']`) | `ttig.max_grf_mode` | Largest GRF mode ("256"/"512") this target's automatic escalation paths select; read by `AccelerateMatmul` (`getMaxGRFEntries`) to bound the GRF a `'default'` or `'auto'` kernel can end up with |
 | `grf_register_size` (derived from `sub_group_sizes`, `properties['grf_register_size']`) | `ttig.grf_register_size` | Width in bytes of one GRF register (32 or 64); read by `RegisterPressureAnalysis` to turn a GRF mode's register count into a byte budget, and by `supportsSubGroupBlockIO`, which allows SIMD32 sub-group block IO only for 64 (32 if absent or not 32/64) |
+| `default_grf_count` (derived from `GRF_THREADS_PER_EU`, `properties['default_grf_count']`) | `ttig.default_grf_count` | GRF count (192 on CRI, 128 elsewhere) whose budget `RegisterPressureAnalysis` gives a `'default'` or `'auto'` kernel (128 if absent or not an explicit mode) |
 | `l1_store_write_bypass` (derived: `device_arch == "bmg"`) | `ttig.store_l1_write_back` | Driver default L1 store policy is write-bypass (BMG): narrow-row 2D block stores are written back through L1, unless `TRITON_INTEL_DISABLE_STORE_L1_WRITE_BACK` is set |
 
 ### DPAS Hardware Constants

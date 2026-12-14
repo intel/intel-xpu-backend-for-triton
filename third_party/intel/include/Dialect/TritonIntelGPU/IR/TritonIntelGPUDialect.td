@@ -269,6 +269,15 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.grf_register_size";
     }
 
+    /// Get the name of the attribute holding the GRF count the register
+    /// pressure budget of a "default" or "auto" kernel assumes: the largest
+    /// count with as many hardware threads per EU as 128 GRF (192 on CRI, 128
+    /// elsewhere). Absent when unknown (e.g. a hand-written test module), in which case
+    /// 128 applies.
+    static constexpr llvm::StringRef getDefaultGRFCountAttrName() {
+      return "ttig.default_grf_count";
+    }
+
     /// Get the name of the attribute conveying the HW base-address alignment
     /// requirement (in bytes) for 2D block IO operations. MaterializeBlockPointer
     /// guarantees a 4-byte aligned base, so when this value is <= 4 the base

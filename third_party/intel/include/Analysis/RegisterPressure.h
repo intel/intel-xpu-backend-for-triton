@@ -199,9 +199,9 @@ public:
   /// the attribute is absent or not 32 or 64.
   ///
   /// Explicit sizes ("128", "160", "192", "256", "512") map to their exact
-  /// budget. "default" and "auto" map to the 128-register budget: on BMG, PVC
-  /// and DG2 a "default" kernel starts at 128 registers and is rebuilt in a
-  /// larger mode only if that build spills; "auto" uses the same budget.
+  /// budget. "default" and "auto" map to the budget of `mod`'s
+  /// `ttig.default_grf_count`, or of 128 registers if the attribute is absent
+  /// or not an explicit mode.
   static unsigned getGRFBytesPerHardwareThread(StringRef grfMode, ModuleOp mod);
 
   /// Returns `getGRFBytesPerHardwareThread(grfMode, mod) / threads-per-warp`:
