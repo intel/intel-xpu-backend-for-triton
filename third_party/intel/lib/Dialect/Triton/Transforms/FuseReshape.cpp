@@ -115,8 +115,9 @@ public:
           auto makeTensorDescOp = cast<tt::MakeTensorDescOp>(chain.getStart());
           std::optional<unsigned> dim = getCollapsedDim(
               makeTensorDescOp.getType().getBlockType().getShape());
-          return dim && !tt::intel::getFoldedConstantValue(
-                            makeTensorDescOp.getStrides()[*dim]);
+          assert(dim && "isCandidate requires a collapsed dimension");
+          return !tt::intel::getFoldedConstantValue(
+              makeTensorDescOp.getStrides()[*dim]);
         }))
       axisInfo.emplace(moduleOp);
 
@@ -277,11 +278,12 @@ private:
     }
 
     // A merged dimension that is empty at runtime would leave the rank-2 view
-    // with a zero extent, which the 2D block lowering emits as `0 - 1`: a 16MB
-    // surface that reads real data instead of padding. Declare one block
-    // instead and let the guard below force the load out of range. A folded
-    // extent needs neither, since `LowerTo2DBlockLoad` sees it and keeps the
-    // load off 2D block I/O. Written as multiplies for the same `isDivisible`
+    // with a zero extent, which the 2D block lowering emits as `0 - 1`: a
+    // 16MB-wide surface on the middle branch, 16M rows on the outer one, that
+    // reads real data instead of padding. Declare one block instead and let the
+    // guard below force the load out of range. A folded empty extent needs
+    // neither, since `LowerTo2DBlockLoad` sees it and keeps the load off 2D
+    // block I/O. Written as multiplies for the same `isDivisible`
     // reason as the guard; the floor is the block extent itself, so the sum
     // keeps whatever that query answered for `shapes[md]`. On the middle
     // branch the floor is a surface width, and like any width it is not held
@@ -459,9 +461,10 @@ private:
     if (!llvm::equal(tensorTy.getShape(), descLoadOp.getType().getShape()))
       return false;
 
+    // Cannot fail: this is the reshape operand's shape, in which
+    // `isCandidate(ReshapeOp)` already found the collapsed dimension.
     std::optional<unsigned> collapsedDim = getCollapsedDim(tensorTy.getShape());
-    if (!collapsedDim)
-      return false;
+    assert(collapsedDim && "Expecting the reshape's collapsed dimension");
 
     // Offsetting the base by `offsets[cd] * strides[cd]` elements needs an
     // element that is a whole number of bytes: the 2D block path packs a
@@ -480,8 +483,8 @@ private:
     // a folded positive pitch fuses only under a folded width no wider than
     // it: a runtime width may exceed it. That costs little, as strides that
     // fold usually come with a head width that does too. A runtime pitch is
-    // trusted as in any rank-2 descriptor, and a non-positive one is left to
-    // `LowerTo2DBlockLoad`, which keeps it off 2D block I/O.
+    // trusted as in any rank-2 descriptor, and a folded non-positive one is
+    // left to `LowerTo2DBlockLoad`, which keeps it off 2D block I/O.
     if (*collapsedDim == 1) {
       std::optional<int64_t> pitch =
           tt::intel::getFoldedConstantValue(makeTensorDescOp->getStrides()[0]);

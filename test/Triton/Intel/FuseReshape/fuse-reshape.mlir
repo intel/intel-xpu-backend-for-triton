@@ -715,8 +715,8 @@ tt.func public @fuseDynamicMergedShape(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<
 
 // COM: The middle-dimension counterpart, where the floor is a width: one
 // COM: 16-element block of columns, not the other dimension's 32 rows. The
-// COM: collapsed index 1 is in range, so the
-// COM: guard reduces to the merged dimension's own term.
+// COM: collapsed index 1 is in range, so the guard reduces to the merged
+// COM: dimension's own term.
 tt.func public @fuseDynamicMergedShapeMiddleDim(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32>, %shape2: i32, %s0: i64) {
   %c0_i32 = arith.constant 0 : i32
   %c1_i32 = arith.constant 1 : i32
@@ -1000,6 +1000,41 @@ tt.func public @fuseKeepsDescriptorOutsideLoop(%arg0: tensor<16x16xf32>, %arg1: 
 // CHECK:   arith.cmpi sge, [[PID]], %c0_i32 : i32
 // CHECK:   [[LOAD:%.*]] = tt.descriptor_load [[DESC]]{{.*}} : !tt.tensordesc<16x16xf32> -> tensor<16x16xf32>
 // CHECK:   tt.dot [[LOAD]]
+
+// -----
+
+// COM: One descriptor feeding two fused loads: each gets its own base, from its
+// COM: own collapsed index (slices 1 and 3).
+tt.func public @fuseTwoLoadsOfOneDescriptor(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32>) -> tensor<16x16xf32> {
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %c3_i32 = arith.constant 3 : i32
+  %c8_i32 = arith.constant 8 : i32
+  %c16_i32 = arith.constant 16 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %c16_i64 = arith.constant 16 : i64
+  %c256_i64 = arith.constant 256 : i64
+  %cst = arith.constant dense<0.000000e+00> : tensor<16x16xf32>
+  %0 = tt.make_tensor_descriptor %arg1, [%c8_i32, %c16_i32, %c16_i32], [%c256_i64, %c16_i64, %c1_i64] : <f32>, <1x16x16xf32>
+  %1 = tt.descriptor_load %0[%c1_i32, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xf32> -> tensor<1x16x16xf32>
+  %2 = tt.reshape %1 : tensor<1x16x16xf32> -> tensor<16x16xf32>
+  %3 = tt.dot %2, %arg0, %cst, inputPrecision = tf32 : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  %4 = tt.descriptor_load %0[%c3_i32, %c0_i32, %c0_i32] : !tt.tensordesc<1x16x16xf32> -> tensor<1x16x16xf32>
+  %5 = tt.reshape %4 : tensor<1x16x16xf32> -> tensor<16x16xf32>
+  %6 = tt.dot %5, %arg0, %3, inputPrecision = tf32 : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+  tt.return %6 : tensor<16x16xf32>
+}
+// CHECK-LABEL: fuseTwoLoadsOfOneDescriptor
+// CHECK-NOT: tt.reshape
+// CHECK-DAG: [[BASE1:%.*]] = tt.addptr %arg1, %c256_i64{{[_0-9]*}} : !tt.ptr<f32>, i64
+// CHECK-DAG: [[BASE3:%.*]] = tt.addptr %arg1, %c768_i64 : !tt.ptr<f32>, i64
+// CHECK-DAG: [[DESC1:%.*]] = tt.make_tensor_descriptor [[BASE1]], [%c16_i32, %c16_i32], [%c16_i64, %c1_i64] : <f32>, <16x16xf32>
+// CHECK-DAG: [[DESC3:%.*]] = tt.make_tensor_descriptor [[BASE3]], [%c16_i32, %c16_i32], [%c16_i64, %c1_i64] : <f32>, <16x16xf32>
+// CHECK: [[LOAD1:%.*]] = tt.descriptor_load [[DESC1]][%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf32> -> tensor<16x16xf32>
+// CHECK: [[DOT:%.*]] = tt.dot [[LOAD1]], %arg0, %cst
+// CHECK: [[LOAD3:%.*]] = tt.descriptor_load [[DESC3]][%c0_i32, %c0_i32] : !tt.tensordesc<16x16xf32> -> tensor<16x16xf32>
+// CHECK: tt.dot [[LOAD3]], %arg0, [[DOT]]
+// CHECK-NOT: tt.reshape
 
 // -----
 
