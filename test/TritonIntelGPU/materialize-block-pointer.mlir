@@ -1,8 +1,33 @@
 // RUN: triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer | FileCheck %s
+// RUN: env TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD=0 triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer --tritonintelgpu-lower-to-2d-block-load | FileCheck %s --check-prefix=LOWER
+
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 4 : i32, ttig.2d_block_io_pitch_alignment = 4 : i32} {
+  // CHECK-LABEL: @cri_batch_lowering
+  // LOWER-LABEL: @cri_batch_lowering
+  tt.func @cri_batch_lowering(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<32x32xf32, #dot0> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %c64_i64 = arith.constant 64 : i64
+    %c2049_i64 = arith.constant 2049 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%c2049_i64, %c64_i64, %c1_i64] : <f32>, <1x32x32xf32>
+    // CHECK: tt.descriptor_load {{.*}}ttig.block_io = "row_major"
+    // LOWER: ttig.2d_block_load
+    %v = tt.descriptor_load %desc[%c1, %c0, %c2] : !tt.tensordesc<1x32x32xf32> -> tensor<32x32xf32, #dot0>
+    tt.return %v : tensor<32x32xf32, #dot0>
+  }
+}
+
+// -----
 
 // COM: Case 29 has an unpadded FP16 row pitch of 5080 bytes.
 #pitch_blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_pitch_alignment = 4 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 4 : i32, ttig.2d_block_io_pitch_alignment = 4 : i32} {
   // CHECK-LABEL: @xe3p_pitch
   tt.func @xe3p_pitch(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
     %c0 = arith.constant 0 : i32
@@ -37,6 +62,171 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
+// COM: Relaxed strides must not use a 64-byte compensated base.
+#pitch_blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 64 : i32, ttig.2d_block_io_pitch_alignment = 4 : i32} {
+  // CHECK-LABEL: @pitch4_base64_fallback
+  tt.func @pitch4_base64_fallback(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<32x8xf32, #pitch_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %batch_stride = arith.constant 2049 : i64
+    %row_stride = arith.constant 64 : i64
+    %unit_stride = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%batch_stride, %row_stride, %unit_stride] : <f32>, <1x32x8xf32>
+    // CHECK: tt.descriptor_load {{.*}} {ttig.desc_padding = 1 : i32}
+    // CHECK: tt.return
+    %v = tt.descriptor_load %desc[%c1, %c0, %c2] {ttig.block_io = "row_major"} : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    tt.return %v : tensor<32x8xf32, #pitch_blocked>
+  }
+
+  // CHECK-LABEL: @pitch4_base64_aligned_batch
+  tt.func @pitch4_base64_aligned_batch(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<32x8xf32, #pitch_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %batch_stride = arith.constant 2048 : i64
+    %row_stride = arith.constant 64 : i64
+    %unit_stride = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%batch_stride, %row_stride, %unit_stride] : <f32>, <1x32x8xf32>
+    // CHECK: tt.descriptor_load {{.*}}ttig.block_io = "row_major"
+    %v = tt.descriptor_load %desc[%c1, %c0, %c2] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    // CHECK: tt.descriptor_store {{.*}}ttig.block_io = "row_major"
+    tt.descriptor_store %desc[%c1, %c0, %c0], %v : !tt.tensordesc<1x32x8xf32>, tensor<32x8xf32, #pitch_blocked>
+    tt.return %v : tensor<32x8xf32, #pitch_blocked>
+  }
+
+  // CHECK-LABEL: @pitch4_base64_unknown_batch_stride
+  tt.func @pitch4_base64_unknown_batch_stride(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %batch_stride: i64) -> tensor<32x8xf32, #pitch_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %row_stride = arith.constant 64 : i64
+    %unit_stride = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%batch_stride, %row_stride, %unit_stride] : <f32>, <1x32x8xf32>
+    // CHECK: tt.descriptor_load {{.*}} {ttig.desc_padding = 1 : i32}
+    %v = tt.descriptor_load %desc[%c1, %c0, %c0] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    tt.return %v : tensor<32x8xf32, #pitch_blocked>
+  }
+
+  // CHECK-LABEL: @pitch4_base64_four_byte_base
+  tt.func @pitch4_base64_four_byte_base(%base: !tt.ptr<f32> {tt.divisibility = 4 : i32}) -> tensor<32x8xf32, #pitch_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %batch_stride = arith.constant 2048 : i64
+    %row_stride = arith.constant 64 : i64
+    %unit_stride = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%batch_stride, %row_stride, %unit_stride] : <f32>, <1x32x8xf32>
+    // CHECK: tt.descriptor_load {{.*}} {ttig.desc_padding = 1 : i32}
+    %v = tt.descriptor_load %desc[%c1, %c0, %c0] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    tt.return %v : tensor<32x8xf32, #pitch_blocked>
+  }
+}
+
+// -----
+
+// COM: Legacy targets compensate a 4-byte logical base to a 64-byte HW base.
+#pitch_blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 64 : i32, ttig.2d_block_io_pitch_alignment = 16 : i32} {
+  // CHECK-LABEL: @legacy_base_and_batch
+  tt.func @legacy_base_and_batch(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %base4: !tt.ptr<f32> {tt.divisibility = 4 : i32}) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %s1 = arith.constant 1 : i64
+    %s64 = arith.constant 64 : i64
+    %s65 = arith.constant 65 : i64
+    %s2049 = arith.constant 2049 : i64
+    %s2052 = arith.constant 2052 : i64
+    %good = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%s2052, %s64, %s1] : <f32>, <1x32x8xf32>
+    %batch4 = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%s2049, %s64, %s1] : <f32>, <1x32x8xf32>
+    %base4_desc = tt.make_tensor_descriptor %base4, [%c2, %c32, %c64], [%s2052, %s64, %s1] : <f32>, <1x32x8xf32>
+    %bad_pitch = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%s2052, %s65, %s1] : <f32>, <1x32x8xf32>
+    // CHECK: tt.descriptor_load {{.*}}ttig.block_io = "row_major"
+    %a = tt.descriptor_load %good[%c1, %c0, %c0] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    // CHECK: tt.descriptor_store {{.*}}ttig.block_io = "row_major"
+    tt.descriptor_store %good[%c1, %c0, %c0], %a : !tt.tensordesc<1x32x8xf32>, tensor<32x8xf32, #pitch_blocked>
+    // CHECK: tt.descriptor_load {{.*}}ttig.block_io = "row_major"
+    %b = tt.descriptor_load %batch4[%c1, %c0, %c0] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    // CHECK: tt.descriptor_store {{.*}}ttig.block_io = "row_major"
+    tt.descriptor_store %batch4[%c1, %c0, %c0], %b : !tt.tensordesc<1x32x8xf32>, tensor<32x8xf32, #pitch_blocked>
+    // CHECK: tt.descriptor_load {{.*}}ttig.block_io = "row_major"
+    %c = tt.descriptor_load %base4_desc[%c1, %c0, %c0] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    // CHECK: tt.descriptor_load {{.*}} {ttig.desc_padding = 1 : i32}
+    %d = tt.descriptor_load %bad_pitch[%c1, %c0, %c0] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: The same batched descriptor can use 2D block IO without compensation.
+#pitch_blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 4 : i32, ttig.2d_block_io_pitch_alignment = 4 : i32} {
+  // CHECK-LABEL: @pitch4_base4_batch
+  tt.func @pitch4_base4_batch(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<32x8xf32, #pitch_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %batch_stride = arith.constant 2049 : i64
+    %row_stride = arith.constant 64 : i64
+    %unit_stride = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%batch_stride, %row_stride, %unit_stride] : <f32>, <1x32x8xf32>
+    // CHECK: tt.descriptor_load {{.*}}ttig.block_io = "row_major"
+    %v = tt.descriptor_load %desc[%c1, %c0, %c2] : !tt.tensordesc<1x32x8xf32> -> tensor<32x8xf32, #pitch_blocked>
+    tt.return %v : tensor<32x8xf32, #pitch_blocked>
+  }
+
+  // CHECK-LABEL: @pitch4_base4_unaligned_batch
+  tt.func @pitch4_base4_unaligned_batch(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<32x8xf16, #pitch_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %batch_stride = arith.constant 2049 : i64
+    %row_stride = arith.constant 64 : i64
+    %unit_stride = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%batch_stride, %row_stride, %unit_stride] : <f16>, <1x32x8xf16>
+    // CHECK: tt.descriptor_load {{.*}} {ttig.desc_padding = 1 : i32}
+    // CHECK: tt.descriptor_store {{.*}} {ttig.desc_padding = 1 : i32} : !tt.tensordesc
+    // CHECK: tt.return
+    %v = tt.descriptor_load %desc[%c1, %c0, %c0] : !tt.tensordesc<1x32x8xf16> -> tensor<32x8xf16, #pitch_blocked>
+    tt.descriptor_store %desc[%c1, %c0, %c0], %v : !tt.tensordesc<1x32x8xf16>, tensor<32x8xf16, #pitch_blocked>
+    tt.return %v : tensor<32x8xf16, #pitch_blocked>
+  }
+
+  // CHECK-LABEL: @pitch4_base4_unused_batch
+  tt.func @pitch4_base4_unused_batch(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<32x8xf16, #pitch_blocked> {
+    %c0 = arith.constant 0 : i32
+    %c2 = arith.constant 2 : i32
+    %c32 = arith.constant 32 : i32
+    %c64 = arith.constant 64 : i32
+    %batch_stride = arith.constant 2049 : i64
+    %row_stride = arith.constant 64 : i64
+    %unit_stride = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c2, %c32, %c64], [%batch_stride, %row_stride, %unit_stride] : <f16>, <1x32x8xf16>
+    // CHECK: tt.descriptor_load {{.*}}ttig.block_io = "row_major"
+    %v = tt.descriptor_load %desc[%c0, %c0, %c0] : !tt.tensordesc<1x32x8xf16> -> tensor<32x8xf16, #pitch_blocked>
+    tt.return %v : tensor<32x8xf16, #pitch_blocked>
+  }
+}
+
+// -----
+
 #pitch_blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: @legacy_pitch
@@ -58,7 +248,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // -----
 
 #pitch_blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_pitch_alignment = 4 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 4 : i32, ttig.2d_block_io_pitch_alignment = 4 : i32} {
   // CHECK-LABEL: @xe3p_unaligned_pitch
   tt.func @xe3p_unaligned_pitch(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
     %c0 = arith.constant 0 : i32
@@ -955,6 +1145,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     %off = arith.addi %bm, %bk : tensor<4x64x32xi32, #dot0>
     %ps = tt.splat %arg0 : !tt.ptr<f16> -> tensor<4x64x32x!tt.ptr<f16>, #dot0>
     %ptr = tt.addptr %ps, %off : tensor<4x64x32x!tt.ptr<f16>, #dot0>, tensor<4x64x32xi32, #dot0>
+    %rb1 = tt.expand_dims %rb {axis = 1 : i32} : tensor<4xi32, #ttg.slice<{dim = 1, parent = #sK}>> -> tensor<4x1xi32, #sK>
+    %rb2 = tt.expand_dims %rb1 {axis = 2 : i32} : tensor<4x1xi32, #sK> -> tensor<4x1x1xi32, #dot0>
+    %batch_good = arith.constant dense<2048> : tensor<4x1x1xi32, #dot0>
+    %batch_bad = arith.constant dense<2049> : tensor<4x1x1xi32, #dot0>
+    %bo_good = arith.muli %rb2, %batch_good : tensor<4x1x1xi32, #dot0>
+    %bo_bad = arith.muli %rb2, %batch_bad : tensor<4x1x1xi32, #dot0>
+    %bo_good_full = tt.broadcast %bo_good : tensor<4x1x1xi32, #dot0> -> tensor<4x64x32xi32, #dot0>
+    %bo_bad_full = tt.broadcast %bo_bad : tensor<4x1x1xi32, #dot0> -> tensor<4x64x32xi32, #dot0>
+    %good_ptr = tt.addptr %ptr, %bo_good_full : tensor<4x64x32x!tt.ptr<f16>, #dot0>, tensor<4x64x32xi32, #dot0>
+    %bad_ptr = tt.addptr %ptr, %bo_bad_full : tensor<4x64x32x!tt.ptr<f16>, #dot0>, tensor<4x64x32xi32, #dot0>
+    // CHECK: tt.load {{.*}} {ttig.block_io = "row_major"}
+    %good = tt.load %good_ptr : tensor<4x64x32x!tt.ptr<f16>, #dot0>
+    // CHECK: tt.load {{[^{}]*}} : tensor<4x64x32x!tt.ptr<f16>
+    %bad = tt.load %bad_ptr : tensor<4x64x32x!tt.ptr<f16>, #dot0>
     %boundsplat = tt.splat %bound : i32 -> tensor<64xi32, #ttg.slice<{dim = 0, parent = #sK}>>
     %rowcmp = arith.cmpi slt, %rm, %boundsplat : tensor<64xi32, #ttg.slice<{dim = 0, parent = #sK}>>
     %rc1 = tt.expand_dims %rowcmp {axis = 0 : i32} : tensor<64xi1, #ttg.slice<{dim = 0, parent = #sK}>> -> tensor<1x64xi1, #sK>

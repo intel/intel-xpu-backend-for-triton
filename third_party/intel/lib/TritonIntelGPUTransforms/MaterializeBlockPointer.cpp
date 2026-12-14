@@ -192,12 +192,17 @@ programIdStepsAllowRelayout(tt::DescriptorLoadOp op,
 // For values the contract says nothing about - the load/store index - use
 // isDescriptorIndexAligned instead, which refuses an unknown divisibility.
 static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
-                                Value v, unsigned divisor) {
+                                Value v, unsigned divisor,
+                                bool trustUnknown = true) {
+  if (divisor == 1)
+    return true;
   if (matchPattern(v, m_Constant()))
     return ttgi::isDivisible(v, divisor);
   const tt::AxisInfo *info = axisInfo.getAxisInfo(v);
   int64_t div = info ? info->getDivisibility(0) : 1;
   if (div == 1) {
+    if (!trustUnknown)
+      return false;
     LDBG("Divisibility unknown; trusting the target make_tensor_descriptor "
          "alignment contract for runtime value (divisor="
          << divisor << "): " << v);
@@ -206,29 +211,33 @@ static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
   return div % divisor == 0;
 }
 
-// Folding a leading index into the base keeps it 4-byte aligned, as every 2D
-// block access needs (see satisfies2DBlockReadAlignment), only if each
-// candidate's stride is a 4-byte multiple (an unknown runtime stride is trusted
-// as the pitch is) or the index is constant 0. Leading strides are indexed by
-// block rank, so the shape count must match.
-static bool isLeadingRebaseAligned(
-    tt::DescriptorStoreOp op, const tt::intel::DescriptorDefinitions &defs,
-    unsigned shapeRank, tt::intel::ModuleAxisInfoAnalysis &axisInfo) {
-  RankedTensorType srcType = op.getSrc().getType();
-  unsigned srcRank = srcType.getRank();
+// Batch dimensions contribute to the base both through descriptor indices and
+// through layout offsets for dimensions retained in the result.
+template <typename OpType>
+static bool
+areDescriptorBatchStridesAligned(OpType op, RankedTensorType tensorType,
+                                 const tt::intel::DescriptorDefinitions &defs,
+                                 unsigned shapeRank,
+                                 tt::intel::ModuleAxisInfoAnalysis &axisInfo,
+                                 unsigned alignment, bool trustUnknown) {
+  unsigned tensorRank = tensorType.getRank();
   unsigned descRank = op.getDesc().getType().getBlockType().getRank();
-  if (srcRank >= descRank)
-    return true;
-  unsigned elementWidth = getIntOrFloatOrPtrBitWidth(srcType.getElementType());
-  if (elementWidth % 8 != 0 || shapeRank != descRank)
+  unsigned elementWidth =
+      getIntOrFloatOrPtrBitWidth(tensorType.getElementType());
+  if (shapeRank != descRank || tensorRank > descRank)
     return false;
-  unsigned strideDivisor = std::max(1u, 4 / (elementWidth / 8));
-  for (unsigned d = 0, e = descRank - srcRank; d < e; ++d) {
-    if (tt::intel::isConstant(op.getIndices()[d], 0))
+  if (descRank <= 2)
+    return true;
+  if (elementWidth % 8 != 0)
+    return false;
+  unsigned strideDivisor = llvm::divideCeil(alignment * 8, elementWidth);
+  for (unsigned d = 0; d + 2 < descRank; ++d) {
+    if (d < descRank - tensorRank &&
+        tt::intel::isConstant(op.getIndices()[d], 0))
       continue;
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp m) {
-          return isDescriptorAligned(axisInfo, m.getStrides()[d],
-                                     strideDivisor);
+          return isDescriptorAligned(axisInfo, m.getStrides()[d], strideDivisor,
+                                     trustUnknown);
         }))
       return false;
   }
@@ -372,6 +381,7 @@ private:
                        tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                        MLIRContext *context) const {
     LDBG("Considering descriptor op: " << *op);
+    op->removeAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
 
     Value desc = op.getDesc();
     // Find all MakeTensorDescOps that could define this descriptor.
@@ -406,9 +416,27 @@ private:
     if (rank < 2)
       return;
 
-    if constexpr (std::is_same_v<OpType, tt::DescriptorStoreOp>) {
-      if (!isLeadingRebaseAligned(op, defs, rank, axisInfoAnalysis)) {
-        LDBG("Leading index rebase not provably 4-byte aligned: " << *op);
+    // Batch offsets are folded into the surface base. Require the contributing
+    // strides to preserve its 4-byte alignment independently of row pitch.
+    constexpr unsigned baseAlignment = 4;
+    if (!areDescriptorBatchStridesAligned(op, tensorType, defs, rank,
+                                          axisInfoAnalysis, baseAlignment,
+                                          true)) {
+      LDBG("Batch stride is not " << baseAlignment << "-byte aligned: " << *op);
+      return;
+    }
+
+    // With relaxed pitch and compensation, conservatively preserve the largest
+    // packed read granule. CRI skips this guard because it needs no base
+    // compensation.
+    if (rank > 2 && ttgi::get2DBlockIOPitchAlignment(op) == 4 &&
+        ttgi::needs2DBlockIOAlignmentCompensation(op)) {
+      if (!defs.allSatisfy([&](tt::MakeTensorDescOp d) {
+            return isDescriptorAligned(axisInfoAnalysis, d.getBase(), 8, false);
+          }) ||
+          !areDescriptorBatchStridesAligned(op, tensorType, defs, rank,
+                                            axisInfoAnalysis, 8, false)) {
+        LDBG("Compensated base may not preserve packed alignment: " << *op);
         return;
       }
     }
@@ -432,6 +460,8 @@ private:
       return;
     }
 
+    // For a row-major descriptor, the penultimate stride is the row pitch.
+    // Its byte alignment is target-specific and independent of the base.
     unsigned pitchDivisor = llvm::divideCeil(
         ttgi::get2DBlockIOPitchAlignment(op) * 8, elementWidth);
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp d) {
@@ -463,13 +493,13 @@ private:
     // to 2D for block IO lowering.
     if constexpr (std::is_same_v<OpType, tt::LoadOp>) {
       if (rank == 1) {
-        reshape1DStridedLoad(op, tensorTy, context);
+        reshape1DStridedLoad(op, tensorTy, axisInfoAnalysis, context);
         return;
       }
     }
     if constexpr (std::is_same_v<OpType, tt::StoreOp>) {
       if (rank == 1) {
-        reshape1DStridedStore(op, tensorTy, context);
+        reshape1DStridedStore(op, tensorTy, axisInfoAnalysis, context);
         return;
       }
     }
@@ -513,7 +543,8 @@ private:
     // Determine if LoadOp is row-major or column-major.
     tt::intel::StrideInfo *strideInfo = strideAnalysis.getStrideInfo(ptr);
     unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(op);
-    auto isMajor = [rank, &strideInfo, pitchAlignment](
+    constexpr unsigned baseAlignment = 4;
+    auto isMajor = [rank, &strideInfo, pitchAlignment, baseAlignment](
                        RankedTensorType tensorTy, unsigned fastChangeDim,
                        const tt::AxisInfo &axisInfo) {
       assert((fastChangeDim == rank - 1 || fastChangeDim == rank - 2) &&
@@ -528,6 +559,7 @@ private:
         return false;
       }
 
+      // The stride of the non-contiguous inner dimension is the row pitch.
       // Runtime stride (-1) is OK if AxisInfo proves target pitch alignment.
       int64_t otherDimStride =
           strideInfo ? strideInfo->getStride(otherDim) : -1;
@@ -547,10 +579,22 @@ private:
         return false;
       }
 
-      // Base pointer can be compensate by the offset and base width, where they
-      // each has restriction that it has to be 4 bytes aligned.
-      if (axisInfo.getDivisibility(fastChangeDim) % 4 != 0) {
-        LDBG("Found Non 4 bytes aligned base: " << axisInfo.getDivisibility(1));
+      // Outer dimensions contribute to the surface base, not its pitch.
+      for (unsigned dim = 0; dim + 2 < rank; ++dim) {
+        int64_t stride = strideInfo ? strideInfo->getStride(dim) : -1;
+        if (stride >= 0) {
+          if ((stride % baseAlignment) * (elemSizeInBytes % baseAlignment) %
+                  baseAlignment !=
+              0)
+            return false;
+        } else if (axisInfo.getDivisibility(dim) % baseAlignment != 0) {
+          return false;
+        }
+      }
+
+      if (axisInfo.getDivisibility(fastChangeDim) % baseAlignment != 0) {
+        LDBG("Base is not " << baseAlignment << "-byte aligned: "
+                            << axisInfo.getDivisibility(fastChangeDim));
         return false;
       }
 
@@ -855,14 +899,21 @@ private:
   ///
   /// \p maxPerWarpHeight is the maximum per-warp tile height allowed
   /// by the HW (8 for stores, 32 for loads).
-  std::optional<StridedPatternInfo>
-  matchStridedPattern(Operation *op, RankedTensorType ptrTensorTy,
-                      unsigned maxPerWarpHeight) const {
+  std::optional<StridedPatternInfo> matchStridedPattern(
+      Operation *op, RankedTensorType ptrTensorTy, unsigned maxPerWarpHeight,
+      tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) const {
     // Trace pointer through tt.addptr to find the offset tensor.
     Value ptr = op->getOperand(0); // ptr is always operand 0 for Load/Store
     auto addPtrOp = ptr.getDefiningOp<tt::AddPtrOp>();
     if (!addPtrOp) {
       LDBG("Pointer not defined by tt.addptr, skip 1D reshape");
+      return std::nullopt;
+    }
+    const tt::AxisInfo *baseInfo =
+        axisInfoAnalysis.getAxisInfo(addPtrOp.getPtr());
+    constexpr unsigned baseAlignment = 4;
+    if (!baseInfo || baseInfo->getDivisibility(0) % baseAlignment != 0) {
+      LDBG("Base is not provably " << baseAlignment << "-byte aligned");
       return std::nullopt;
     }
     Value offset = addPtrOp.getOffset();
@@ -1107,8 +1158,10 @@ private:
   /// recovers W, H, and S from the arithmetic, reshapes the store from
   /// [12] to [3, 4], and annotates it so that StoreOpToBlockIOConversion
   /// emits a single LSC2DBlockWrite(base, width=4, height=3, pitch=6).
-  void reshape1DStridedStore(tt::StoreOp op, RankedTensorType ptrTensorTy,
-                             MLIRContext *ctx) const {
+  void
+  reshape1DStridedStore(tt::StoreOp op, RankedTensorType ptrTensorTy,
+                        tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                        MLIRContext *ctx) const {
     LDBG("Attempting 1D strided store reshape for: " << *op);
 
     if (isBlockIOForAllLayoutsExplicitlyDisabled()) {
@@ -1126,8 +1179,8 @@ private:
     }
 
     // MAX_TILE_HEIGHT_STORE = 8
-    std::optional<StridedPatternInfo> info =
-        matchStridedPattern(op, ptrTensorTy, /*maxPerWarpHeight=*/8);
+    std::optional<StridedPatternInfo> info = matchStridedPattern(
+        op, ptrTensorTy, /*maxPerWarpHeight=*/8, axisInfoAnalysis);
     if (!info)
       return;
 
@@ -1202,6 +1255,7 @@ private:
   /// delivery, perform the load, then insert a ConvertLayoutOp to the
   /// natural "consumer encoding" that the rest of the pipeline expects.
   void reshape1DStridedLoad(tt::LoadOp op, RankedTensorType ptrTensorTy,
+                            tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                             MLIRContext *ctx) const {
     LDBG("Attempting 1D strided load reshape for: " << *op);
 
@@ -1215,8 +1269,8 @@ private:
     // However, the strided pattern matcher needs the ptr, not mask.
 
     // MAX_TILE_HEIGHT_LOAD = 32
-    std::optional<StridedPatternInfo> info =
-        matchStridedPattern(op, ptrTensorTy, /*maxPerWarpHeight=*/32);
+    std::optional<StridedPatternInfo> info = matchStridedPattern(
+        op, ptrTensorTy, /*maxPerWarpHeight=*/32, axisInfoAnalysis);
     if (!info)
       return;
 
@@ -1377,13 +1431,14 @@ private:
         getIntOrFloatOrPtrBitWidth(tensorType.getElementType());
     LDBG("strideOneDim: " << strideOneDimVal);
 
-    // Ensure the base ptr is 4-byte aligned.
-    // Note: the HW requires the address to be 64-byte aligned, however we will
-    // compensate by imposing restrictions on the offsetX and baseWidth.
+    // CRI accepts a 4-byte base. On targets requiring 64 bytes, lowering
+    // rounds the base down and adjusts the surface width and X coordinate.
+    constexpr unsigned baseAlignment = 4;
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp d) {
-          return isDescriptorAligned(axisInfoAnalysis, d.getBase(), 4);
+          return isDescriptorAligned(axisInfoAnalysis, d.getBase(),
+                                     baseAlignment);
         })) {
-      LDBG("Found non 4 bytes aligned base");
+      LDBG("Base is not " << baseAlignment << "-byte aligned");
       return false;
     }
 

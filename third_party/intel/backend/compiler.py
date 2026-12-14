@@ -397,9 +397,9 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         dev_prop['has_rounded_divide_sqrt'] = tgt_prop.get('has_rounded_divide_sqrt', not is_lts)
         dev_prop['has_sigmoid'] = tgt_prop.get('has_sigmoid', False)
         # HW base-address alignment requirement (in bytes) for 2D block IO.
-        # Defaults to 64; targets with a relaxed requirement (e.g. CRI) override
-        # this so the downstream 64-byte alignment compensation is skipped.
-        dev_prop['block_io_base_alignment'] = tgt_prop.get('block_io_base_alignment', 64)
+        # CRI accepts a 4-byte base; other targets retain the 64-byte default.
+        dev_prop['block_io_base_alignment'] = tgt_prop.get('block_io_base_alignment',
+                                                           4 if self.device_arch == "cri" else 64)
         # The driver's default L1 store policy is write-bypass on BMG (no driver property reports it), so narrow 2D
         # block-store rows reach L2 as partial writes; such rows are written back through L1 instead. Only measured
         # parts are listed: LNL and PVC bypass L1 too. Keyed on `device_arch`: Inductor's targets lack the "arch" key.

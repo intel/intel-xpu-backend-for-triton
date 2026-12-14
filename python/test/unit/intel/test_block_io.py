@@ -10,8 +10,9 @@ from types import SimpleNamespace
 import triton
 import triton.language as tl
 from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
-from triton._C.libtriton import ir, intel
+from triton._C.libtriton import ir
 from triton.backends.intel.compiler import XPUBackend, XPUOptions
+from triton.backends.intel.native import intel
 from triton.language.semantic import TritonSemantic
 
 
@@ -20,13 +21,44 @@ from triton.language.semantic import TritonSemantic
 def test_block_io_pitch_alignment_target(arch, expected, override):
     backend = object.__new__(XPUBackend)
     backend.device_arch = arch
-    target = {"arch": arch, "__intel_already_queried_extensions__": True}
+    target = {"arch": arch, "sub_group_sizes": [16, 32], "__intel_already_queried_extensions__": True}
     if override is not None:
         target["block_io_pitch_alignment"] = override
         expected = override
     backend.properties = backend.parse_target(target)
     assert backend.properties["block_io_pitch_alignment"] == expected
     assert backend.get_codegen_implementation(None)["tensor_descriptor_pitch_alignment"]() == expected
+
+
+@pytest.mark.parametrize("arch, expected", [("cri", 4), ("bmg", 64), ("pvc", 64), ("unknown", 64)])
+@pytest.mark.parametrize("override", [None, 4, 64])
+def test_block_io_base_alignment_target(arch, expected, override):
+    backend = object.__new__(XPUBackend)
+    backend.device_arch = arch
+    target = {"arch": arch, "sub_group_sizes": [16, 32], "__intel_already_queried_extensions__": True}
+    if override is not None:
+        target["block_io_base_alignment"] = override
+        expected = override
+    assert backend.parse_target(target)["block_io_base_alignment"] == expected
+
+
+def test_block_io_cri_alignments_in_ttgir(tmp_path):
+    backend = object.__new__(XPUBackend)
+    backend.device_arch = "cri"
+    properties = backend.parse_target({"sub_group_sizes": [16, 32], "__intel_already_queried_extensions__": True})
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    source = tmp_path / "empty.mlir"
+    source.write_text("module { tt.func @empty() { tt.return } }")
+    module = ir.parse_mlir_module(str(source), context)
+    options = intel.passes.ttgpuir.AnnotateModuleOptions()
+    backend.annotate_module(options, properties, XPUOptions())
+    pm = ir.pass_manager(context)
+    intel.passes.ttgpuir.add_triton_annotate_module(pm, options)
+    pm.run(module, "test_cri_alignments")
+    assert "ttig.2d_block_io_base_alignment = 4 : i32" in str(module)
+    assert "ttig.2d_block_io_pitch_alignment = 4 : i32" in str(module)
 
 
 @pytest.mark.parametrize("alignment", [0, 3, 8, 32])
