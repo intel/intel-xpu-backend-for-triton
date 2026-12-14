@@ -161,8 +161,8 @@ void TargetInfo::barrier(Location loc, RewriterBase &rewriter,
                          triton::gpu::AddrSpace targets) const {
   using triton::gpu::AddrSpace;
   bool local = bitEnumContainsAll(targets, AddrSpace::Local);
-  bool global = bitEnumContainsAll(targets, AddrSpace::GlobalRead) ||
-                bitEnumContainsAll(targets, AddrSpace::GlobalWrite);
+  bool global = bitEnumContainsAny(targets, AddrSpace::GlobalRead |
+                                                AddrSpace::GlobalWrite);
   // "All" fences every supported Intel memory domain. Dedicated tensor
   // memory domains have no Intel equivalent.
   if (targets != AddrSpace::All &&
