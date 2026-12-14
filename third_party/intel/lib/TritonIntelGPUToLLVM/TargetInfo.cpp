@@ -145,6 +145,19 @@ void TargetInfo::storeRelaxed(RewriterBase &rewriter, Location loc, Value ptr,
   });
 }
 
+void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
+                                            RewriterBase &rewriter,
+                                            MemSyncScope scope) const {
+  LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::release,
+                        getAtomicSyncScope(scope));
+}
+
+void TargetInfo::acquireAfterAtomicBarrier(Location loc,
+                                           RewriterBase &rewriter) const {
+  LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
+                        getAtomicSyncScope(MemSyncScope::CTA));
+}
+
 void TargetInfo::barrier(Location loc, RewriterBase &rewriter,
                          triton::gpu::AddrSpace targets) const {
   using triton::gpu::AddrSpace;

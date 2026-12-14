@@ -282,18 +282,103 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: llvm.func spir_kernelcc @test_atomic_cas_acq_rel_multi_warp
   // LLVM-LABEL: llvm.func spir_kernelcc @test_atomic_cas_acq_rel_multi_warp
   tt.func @test_atomic_cas_acq_rel_multi_warp(%ptr: !tt.ptr<i32>, %cmp: i32, %val: i32) -> i32 {
-    // CHECK: triton_gen.barrier {mem_fence = LocalAndGlobal}
-    // LLVM: [[RELEASE_SEM:%.*]] = llvm.mlir.constant(784 : i32) : i32
+    // CHECK: llvm.fence syncscope("device") release
+    // CHECK-NEXT: triton_gen.barrier {mem_fence = Local}
+    // LLVM: llvm.fence syncscope("device") release
+    // LLVM: [[RELEASE_SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // LLVM-NEXT: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii(%{{.*}}, %{{.*}}, [[RELEASE_SEM]])
     // CHECK: llvm.cmpxchg %arg0, %{{.*}}, %{{.*}} acq_rel monotonic : !llvm.ptr<1>, i32
     // LLVM: llvm.cmpxchg
     // CHECK: llvm.store %{{.*}}, %{{.*}} : i32, !llvm.ptr<3>
-    // CHECK: triton_gen.barrier {mem_fence = LocalAndGlobal}
-    // LLVM: [[ACQUIRE_SEM:%.*]] = llvm.mlir.constant(784 : i32) : i32
+    // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NEXT: llvm.fence syncscope("workgroup") acquire
+    // LLVM: [[ACQUIRE_SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
     // LLVM-NEXT: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii(%{{.*}}, %{{.*}}, [[ACQUIRE_SEM]])
+    // LLVM-NEXT: llvm.fence syncscope("workgroup") acquire
     // CHECK: llvm.load %{{.*}} : !llvm.ptr<3> -> i32
     // LLVM: llvm.load %{{.*}} : !llvm.ptr<3> -> i32
     %0 = tt.atomic_cas acq_rel, gpu, %ptr, %cmp, %val : (!tt.ptr<i32>, i32, i32) -> i32
     tt.return %0 : i32
+  }
+}
+
+// -----
+
+// COM: Release hand-off uses the atomic scope before the common local barrier.
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_store_release_cta
+  tt.func @atomic_store_release_cta(%ptr: !tt.ptr<i32>, %value: i32) {
+    // CHECK: llvm.fence syncscope("workgroup") release
+    // CHECK-NEXT: triton_gen.barrier {mem_fence = Local}
+    // CHECK: llvm.fence syncscope("workgroup") release
+    // CHECK: llvm.store {{.*}} atomic syncscope("workgroup") monotonic
+    tt.atomic_store release, cta, %ptr, %value : !tt.ptr<i32>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_store_release_gpu
+  tt.func @atomic_store_release_gpu(%ptr: !tt.ptr<i32>, %value: i32) {
+    // CHECK: llvm.fence syncscope("device") release
+    // CHECK-NEXT: triton_gen.barrier {mem_fence = Local}
+    // CHECK: llvm.fence syncscope("device") release
+    // CHECK: llvm.store {{.*}} atomic syncscope("device") monotonic
+    tt.atomic_store release, gpu, %ptr, %value : !tt.ptr<i32>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_store_release_sys
+  tt.func @atomic_store_release_sys(%ptr: !tt.ptr<i32>, %value: i32) {
+    // CHECK: llvm.fence release
+    // CHECK-NEXT: triton_gen.barrier {mem_fence = Local}
+    // CHECK: llvm.fence release
+    // CHECK: llvm.store {{.*}} atomic monotonic
+    tt.atomic_store release, sys, %ptr, %value : !tt.ptr<i32>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_store_release_i16
+  tt.func @atomic_store_release_i16(%ptr: !tt.ptr<i16>, %value: i16) {
+    // CHECK: llvm.fence syncscope("device") release
+    // CHECK-NEXT: triton_gen.barrier {mem_fence = Local}
+    // CHECK: llvm.fence syncscope("device") release
+    // CHECK: llvm.cmpxchg {{.*}} monotonic monotonic
+    tt.atomic_store release, gpu, %ptr, %value : !tt.ptr<i16>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_load_acquire_unused
+  tt.func @atomic_load_acquire_unused(%ptr: !tt.ptr<i32>) {
+    // CHECK-NOT: llvm.fence {{.*}} release
+    // CHECK: llvm.fence syncscope("device") acquire
+    // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NEXT: llvm.fence syncscope("workgroup") acquire
+    %0 = tt.atomic_load acquire, gpu, %ptr : (!tt.ptr<i32>) -> i32
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_store_relaxed_gpu
+  tt.func @atomic_store_relaxed_gpu(%ptr: !tt.ptr<i32>, %value: i32) {
+    // CHECK-NOT: llvm.fence
+    // CHECK-NOT: triton_gen.barrier
+    // CHECK: llvm.store {{.*}} atomic syncscope("device") monotonic
+    // CHECK-NOT: triton_gen.barrier
+    // CHECK: llvm.return
+    tt.atomic_store relaxed, gpu, %ptr, %value : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_store_release_single_warp
+  tt.func @atomic_store_release_single_warp(%ptr: !tt.ptr<i32>, %value: i32) {
+    // CHECK-NOT: llvm.fence
+    // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NOT: triton_gen.barrier
+    // CHECK: llvm.fence syncscope("device") release
+    // CHECK: llvm.store {{.*}} atomic syncscope("device") monotonic
+    tt.atomic_store release, gpu, %ptr, %value : !tt.ptr<i32>
+    tt.return
   }
 }
