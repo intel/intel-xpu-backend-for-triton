@@ -5,17 +5,17 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 E2M1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float64)
 
 
 def _emulates_fp4_dot_scaled():
     # As isEmulatedFp4ScaledDot: 16-wide DPAS (the DPAS width is the minimum sub-group size), without block-scaled
-    # DPAS and without bf8 DPAS.
+    # DPAS and without bf8 DPAS. The resolved properties: the target alone does not report the probed ones.
     if not is_xpu():
         return False
-    arch = triton.runtime.driver.active.get_current_target().arch
+    arch = xpu_properties()
     return (arch.get("has_subgroup_matrix_multiply_accumulate", False) and min(arch["sub_group_sizes"]) == 16
             and not arch.get("has_subgroup_scaled_matrix_multiply_accumulate", False)
             and not arch.get("has_subgroup_matrix_multiply_accumulate_bfloat8", False))
