@@ -128,6 +128,12 @@ class intel_knobs(base_knobs):
     # The driver caches its target with the arch it read first: after changing this, clear
     # `driver.active._construct_target`'s cache, or the target's 'arch' and `properties['device_arch']` disagree.
     device_arch: env_opt_str = env_opt_str("TRITON_INTEL_DEVICE_ARCH")
+    # Path to a JSON file written by `scripts/dump_xpu_target.py` on a machine with the GPU. When set, the
+    # driver reports that device without touching any hardware, so kernels can be compiled (e.g. to pre-warm
+    # the compile cache) on a runner that has no GPU. Launching kernels is not supported in this mode.
+    # Set TRITON_XPU_GEN_NATIVE_CODE=1 as well: otherwise `parse_options` runs the SPIR-V JIT probes through
+    # Level Zero, which fail without a GPU, so the `allow_*` options (part of the cache key) differ from the GPU's.
+    target_json: env_opt_str = env_opt_str("TRITON_INTEL_TARGET_JSON")
     # SYCL compiler Triton needs to be compatible with when generating kernel launchers
     sycl_compiler: env_opt_str = env_opt_str("TRITON_INTEL_SYCL_COMPILER")
     # Allocate shared (work-group) memory dynamically, as an extra kernel argument bound
