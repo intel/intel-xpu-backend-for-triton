@@ -74,12 +74,14 @@ def test_ocl_builtin_lowering(name, device):
     # Reference via float64 for better precision. Cast on CPU: XPU devices without fp64
     # hardware support (e.g. A770) would otherwise raise "Required aspect fp64 is not
     # supported on the device".
-    ref = getattr(torch, name)(x.cpu().to(torch.float64)).to(dtype)
+    ref = getattr(torch, name)(x.cpu().to(torch.float64)).to(dtype).to(device)
 
     # The generic libdevice stubs are only resolved when called by name in a kernel, so pass the
     # Intel implementation.
     op = getattr(tl.extra.intel.libdevice, name)
     h = libdevice_unary_kernel[(1, )](x, y, op, SIZE=SIZE, num_warps=4, num_ctas=1)
+
+    torch.testing.assert_close(ref, y, equal_nan=True)
 
     llir = h.asm["llir"]
     assert f"__spirv_ocl_{name}f" in llir
