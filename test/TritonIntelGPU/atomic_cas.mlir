@@ -304,6 +304,54 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
+// COM: Replicated warps require a tensor result broadcast through shared memory.
+#replicatedWarps = #ttg.linear<{register = [], lane = [[1], [2], [4], [8], [16]], warp = [[0], [0]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_rmw_tensor_acquire_broadcast
+  // LLVM-LABEL: llvm.func spir_kernelcc @atomic_rmw_tensor_acquire_broadcast
+  tt.func @atomic_rmw_tensor_acquire_broadcast(%ptr: tensor<32x!tt.ptr<i32>, #replicatedWarps>, %val: tensor<32xi32, #replicatedWarps>) -> tensor<32xi32, #replicatedWarps> {
+    // CHECK: llvm.atomicrmw add {{.*}} acquire
+    // CHECK: llvm.store {{.*}}!llvm.ptr<3>
+    // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NEXT: llvm.fence syncscope("workgroup") acquire
+    // CHECK: llvm.load {{.*}}!llvm.ptr<3>
+    // CHECK: llvm.return
+    // LLVM: llvm.atomicrmw add {{.*}} acquire
+    // LLVM: llvm.store {{.*}}!llvm.ptr<3>
+    // LLVM: [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // LLVM-NEXT: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii(%{{.*}}, %{{.*}}, [[SEM]])
+    // LLVM-NEXT: llvm.fence syncscope("workgroup") acquire
+    // LLVM: llvm.load {{.*}}!llvm.ptr<3>
+    // LLVM: llvm.return
+    %old = tt.atomic_rmw add, acquire, gpu, %ptr, %val : (tensor<32x!tt.ptr<i32>, #replicatedWarps>, tensor<32xi32, #replicatedWarps>) -> tensor<32xi32, #replicatedWarps>
+    tt.return %old : tensor<32xi32, #replicatedWarps>
+  }
+
+  // CHECK-LABEL: llvm.func spir_kernelcc @atomic_rmw_tensor_relaxed_broadcast
+  // LLVM-LABEL: llvm.func spir_kernelcc @atomic_rmw_tensor_relaxed_broadcast
+  tt.func @atomic_rmw_tensor_relaxed_broadcast(%ptr: tensor<32x!tt.ptr<i32>, #replicatedWarps>, %val: tensor<32xi32, #replicatedWarps>) -> tensor<32xi32, #replicatedWarps> {
+    // CHECK: llvm.atomicrmw add {{.*}} monotonic
+    // CHECK: llvm.store {{.*}}!llvm.ptr<3>
+    // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NOT: llvm.fence
+    // CHECK: llvm.load {{.*}}!llvm.ptr<3>
+    // CHECK-NOT: llvm.fence
+    // CHECK: llvm.return
+    // LLVM: llvm.atomicrmw add {{.*}} monotonic
+    // LLVM: llvm.store {{.*}}!llvm.ptr<3>
+    // LLVM: [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // LLVM-NEXT: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii(%{{.*}}, %{{.*}}, [[SEM]])
+    // LLVM-NOT: llvm.fence
+    // LLVM: llvm.load {{.*}}!llvm.ptr<3>
+    // LLVM-NOT: llvm.fence
+    // LLVM: llvm.return
+    %old = tt.atomic_rmw add, relaxed, gpu, %ptr, %val : (tensor<32x!tt.ptr<i32>, #replicatedWarps>, tensor<32xi32, #replicatedWarps>) -> tensor<32xi32, #replicatedWarps>
+    tt.return %old : tensor<32xi32, #replicatedWarps>
+  }
+}
+
+// -----
+
 // COM: Release hand-off uses the atomic scope before the common local barrier.
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @atomic_store_release_cta
