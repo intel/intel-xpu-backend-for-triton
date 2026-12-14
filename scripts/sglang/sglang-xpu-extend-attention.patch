@@ -1,7 +1,7 @@
 XPU: tensor-descriptor path for SGLang's extend attention kernel (_fwd_kernel), issue #8803.
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..8c6ba89 100644
+index 6a7bff0..ea9483f 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
@@ -182,7 +182,7 @@ index 6a7bff0..8c6ba89 100644
          tl.store(
              O_Extend + offs_o.T,
              (acc / deno_safe[:, None]).T,
-@@ -1192,6 +1288,35 @@ def extend_attention_fwd(
+@@ -1192,6 +1288,37 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -212,22 +212,24 @@ index 6a7bff0..8c6ba89 100644
 +        # No request has a prefix: leave the prefix loop out of the kernel.
 +        if kv_indices.numel() == 0 and not identity_kv_indices:
 +            skip_prefix = True
-+        BLOCK_M, BLOCK_N, num_warps = _TENSOR_DESC_BLOCK_SIZES[BLOCK_DMODEL]
++        BLOCK_M, BLOCK_N, num_warps, tensor_desc_stages = _TENSOR_DESC_CONFIGS[
++            (BLOCK_DMODEL, not skip_prefix)
++        ]
 +        BLOCK_N_PREFIX = BLOCK_N
 +        USE_EXP2 = True
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1324,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1326,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
 +    if use_tensor_desc:
-+        num_stages = 2
++        num_stages = tensor_desc_stages
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1415,79 @@ def extend_attention_fwd(
+@@ -1288,12 +1417,87 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -238,8 +240,16 @@ index 6a7bff0..8c6ba89 100644
      )
  
  
-+# BLOCK_DMODEL -> (BLOCK_M, BLOCK_N, num_warps) of the descriptor path, measured on a B580.
-+_TENSOR_DESC_BLOCK_SIZES = {128: (128, 16, 8), 256: (128, 16, 16)}
++# (BLOCK_DMODEL, the batch has a prefix) -> (BLOCK_M, BLOCK_N, num_warps, num_stages) of the
++# descriptor path. The prefix loop still gathers K and V through kv_indices with pointer loads, at
++# the same tile, and spills at 8 warps (16 at head dim 256), so batches with a prefix take twice
++# the warps. Measured on a B580 (no prefix) and a B60 (prefix).
++_TENSOR_DESC_CONFIGS = {
++    (128, False): (128, 16, 8, 2),
++    (128, True): (128, 16, 16, 2),
++    (256, False): (128, 16, 16, 2),
++    (256, True): (128, 16, 32, 2),
++}
 +
 +
 +def _tensor_desc_ok(t):
@@ -296,7 +306,7 @@ index 6a7bff0..8c6ba89 100644
 +        and BLOCK_DPE == 0
 +        and not use_compact_tile_grid
 +        and Lq == Lv
-+        and triton.next_power_of_2(Lq) in _TENSOR_DESC_BLOCK_SIZES
++        and (triton.next_power_of_2(Lq), False) in _TENSOR_DESC_CONFIGS
 +        and Lq > 64
 +        and q_extend.dtype == k_extend.dtype == v_extend.dtype
 +        and q_extend.dtype in (torch.bfloat16, torch.float16)
