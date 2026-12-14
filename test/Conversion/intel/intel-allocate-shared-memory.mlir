@@ -88,6 +88,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [1, 8], warpsPerCTA = [1, 1], order = [0, 1]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
+
+// 8-bit elements, sub-group size 8: the 8-byte rows are padded to 16 bytes, 8 rows of 16 bytes (#9244).
+
+// CHECK-LABEL: module attributes
+// CHECK-SAME: ttg.shared = 128 : i32
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 8 : i32} {
+  tt.func @test_i8_sg8(%arg0: tensor<8x8xi8, #blocked>) -> tensor<8x8xi8, #blocked1> {
+    // CHECK: ttg.convert_layout {{.*}}allocation.offset = 0 : i32, allocation.size = 128 : i32
+    %0 = ttg.convert_layout %arg0 : tensor<8x8xi8, #blocked> -> tensor<8x8xi8, #blocked1>
+    tt.return %0 : tensor<8x8xi8, #blocked1>
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
 

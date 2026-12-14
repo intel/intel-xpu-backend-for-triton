@@ -40,10 +40,15 @@ bool cvtIsSubGroupReinterpret(ConvertLayoutOp op);
 /// Return whether `type` is a valid element type for a fast sub-group
 /// transpose.
 bool isValidElementTypeForSubGroupTranspose(Type type);
+/// Alignment in bytes of every row of the local-memory matrix a sub-group
+/// transpose goes through. The lowering's block writes and per-lane row loads
+/// rely on it.
+constexpr unsigned subGroupTransposeRowAlignment = 16;
 /// Return the number of elements per row of the local-memory matrix a sub-group
 /// transpose goes through, for a sub-group of `threadsPerWarp` work-items and
 /// `bytesPerElement`-byte elements. Rows hold one element per work-item,
-/// padded only if needed to keep every row 16-byte aligned.
+/// padded only if needed to keep every row `subGroupTransposeRowAlignment`-byte
+/// aligned.
 unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
                                        unsigned bytesPerElement);
 

@@ -365,7 +365,7 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     // IGC rejects SIMD32 block writes on 32-byte GRF targets. Lane `l` then
     // stores element `l` of the row itself, as the block write would. Either
     // way the sub-group synchronizes so the per-lane row loads see every lane's
-    // stores (#9244).
+    // stores.
     bool useBlockWrite = intel::supportsSubGroupBlockIO(mod);
     auto subGroupBarrier = [&] {
       spirv::ControlBarrierOp::create(
@@ -419,7 +419,7 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     // assume the vector type's natural alignment of up to 128 bytes: with the
     // former 17- and 34-byte rows of 8- and 16-bit elements, that over-claim
     // read wrong data on CRI, PVC and BMG (#8749).
-    unsigned loadAlignment = 16;
+    unsigned loadAlignment = intel::subGroupTransposeRowAlignment;
     assert((rowLength * bytesPerElement) % loadAlignment == 0 &&
            "Row pitch must keep the per-lane loads aligned");
     for (unsigned i = 0; i < rowsPerThread; ++i) {

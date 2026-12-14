@@ -810,7 +810,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // COM: 32 rows of 36 bytes per sub-group:
+    // COM: 32 rows of 32 bytes per sub-group:
     // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1024 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
@@ -847,7 +847,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
     // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
     // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
-    // COM: 32 rows of 34 elements (68 bytes) per sub-group:
+    // COM: 32 rows of 32 elements (64 bytes) per sub-group:
     // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(1024 : i64) : i64
     // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
     // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i16
@@ -873,6 +873,51 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
     %0 = ttg.convert_layout %arg0 : tensor<32x32xi16, #blocked> -> tensor<32x32xi16, #blocked1>
     tt.return %0 : tensor<32x32xi16, #blocked1>
+  }
+}
+
+// -----
+
+// Test transposition of i8 with sub-group size 8: the only case here whose rows are padded. The 8-byte rows grow to
+// 16 bytes, so the block writes and the per-lane row loads stay 16-byte aligned (#9244).
+
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [1, 8], warpsPerCTA = [1, 1], order = [0, 1]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 8 : i32} {
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_8_i8(
+  tt.func @test_8_i8(%arg0: tensor<8x8xi8, #blocked>) -> tensor<8x8xi8, #blocked1> {
+    // CHECK:           %[[VAL_34:.*]] = llvm.mlir.constant(0 : i32) : i32
+    // CHECK:           %[[SMEM_0:.*]] = llvm.mlir.addressof @global_smem : !llvm.ptr<3>
+    // CHECK:           %[[VAL_35:.*]] = llvm.getelementptr %[[SMEM_0]]{{\[}}%[[VAL_34]]] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, i8
+    // CHECK:           %[[VAL_36:.*]] = llvm.call spir_funccc @_Z16get_sub_group_id() {no_unwind, will_return} : () -> i32
+    // CHECK:           %[[VAL_37:.*]] = llvm.zext %[[VAL_36]] : i32 to i64
+    // CHECK:           %[[VAL_38:.*]] = llvm.call spir_funccc @_Z22get_sub_group_local_id() {no_unwind, will_return} : () -> i32
+    // CHECK:           %[[VAL_39:.*]] = llvm.zext %[[VAL_38]] : i32 to i64
+    // COM: 8 rows of 16 bytes per sub-group:
+    // CHECK:           %[[VAL_40:.*]] = llvm.mlir.constant(128 : i64) : i64
+    // CHECK:           %[[VAL_41:.*]] = llvm.mul %[[VAL_37]], %[[VAL_40]] : i64
+    // CHECK:           %[[VAL_42:.*]] = llvm.getelementptr inbounds %[[VAL_35]]{{\[}}%[[VAL_41]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
+    // CHECK:           llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(%[[VAL_42]]
+    // COM: Check offset:
+    // CHECK:           llvm.getelementptr inbounds %{{.*}}[16]
+    // COM: Check there are 7 more stores:
+    // CHECK-COUNT-7:   llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
+    // CHECK-NOT:       llvm.call spir_funccc @_Z30intel_sub_group_block_write_ucPU3AS3hh(
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    // CHECK:           %[[VAL_59:.*]] = llvm.mlir.constant(16 : i64) : i64
+    // CHECK:           %[[VAL_60:.*]] = llvm.mul %[[VAL_39]], %[[VAL_59]] : i64
+    // CHECK:           %[[VAL_61:.*]] = llvm.getelementptr inbounds %[[VAL_42]]{{\[}}%[[VAL_60]]] : (!llvm.ptr<3>, i64) -> !llvm.ptr<3>, i8
+    // CHECK:           llvm.load %[[VAL_61]] <alignment = 16> : !llvm.ptr<3> -> vector<8xi8>
+    // CHECK:           [[SCOPE1:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SCOPE2:%.*]] = llvm.mlir.constant(3 : i32) : i32
+    // CHECK-NEXT:      [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
+    // CHECK-NEXT:      llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii([[SCOPE1]], [[SCOPE2]], [[SEM]])
+    %0 = ttg.convert_layout %arg0 : tensor<8x8xi8, #blocked> -> tensor<8x8xi8, #blocked1>
+    tt.return %0 : tensor<8x8xi8, #blocked1>
   }
 }
 

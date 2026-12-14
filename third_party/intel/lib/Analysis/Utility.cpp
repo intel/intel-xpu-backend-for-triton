@@ -271,8 +271,8 @@ unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
   // bytes, so it is not padded: with the lanes' rows contiguous, the transpose
   // was as fast as or faster than with rows padded against bank conflicts, for
   // every element size on BMG.
-  constexpr unsigned rowAlignment = 16;
-  return llvm::alignTo(threadsPerWarp * bytesPerElement, rowAlignment) /
+  return llvm::alignTo(threadsPerWarp * bytesPerElement,
+                       subGroupTransposeRowAlignment) /
          bytesPerElement;
 }
 
