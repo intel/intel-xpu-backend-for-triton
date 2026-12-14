@@ -413,13 +413,14 @@ static bool isEmulatedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
 }
 
 // Whether \p op, a bf16 or fp16 x mxfp4 `tt.dot_scaled` on a target without
-// block-scaled DPAS, is lowered with bf16 or fp16 DPAS whose B operand the DPAS
-// lowering decodes from the packed fp4 bytes, one DPAS at a time (see the DPAS
-// lowering of tt.dot_scaled on Xe2). The packed operand takes the layout of the
-// 16-bit B operand with its pairs of K values merged into bytes, so it is
-// loaded as it is, in the K order of the other operand; otherwise the dot is
-// decomposed into an upcast and a tt.dot. An mxfp4 x bf16 or fp16 dot is not
-// emulated (see markEmulatedMixedFp4Dots).
+// block-scaled DPAS, is a candidate for the emulation with bf16 or fp16 DPAS
+// whose B operand the DPAS lowering decodes from the packed fp4 bytes, one DPAS
+// at a time (see the DPAS lowering of tt.dot_scaled on Xe2);
+// markEmulatedMixedFp4Dots decides which candidates are emulated. The packed
+// operand takes the layout of the 16-bit B operand with its pairs of K values
+// merged into bytes, so it is loaded as it is, in the K order of the other
+// operand; otherwise the dot is decomposed into an upcast and a tt.dot. An
+// mxfp4 x bf16 or fp16 dot is not emulated (see markEmulatedMixedFp4Dots).
 static bool isEmulatedMixedFp4ScaledDot(tt::DotScaledOp op, ModuleOp mod) {
   if (tt::intel_env::getBoolEnv("TRITON_INTEL_DISABLE_EMULATED_FP4_DPAS"))
     return false;

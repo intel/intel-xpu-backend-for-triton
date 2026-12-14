@@ -522,3 +522,25 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
     tt.return %q : tensor<128x64xf32, #blocked>
   }
 }
+
+// -----
+
+// COM: The tile of @dot_scaled_bf16_fp4 with 32 lanes, which DPAS takes on Xe2: the lowering of the emulation takes 16
+// COM: lanes only, so the dot keeps the decomposition.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 32], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [32, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 8], order = [1, 0]}>
+module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 32 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate} {
+  // CHECK-LABEL: tt.func @dot_scaled_bf16_fp4_32_lanes(
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot %
+  // CHECK: tt.return
+  // FN-LABEL: tt.func @dot_scaled_bf16_fp4_32_lanes(
+  // FN-NOT: tt.dot_scaled
+  // FN: tt.return
+  tt.func @dot_scaled_bf16_fp4_32_lanes(%a: tensor<128x64xbf16, #blocked2>, %b: tensor<32x128xi8, #blocked>, %scale_b: tensor<128x2xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %result = tt.dot_scaled %a, %b scale %scale_b, %cst lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<128x64xbf16, #blocked2> * tensor<32x128xi8, #blocked>, tensor<128x2xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+}
