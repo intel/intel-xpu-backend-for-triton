@@ -4,6 +4,7 @@
 // and 16-bit integer ones need SPV_INTEL_16bit_atomics, which not every target
 // supports (issues #7390, #8027). Emulate them over the containing 4-byte word;
 // other atomics defer to the upstream patterns via a lower PatternBenefit.
+// Native acquire polls use an Intel-specific global-memory rendezvous.
 // Barrier lowering preserves the requested memory domains and execution scope.
 //
 //===----------------------------------------------------------------------===//
@@ -166,13 +167,13 @@ struct AtomicPollOpConversion
     assert(moduleOp && "Parent ModuleOp not found for AtomicPollOp");
 
     Type expectedTy = op.getExpected().getType();
-    if (!expectedTy.isIntOrFloat())
-      return rewriter.notifyMatchFailure(
-          op, "tensor atomic_poll defers to upstream lowering");
-
-    if (!needsWordEmulation(moduleOp, expectedTy))
-      return rewriter.notifyMatchFailure(
-          op, "defer to upstream atomic_poll lowering");
+    if (!expectedTy.isIntOrFloat() ||
+        !needsWordEmulation(moduleOp, expectedTy)) {
+      if (op.getSem() != MemSemantic::ACQUIRE)
+        return rewriter.notifyMatchFailure(
+            op, "non-acquire native poll defers to upstream lowering");
+      return lowerNativeAcquire(op, adaptor, rewriter);
+    }
 
     int numCTAs = TritonGPUDialect::getNumCTAs(moduleOp);
     if (numCTAs != 1 && !targetInfo.isCuda())
@@ -284,6 +285,118 @@ struct AtomicPollOpConversion
   }
 
 private:
+  // Keep the native poll state machine in sync with the shared lowering.
+  // Intel needs a global fence on the acquire rendezvous.
+  LogicalResult lowerNativeAcquire(triton::AtomicPollOp op, OpAdaptor adaptor,
+                                   ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    int numCTAs = lookupNumCTAs(op);
+    if (numCTAs != 1 && !targetInfo.isCuda())
+      return rewriter.notifyMatchFailure(
+          op, "multi-CTA atomic_poll requires cross-CTA shared memory");
+
+    auto ptrs = unpackUniqueTensorElements(loc, adaptor.getPtr(), rewriter);
+    auto expected =
+        unpackUniqueTensorElements(loc, adaptor.getExpected(), rewriter);
+    Value threadPred = emitRedundantThreadPredicate(
+        getFreeVariableMasks(op.getPtr().getType()), rewriter, loc, targetInfo);
+    if (!threadPred)
+      threadPred = b.true_val();
+
+    Value start;
+    if (adaptor.getTimeout())
+      start = targetInfo.getGlobalTimer(rewriter, loc);
+    SmallVector<Value> results;
+    for (auto [ptr, value] : llvm::zip_equal(ptrs, expected))
+      results.push_back(emitNativeAcquirePoll(
+          op, ptr, value, start, adaptor.getTimeout(), threadPred, rewriter));
+
+    auto rendezvous = [&] {
+      if (numCTAs == 1)
+        targetInfo.barrier(loc, rewriter,
+                           AddrSpace::Local | AddrSpace::GlobalRead |
+                               AddrSpace::GlobalWrite);
+      else
+        targetInfo.clusterBarrier(loc, rewriter, op);
+    };
+
+    if (!adaptor.getTimeout() || op.getResult().use_empty()) {
+      rendezvous();
+      results.assign(ptrs.size(), b.true_val());
+    } else if (op->hasAttr("allocation.offset")) {
+      if (isa<RankedTensorType>(op.getType())) {
+        for (Value &result : results)
+          result = b.zext(i8_ty, result);
+        results = broadcastTensorResult(op, rewriter, results, threadPred,
+                                        targetInfo);
+        for (Value &result : results)
+          result = b.trunc(i1_ty, result, LLVM::IntegerOverflowFlags::nuw);
+        if (numCTAs != 1 && !atomicResultHasCTABroadcast(op))
+          rendezvous();
+      } else {
+        results.front() = broadcastScalarResult(op, results.front(), rewriter,
+                                                threadPred, targetInfo);
+      }
+    } else {
+      rendezvous();
+    }
+
+    rewriter.replaceOp(op, packUniqueTensorElements(loc, getTypeConverter(),
+                                                    results, rewriter,
+                                                    op.getType()));
+    return success();
+  }
+
+  Value emitNativeAcquirePoll(triton::AtomicPollOp op, Value ptr,
+                              Value expected, Value start, Value timeout,
+                              Value threadPred,
+                              ConversionPatternRewriter &rewriter) const {
+    Location loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Block *currentBlock = rewriter.getInsertionBlock();
+    Block *doneBlock =
+        rewriter.splitBlock(currentBlock, rewriter.getInsertionPoint());
+    Region *region = currentBlock->getParent();
+    Block *pollLoopBlock =
+        rewriter.createBlock(region, Region::iterator(doneBlock));
+    Block *pollSuccessBlock =
+        rewriter.createBlock(region, Region::iterator(doneBlock));
+    Block *timeoutCheckBlock =
+        timeout ? rewriter.createBlock(region, Region::iterator(doneBlock))
+                : nullptr;
+    BlockArgument matched = doneBlock->addArgument(i1_ty, loc);
+
+    rewriter.setInsertionPointToEnd(currentBlock);
+    LLVM::BrOp::create(rewriter, loc, ValueRange{}, pollLoopBlock);
+
+    rewriter.setInsertionPointToEnd(pollLoopBlock);
+    Value loaded = targetInfo.loadRelaxed(
+        rewriter, loc, ptr, expected.getType(), threadPred, op.getScope());
+    Value pollMatched =
+        b.select(threadPred, b.icmp_eq(loaded, expected), b.true_val());
+    if (timeout) {
+      LLVM::CondBrOp::create(rewriter, loc, pollMatched, pollSuccessBlock,
+                             timeoutCheckBlock);
+      rewriter.setInsertionPointToEnd(timeoutCheckBlock);
+      Value elapsed = b.sub(targetInfo.getGlobalTimer(rewriter, loc), start);
+      Value timedOut = b.icmp_uge(elapsed, timeout);
+      LLVM::CondBrOp::create(rewriter, loc, timedOut, doneBlock,
+                             ValueRange{b.false_val()}, pollLoopBlock,
+                             ValueRange{});
+    } else {
+      LLVM::CondBrOp::create(rewriter, loc, pollMatched, pollSuccessBlock,
+                             pollLoopBlock);
+    }
+
+    rewriter.setInsertionPointToEnd(pollSuccessBlock);
+    LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
+                          targetInfo.getAtomicSyncScope(op.getScope()));
+    LLVM::BrOp::create(rewriter, loc, ValueRange{threadPred}, doneBlock);
+    rewriter.setInsertionPointToStart(doneBlock);
+    return matched;
+  }
+
   const TargetInfoBase &targetInfo;
 };
 
