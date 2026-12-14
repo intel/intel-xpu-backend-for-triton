@@ -1,8 +1,7 @@
 XPU: tensor-descriptor path for SGLang's extend attention kernel (_fwd_kernel), issue #8803.
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
-
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..70f30fc 100644
+index 6a7bff0..8c6ba89 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
@@ -66,7 +65,19 @@ index 6a7bff0..70f30fc 100644
  ):
      if USE_COMPACT_TILE_GRID:
          output_tile = tl.program_id(0)
-@@ -540,15 +576,27 @@ def _fwd_kernel(
+@@ -502,6 +538,11 @@ def _fwd_kernel(
+ 
+     cur_seq_extend_start_idx = tl.load(qo_indptr + cur_seq)
+     cur_seq_len_extend = tl.load(qo_indptr + cur_seq + 1) - cur_seq_extend_start_idx
++    if USE_TENSOR_DESC:
++        # Descriptor shapes and offsets are 32-bit, but TritonAttnBackend's qo_indptr is
++        # int64: work in int32, as with an int32 qo_indptr.
++        cur_seq_extend_start_idx = cur_seq_extend_start_idx.to(tl.int32)
++        cur_seq_len_extend = cur_seq_len_extend.to(tl.int32)
+     cur_seq_kv_start_idx = tl.load(kv_indptr + cur_seq)
+     cur_seq_len_prefix = tl.load(kv_indptr + cur_seq + 1) - cur_seq_kv_start_idx
+     cur_seq_len = cur_seq_len_prefix + cur_seq_len_extend
+@@ -540,15 +581,27 @@ def _fwd_kernel(
              1.0,
          )
  
@@ -103,7 +114,7 @@ index 6a7bff0..70f30fc 100644
  
      if BLOCK_DPE > 0:
          offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
-@@ -761,7 +809,7 @@ def _fwd_kernel(
+@@ -761,7 +814,7 @@ def _fwd_kernel(
          cur_block_m_end = tl.where(
              block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
          )
@@ -112,7 +123,7 @@ index 6a7bff0..70f30fc 100644
      # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
      # so no tile under this floor holds an unmasked element -- tight for any
      # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-@@ -919,6 +967,38 @@ def _fwd_kernel(
+@@ -919,6 +972,38 @@ def _fwd_kernel(
  
              e_max = n_e_max
  
@@ -151,7 +162,7 @@ index 6a7bff0..70f30fc 100644
      if HAS_SINK:
          cur_sink = tl.load(sink_ptr + cur_head)
          if USE_EXP2:
-@@ -948,7 +1028,18 @@ def _fwd_kernel(
+@@ -948,7 +1033,18 @@ def _fwd_kernel(
          + offs_dv[None, :]
      )
      deno_safe = tl.where(no_kv, 1.0, deno)
@@ -171,7 +182,7 @@ index 6a7bff0..70f30fc 100644
          tl.store(
              O_Extend + offs_o.T,
              (acc / deno_safe[:, None]).T,
-@@ -1192,6 +1283,35 @@ def extend_attention_fwd(
+@@ -1192,6 +1288,35 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -207,7 +218,7 @@ index 6a7bff0..70f30fc 100644
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1319,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1324,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
@@ -216,7 +227,7 @@ index 6a7bff0..70f30fc 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1410,79 @@ def extend_attention_fwd(
+@@ -1288,12 +1415,79 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -311,10 +322,10 @@ index 0f6e98f..b514b31 100644
      # verifies that startup warmup covers every kernel specialization used at
      # serving time.
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index 2a6a3b3..8805a24 100644
+index e260c39..bf2ebb1 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
-@@ -324,6 +324,86 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +334,91 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -361,7 +372,12 @@ index 2a6a3b3..8805a24 100644
 +                kv_indices,
 +                -1,
 +            )
-+            for use_desc in (True, False):
++            # int64 qo_indptr is what TritonAttnBackend allocates.
++            for use_desc, qo in (
++                (True, qo_indptr),
++                (True, qo_indptr.long()),
++                (False, qo_indptr),
++            ):
 +                taken = []
 +
 +                def spy(*args, **kwargs):
@@ -379,7 +395,7 @@ index 2a6a3b3..8805a24 100644
 +                        o,
 +                        k,
 +                        v,
-+                        qo_indptr,
++                        qo,
 +                        kv_indptr,
 +                        kv_indices,
 +                        None,
@@ -395,7 +411,7 @@ index 2a6a3b3..8805a24 100644
 +                    o_ref,
 +                    rtol=1e-2,
 +                    atol=1e-3,
-+                    msg=f"H_Q={H_Q} H_KV={H_KV} D={D} descriptor switch {use_desc}",
++                    msg=f"H_Q={H_Q} H_KV={H_KV} D={D} descriptor switch {use_desc} qo_indptr {qo.dtype}",
 +                )
 +
      def test_extend_attention_block_sizes(self):
