@@ -92,6 +92,14 @@ def TritonIntelFuseReshape
         tt.descriptor_store %desc[%b, %y, %z], %r : !tt.tensordesc<1x128x64xf16>, tensor<1x128x64xf16>
     becomes:
         tt.descriptor_store %desc[%b, %y, %z], %x : !tt.tensordesc<1x128x64xf16>, tensor<128x64xf16>
+
+    The same rank-reduced store is reached when elementwise operations (a cast, an epilogue) or
+    tt.broadcast operations follow a tt.reshape or tt.expand_dims that prepends a unit dimension
+    to a rank-2 value: those operations are retyped to rank 2 and the store takes their result.
+    Their other tensor operands must be constants or splats, rebuilt at rank 2, or come from a
+    tt.descriptor_load, in which case they get a reshape dropping the unit dimension that ends up
+    folded into the load. Inline asm, multi-result operations, operations with other users, and
+    tt.contiguity, tt.divisibility or tt.constancy on any of these operations block it.
   }];
 
   let dependentDialects = [

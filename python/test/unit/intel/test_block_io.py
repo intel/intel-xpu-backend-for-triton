@@ -577,3 +577,45 @@ def test_block_io_rank_reduced_store_runtime_stride(device, with_allocator):
     assert torch.equal(buf, expect)
     llir = kernel.asm["llir"]
     assert 'spirv_Subgroup2DBlockStoreINTEL' in llir or 'GenISA.LSC2DBlockWrite' in llir
+
+
+@triton.jit
+def _promoted_store_kernel(src_ptr, bias_ptr, dst_ptr, B, stride_b, batch, M: tl.constexpr, N: tl.constexpr,
+                           MODE: tl.constexpr):
+    rows = tl.arange(0, M)[:, None]
+    eye = (rows == tl.arange(0, M)[None, :]).to(tl.bfloat16)
+    acc = tl.dot(eye, tl.load(src_ptr + rows * N + tl.arange(0, N)[None, :]))
+    desc = tl.make_tensor_descriptor(dst_ptr, shape=[B, M, N], strides=[stride_b, N, 1], block_shape=[1, M, N])
+    if MODE == "reshape_then_cast":
+        out = acc.reshape([1, M, N]).to(tl.bfloat16)
+    elif MODE == "expand_dims":
+        out = acc.to(tl.bfloat16)[None, :, :]
+    else:
+        bias_desc = tl.make_tensor_descriptor(bias_ptr, shape=[B, M, N], strides=[stride_b, N, 1],
+                                              block_shape=[1, M, N])
+        out = (acc.reshape([1, M, N]) + bias_desc.load([batch, 0, 0]).to(tl.float32)).to(tl.bfloat16)
+    desc.store([batch, 0, 0], out)
+
+
+# A reshape or [None] promotion with a cast or an epilogue must not keep the store from taking 2D blocks (#9138).
+@pytest.mark.parametrize("mode", ["reshape_then_cast", "expand_dims", "epilogue"])
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block stores not supported on this architecture",
+                   run=False)
+@pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
+def test_block_io_rank_reduced_store_promoted(mode, device, with_allocator):
+    B, M, N, batch = 4, 32, 64, 3
+    stride_b = M * N + 8
+    src = torch.randn(M, N, device=device).to(torch.bfloat16)
+    bias = torch.randn((B + 1) * stride_b, device=device).to(torch.bfloat16)
+    buf = torch.zeros((B + 1) * stride_b, dtype=torch.bfloat16, device=device)
+    kernel = _promoted_store_kernel[(1, )](src, bias, buf, B, stride_b, batch, M, N, mode)
+
+    plane = slice(batch * stride_b, batch * stride_b + M * N)
+    out = src.float()
+    if mode == "epilogue":
+        out = out + bias[plane].float().reshape(M, N)
+    expect = torch.zeros_like(buf)
+    expect[plane] = out.to(torch.bfloat16).flatten()
+    assert torch.equal(buf, expect)
+    llir = kernel.asm["llir"]
+    assert 'spirv_Subgroup2DBlockStoreINTEL' in llir or 'GenISA.LSC2DBlockWrite' in llir
