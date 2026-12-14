@@ -16,7 +16,10 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   and stores O through tensor descriptors (2D block IO), with an unmasked loop
   off the diagonal and exp2, in the common causal case (#8803). Every other
   feature keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`.
-  It adds `test_extend_attention_no_prefix`.
+  A prefix in a token-level cache of the same dtype is packed densely first (up
+  to 512 MB) and read through descriptors too; other prefixes are gathered with
+  pointer loads. It adds `test_extend_attention_no_prefix` and
+  `test_extend_attention_prefix_tensor_desc`.
 - `install-sgl-kernel-xpu.sh` - builds `sgl-kernel-xpu` at
   `sgl-kernel-xpu-pin.txt` and installs the wheel, providing the `sgl_kernel`
   module. **BMG/Xe2 only**; see `sgl_kernel` below.

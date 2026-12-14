@@ -1,7 +1,7 @@
 XPU: tensor-descriptor path for SGLang's extend attention kernel (_fwd_kernel), issue #8803.
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..ea9483f 100644
+index 6a7bff0..92538cb 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
@@ -16,7 +16,7 @@ index 6a7bff0..ea9483f 100644
  _is_gfx95 = _is_hip and is_gfx95_supported()
  _is_gfx1250 = _is_hip and is_gfx1250_supported()
  
-@@ -393,6 +394,40 @@ def build_unified_kv_indices(
+@@ -393,6 +394,45 @@ def build_unified_kv_indices(
      return unified_kv_indptr, unified_kv_indices, prefix_lens
  
  
@@ -34,11 +34,16 @@ index 6a7bff0..ea9483f 100644
 +    qk_scale,
 +    CAUSAL: tl.constexpr,
 +    USE_EXP2: tl.constexpr,
++    kv_end=0,
++    MASK_KV_END: tl.constexpr = False,
 +):
 +    k = k_desc.load([start_n, 0])
 +    qk = tl.dot(q, k.T, out_dtype=tl.float32) * qk_scale
 +    if CAUSAL:
 +        qk = tl.where(offs_qm[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf"))
++    if MASK_KV_END:
++        # Rows past the end of the descriptor read as zeros: mask them out.
++        qk = tl.where((start_n + offs_n[None, :]) < kv_end, qk, float("-inf"))
 +    row_max = tl.max(qk, 1)
 +    row_max_fixed = tl.where(row_max == float("-inf"), -1e20, row_max)
 +    n_e_max = tl.maximum(row_max_fixed, e_max)
@@ -57,15 +62,16 @@ index 6a7bff0..ea9483f 100644
  @triton.jit
  def _fwd_kernel(
      Q_Extend,
-@@ -468,6 +503,7 @@ def _fwd_kernel(
+@@ -468,6 +508,8 @@ def _fwd_kernel(
      aux0_stride_t=0,
      aux0_stride_h=0,
      aux0_len=0,
 +    USE_TENSOR_DESC: tl.constexpr = False,
++    TENSOR_DESC_PREFIX: tl.constexpr = False,
  ):
      if USE_COMPACT_TILE_GRID:
          output_tile = tl.program_id(0)
-@@ -502,6 +538,11 @@ def _fwd_kernel(
+@@ -502,6 +544,11 @@ def _fwd_kernel(
  
      cur_seq_extend_start_idx = tl.load(qo_indptr + cur_seq)
      cur_seq_len_extend = tl.load(qo_indptr + cur_seq + 1) - cur_seq_extend_start_idx
@@ -77,7 +83,7 @@ index 6a7bff0..ea9483f 100644
      cur_seq_kv_start_idx = tl.load(kv_indptr + cur_seq)
      cur_seq_len_prefix = tl.load(kv_indptr + cur_seq + 1) - cur_seq_kv_start_idx
      cur_seq_len = cur_seq_len_prefix + cur_seq_len_extend
-@@ -540,15 +581,27 @@ def _fwd_kernel(
+@@ -540,15 +587,27 @@ def _fwd_kernel(
              1.0,
          )
  
@@ -114,7 +120,16 @@ index 6a7bff0..ea9483f 100644
  
      if BLOCK_DPE > 0:
          offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
-@@ -761,7 +814,7 @@ def _fwd_kernel(
+@@ -569,7 +628,7 @@ def _fwd_kernel(
+     deno = tl.zeros([BLOCK_M], dtype=tl.float32)
+     e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+ 
+-    prefix_end = 0 if SKIP_PREFIX else cur_seq_len_prefix
++    prefix_end = 0 if SKIP_PREFIX or TENSOR_DESC_PREFIX else cur_seq_len_prefix
+     for start_n in range(0, prefix_end, BLOCK_N_PREFIX):
+         start_n = tl.multiple_of(start_n, BLOCK_N_PREFIX)
+         mask_n = (start_n + offs_n_prefix) < cur_seq_len_prefix
+@@ -761,7 +820,7 @@ def _fwd_kernel(
          cur_block_m_end = tl.where(
              block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
          )
@@ -123,11 +138,46 @@ index 6a7bff0..ea9483f 100644
      # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
      # so no tile under this floor holds an unmasked element -- tight for any
      # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-@@ -919,6 +972,38 @@ def _fwd_kernel(
+@@ -919,6 +978,70 @@ def _fwd_kernel(
  
              e_max = n_e_max
  
 +    if USE_TENSOR_DESC:
++        qk_scale = sm_scale * LOG2E if USE_EXP2 else sm_scale
++        block_start = cur_block_m * BLOCK_M
++        offs_qm = block_start + offs_m
++        if TENSOR_DESC_PREFIX:
++            # The prefix is densely packed (IDENTITY_KV_INDICES): rows
++            # cur_seq_kv_start_idx + n of K_Buffer / V_Buffer hold token n of
++            # this sequence's prefix. Rows past the prefix read as zeros and
++            # only the last block can hold them.
++            kv_start = cur_seq_kv_start_idx.to(tl.int64)
++            prefix_len = cur_seq_len_prefix.to(tl.int32)
++            kp_desc = tl.make_tensor_descriptor(
++                K_Buffer + kv_start * stride_buf_kbs + cur_kv_head * stride_buf_kh,
++                shape=[prefix_len, Lq],
++                strides=[stride_buf_kbs, 1],
++                block_shape=[BLOCK_N, BLOCK_DMODEL],
++            )
++            vp_desc = tl.make_tensor_descriptor(
++                V_Buffer + kv_start * stride_buf_vbs + cur_kv_head * stride_buf_vh,
++                shape=[prefix_len, Lv],
++                strides=[stride_buf_vbs, 1],
++                block_shape=[BLOCK_N, BLOCK_DV],
++            )
++            prefix_full = (prefix_len // BLOCK_N) * BLOCK_N
++            for start_n in range(0, prefix_full, BLOCK_N):
++                start_n = tl.multiple_of(start_n, BLOCK_N)
++                acc, deno, e_max = _fwd_tensor_desc_block(
++                    q, kp_desc, vp_desc, start_n, offs_qm, offs_n, acc, deno, e_max,
++                    qk_scale, False, USE_EXP2,
++                )
++            for start_n in range(prefix_full, prefix_len, BLOCK_N):
++                start_n = tl.multiple_of(start_n, BLOCK_N)
++                acc, deno, e_max = _fwd_tensor_desc_block(
++                    q, kp_desc, vp_desc, start_n, offs_qm, offs_n, acc, deno, e_max,
++                    qk_scale, False, USE_EXP2, prefix_len, True,
++                )
 +        k_desc = tl.make_tensor_descriptor(
 +            K_Extend + seq_start * stride_kbs + cur_kv_head * stride_kh,
 +            shape=[cur_seq_len_extend, Lq],
@@ -140,9 +190,6 @@ index 6a7bff0..ea9483f 100644
 +            strides=[stride_vbs, 1],
 +            block_shape=[BLOCK_N, BLOCK_DV],
 +        )
-+        qk_scale = sm_scale * LOG2E if USE_EXP2 else sm_scale
-+        block_start = cur_block_m * BLOCK_M
-+        offs_qm = block_start + offs_m
 +        # Keys before this block come before every query row of it: no mask.
 +        for start_n in range(0, block_start, BLOCK_N):
 +            start_n = tl.multiple_of(start_n, BLOCK_N)
@@ -162,7 +209,7 @@ index 6a7bff0..ea9483f 100644
      if HAS_SINK:
          cur_sink = tl.load(sink_ptr + cur_head)
          if USE_EXP2:
-@@ -948,7 +1033,18 @@ def _fwd_kernel(
+@@ -948,7 +1071,18 @@ def _fwd_kernel(
          + offs_dv[None, :]
      )
      deno_safe = tl.where(no_kv, 1.0, deno)
@@ -182,7 +229,7 @@ index 6a7bff0..ea9483f 100644
          tl.store(
              O_Extend + offs_o.T,
              (acc / deno_safe[:, None]).T,
-@@ -1192,6 +1288,37 @@ def extend_attention_fwd(
+@@ -1192,6 +1326,56 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -208,19 +255,38 @@ index 6a7bff0..ea9483f 100644
 +        BLOCK_DPE=BLOCK_DPE,
 +        use_compact_tile_grid=use_compact_tile_grid,
 +    )
++    tensor_desc_prefix = False
 +    if use_tensor_desc:
 +        # No request has a prefix: leave the prefix loop out of the kernel.
 +        if kv_indices.numel() == 0 and not identity_kv_indices:
 +            skip_prefix = True
++        # Gathered rows cannot be 2D block loads: pack the prefix K and V
++        # densely first, then read them through descriptors.
++        if not skip_prefix and _tensor_desc_prefix_ok(
++            q_extend, k_buffer, v_buffer, kv_indices, Lq, Lv, k_scale, v_scale,
++            page_size=page_size, identity_kv_indices=identity_kv_indices,
++        ):
++            if not identity_kv_indices:
++                k_buffer, v_buffer = _pack_prefix_kv(k_buffer, v_buffer, kv_indices)
++                identity_kv_indices = True
++            tensor_desc_prefix = True
++        if skip_prefix:
++            prefix = "none"
++        elif not tensor_desc_prefix:
++            prefix = "gathered"
++        else:
++            # Each query tile reads the whole prefix, so taller tiles read it
++            # less often; up to 128 new tokens they would be mostly padding.
++            prefix = "packed" if max_len_extend > 128 else "none"
 +        BLOCK_M, BLOCK_N, num_warps, tensor_desc_stages = _TENSOR_DESC_CONFIGS[
-+            (BLOCK_DMODEL, not skip_prefix)
++            (BLOCK_DMODEL, prefix)
 +        ]
 +        BLOCK_N_PREFIX = BLOCK_N
 +        USE_EXP2 = True
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1326,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1383,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
@@ -229,27 +295,77 @@ index 6a7bff0..ea9483f 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1417,87 @@ def extend_attention_fwd(
+@@ -1288,12 +1474,137 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
 +        USE_TENSOR_DESC=use_tensor_desc,
++        TENSOR_DESC_PREFIX=tensor_desc_prefix,
          num_warps=num_warps,
          num_stages=num_stages,
          **extra_kargs,
      )
  
  
-+# (BLOCK_DMODEL, the batch has a prefix) -> (BLOCK_M, BLOCK_N, num_warps, num_stages) of the
-+# descriptor path. The prefix loop still gathers K and V through kv_indices with pointer loads, at
-+# the same tile, and spills at 8 warps (16 at head dim 256), so batches with a prefix take twice
-+# the warps. Measured on a B580 (no prefix) and a B60 (prefix).
++# (BLOCK_DMODEL, prefix) -> (BLOCK_M, BLOCK_N, num_warps, num_stages) of the descriptor path.
++# prefix: "none" (no request has one, or a packed prefix with at most 128 new tokens per
++# request), "packed" (read through descriptors, see _tensor_desc_prefix_ok) or "gathered"
++# (pointer loads through kv_indices, at the same tile; they spill at 8 warps, 16 at head dim
++# 256, so they take twice the warps). Measured on a B580 (no prefix) and a B60 (prefix).
 +_TENSOR_DESC_CONFIGS = {
-+    (128, False): (128, 16, 8, 2),
-+    (128, True): (128, 16, 16, 2),
-+    (256, False): (128, 16, 16, 2),
-+    (256, True): (128, 16, 32, 2),
++    (128, "none"): (128, 16, 8, 2),
++    (128, "packed"): (256, 16, 16, 2),
++    (128, "gathered"): (128, 16, 16, 2),
++    (256, "none"): (128, 16, 16, 2),
++    (256, "packed"): (256, 16, 32, 2),
++    (256, "gathered"): (128, 16, 32, 2),
 +}
++
++# Largest prefix K + V that extend_attention_fwd packs for the descriptor path; a bigger one is
++# gathered. Bounds the extra memory, e.g. 128K prefix tokens at 8 KV heads of 128 BF16 values.
++_TENSOR_DESC_PREFIX_PACK_MAX_BYTES = 512 << 20
++
++
++def _tensor_desc_prefix_ok(
++    q_extend, k_buffer, v_buffer, kv_indices, Lq, Lv, k_scale, v_scale, *, page_size,
++    identity_kv_indices,
++):
++    """XPU descriptor path: whether the prefix can be read through tensor descriptors.
++
++    Needs a token-level (page size 1) cache in q's dtype with unit scales. The cache is
++    packed densely first, unless identity_kv_indices says it already is.
++    """
++    if not (
++        page_size == 1
++        and k_buffer.ndim == v_buffer.ndim == 3
++        and k_buffer.dtype == v_buffer.dtype == q_extend.dtype
++        and k_buffer.shape[-1] == Lq
++        and v_buffer.shape[-1] == Lv
++        and isinstance(k_scale, (int, float))
++        and isinstance(v_scale, (int, float))
++        and k_scale == v_scale == 1.0
++    ):
++        return False
++    if identity_kv_indices:
++        return _tensor_desc_ok(k_buffer) and _tensor_desc_ok(v_buffer)
++    # The packed copies are contiguous: their strides are multiples of Lq and Lv.
++    es = k_buffer.element_size()
++    packed_bytes = kv_indices.numel() * k_buffer.shape[1] * (Lq + Lv) * es
++    return (
++        (Lq * es) % 16 == 0
++        and (Lv * es) % 16 == 0
++        and packed_bytes <= _TENSOR_DESC_PREFIX_PACK_MAX_BYTES
++    )
++
++
++def _pack_prefix_kv(k_buffer, v_buffer, kv_indices):
++    """Dense copies of the prefix K and V: row r holds token kv_indices[r].
++
++    An over-allocated kv_indices has unset entries past the prefix: clamped, they
++    stay inside the cache, and the kernel never reads their rows.
++    """
++    idx = kv_indices.clamp(0, k_buffer.shape[0] - 1)
++    return k_buffer.index_select(0, idx), v_buffer.index_select(0, idx)
 +
 +
 +def _tensor_desc_ok(t):
@@ -306,7 +422,7 @@ index 6a7bff0..ea9483f 100644
 +        and BLOCK_DPE == 0
 +        and not use_compact_tile_grid
 +        and Lq == Lv
-+        and (triton.next_power_of_2(Lq), False) in _TENSOR_DESC_CONFIGS
++        and (triton.next_power_of_2(Lq), "none") in _TENSOR_DESC_CONFIGS
 +        and Lq > 64
 +        and q_extend.dtype == k_extend.dtype == v_extend.dtype
 +        and q_extend.dtype in (torch.bfloat16, torch.float16)
@@ -332,10 +448,10 @@ index 0f6e98f..b514b31 100644
      # verifies that startup warmup covers every kernel specialization used at
      # serving time.
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..bf2ebb1 100644
+index e260c39..1f8fd9d 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
-@@ -334,6 +334,91 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +334,204 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -422,6 +538,119 @@ index e260c39..bf2ebb1 100644
 +                    rtol=1e-2,
 +                    atol=1e-3,
 +                    msg=f"H_Q={H_Q} H_KV={H_KV} D={D} descriptor switch {use_desc} qo_indptr {qo.dtype}",
++                )
++
++    def test_extend_attention_prefix_tensor_desc(self):
++        # On XPU the tensor-descriptor path of _fwd_kernel packs the prefix K
++        # and V densely and reads them through descriptors. Past the packing
++        # limit it gathers them, and identity_kv_indices needs no packing.
++        # The lengths are not all multiples of the tiles, one request has no
++        # prefix, kv_indices is a random permutation of the cache, and it has
++        # entries past kv_indptr[-1], as an over-allocated kv_indices does.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        device = get_device()
++        dtype = torch.bfloat16
++        prefix_lens = [1, 0, 17, 128, 300, 1100]
++        ext_lens = [1, 15, 128, 129, 300, 77]
++        B = len(ext_lens)
++        n_prefix, n_ext = sum(prefix_lens), sum(ext_lens)
++        qo_indptr = torch.zeros((B + 1,), dtype=torch.int64, device=device)
++        qo_indptr[1:] = torch.cumsum(torch.tensor(ext_lens, device=device), dim=0)
++        kv_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
++        kv_indptr[1:] = torch.cumsum(
++            torch.tensor(prefix_lens, dtype=torch.int32, device=device), dim=0
++        )
++        pool = n_prefix + 100
++        kv_indices = torch.cat(
++            [
++                torch.randperm(pool, device=device)[:n_prefix],
++                torch.full((37,), 1 << 40, dtype=torch.int64, device=device),
++            ]
++        )
++        dense_indices = torch.arange(n_prefix, device=device)
++        orig_prefix_ok = ea._tensor_desc_prefix_ok
++        orig_pack = ea._pack_prefix_kv
++        for H_Q, H_KV, D in ((12, 2, 128), (16, 4, 256), (8, 8, 96)):
++            q = torch.empty((n_ext, H_Q, D), dtype=dtype, device=device)
++            k = torch.empty((n_ext, H_KV, D), dtype=dtype, device=device)
++            v = torch.empty((n_ext, H_KV, D), dtype=dtype, device=device)
++            k_buffer = torch.empty((pool, H_KV, D), dtype=dtype, device=device)
++            v_buffer = torch.empty((pool, H_KV, D), dtype=dtype, device=device)
++            for t in (q, k, v, k_buffer, v_buffer):
++                t.normal_(mean=0.1, std=0.2)
++            k_dense = k_buffer[kv_indices[:n_prefix]]
++            v_dense = v_buffer[kv_indices[:n_prefix]]
++            o_ref = torch.empty((n_ext, H_Q, D), dtype=torch.float32, device=device)
++            extend_attention_fwd_torch(
++                q.float(),
++                k.float(),
++                v.float(),
++                o_ref,
++                k_buffer.float(),
++                v_buffer.float(),
++                qo_indptr,
++                kv_indptr,
++                kv_indices,
++                -1,
++            )
++            # (case, descriptor switch, K/V cache, kv_indices, identity_kv_indices,
++            #  packing limit, prefix read through descriptors on XPU, packed)
++            for case, use_desc, kb, vb, idx, identity, limit, desc_prefix, packed in (
++                ("packed", True, k_buffer, v_buffer, kv_indices, False, None, True, True),
++                ("gathered", True, k_buffer, v_buffer, kv_indices, False, 0, False, False),
++                ("identity", True, k_dense, v_dense, dense_indices, True, None, True, False),
++                ("pointer path", False, k_buffer, v_buffer, kv_indices, False, None, None, False),
++            ):
++                prefix_ok, packs = [], []
++
++                def prefix_ok_spy(*args, **kwargs):
++                    prefix_ok.append(orig_prefix_ok(*args, **kwargs))
++                    return prefix_ok[-1]
++
++                def pack_spy(*args, **kwargs):
++                    packs.append(True)
++                    return orig_pack(*args, **kwargs)
++
++                if limit is None:
++                    limit = ea._TENSOR_DESC_PREFIX_PACK_MAX_BYTES
++                o = torch.empty_like(q)
++                with temp_set_env(
++                    allow_sglang=True, SGLANG_TRITON_XPU_TENSOR_DESC=str(use_desc)
++                ), unittest.mock.patch.object(
++                    ea, "_tensor_desc_prefix_ok", prefix_ok_spy
++                ), unittest.mock.patch.object(
++                    ea, "_pack_prefix_kv", pack_spy
++                ), unittest.mock.patch.object(
++                    ea, "_TENSOR_DESC_PREFIX_PACK_MAX_BYTES", limit
++                ):
++                    extend_attention_fwd(
++                        q,
++                        k,
++                        v,
++                        o,
++                        kb,
++                        vb,
++                        qo_indptr,
++                        kv_indptr,
++                        idx,
++                        None,
++                        True,
++                        None,
++                        max(ext_lens),
++                        1.0,
++                        1.0,
++                        identity_kv_indices=identity,
++                    )
++                on_desc = ea._is_xpu and use_desc
++                self.assertEqual(prefix_ok, [desc_prefix] if on_desc else [])
++                self.assertEqual(bool(packs), on_desc and packed)
++                torch.testing.assert_close(
++                    o.float(),
++                    o_ref,
++                    rtol=1e-2,
++                    atol=1e-3,
++                    msg=f"H_Q={H_Q} H_KV={H_KV} D={D} {case}",
 +                )
 +
      def test_extend_attention_block_sizes(self):
