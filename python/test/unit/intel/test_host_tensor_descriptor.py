@@ -145,13 +145,15 @@ def _one_head_tile_kernel(a_desc, b_ptr, c_ptr, head, N: tl.constexpr, BLOCK_M: 
 
 # One-head tile of a (TOKENS, HEADS, HEAD_DIM) tensor. The (BLOCK_M, 1, BLOCK_D) block
 # spans dimensions 0 and 2, so 2D block I/O needs the unit middle dimension collapsed.
-# The collapse rebases the descriptor onto the head, so a tile wider than the head
-# (104 < 128) pads the rest of its columns instead of reading the next head
-# (issues/7679, issues/7464).
-@pytest.mark.parametrize("HEAD_DIM", [128, 104])
+# The collapse rebases the descriptor onto the head and makes the host descriptor's
+# runtime strides[0] the 2D block pitch, which nothing checks, so it collapses only a
+# head that is provably a multiple of the block wide. A tile wider than the head
+# (104 < 128) keeps its rank-3 form, and either way pads the rest of its columns
+# instead of reading the next head (issues/7679, issues/7464).
+@pytest.mark.parametrize("HEAD_DIM, collapse", [(128, True), (104, False)])
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
-def test_host_descriptor_rank3_unit_middle_dim(HEAD_DIM, device):
+def test_host_descriptor_rank3_unit_middle_dim(HEAD_DIM, collapse, device):
     TOKENS, HEADS, N = 256, 4, 64
     BLOCK_M, BLOCK_D, HEAD = 64, 128, 1
 
@@ -169,11 +171,13 @@ def test_host_descriptor_rank3_unit_middle_dim(HEAD_DIM, device):
 
     # Check the descriptor rank, not `tt.reshape`: a rank-reducing descriptor_load also
     # leaves no reshape behind, yet nothing was collapsed.
-    assert f"!tt.tensordesc<{BLOCK_M}x1x{BLOCK_D}x" not in launched_kernel(kernel).asm["ttir"], "not fused"
-    # `b` is a 2D-eligible tl.load as well, so count nothing: check the
-    # descriptor load itself kept 2D block I/O.
-    loads = [l for l in launched_kernel(kernel).asm["ttgir"].splitlines() if "tt.descriptor_load" in l]
-    assert loads and all("ttig.block_io" in l for l in loads), loads
+    ttir = launched_kernel(kernel).asm["ttir"]
+    assert (f"!tt.tensordesc<{BLOCK_M}x1x{BLOCK_D}x" in ttir) != collapse
+    if collapse:
+        # `b` is a 2D-eligible tl.load as well, so count nothing: check the
+        # descriptor load itself kept 2D block I/O.
+        loads = [l for l in launched_kernel(kernel).asm["ttgir"].splitlines() if "tt.descriptor_load" in l]
+        assert loads and all("ttig.block_io" in l for l in loads), loads
 
 
 @triton.jit
@@ -448,7 +452,8 @@ def _runtime_empty_merged_middle_kernel(a_ptr, out_ptr, n, head, S0, TOKENS: tl.
                                         S1: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_D: tl.constexpr):
     # `n * BLOCK_D` is a runtime head width, so the fusion emits its
     # empty-dimension floor - a surface width on this branch. A runtime width
-    # fuses only under a runtime pitch, hence the runtime `S0`.
+    # fuses only under a runtime pitch, hence the runtime `S0`, and then only as
+    # a provable multiple of the block, which `n * BLOCK_D` is.
     desc = tl.make_tensor_descriptor(a_ptr, shape=[TOKENS, HEADS, n * BLOCK_D], strides=[S0, S1, 1],
                                      block_shape=[BLOCK_M, 1, BLOCK_D])
     a = desc.load([0, head, 0]).reshape(BLOCK_M, BLOCK_D)
@@ -679,6 +684,37 @@ def test_descriptor_middle_pitch_below_runtime_width(device, with_allocator):
     view = torch.as_strided(a, (TOKENS, HEADS, HEAD_DIM), (S0, S1, 1))
     torch.testing.assert_close(out, view[:, HEAD, :BLOCK_D].to(torch.float32))
     assert f"!tt.tensordesc<{TOKENS}x1x{BLOCK_D}x" in kernel.asm["ttir"], "fused with a pitch below its width"
+
+
+@triton.jit
+def _runtime_pitch_head_kernel(a_ptr, out_ptr, head, head_dim, stride_t, TOKENS: tl.constexpr, HEADS: tl.constexpr,
+                               BLOCK_M: tl.constexpr, BLOCK_D: tl.constexpr):
+    desc = tl.make_tensor_descriptor(a_ptr, shape=[TOKENS, HEADS, head_dim], strides=[stride_t, head_dim, 1],
+                                     block_shape=[BLOCK_M, 1, BLOCK_D])
+    a = desc.load([0, head, 0]).reshape(BLOCK_M, BLOCK_D)
+    acc = tl.dot(a, _identity(BLOCK_D))
+    offs = tl.arange(0, BLOCK_M)[:, None] * BLOCK_D + tl.arange(0, BLOCK_D)[None, :]
+    tl.store(out_ptr + offs, acc)
+
+
+# A runtime head width under a runtime pitch. The collapse would make `stride_t` the
+# 2D block pitch, which nothing checks (one past 16 MB reads wrong values), so it
+# collapses only a width that is provably a multiple of the block. A 64-element
+# `head_dim` is specialized as a multiple of 16: it collapses under a 16-wide block,
+# but not under a 64-wide one, which reads its head through the rank-3 load.
+@pytest.mark.parametrize("BLOCK_D, collapse", [(16, True), (64, False)])
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_descriptor_runtime_pitch_runtime_head_dim(BLOCK_D, collapse, device, with_allocator):
+    TOKENS, HEADS, HEAD_DIM, BLOCK_M, HEAD = 64, 4, 64, 64, 2
+
+    torch.manual_seed(42)
+    a = torch.randn((TOKENS, HEADS, HEAD_DIM), dtype=torch.float16, device=device)
+    out = torch.full((BLOCK_M, BLOCK_D), -1.0, dtype=torch.float32, device=device)
+    kernel = _runtime_pitch_head_kernel[(1, )](a, out, HEAD, HEAD_DIM, a.stride(0), TOKENS, HEADS, BLOCK_M, BLOCK_D)
+
+    torch.testing.assert_close(out, a[:BLOCK_M, HEAD, :BLOCK_D].to(torch.float32))
+    assert (f"!tt.tensordesc<{BLOCK_M}x1x{BLOCK_D}x" in kernel.asm["ttir"]) != collapse
 
 
 @triton.jit

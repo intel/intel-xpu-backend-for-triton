@@ -518,8 +518,9 @@ tt.func public @noFuseMiddleDimPitchBelowWidth(%arg0: tensor<32x16xf32>, %arg1: 
 // COM: The same with a runtime width under a folded pitch: strides[0] is 32
 // COM: f32 elements (128 bytes), as wide as the block, but %D can be wider at
 // COM: runtime (48 elements would make a 192-byte surface), so the first load
-// COM: keeps its rank-3 form. The second has a runtime pitch, which is trusted
-// COM: as in any rank-2 descriptor, so it still fuses.
+// COM: keeps its rank-3 form. The second has a runtime pitch, which nothing
+// COM: checks, so it fuses only under a width that is provably a multiple of
+// COM: the block. %D is not, so that load keeps its rank-3 form too.
 tt.func public @noFuseMiddleDimRuntimeWidth(%arg0: tensor<32x16xf32>, %arg1: !tt.ptr<f32>, %D: i32, %s0: i64) {
   %c0_i32 = arith.constant 0 : i32
   %c2_i32 = arith.constant 2 : i32
@@ -545,10 +546,47 @@ tt.func public @noFuseMiddleDimRuntimeWidth(%arg0: tensor<32x16xf32>, %arg1: !tt
 // CHECK: [[LOAD:%.*]] = tt.descriptor_load {{.*}} : !tt.tensordesc<16x1x32xf32> -> tensor<16x1x32xf32>
 // CHECK: [[RESHAPE:%.*]] = tt.reshape [[LOAD]] : tensor<16x1x32xf32> -> tensor<16x32xf32>
 // CHECK: tt.dot [[RESHAPE]], {{.*}} : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
+// CHECK-NOT: tt.addptr
+// CHECK: [[DESC:%.*]] = tt.make_tensor_descriptor %arg1, [%c16_i32, %c4_i32, %[[D]]], [%[[S0]], %c64_i64, %c1_i64] : <f32>, <16x1x32xf32>
+// CHECK: [[RUNTIME:%.*]] = tt.descriptor_load [[DESC]]{{.*}} : !tt.tensordesc<16x1x32xf32> -> tensor<16x1x32xf32>
+// CHECK: [[RESHAPE2:%.*]] = tt.reshape [[RUNTIME]] : tensor<16x1x32xf32> -> tensor<16x32xf32>
+// CHECK: tt.dot [[RESHAPE2]], {{.*}} : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
+
+// -----
+
+// COM: A runtime pitch fuses under a width that is provably a multiple of the
+// COM: block, here %D, whose hint makes it one. The second load's folded width
+// COM: of 48 is not one (the block is 32 wide), so that ragged head keeps its
+// COM: rank-3 form.
+tt.func public @fuseMiddleDimRuntimePitchBlockMultipleWidth(%arg0: tensor<32x16xf32>, %arg1: !tt.ptr<f32>, %D: i32 {tt.divisibility = 32 : i32}, %s0: i64) {
+  %c0_i32 = arith.constant 0 : i32
+  %c2_i32 = arith.constant 2 : i32
+  %c4_i32 = arith.constant 4 : i32
+  %c16_i32 = arith.constant 16 : i32
+  %c48_i32 = arith.constant 48 : i32
+  %c1_i64 = arith.constant 1 : i64
+  %c64_i64 = arith.constant 64 : i64
+  %cst = arith.constant dense<0.000000e+00> : tensor<16x16xf32>
+  %0 = tt.make_tensor_descriptor %arg1, [%c16_i32, %c4_i32, %D], [%s0, %c64_i64, %c1_i64] : <f32>, <16x1x32xf32>
+  %1 = tt.descriptor_load %0[%c0_i32, %c2_i32, %c0_i32] : !tt.tensordesc<16x1x32xf32> -> tensor<16x1x32xf32>
+  %2 = tt.reshape %1 : tensor<16x1x32xf32> -> tensor<16x32xf32>
+  %3 = tt.dot %2, %arg0, %cst, inputPrecision = tf32 : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
+  %4 = tt.make_tensor_descriptor %arg1, [%c16_i32, %c4_i32, %c48_i32], [%s0, %c64_i64, %c1_i64] : <f32>, <16x1x32xf32>
+  %5 = tt.descriptor_load %4[%c0_i32, %c2_i32, %c0_i32] : !tt.tensordesc<16x1x32xf32> -> tensor<16x1x32xf32>
+  %6 = tt.reshape %5 : tensor<16x1x32xf32> -> tensor<16x32xf32>
+  %7 = tt.dot %6, %arg0, %cst, inputPrecision = tf32 : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
+  tt.return
+}
+// CHECK-LABEL: fuseMiddleDimRuntimePitchBlockMultipleWidth
+// CHECK-SAME: %[[D:[a-z0-9]+]]: i32 {tt.divisibility = 32 : i32}, %[[S0:[a-z0-9]+]]: i64)
 // CHECK: [[BASE:%.*]] = tt.addptr %arg1, %c128_i64{{[_0-9]*}} : !tt.ptr<f32>, i64
 // CHECK: [[DESC:%.*]] = tt.make_tensor_descriptor [[BASE]], [%c16_i32, {{.*}}], [%[[S0]], %c1_i64] : <f32>, <16x32xf32>
-// CHECK: [[RUNTIME:%.*]] = tt.descriptor_load [[DESC]]{{.*}} : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
-// CHECK: tt.dot [[RUNTIME]], {{.*}} : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
+// CHECK: [[FUSED:%.*]] = tt.descriptor_load [[DESC]]{{.*}} : !tt.tensordesc<16x32xf32> -> tensor<16x32xf32>
+// CHECK: tt.dot [[FUSED]], {{.*}} : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
+// CHECK-NOT: tt.addptr
+// CHECK: [[RAGGED:%.*]] = tt.descriptor_load {{.*}} : !tt.tensordesc<16x1x32xf32> -> tensor<16x1x32xf32>
+// CHECK: [[RESHAPE:%.*]] = tt.reshape [[RAGGED]] : tensor<16x1x32xf32> -> tensor<16x32xf32>
+// CHECK: tt.dot [[RESHAPE]], {{.*}} : tensor<16x32xf32> * tensor<32x16xf32> -> tensor<16x16xf32>
 
 // -----
 
@@ -715,9 +753,10 @@ tt.func public @fuseDynamicMergedShape(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<
 
 // COM: The middle-dimension counterpart, where the floor is a width: one
 // COM: 16-element block of columns, not the other dimension's 32 rows. The
-// COM: collapsed index 1 is in range, so the guard reduces to the merged
-// COM: dimension's own term.
-tt.func public @fuseDynamicMergedShapeMiddleDim(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32>, %shape2: i32, %s0: i64) {
+// COM: pitch is a runtime value, so the width must be provably a multiple of
+// COM: the block, which the hint on %shape2 makes it. The collapsed index 1 is
+// COM: in range, so the guard reduces to the merged dimension's own term.
+tt.func public @fuseDynamicMergedShapeMiddleDim(%arg0: tensor<16x16xf32>, %arg1: !tt.ptr<f32>, %shape2: i32 {tt.divisibility = 16 : i32}, %s0: i64) {
   %c0_i32 = arith.constant 0 : i32
   %c1_i32 = arith.constant 1 : i32
   %c1_i64 = arith.constant 1 : i64
@@ -732,7 +771,7 @@ tt.func public @fuseDynamicMergedShapeMiddleDim(%arg0: tensor<16x16xf32>, %arg1:
   tt.return
 }
 // CHECK-LABEL: fuseDynamicMergedShapeMiddleDim
-// CHECK-SAME: %[[S:[a-z0-9]+]]: i32, %[[S0:[a-z0-9]+]]: i64)
+// CHECK-SAME: %[[S:[a-z0-9]+]]: i32 {tt.divisibility = 16 : i32}, %[[S0:[a-z0-9]+]]: i64)
 // CHECK-NOT: arith.select
 // CHECK: [[BASE:%.*]] = tt.addptr %arg1, %c64_i64{{[_0-9]*}} : !tt.ptr<f32>, i64
 // CHECK: [[NONEMPTY:%.*]] = arith.cmpi sgt, %[[S]], %c0_i32 : i32

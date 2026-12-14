@@ -1,5 +1,6 @@
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Dialect/Triton/Transforms/Passes.h"
+#include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/Utils/DefUseChain.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -296,7 +297,8 @@ private:
     // - and so is exactly as trusted as in a rank-2 descriptor: a negative
     // pitch is not caught here, and a runtime zero height only by the guard
     // below. `isCandidate` declines a folded pitch unless a folded width fits
-    // in it.
+    // in it, and a runtime pitch unless the width is provably a multiple of
+    // the block.
     SmallVector<Value> newShape = dropDim(shapes, collapsedDim);
     Value mergedShape = shapes[mergedDim];
     Value mergedNonEmpty;
@@ -466,15 +468,18 @@ private:
     std::optional<unsigned> collapsedDim = getCollapsedDim(tensorTy.getShape());
     assert(collapsedDim && "Expecting the reshape's collapsed dimension");
 
+    auto decline = [&](StringRef reason) {
+      LLVM_DEBUG(llvm::dbgs() << "Declining to fuse:\n  " << *descLoadOp
+                              << "\n  reason: " << reason << "\n");
+      return false;
+    };
+
     // Offsetting the base by `offsets[cd] * strides[cd]` elements needs an
     // element that is a whole number of bytes: the 2D block path packs a
     // sub-byte element, while `tt.addptr` would advance by its storage size.
     // Such a load keeps its rank-3 form.
-    if (getIntOrFloatOrPtrBitWidth(tensorTy.getElementType()) < 8) {
-      LLVM_DEBUG(llvm::dbgs() << "Declining to fuse:\n  " << *descLoadOp
-                              << "\n  reason: sub-byte element type\n");
-      return false;
-    }
+    if (getIntOrFloatOrPtrBitWidth(tensorTy.getElementType()) < 8)
+      return decline("sub-byte element type");
 
     // Collapsing the middle dimension makes `strides[0]` the surface pitch,
     // which the unfused load never used as one (on the outer branch
@@ -483,19 +488,26 @@ private:
     // a folded positive pitch fuses only under a folded width no wider than
     // it: a runtime width may exceed it. That costs little, as strides that
     // fold usually come with a head width that does too. A runtime pitch is
-    // trusted as in any rank-2 descriptor, and a folded non-positive one is
-    // left to `LowerTo2DBlockLoad`, which keeps it off 2D block I/O.
+    // checked by nothing, here or downstream, so it is trusted only under a
+    // width provably a multiple of the block. The stride-ratio merge this
+    // rebase replaced required that of every fusion, so no load it fused
+    // loses its fusion, and a runtime or ragged width keeps its rank-3 form.
+    // A folded non-positive pitch is left to `LowerTo2DBlockLoad`, which
+    // keeps it off 2D block I/O.
     if (*collapsedDim == 1) {
+      Value widthValue = makeTensorDescOp->getShape()[2];
       std::optional<int64_t> pitch =
           tt::intel::getFoldedConstantValue(makeTensorDescOp->getStrides()[0]);
       std::optional<int64_t> width =
-          tt::intel::getFoldedConstantValue(makeTensorDescOp->getShape()[2]);
-      if (pitch && *pitch > 0 && (!width || *width > *pitch)) {
-        LLVM_DEBUG(llvm::dbgs() << "Declining to fuse:\n  " << *descLoadOp
-                                << "\n  reason: surface width not provably "
-                                   "within the promoted pitch\n");
-        return false;
-      }
+          tt::intel::getFoldedConstantValue(widthValue);
+      if (pitch && *pitch > 0 && (!width || *width > *pitch))
+        return decline("surface width not provably within the promoted pitch");
+      // `isDivisible` requires a positive divisor.
+      int64_t blockWidth = tensorTy.getDimSize(2);
+      if (!pitch && (blockWidth <= 0 || !mlir::triton::gpu::intel::isDivisible(
+                                            widthValue, blockWidth)))
+        return decline("runtime promoted pitch over a width not provably a "
+                       "multiple of the block");
     }
 
     return true;
