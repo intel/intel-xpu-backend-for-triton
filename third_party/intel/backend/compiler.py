@@ -792,6 +792,9 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             # Attach variable debug info while each thread's slice of a tensor is still a single struct; the
             # canonicalizer below folds those structs into scalars. The DI passes must run in separate pass
             # managers, otherwise they crash without an error message (possibly an MLIR or pybind11 bug).
+            # `rewrite_stack_ptr` may append the shared memory argument, so it runs first: the subprogram's type is
+            # built from the argument list.
+            intel.passes.ttgpuir.add_rewrite_stack_ptr(pm)
             pm.run(mod, 'make_llir.to_llvm')
             if not knobs.compilation.disable_line_info:
                 pm = ir.pass_manager(mod.context)
@@ -806,7 +809,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             pm.enable_debug()
 
         passes.common.add_canonicalizer(pm)
-        intel.passes.ttgpuir.add_rewrite_stack_ptr(pm)
+        if not knobs.compilation.dump_ir_extract_di_local_variables:
+            intel.passes.ttgpuir.add_rewrite_stack_ptr(pm)
         passes.common.add_cse(pm)
         passes.convert.add_arith_to_llvmir(pm)
         passes.common.add_canonicalizer(pm)
