@@ -69,6 +69,18 @@ module attributes {ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_mul
     %0 = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %cst lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<128x64xi8, #blocked2>, tensor<128x4xi8, #blocked1> * tensor<64x128xi8, #blocked>, tensor<128x4xi8, #blocked1> -> tensor<128x128xf32, #blocked>
     tt.return %0 : tensor<128x128xf32, #blocked>
   }
+
+  // COM: K = 32 is half of what one block scaled DPAS takes, so the FP4 x FP4 dot is decomposed into a tt.dot.
+  // CHECK-LABEL: tt.func public @kernel_fp4_k32_decomposed(
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: tt.dot {{.*}} -> tensor<128x128xf32, #mma{{[0-9]*}}>
+  // CHECK-NOT: tt.dot_scaled
+  // CHECK: tt.return
+  tt.func public @kernel_fp4_k32_decomposed(%a: tensor<128x16xi8, #blocked2>, %scale_a: tensor<128x1xi8, #blocked1>, %b: tensor<16x128xi8, #blocked>, %scale_b: tensor<128x1xi8, #blocked1>) -> tensor<128x128xf32, #blocked> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %0 = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %cst lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<128x16xi8, #blocked2>, tensor<128x1xi8, #blocked1> * tensor<16x128xi8, #blocked>, tensor<128x1xi8, #blocked1> -> tensor<128x128xf32, #blocked>
+    tt.return %0 : tensor<128x128xf32, #blocked>
+  }
 }
 
 

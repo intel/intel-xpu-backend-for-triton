@@ -215,6 +215,10 @@ public:
                 // BDPAS only support packing along K for A and B matrix.
                 if (!op.getRhsKPack() || !op.getLhsKPack())
                   return DPASAnalysisResult::False;
+                // One BDPAS takes 64 e2m1 values along K (two scales per row),
+                // so K must be a multiple of 64: A holds two values per byte.
+                if (op.getA().getType().getShape().back() % 32 != 0)
+                  return DPASAnalysisResult::False;
                 break;
               default:
                 return DPASAnalysisResult::False;
