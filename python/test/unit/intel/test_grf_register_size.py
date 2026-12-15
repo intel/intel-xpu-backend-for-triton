@@ -3,7 +3,8 @@
 https://github.com/intel/intel-xpu-backend-for-triton/issues/8417
 
 The width is 4 bytes times the smallest sub-group size and reaches
-`RegisterPressureAnalysis` as the `ttig.grf_register_size` module attribute.
+`RegisterPressureAnalysis` and `supportsSubGroupBlockIO` as the
+`ttig.grf_register_size` module attribute.
 The override rule (a target dict's `grf_register_size` wins and must be 32 or
 64) is pinned in test_target_properties.py with the other overrides.
 

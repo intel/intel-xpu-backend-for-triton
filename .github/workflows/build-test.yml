@@ -36,7 +36,7 @@ on:
         type: string
         default: "Build and test"
       enable_unskip:
-        description: Ignore pytest.skip
+        description: Ignore pytest.skip, skip and xfail lists, pytest and lit errors
         type: boolean
         default: false
       use_pyenv_python:
@@ -138,3 +138,6 @@ jobs:
       run_name: ${{ inputs.run_name }}
       enable_unskip: ${{ inputs.enable_unskip || false }}
       use_pyenv_python: ${{ inputs.use_pyenv_python || false }}
+      # PVC with the rolling driver only for now: the default runner is Max 1100. Not for LTS: its `ocloc` has no
+      # `--version`, so the driver stack check of the warmup job cannot tell whether the CPU runner matches.
+      warmup_on_cpu: ${{ inputs.runner_label == '' && matrix.driver == 'rolling' }}

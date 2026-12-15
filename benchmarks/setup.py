@@ -53,7 +53,8 @@ class CMakeBuild():
             "-DCMAKE_INSTALL_PREFIX=" + self.extdir,
             "-DPython3_ROOT_DIR:FILEPATH=" + sys.exec_prefix,
             "-DCMAKE_C_COMPILER=icx",
-            "-DCMAKE_CXX_COMPILER=icpx",
+            # CMake's Windows compiler test passes MSVC flags that icpx rejects.
+            "-DCMAKE_CXX_COMPILER=" + ("icx" if sys.platform == "win32" else "icpx"),
             "-DCMAKE_BUILD_TYPE=" + self.build_type,
             "-S",
             self.current_dir,
@@ -97,7 +98,7 @@ class build_ext(_build_ext):
 def get_git_commit_hash(length=8):
     try:
         cmd = ["git", "rev-parse", f"--short={length}", "HEAD"]
-        return f"+git{subprocess.check_output(cmd).strip().decode('utf-8')}"
+        return "+git" + subprocess.check_output(cmd).strip().decode("utf-8")
     except (
             FileNotFoundError,
             subprocess.CalledProcessError,

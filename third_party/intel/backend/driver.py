@@ -4,7 +4,6 @@ import json
 import re
 import sys
 import hashlib
-import shutil
 import ctypes
 import subprocess
 import sysconfig
@@ -12,9 +11,11 @@ import tempfile
 import threading
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 from functools import cached_property, lru_cache
 
 from triton import knobs
+from triton._C.libtriton import getenv_bool
 import triton
 from triton.runtime import _allocation
 from triton.runtime.build import platform_key, _load_module_from_path
@@ -25,6 +26,9 @@ from triton.backends.driver import DriverBase, TensorDescABI, decompose_descript
 from triton.backends.driver import expand_signature, get_kernel_argument_layout, wrap_handle_tensordesc_impl
 from . import native
 from .errors import IntelGPUError
+from .sycl_runtime import _soname, _sycl_header_version, find_sycl
+# Re-exported: callers look the finders up in the driver.
+from .sycl_runtime import find_sycl_dpclang, find_sycl_icpx  # noqa: F401
 
 # A hard-coded cache version that can be updated when we know that the cached file is invalid and
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
@@ -38,163 +42,6 @@ ARG_KERNEL = None
 ARG_TUPLE = None
 
 
-def _find_sycl_from_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The SYCL of the `icpx` on `PATH`: only the compiler knows where its runtime and headers are."""
-    include_dir = include_dir.copy()
-    icpx_path = shutil.which("icpx")
-    if not icpx_path:
-        return include_dir, []
-    compiler_root = os.path.abspath(f"{icpx_path}/../..")
-    include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-    return include_dir, [os.path.join(compiler_root, "lib")]
-
-
-def _find_sycl_from_oneapi_root(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The SYCL of the compiler under `ONEAPI_ROOT`, if the variable names an install that has one."""
-    include_dir = include_dir.copy()
-    oneapi_root = os.getenv("ONEAPI_ROOT")
-    if not oneapi_root:
-        return include_dir, []
-    # Any oneAPI component's `setvars.sh` sets `ONEAPI_ROOT`, so it does not mean a compiler is
-    # installed here (a VTune-only install has no `compiler` directory at all). Check that both
-    # paths exist before returning them.
-    # See https://github.com/intel/intel-xpu-backend-for-triton/issues/7977.
-    compiler_root = os.path.join(oneapi_root, "compiler", "latest")
-    sycl_dir = os.path.join(compiler_root, "lib")
-    if os.path.isfile(os.path.join(compiler_root, "include", "sycl", "sycl.hpp")) and os.path.isdir(sycl_dir):
-        include_dir += [os.path.join(compiler_root, "include"), os.path.join(compiler_root, "include", "sycl")]
-        return include_dir, [sycl_dir]
-    if os.path.isdir(compiler_root):
-        # A compiler directory with only half of SYCL in it is not something a normal install
-        # leaves behind, and the SYCL found below may be a different version than the one
-        # meant to be used, so do not skip it silently.
-        warnings.warn(
-            f"{compiler_root} does not provide SYCL (need include/sycl/sycl.hpp and lib); "
-            "ignoring ONEAPI_ROOT and looking for SYCL elsewhere.",
-            # Point at the caller of `find_sycl_icpx`, as before it called this function.
-            stacklevel=3,
-        )
-    return include_dir, []
-
-
-def _find_sycl_from_wheel(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The SYCL of the `intel-sycl-rt` wheel, which PyTorch's XPU wheels depend on."""
-    include_dir = include_dir.copy()
-    try:
-        sycl_rt = importlib.metadata.metadata("intel-sycl-rt")
-    except importlib.metadata.PackageNotFoundError:
-        return include_dir, []
-
-    if sycl_rt.get("version", "0.0.0").startswith("2024"):
-        return include_dir, []
-
-    sycl_dirs = []
-    for f in importlib.metadata.files("intel-sycl-rt"):
-        # sycl/sycl.hpp and sycl/CL/sycl.hpp results in both folders
-        # being add: include and include/sycl.
-        if "sycl.hpp" in f.name:
-            include_dir += [str(f.locate().parent.parent.resolve())]
-        if any(map(lambda el: el in f.name, ("libsycl.so", "sycl.lib"))):
-            sycl_dir = f.locate().parent.resolve()
-            if os.name == "nt":
-                # for sycl8.dll loading on Windows
-                dll_path = sycl_dir.parent.joinpath("bin")
-                sycl_dirs.append(str(dll_path))
-                _ = os.add_dll_directory(str(dll_path))
-            sycl_dirs.append(str(sycl_dir))
-
-    return include_dir, sycl_dirs
-
-
-def find_sycl_icpx(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """The first SYCL found among `icpx` on `PATH`, `ONEAPI_ROOT` and the `intel-sycl-rt` wheel."""
-    for finder in (_find_sycl_from_icpx, _find_sycl_from_oneapi_root):
-        found_include_dir, sycl_dirs = finder(include_dir)
-        if sycl_dirs:
-            return found_include_dir, sycl_dirs
-    return _find_sycl_from_wheel(include_dir)
-
-
-def find_sycl_dpclang(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    include_dir = include_dir.copy()
-
-    if not shutil.which("pkg-config"):
-        return include_dir, []
-
-    dpclang = shutil.which(knobs.intel.sycl_compiler if knobs.intel.sycl_compiler else "dpclang++")
-    if dpclang is None:
-        return include_dir, []
-    cmd = [dpclang, "-E", "-dM", "-"]
-
-    major = None
-    try:
-        result = subprocess.run(cmd, input="", capture_output=True, text=True, check=True)
-        for line in result.stdout.splitlines():
-            if "__dpcpp_major__" in line:
-                # The line looks like: "#define __dpcpp_major__ 7"
-                parts = line.split()
-                if len(parts) >= 3:
-                    major = int(parts[-1])
-                    break
-    except (subprocess.CalledProcessError, FileNotFoundError, ValueError):
-        return include_dir, []
-
-    if major is None:
-        return include_dir, []
-
-    package_name = f"sycl-dpcpp-{major}"
-    sycl_dirs = []
-    try:
-        cflags_I_res = subprocess.run(
-            ["pkg-config", "--cflags-only-I", package_name],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip().split()
-        include_dir += [flag[2:] for flag in cflags_I_res if flag.startswith("-I") and len(flag) > 2]
-
-        libs_L_res = subprocess.run(
-            ["pkg-config", "--libs-only-L", package_name],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip().split()
-        sycl_dirs = [flag[2:] for flag in libs_L_res if flag.startswith("-L") and len(flag) > 2]
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        pass
-
-    return include_dir, sycl_dirs
-
-
-def find_sycl(include_dir: list[str]) -> tuple[list[str], list[str]]:
-    """
-    Looks for the sycl library in known places.
-
-    Arguments:
-      include_dir: list of include directories to pass to compiler.
-
-    Returns:
-      enriched include_dir and libsycl.so location.
-
-    Raises:
-      AssertionError: if library was not found.
-    """
-
-    sycl_dirs = []
-    csycl = knobs.intel.sycl_compiler
-    if not csycl or csycl == "icpx":
-        include_dir, sycl_dirs = find_sycl_icpx(include_dir)
-    if len(sycl_dirs) == 0 and (not csycl or csycl.startswith("dpclang")):
-        include_dir, sycl_dirs = find_sycl_dpclang(include_dir)
-    if len(sycl_dirs) == 0:
-        raise AssertionError("sycl headers not found, please install `icpx` compiler, "
-                             "or provide `ONEAPI_ROOT` environment "
-                             "or install `intel-sycl-rt>=2025.0.0` wheel"
-                             "or instal `dpclang` compiler (experimental)")
-
-    return include_dir, sycl_dirs
-
-
 class CompilationHelper:
     _library_dir: list[str]
     _include_dir: list[str]
@@ -204,6 +51,7 @@ class CompilationHelper:
         self._library_dir = None
         self._include_dir = None
         self._libsycl_dir = None
+        self._use_sycl_compiler = None
         self.libraries = ['sycl', 'ze_loader']
 
     @property
@@ -218,7 +66,7 @@ class CompilationHelper:
         include_dir = [os.path.join(ze_root, "include")]
 
         library_dir = []
-        include_dir, self._libsycl_dir = find_sycl(include_dir)
+        include_dir, self._libsycl_dir, self._use_sycl_compiler = find_sycl(include_dir)
         if self._libsycl_dir:
             library_dir += self._libsycl_dir
         if os.name == "nt":
@@ -256,6 +104,11 @@ class CompilationHelper:
     def libsycl_dir(self) -> list[str]:
         self._compute_compilation_options_lazy
         return self._libsycl_dir
+
+    @cached_property
+    def use_sycl_compiler(self) -> bool:
+        self._compute_compilation_options_lazy
+        return self._use_sycl_compiler
 
 
 COMPILATION_HELPER = CompilationHelper()
@@ -447,33 +300,6 @@ class ExtensionUtils:
                 ctypes.windll.kernel32.FreeLibrary(handle)
 
 
-class SpirvProbeUtils:
-    """Ground-truth probe for whether a SPIR-V capability is accepted by the driver's own JIT."""
-
-    def __init__(self, cache_path: str):
-        self.shared_library = ctypes.PyDLL(cache_path)
-        self.shared_library.probe_spirv_module.restype = ctypes.py_object
-        self.shared_library.probe_spirv_module.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t)
-
-    def probe_spirv_module(self, device_id: int, spirv: bytes) -> bool | None:
-        return self.shared_library.probe_spirv_module(device_id, spirv, len(spirv))
-
-    if os.name != 'nt':
-
-        def __del__(self):
-            if hasattr(self, "shared_library"):
-                handle = self.shared_library._handle
-                self.shared_library.dlclose.argtypes = (ctypes.c_void_p, )
-                self.shared_library.dlclose(handle)
-    else:
-
-        def __del__(self):
-            if hasattr(self, "shared_library"):
-                handle = self.shared_library._handle
-                ctypes.windll.kernel32.FreeLibrary.argtypes = (ctypes.c_uint64, )
-                ctypes.windll.kernel32.FreeLibrary(handle)
-
-
 _VERSION_PATTERN = re.compile(r'(\d+)\.(\d+)\.(\d+)(?:\+(\d+))?')
 
 
@@ -540,6 +366,14 @@ def get_hasher_common(eventless_submit: bool = True):
     # share the same cache entry and load an incompatible .so.
     if COMPILATION_HELPER.libsycl_dir:
         hasher.update(str(COMPILATION_HELPER.libsycl_dir).encode("utf-8"))
+        # The directory stays when the runtime in it is upgraded in place (`pip install -U`), but the
+        # helper is linked against one soname, so it must be rebuilt then.
+        for sycl_dir in COMPILATION_HELPER.libsycl_dir:
+            hasher.update(str(_soname(os.path.join(sycl_dir, "libsycl.so"))).encode("utf-8"))
+        # Releases of one SYCL major share a soname, and a runtime only runs code built against its
+        # own headers or older ones. So a helper must also be rebuilt when the headers change under
+        # the same directory and soname, e.g. when `intel-sycl-rt` is replaced by an older release.
+        hasher.update(str(_sycl_header_version(COMPILATION_HELPER.include_dir)).encode("utf-8"))
     if eventless_submit:
         hasher.update("eventless_submit=True".encode("utf-8"))
     return hasher
@@ -583,8 +417,19 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
                 else:
                     extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
 
-            so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
-                        COMPILATION_HELPER.libraries, ccflags=extra_compiler_args)
+            try:
+                so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
+                            COMPILATION_HELPER.libraries, ccflags=extra_compiler_args,
+                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
+            except RuntimeError as error:
+                if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
+                    raise
+                # Otherwise the error does not say why the SYCL compiler that is installed was not used.
+                raise RuntimeError(
+                    f"{error} A SYCL compiler such as icpx is not used for Triton's SYCL helpers: they are built "
+                    f"against the SYCL in {os.pathsep.join(COMPILATION_HELPER.libsycl_dir)}, which is not that "
+                    "compiler's own (Triton picks the SYCL that fits the runtime PyTorch links), so they need a "
+                    "host C++ compiler such as g++ or clang++.") from error
             with open(so, "rb") as f:
                 cache_path = cache.put(f.read(), f"{name}{suffix}", binary=True)
 
@@ -597,9 +442,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
         return SpirvUtils(cache_path)
     if name == 'extension_utils_impl':
         return ExtensionUtils(cache_path)
-    if name == 'spirv_probes_impl':
-        return SpirvProbeUtils(cache_path)
-    if name == 'proton_utils':
+    if name in ('spirv_probes_impl', 'proton_utils'):
         return cache_path
 
     return _load_module_from_path(name, cache_path)
@@ -619,6 +462,16 @@ PEAK_DRAM_GBPS = {
     "Intel(R) Arc(TM) Pro B65 Graphics": 608.0,
     "Intel(R) Arc(TM) Pro B70 Graphics": 608.0,
 }
+
+
+@lru_cache
+def _load_offline_target():
+    with open(knobs.intel.target_json) as f:
+        offline = json.load(f)
+    props = offline["device_properties"]
+    if "sub_group_sizes" in props:
+        props["sub_group_sizes"] = tuple(props["sub_group_sizes"])
+    return offline
 
 
 class XPUUtils(object):
@@ -821,6 +674,130 @@ def kernel_cache_dir(kernel_hash: str) -> str:
     return cache_dir
 
 
+_MISSING = object()
+_MAX_FACTS_CACHE = 4096  # bounds `by_facts`, which raw descriptor shapes would otherwise grow without limit
+
+
+class _HostDescriptorVariants:
+    """Host-side tensor descriptors on a core that does not key them.
+
+    Core compiles a host `TensorDescriptor` argument for its dtype and block shape only, so its kernel assumes
+    nothing about the descriptor's shape, padding or TF32 rounding and gets no 2D block I/O. On the first launch with
+    new descriptor facts this compiles a variant with the backend's descriptor key (the key the fork's core passes)
+    and launches it through the variant's own launcher. A variant that fails to compile or load is not retried, core's
+    kernel runs instead. Consumers that load core's binary themselves get core's kernel; `warmup()` does not
+    precompile variants, and variant compiles bypass `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`.
+    """
+
+    def __init__(self, src, metadata, paths):
+        from triton.compiler import make_backend
+        self.src, self.metadata, self.paths = src, metadata, paths
+        self._backend = make_backend(metadata.target)
+        self.by_facts = {}  # (shape, padding, round) per descriptor -> variant, None if it failed
+        self.by_key = {}  # backend key per descriptor -> variant, None if it failed
+        self.lock = threading.RLock()
+        self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
+
+    @staticmethod
+    def find(src):
+        """`(arg_path, attr_path)` pairs for unkeyed host descriptor arguments: [] in tree (the fork's core keys
+        them), when every descriptor is already keyed, for non-Triton/variant sources, under TRITON_KERNEL_OVERRIDE,
+        or with TRITON_INTEL_HOST_DESC_VARIANTS=0. Matches core's `specialize.cc`, which keys host descriptors
+        regardless of `do_not_specialize`."""
+        fn = getattr(src, "fn", None)
+        if native.in_libtriton or fn is None or getattr(src, "ext", None) != "ttir":
+            return []
+        # `_intel_desc_variant` prevents recursion if `parse_attr` ever yields no `tt.shape.*`.
+        if getattr(src, "_intel_desc_variant", False) or knobs.compilation.override:
+            return []
+        if not getenv_bool("TRITON_INTEL_HOST_DESC_VARIANTS", True):
+            return []
+        arg_names = getattr(fn, "arg_names", ())
+        name_to_fn_idx = {n: idx for idx, n in enumerate(arg_names)}
+        paths = []
+
+        def visit(ty, arg_path, attr_path):
+            if isinstance(ty, tuple):
+                for j, t in enumerate(ty):
+                    visit(t, arg_path + (j, ), attr_path + (j, ))
+            elif isinstance(ty, str) and ty.startswith("tensordesc"):
+                rank = ty.count(",") + 1
+                paths.append((arg_path, attr_path, rank))
+
+        for sig_idx, (name, ty) in enumerate(src.signature.items()):
+            fn_idx = name_to_fn_idx.get(name, sig_idx)
+            visit(ty, (sig_idx, ), (fn_idx, ))
+        attrs = getattr(src, "attrs", None) or {}
+        # Match RewriteTensorDescriptorToPointer: a descriptor is keyed only when every dimension has
+        # `tt.shape.<d>.divisibility` (e.g. Inductor passes `[["tt.divisibility", 16]]` without shape keys).
+        out = []
+        for arg_p, attr_p, rank in paths:
+            attr_names = {a[0] for a in (attrs.get(attr_p) or ())}
+            if not all(f"tt.shape.{d}.divisibility" in attr_names for d in range(rank)):
+                out.append((arg_p, attr_p))
+        return out
+
+    def select(self, args):
+        descs, facts = [], []
+        for arg_path, _ in self.paths:
+            d = args[arg_path[0]]
+            for j in arg_path[1:]:
+                d = d[j]
+            descs.append(d)
+            # Must mirror every field read by `XPUBackend.get_tensordesc_specialization`, except
+            # block_shape, which is part of the tensordesc type in `src.signature`.
+            facts += (tuple(d.shape), getattr(d, "padding", None), bool(getattr(d, "round_f32_to_tf32", False)))
+        facts = tuple(facts)
+        variant = self.by_facts.get(facts, _MISSING)
+        if variant is _MISSING:
+            key = tuple(self._backend.get_tensordesc_specialization(d) for d in descs)
+            variant = self.by_key.get(key, _MISSING)
+            if variant is _MISSING:
+                with self.lock:
+                    variant = self.by_key.get(key, _MISSING)
+                    if variant is _MISSING:
+                        variant = self.by_key[key] = self._compile(key)
+                    if len(self.by_facts) < _MAX_FACTS_CACHE:
+                        self.by_facts[facts] = variant
+            elif len(self.by_facts) < _MAX_FACTS_CACHE:
+                with self.lock:
+                    if len(self.by_facts) < _MAX_FACTS_CACHE:
+                        self.by_facts[facts] = variant
+        self._last.variant = variant
+        return variant
+
+    def _compile(self, key):
+        from triton.compiler import compile as triton_compile
+        from .compiler import XPUOptions
+        attrs = dict(self.src.attrs or {})
+        for (_, attr_path), k in zip(self.paths, key):
+            attrs[attr_path] = self._backend.parse_attr(k)
+        src = type(self.src)(self.src.fn, self.src.signature, self.src.constants, attrs)
+        src._intel_desc_variant = True
+        # Reconstruct compile options from metadata (JSON turned tuples into lists;
+        # warp_size/num_warps reflect the post-annotation values recorded by the compiler).
+        options = {
+            k: tuple(v) if isinstance(v, list) else v
+            for k, v in self.metadata._asdict().items()
+            if k in XPUOptions.__dataclass_fields__
+        }
+        try:
+            variant = triton_compile(src, target=self.metadata.target, options=options)
+            variant.run  # noqa: B018 - loads the binary now, so that a load failure falls back here too
+        except Exception as e:  # noqa: BLE001 - whatever fails, core's kernel is already loaded and runs instead
+            warnings.warn(f"triton_intel: {self.metadata.name}: no host descriptor variant for {key} "
+                          f"({type(e).__name__}: {e}), running the generic kernel")
+            return None
+        return variant
+
+
+def launched_kernel(kernel):
+    """The kernel the last launch of `kernel` ran on this thread: its host descriptor variant if any, else `kernel`."""
+    variants = getattr(getattr(kernel, "_run", None), "host_desc_variants", None)
+    last = getattr(variants._last, "variant", None) if variants is not None else None
+    return kernel if last is None else last
+
+
 class XPULauncher(object):
 
     def __init__(self, src, metadata):
@@ -851,6 +828,8 @@ class XPULauncher(object):
         self.profile_scratch_align = metadata.profile_scratch_align
         self.needs_scratch = self.global_scratch_size > 0 or self.profile_scratch_size > 0
         self._benchmark_state = triton.runtime.driver.active._benchmark_state
+        paths = _HostDescriptorVariants.find(src)
+        self.host_desc_variants = _HostDescriptorVariants(src, metadata, paths) if paths else None
         # Last, so that a launcher whose construction fails leaves no record.
         _launcher_metadata.pending[metadata.name] = metadata
 
@@ -902,6 +881,13 @@ class XPULauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
+        if self.host_desc_variants is not None:
+            variant = self.host_desc_variants.select(args)
+            if variant is not None:
+                if launch_metadata is not None:
+                    launch_metadata = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)
+                return variant.run(gridX, gridY, gridZ, stream, variant.function, variant.packed_metadata,
+                                   launch_metadata, launch_enter_hook, launch_exit_hook, *args)
         launched_grf_modes = self._benchmark_state.launched_grf_modes
         if launched_grf_modes is not None:
             launched_grf_modes.append(_grf_mode_of(kernel_metadata.grf_mode, _build_flags_of(function)))
@@ -1010,19 +996,31 @@ class XPUDriver(DriverBase):
             import torch
             self.get_current_device = torch.xpu.current_device
             self.get_current_stream = lambda idx: torch.xpu.current_stream(idx).sycl_queue
+        if knobs.intel.target_json:  # No device to ask: the recorded one is device 0, and there is no stream.
+            self.get_current_device = lambda: 0
+            self.get_current_stream = lambda idx: 0
         super().__init__()
 
     def __getattr__(self, name):
         # Lazily initialize utils to avoid unnecessary XPU runtime invocations.
         # See https://github.com/intel/intel-xpu-backend-for-triton/issues/624
         if name == "utils":
-            self.utils = XPUUtils()
+            # Compiling for the recorded device needs nothing but its properties, and no XPU runtime. The cache keys
+            # match the GPU's only with TRITON_XPU_GEN_NATIVE_CODE=1: otherwise `parse_options` probes the SPIR-V
+            # JIT through Level Zero, which fails without a GPU, and the `allow_*` options differ.
+            self.utils = (SimpleNamespace(
+                get_device_properties=lambda device: _load_offline_target()["device_properties"])
+                          if knobs.intel.target_json else XPUUtils())
             return self.utils
         else:
             raise AttributeError
 
     @lru_cache
     def _construct_target(self, device):
+        if knobs.intel.target_json:
+            offline = _load_offline_target()
+            return GPUTarget("xpu", offline["arch"], warp_size=offline["warp_size"])
+
         import torch
         from .extension_utils import query_device_facts
 
@@ -1094,6 +1092,8 @@ class XPUDriver(DriverBase):
     def is_active():
         if native.error:  # the backend's C++ module could not be loaded (native.py)
             return False
+        if knobs.intel.target_json:
+            return True
         try:
             import torch
             return torch.xpu.is_available()

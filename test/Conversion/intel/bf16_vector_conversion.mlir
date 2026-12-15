@@ -175,3 +175,18 @@ module attributes {"ttig.use_bf16_fpext", "ttig.support_bfloat16_conversion", "t
     tt.return %0 : tensor<128xf32, #b8>
   }
 }
+
+// -----
+
+// A scalar kernel argument is a block argument and uses the builtin too.
+module attributes {"ttig.support_bfloat16_conversion", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @truncf_block_arg(
+  // CHECK-SAME:    %[[ARG:[^:]+]]: f32
+  // CHECK:         llvm.call spir_funccc @_Z27__spirv_ConvertFToBF16INTELf(%[[ARG]])
+  // CHECK:         llvm.return
+  tt.func @truncf_block_arg(%arg0: f32, %out: !tt.ptr<bf16>) {
+    %0 = arith.truncf %arg0 : f32 to bf16
+    tt.store %out, %0 : !tt.ptr<bf16>
+    tt.return
+  }
+}

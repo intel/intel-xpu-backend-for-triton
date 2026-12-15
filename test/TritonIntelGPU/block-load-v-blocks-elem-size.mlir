@@ -210,3 +210,30 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
     tt.return %v : tensor<32x32xi64, #blocked>
   }
 }
+
+// -----
+
+// COM: f16, 16 lanes along the contiguous dim: a block row is 32 bytes, and
+// COM: getBlockIOTileSize finds 4 blocks along the row. Only the 64-byte row
+// COM: limit caps them, at 2 blocks.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: @load_f16_row_limit
+  // CHECK-COUNT-2: triton_gen.2Dblockload {{.*}} {elem_size_in_bits = 16, tile_width = 16, tile_height = 8, v_blocks = 2, transpose = false
+  // CHECK-NOT: triton_gen.2Dblockload
+  tt.func public @load_f16_row_limit(%in: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<8x64xf16, #blocked> {
+    %pitch = arith.constant dense<3000> : tensor<8x1xi32, #blocked>
+    %i = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %i2 = tt.expand_dims %i {axis = 1 : i32} : tensor<8xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<8x1xi32, #blocked>
+    %j = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %j2 = tt.expand_dims %j {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x64xi32, #blocked>
+    %rows = arith.muli %i2, %pitch : tensor<8x1xi32, #blocked>
+    %rb = tt.broadcast %rows : tensor<8x1xi32, #blocked> -> tensor<8x64xi32, #blocked>
+    %cb = tt.broadcast %j2 : tensor<1x64xi32, #blocked> -> tensor<8x64xi32, #blocked>
+    %off = arith.addi %rb, %cb : tensor<8x64xi32, #blocked>
+    %base = tt.splat %in : !tt.ptr<f16> -> tensor<8x64x!tt.ptr<f16>, #blocked>
+    %ptrs = tt.addptr %base, %off : tensor<8x64x!tt.ptr<f16>, #blocked>, tensor<8x64xi32, #blocked>
+    %v = tt.load %ptrs {ttig.block_io = "row_major"} : tensor<8x64x!tt.ptr<f16>, #blocked>
+    tt.return %v : tensor<8x64xf16, #blocked>
+  }
+}

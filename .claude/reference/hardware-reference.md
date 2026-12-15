@@ -92,6 +92,7 @@ Capabilities queried via Level Zero and set as module attributes:
 | `has_subgroup_matrix_multiply_accumulate` | `ttig.support_subgroup_matrix_multiply_accumulate` | DPAS support |
 | `has_subgroup_matrix_multiply_accumulate_bfloat8` | `ttig.support_subgroup_matrix_multiply_accumulate_bf8` | BF8/HF8 in DPAS (Xe3P+) |
 | `has_subgroup_scaled_matrix_multiply_accumulate` | `ttig.support_subgroup_scaled_matrix_multiply_accumulate` | Block Scale DPAS (BDPAS) |
+| `has_subgroup_scaled_matrix_multiply_accumulate_fp4` (default if absent: `device_arch == "cri"`) | `ttig.support_subgroup_scaled_matrix_multiply_accumulate_fp4` | FP4 (E2M1) operands in Block Scale DPAS |
 | `has_2d_block_io` | `ttig.support_2d_block_io` | 2D block load/store/prefetch |
 | `has_16bit_atomics` | `ttig.support_16bit_atomics` | Native 16-bit atomic operations |
 | `has_bfloat16_arithmetic` | `ttig.support_bfloat16_arithmetic` | BF16 native arithmetic |
@@ -101,7 +102,7 @@ Capabilities queried via Level Zero and set as module attributes:
 | `has_predicated_io` | `ttig.support_predicated_io` | Predicated load/store |
 | `has_256b_prefetch` | `ttig.support_prefetch_256b` | 256-byte 2D block prefetch |
 | `max_grf_mode` (derived from `GRF_MODES`, `properties['max_grf_mode']`) | `ttig.max_grf_mode` | Largest GRF mode ("256"/"512") this target's automatic escalation paths select; read by `AccelerateMatmul` (`getMaxGRFEntries`) to bound the GRF a `'default'` or `'auto'` kernel can end up with |
-| `grf_register_size` (derived from `sub_group_sizes`, `properties['grf_register_size']`) | `ttig.grf_register_size` | Width in bytes of one GRF register (32 or 64); read by `RegisterPressureAnalysis` to turn a GRF mode's register count into a byte budget (32 if absent or not 32/64) |
+| `grf_register_size` (derived from `sub_group_sizes`, `properties['grf_register_size']`) | `ttig.grf_register_size` | Width in bytes of one GRF register (32 or 64); read by `RegisterPressureAnalysis` to turn a GRF mode's register count into a byte budget, and by `supportsSubGroupBlockIO`, which allows SIMD32 sub-group block IO only for 64 (32 if absent or not 32/64) |
 | `l1_store_write_bypass` (derived: `device_arch == "bmg"`) | `ttig.store_l1_write_back` | Driver default L1 store policy is write-bypass (BMG): narrow-row 2D block stores are written back through L1, unless `TRITON_INTEL_DISABLE_STORE_L1_WRITE_BACK` is set |
 
 ### DPAS Hardware Constants

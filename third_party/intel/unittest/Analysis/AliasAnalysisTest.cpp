@@ -601,11 +601,9 @@ TEST_F(AliasAnalysisTest, DescriptorThroughSCFIfMismatch) {
 }
 
 TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithNoPointerIsPeer) {
-  // Verify that ops implementing MemoryEffectOpInterface with Read/Write
-  // effects (but not in the 9 modeled types) are tracked as universal peers.
-  // `tt.print` has MemWrite<GlobalMemory> and takes no pointer operands
-  // (only a string prefix + optional variadic scalar args), so it becomes
-  // a tracked op with a null pointer slot — a universal MayAlias peer.
+  // Verify that an op whose global-memory effect names no operand is tracked
+  // as a universal peer. `tt.print` declares MemWrite<GlobalMemory> on the
+  // whole op, so it may access any global memory.
   OwningOpRef<ModuleOp> module = createModule();
   auto ptrType = getPtrType(builder->getF32Type());
   auto funcOp =
@@ -637,6 +635,112 @@ TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithNoPointerIsPeer) {
               ::testing::Contains(loadA.getOperation()));
   EXPECT_THAT(analysis.getAliasingMemOps(printOp.getOperation()),
               ::testing::Contains(loadB.getOperation()));
+}
+
+TEST_F(AliasAnalysisTest, InterfaceTrackedOpWithTwoPointersIsPeer) {
+  // tt.print declares its write without an operand, so it is a universal
+  // peer even when it prints pointers.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto printOp = triton::PrintOp::create(
+      *builder, loc, builder->getStringAttr("dbg"),
+      /*hex=*/builder->getBoolAttr(false), ValueRange{argA, argB},
+      builder->getDenseI32ArrayAttr({0, 0}));
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(printOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Contains(printOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Not(::testing::Contains(loadB.getOperation())));
+}
+
+TEST_F(AliasAnalysisTest, ImpureInlineAsmIsPeer) {
+  // The effects of an impure inline asm are not bound to its pointer operand,
+  // so it is also a peer of a load through another argument.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getI16Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto asmOp = triton::ElementwiseInlineAsmOp::create(
+      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
+      /*constraints=*/"=r,r", /*pure=*/false, /*packed_element=*/1,
+      ValueRange{argA});
+  auto ttgAsmOp = triton::gpu::InlineAsmOp::create(
+      *builder, loc, TypeRange{builder->getI16Type()}, /*asm_string=*/"",
+      /*constraints=*/"=r,r", /*pure=*/false, ValueRange{argA});
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(asmOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Contains(asmOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Contains(ttgAsmOp.getOperation()));
+}
+
+TEST_F(AliasAnalysisTest, InterfaceTrackedOpIsLocatedAtEffectOperand) {
+  // tt.atomic_store declares its write on its pointer operand.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto value =
+      arith::ConstantOp::create(*builder, loc, builder->getF32FloatAttr(0.0f));
+  auto storeOp = triton::AtomicStoreOp::create(
+      *builder, loc, argA, value, /*mask=*/Value(),
+      triton::MemSemantic::RELAXED, triton::MemSyncScope::GPU);
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(storeOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Not(::testing::Contains(storeOp.getOperation())));
+}
+
+TEST_F(AliasAnalysisTest, CacheEffectDoesNotMakePeer) {
+  // ttig.prefetch reads through its pointer operand; its write to the L2
+  // cache names no operand but is not a global-memory effect.
+  OwningOpRef<ModuleOp> module = createModule();
+  auto ptrType = getPtrType(builder->getF32Type());
+  auto funcOp =
+      createFunctionWithReturn(*module, "test_func", {ptrType, ptrType});
+  auto loc = builder->getUnknownLoc();
+  auto argA = funcOp.getArgument(0);
+  auto argB = funcOp.getArgument(1);
+
+  auto prefetchOp = triton::gpu::intel::PrefetchOp::create(
+      *builder, loc, argA, triton::CacheModifier::NONE,
+      triton::EvictionPolicy::NORMAL, /*isVolatile=*/false);
+  auto loadA = makeLoad(argA);
+  auto loadB = makeLoad(argB);
+
+  mlir::triton::intel::AliasAnalysis analysis(funcOp);
+  EXPECT_THAT(analysis.getAliasingMemOps(loadA),
+              ::testing::Contains(prefetchOp.getOperation()));
+  EXPECT_THAT(analysis.getAliasingMemOps(loadB),
+              ::testing::Not(::testing::Contains(prefetchOp.getOperation())));
 }
 
 TEST_F(AliasAnalysisTest, NonMemoryOpsDoNotPessimize) {

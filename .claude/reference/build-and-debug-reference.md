@@ -73,7 +73,7 @@ TRITON_INTERPRET=1 python my_kernel.py
 TRITON_PRINT_AUTOTUNING=1 python my_kernel.py
 ```
 
-Full list of configuration knobs: `python/triton/knobs.py`. Intel-specific knobs are under `knobs.intel.*`.
+Full list of configuration knobs: `python/triton/knobs.py` (Intel-specific knobs are in `third_party/intel/backend/knobs.py`, exposed as `knobs.intel.*`).
 
 ### Dependencies
 

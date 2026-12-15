@@ -272,10 +272,12 @@ public:
   bool hoistConvertIntoConditionals();
   void hoistConvertIntoConditionals(ttg::ConvertLayoutOp convertOp);
   void foldDotOperandConvertsIntoLoads();
+  // `yieldOverrides` maps a yield operand to its new value ahead of `mapping`.
   void rewriteSlice(
       SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
       const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
-      ttg::ConvertLayoutOp convertOp, IRMapping &mapping);
+      ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
+      const DenseMap<OpOperand *, Value> *yieldOverrides = nullptr);
   void rewriteSlice(
       SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
       const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
@@ -1122,7 +1124,8 @@ bool LayoutPropagation::rewriteDescriptorStoreOp(
 }
 
 // The scatter takes the analysis encoding only if that layout admits sub-group
-// block writes; otherwise the caller converts both operands back.
+// block writes on this target; otherwise the caller converts both operands
+// back.
 bool LayoutPropagation::rewriteDescriptorScatterOp(
     ttgi::DescriptorScatterOp scatterOp) {
   Value src = scatterOp.getSrc();
@@ -1140,7 +1143,9 @@ bool LayoutPropagation::rewriteDescriptorScatterOp(
     return false;
   RankedTensorType newSrcType =
       scatterOp.getSrc().getType().cloneWithEncoding(targetEncoding);
-  if (!ttgi::getScatterBlockWriteRuns(newSrcType))
+  if (!ttg::intel::supportsSubGroupBlockIO(
+          scatterOp->getParentOfType<ModuleOp>()) ||
+      !ttgi::getScatterBlockWriteRuns(newSrcType))
     return false;
 
   scatterOp.getSrcMutable().assign(getValueAs(src, targetEncoding));
@@ -1360,7 +1365,8 @@ void LayoutRematerialization::updateRematMapping(
 void LayoutRematerialization::rewriteSlice(
     SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
-    ttg::ConvertLayoutOp convertOp, IRMapping &mapping) {
+    ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
+    const DenseMap<OpOperand *, Value> *yieldOverrides) {
   bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
@@ -1501,7 +1507,11 @@ void LayoutRematerialization::rewriteSlice(
       // results/arguments.
       std::sort(operandsToRewrite.begin(), operandsToRewrite.end());
       for (int operandIdx : operandsToRewrite) {
-        yieldOperands.push_back(mapping.lookup(yieldOp.getOperand(operandIdx)));
+        OpOperand &operand = yieldOp->getOpOperand(operandIdx);
+        Value newOperand =
+            yieldOverrides ? yieldOverrides->lookup(&operand) : Value();
+        yieldOperands.push_back(newOperand ? newOperand
+                                           : mapping.lookup(operand.get()));
       }
       scf::YieldOp::create(builder, op->getLoc(), yieldOperands);
       op->erase();
@@ -1591,9 +1601,40 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // multiple times, producing incorrect results (e.g., double-counting).
     if (!canBeRemat(user))
       continue;
-    if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-        user->hasTrait<OpTrait::Elementwise>())
-      setEncoding(values, user->getResults(), layout, changed, user);
+    if (!user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() &&
+        !user->hasTrait<OpTrait::Elementwise>())
+      continue;
+    // Rewriting a user whose other operands are not available in `layout`
+    // converts each of them, so propagating into it trades the user's convert
+    // for one per operand and leaves the rest of its slice in both layouts.
+    // An operand is available if it is propagated to `layout`, has a remat in
+    // it, or is a value whose convert canonicalization folds away: a splat, a
+    // make_range or a splat constant. Like those folds, it looks only at the
+    // operand's definition: for an operand such as muli(splat, splat) the user
+    // is not rewritten, and the slice values it uses are then made in both
+    // layouts, without a convert. A remat that does not dominate the user is a
+    // convert that survived its own remat; getValueAs converts the operand
+    // again, and a later CSE merges the two converts.
+    // Still propagate through a user whose results already have a remat in
+    // `layout`: forwardPropagateRemat does not rewrite it, so its users are
+    // still propagated.
+    auto isAvailable = [&](Value operand) {
+      if (!isa<RankedTensorType>(operand.getType()) ||
+          values.lookup(operand) == layout || getRematValue(operand, layout))
+        return true;
+      Operation *def = operand.getDefiningOp();
+      if (isa_and_nonnull<tt::SplatOp, tt::MakeRangeOp>(def))
+        return true;
+      auto cst = dyn_cast_or_null<arith::ConstantOp>(def);
+      return cst && isa<SplatElementsAttr>(cst.getValue());
+    };
+    auto hasRemat = [&](Value result) {
+      return static_cast<bool>(getRematValue(result, layout));
+    };
+    if (!llvm::all_of(user->getOperands(), isAvailable) &&
+        !llvm::all_of(user->getResults(), hasRemat))
+      continue;
+    setEncoding(values, user->getResults(), layout, changed, user);
   }
   return changed;
 }
@@ -2011,7 +2052,10 @@ static int64_t getConvertCost(
   // full register). Must stay > 0: a zero cost would make every shuffle
   // convert look worth removing and drive over-rematerialization (the `>=`
   // gate in isRematBeneficial; cf. @reduce_cvt2).
-  if (!reordersRegisters && ttgi::cvtIsSubGroupShuffle(srcType, resultType)) {
+  if (!reordersRegisters &&
+      ttgi::cvtIsSubGroupShuffle(
+          srcType, resultType,
+          ttgi::isLTS(convertSrc.getParentRegion()->getParentOp()))) {
     int64_t shuffleBytes =
         getByteCount(convertSrc, /*minElementCount=*/1, /*minBitWidth=*/32);
     cost = SHUFFLE_RATE * shuffleBytes;
@@ -2881,14 +2925,17 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   // that succeeded into the branch and then rewrite the slice.
   IRMapping mapping;
   SmallVector<Operation *> newConverts;
-  auto hoistRemat = [&](OpBuilder &b, Value v, Attribute encoding) {
+  auto createConvert = [&](OpBuilder &b, Value v, Attribute encoding) {
     auto tensorType = cast<RankedTensorType>(v.getType());
     auto newType = tensorType.cloneWithEncoding(encoding);
     Value newCvt =
         ttg::ConvertLayoutOp::create(b, convertOp.getLoc(), newType, v);
 
     newConverts.push_back(newCvt.getDefiningOp());
-    mapping.map(v, newCvt);
+    return newCvt;
+  };
+  auto hoistRemat = [&](OpBuilder &b, Value v, Attribute encoding) {
+    mapping.map(v, createConvert(b, v, encoding));
     slice.remove(v);
   };
   for (Value v : terminals) {
@@ -2896,9 +2943,36 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     b.setInsertionPointAfter(v.getDefiningOp());
     hoistRemat(b, v, layout.at(v));
   }
+  // A branch convert dominates only its yield, so it overrides that operand and
+  // the yielded value stays in the rewritten slice for its other users.
+  SetVector<Value> sliceToRewrite = slice;
+  DenseMap<std::tuple<Operation *, Value, Attribute>, Value> lastConvert;
   for (auto [result, edge] : hoistAbove) {
     OpBuilder b(edge->getOwner());
-    hoistRemat(b, edge->get(), layout.at(result));
+    Value v = edge->get();
+    Attribute encoding = layout.at(result);
+    lastConvert[{edge->getOwner(), v, encoding}] =
+        createConvert(b, v, encoding);
+    slice.remove(v);
+  }
+  // Edges sharing a yield, value and encoding take the group's last convert:
+  // the one a value-keyed `mapping.map` kept, so the output is unchanged.
+  DenseMap<OpOperand *, Value> yieldOverrides;
+  for (auto [result, edge] : hoistAbove)
+    yieldOverrides[edge] =
+        lastConvert.at({edge->getOwner(), edge->get(), layout.at(result)});
+
+  // A hoisted value kept for its other users must reuse an existing convert;
+  // cloning its def would bypass the checks below, which do not see it.
+  if (llvm::any_of(hoistAbove, [&](const auto &entry) {
+        Value v = entry.second->get();
+        return sliceToRewrite.contains(v) &&
+               !existingRemats.lookup({v, layout.at(v)});
+      })) {
+    LDBG("  skip hoist: a kept hoisted value has no existing convert");
+    for (auto it = newConverts.rbegin(); it != newConverts.rend(); ++it)
+      (*it)->erase();
+    return;
   }
 
   // Do not hoist a convert into conditionals if doing so would degrade a load
@@ -2917,13 +2991,14 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   // branches where the convert would be eliminated.
   if (!isRematBeneficial(convertOp, slice, layout, /*newCvtCost=*/0,
                          convertCostCache)) {
-    // Clean up orphaned convert ops created by hoistRemat before returning.
+    // Clean up orphaned convert ops created by createConvert before returning.
     for (auto it = newConverts.rbegin(); it != newConverts.rend(); ++it)
       (*it)->erase();
     return;
   }
 
-  rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
+  rewriteSlice(sliceToRewrite, layout, existingRemats, convertOp, mapping,
+               &yieldOverrides);
 }
 
 bool backwardRematerialization(

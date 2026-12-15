@@ -48,6 +48,12 @@ struct TestSymbolicBoundsPass
                      "normalized rhs - lhs and its obligations instead"),
       llvm::cl::init(false)};
 
+  Option<bool> assumeNoSignedWrap{
+      *this, "assume-no-signed-wrap",
+      llvm::cl::desc("build an AssumeNoSignedWrap prover, for which every "
+                     "wrap obligation holds"),
+      llvm::cl::init(false)};
+
   void runOnOperation() override {
     ModuleOp mod = getOperation();
 
@@ -59,9 +65,11 @@ struct TestSymbolicBoundsPass
     if (failed(solver->initializeAndRun(mod)))
       return signalPassFailure();
 
-    SymbolicBoundsProver prover(*solver, getAnalysis<DominanceInfo>(), mod,
-                                splatLeaves ? ScalarHandling::SplatLeaves
-                                            : ScalarHandling::LookThrough);
+    SymbolicBoundsProver prover(
+        *solver, getAnalysis<DominanceInfo>(), mod,
+        splatLeaves ? ScalarHandling::SplatLeaves : ScalarHandling::LookThrough,
+        assumeNoSignedWrap ? WrapHandling::AssumeNoSignedWrap
+                           : WrapHandling::Check);
     if (splatLeaves)
       return reportDifferences(mod, prover);
 
