@@ -1,5 +1,5 @@
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/2607
-# No DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
+# test_dot3d: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-int8-int8]
 python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-int8-int8]
 python/test/unit/language/test_core.py::test_dot3d[8-1-64-64-64-32-32-int8-int8]
@@ -12,12 +12,12 @@ python/test/unit/language/test_core.py::test_dot3d[4-1-64-64-64-32-32-float32-fl
 python/test/unit/language/test_core.py::test_dot3d[8-1-32-32-32-32-32-float32-float32]
 
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/9213
-# The FMA path accumulates in fp16: results miss the test's tolerance (8-1-64-64-64 also exceeds PTSS)
+# test_dot3d: The FMA path accumulates in fp16: results miss the test's tolerance (8-1-64-64-64 also exceeds PTSS)
 python/test/unit/language/test_core.py::test_dot3d[r".*-64-64-64-32-32-float16-float16"]@regexp
 python/test/unit/language/test_core.py::test_dot3d[r"8-.*-32-32-32-(32-32|8-16)-float16-float16"]@regexp
 python/test/unit/language/test_core.py::test_dot3d[4-4-128-128-64-64-64-float16-float16]
 
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/983
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
 # test_dot: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_core.py::test_dot[r"1-128-128-64-2-.*"]@regexp
 python/test/unit/language/test_core.py::test_dot[r"1-128-128-64-4-.*-int8-int8-1-None"]@regexp
@@ -27,8 +27,8 @@ python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-2-.*-int8-int8-1
 python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-2-.*-float16-float32-1-None"]@regexp
 python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-4-.*-int8-int8-1-None"]@regexp
 
-# TODO: Put issue page here
-# Same FMA path: IGC 2.42.6 fails with "Double type is not supported", IGC 2.41.15 exceeds PTSS
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9328
+# test_dot: IGC 2.42.6 fails with "Double type is not supported"
 python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e5-float32-1-None]
 python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e4nv-float32-1-None]
 
@@ -43,15 +43,15 @@ python/test/unit/language/test_core.py::test_cast[r"1-u?int16-float32-"]@regexp
 python/test/unit/language/test_core.py::test_cast[r"1-b?float16-float32-"]@regexp
 python/test/unit/language/test_core.py::test_cast[1-int8-bfloat16-False-1024]
 
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/9234
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
 # test_pipeline_matmul: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_pipeliner.py::test_pipeline_matmul[True]
 
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/9235
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
 # test_indirect_matmul: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_pipeliner.py::test_indirect_matmul[r"\d-128-128-"]@regexp
 
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/9236
-# test_tensor_descriptor_batched_gemm: no DPAS at 32 threads per warp: the FMA path exceeds the PTSS limit
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
+# test_tensor_descriptor_batched_gemm: no DPAS at 32 threads per warp: the FMA path exceeds the per-thread scratch space (PTSS) limit
 python/test/unit/language/test_tensor_descriptor.py::test_tensor_descriptor_batched_gemm_2d_tma
 python/test/unit/language/test_tensor_descriptor.py::test_tensor_descriptor_batched_gemm_3d_tma
