@@ -540,14 +540,15 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// COM: Peak 1344 B/lane. ttg.barrier local orders only shared memory: %late
-// COM: sinks past it.
+// COM: Peak 1344 B/lane. ttg.barrier local orders only shared memory and the
+// COM: pipeliner's tile barrier (ttg.barrier none) orders no memory: %late
+// COM: sinks past both.
 #dpas3 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
 #dot0_3 = #ttg.dot_op<{opIdx = 0, parent = #dpas3, kWidth = 1}>
 #dot1_3 = #ttg.dot_op<{opIdx = 1, parent = #dpas3, kWidth = 2}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @sink_past_local_barrier(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    // CHECK-LABEL: tt.func @sink_past_local_barrier
+  tt.func @sink_past_non_global_barriers(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+    // CHECK-LABEL: tt.func @sink_past_non_global_barriers
     %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #dpas3>
     %c64_i32 = arith.constant 64 : i32
     %c0_i32 = arith.constant 0 : i32
@@ -558,39 +559,6 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK:     scf.for
     // CHECK-NOT: tt.descriptor_load %[[DESC_A]]
     // CHECK:     ttg.barrier local
-    // CHECK:     tt.descriptor_load %[[DESC_A]]
-    // CHECK:     tt.dot
-    %r = scf.for %iv = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%acc = %cst) -> (tensor<64x64xf32, #dpas3>) : i32 {
-      %late = tt.descriptor_load %desc_a[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_3>
-      %a = tt.descriptor_load %desc_b[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot0_3>
-      %b = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_3>
-      %d0 = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_3> * tensor<64x64xbf16, #dot1_3> -> tensor<64x64xf32, #dpas3>
-      ttg.barrier local
-      %d1 = tt.dot %a, %late, %d0, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_3> * tensor<64x64xbf16, #dot1_3> -> tensor<64x64xf32, #dpas3>
-      scf.yield %d1 : tensor<64x64xf32, #dpas3>
-    }
-    tt.return
-  }
-}
-
-// -----
-
-// COM: Peak 1344 B/lane. The pipeliner's tile barrier (ttg.barrier none) orders no
-// COM: memory: %late sinks past it.
-#dpas3 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [8, 1], repCluster = [1, 2], A = [8, 16], B = [16, 32], C = [8, 32]}>
-#dot0_3 = #ttg.dot_op<{opIdx = 0, parent = #dpas3, kWidth = 1}>
-#dot1_3 = #ttg.dot_op<{opIdx = 1, parent = #dpas3, kWidth = 2}>
-module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  tt.func @sink_past_tile_barrier(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<bf16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    // CHECK-LABEL: tt.func @sink_past_tile_barrier
-    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #dpas3>
-    %c64_i32 = arith.constant 64 : i32
-    %c0_i32 = arith.constant 0 : i32
-    %c0_i64 = arith.constant 0 : i64
-    // CHECK: %[[DESC_A:.*]] = tt.make_tensor_descriptor %arg0
-    %desc_a = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <bf16>, <64x64xbf16>
-    %desc_b = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <bf16>, <64x64xbf16>
-    // CHECK:     scf.for
     // CHECK-NOT: tt.descriptor_load %[[DESC_A]]
     // CHECK:     ttg.barrier none
     // CHECK:     tt.descriptor_load %[[DESC_A]]
@@ -600,6 +568,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 8 : i32, "ttg.thr
       %a = tt.descriptor_load %desc_b[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot0_3>
       %b = tt.descriptor_load %desc_b[%c0_i32, %iv] {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #dot1_3>
       %d0 = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_3> * tensor<64x64xbf16, #dot1_3> -> tensor<64x64xf32, #dpas3>
+      ttg.barrier local
       ttg.barrier none
       %d1 = tt.dot %a, %late, %d0, inputPrecision = tf32 : tensor<64x64xbf16, #dot0_3> * tensor<64x64xbf16, #dot1_3> -> tensor<64x64xf32, #dpas3>
       scf.yield %d1 : tensor<64x64xf32, #dpas3>

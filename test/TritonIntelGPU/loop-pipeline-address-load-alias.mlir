@@ -8,15 +8,16 @@
 // prefetch; a loop whose prefetch slice would move a load ahead of such an op
 // is not pipelined.
 
-// COM: The tt.store of iteration k writes the index iteration k + 1 loads.
+// COM: The tt.store of iteration k writes the index iteration k + 1 loads. The
+// COM: index feeds the address of one load and the mask of the other.
 // CHECK-LABEL: @addr_load_store_in_loop
-// CHECK-NOT: ttig.descriptor_prefetch
+// CHECK-NOT: prefetch
 // CHECK: scf.for {{.*}} -> (tensor<128x256xf32, #{{[a-z]+}}>) : i32
 // CHECK: %[[KOFF:.*]] = tt.load
 // CHECK: tt.descriptor_load %{{.*}}[%{{.*}}, %[[KOFF]]]
-// CHECK: tt.descriptor_load %{{.*}}[%[[KOFF]], %{{.*}}]
+// CHECK: tt.load {{.*}}tensor<64x256x!tt.ptr<f16>
 // CHECK: tt.store
-// CHECK-NOT: ttig.descriptor_prefetch
+// CHECK-NOT: prefetch
 // CHECK: tt.return
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
@@ -29,12 +30,17 @@ module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32
     %c1_i32 = arith.constant 1 : i32
     %c1_i64 = arith.constant 1 : i64
     %descA = tt.make_tensor_descriptor %arg0, [%arg3, %arg5], [%arg6, %c1_i64] : <f16>, <128x64xf16>
-    %descB = tt.make_tensor_descriptor %arg1, [%arg5, %arg4], [%arg7, %c1_i64] : <f16>, <64x256xf16>
+    %base = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x256x!tt.ptr<f16>, #dot1>
     %result = scf.for %k = %c0_i32 to %n step %c1_i32 iter_args(%acc = %cst) -> (tensor<128x256xf32, #dpas>) : i32 {
       %p = tt.addptr %idx, %k : !tt.ptr<i32>, i32
       %koff = tt.load %p : !tt.ptr<i32>
       %a = tt.descriptor_load %descA[%c0_i32, %koff] {ttig.block_io = "row_major"} : !tt.tensordesc<128x64xf16> -> tensor<128x64xf16, #dot0>
-      %b = tt.descriptor_load %descB[%koff, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x256xf16> -> tensor<64x256xf16, #dot1>
+      %off = arith.muli %k, %c64_i32 : i32
+      %offs = tt.splat %off : i32 -> tensor<64x256xi32, #dot1>
+      %ptrs = tt.addptr %base, %offs : tensor<64x256x!tt.ptr<f16>, #dot1>, tensor<64x256xi32, #dot1>
+      %inb = arith.cmpi slt, %koff, %arg5 : i32
+      %mask = tt.splat %inb : i1 -> tensor<64x256xi1, #dot1>
+      %b = tt.load %ptrs, %mask {ttig.block_io = "row_major"} : tensor<64x256x!tt.ptr<f16>, #dot1>
       %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf16, #dot0> * tensor<64x256xf16, #dot1> -> tensor<128x256xf32, #dpas>
       %k1 = arith.addi %k, %c1_i32 : i32
       %q = tt.addptr %idx, %k1 : !tt.ptr<i32>, i32
@@ -432,6 +438,50 @@ module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32
       %offs = tt.splat %off : i32 -> tensor<64x256xi32, #dot1>
       %ptrs = tt.addptr %base, %offs : tensor<64x256x!tt.ptr<f16>, #dot1>, tensor<64x256xi32, #dot1>
       %b = tt.load %ptrs : tensor<64x256x!tt.ptr<f16>, #dot1>
+      %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf16, #dot0> * tensor<64x256xf16, #dot1> -> tensor<128x256xf32, #dpas>
+      scf.yield %d : tensor<128x256xf32, #dpas>
+    }
+    tt.return %result : tensor<128x256xf32, #dpas>
+  }
+}
+
+// -----
+
+// COM: A block-I/O tt.load whose `other` comes, after a store, from a
+// COM: descriptor load that is not a prefetch candidate (no ttig.block_io). The
+// COM: prefetch reads only the pointer and the mask, so the load keeps its
+// COM: prefetch, and `other` keeps its place after the store.
+// CHECK-LABEL: @descriptor_loaded_other
+// CHECK: scf.for
+// CHECK: ttig.prefetch {{.*}}tensor<64x256x!tt.ptr<f16>
+// CHECK: tt.store
+// CHECK: tt.descriptor_load {{.*}}<64x256xf16>
+// CHECK: tt.load {{.*}}tensor<64x256x!tt.ptr<f16>
+// CHECK: tt.return
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth=2}>
+module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
+  tt.func public @descriptor_loaded_other(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg2: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg3: i32 {tt.divisibility = 16 : i32}, %arg4: i32 {tt.divisibility = 16 : i32}, %arg5: i32 {tt.divisibility = 16 : i32}, %arg6: i64, %arg7: i64, %n: i32) -> tensor<128x256xf32, #dpas> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x256xf32, #dpas>
+    %mask = arith.constant dense<true> : tensor<64x256xi1, #dot1>
+    %c64_i32 = arith.constant 64 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %v = arith.constant 1.000000e+00 : f16
+    %descA = tt.make_tensor_descriptor %arg0, [%arg3, %arg5], [%arg6, %c1_i64] : <f16>, <128x64xf16>
+    %descO = tt.make_tensor_descriptor %arg2, [%arg5, %arg4], [%arg7, %c1_i64] : <f16>, <64x256xf16>
+    %base = tt.splat %arg1 : !tt.ptr<f16> -> tensor<64x256x!tt.ptr<f16>, #dot1>
+    %result = scf.for %k = %c0_i32 to %n step %c1_i32 iter_args(%acc = %cst) -> (tensor<128x256xf32, #dpas>) : i32 {
+      %off = arith.muli %k, %c64_i32 : i32
+      %a = tt.descriptor_load %descA[%c0_i32, %off] {ttig.block_io = "row_major"} : !tt.tensordesc<128x64xf16> -> tensor<128x64xf16, #dot0>
+      %p = tt.addptr %arg2, %off : !tt.ptr<f16>, i32
+      tt.store %p, %v : !tt.ptr<f16>
+      %other = tt.descriptor_load %descO[%off, %c0_i32] : !tt.tensordesc<64x256xf16> -> tensor<64x256xf16, #dot1>
+      %offs = tt.splat %off : i32 -> tensor<64x256xi32, #dot1>
+      %ptrs = tt.addptr %base, %offs : tensor<64x256x!tt.ptr<f16>, #dot1>, tensor<64x256xi32, #dot1>
+      %b = tt.load %ptrs, %mask, %other {ttig.block_io = "row_major"} : tensor<64x256x!tt.ptr<f16>, #dot1>
       %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf16, #dot0> * tensor<64x256xf16, #dot1> -> tensor<128x256xf32, #dpas>
       scf.yield %d : tensor<128x256xf32, #dpas>
     }

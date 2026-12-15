@@ -662,11 +662,26 @@ static void addDep(Operation *op, DenseSet<Operation *> &deps,
   }
 }
 
-/// Add the in-block slice of `op`'s operands to `deps`. `op` itself is added
-/// only when its operands reach it through iter_args.
-static void addOperandDeps(Operation *op, DenseSet<Operation *> &deps,
-                           bool includeArg) {
-  for (Value operand : op->getOperands()) {
+/// The operands of `op` that its prefetch reads: createPrefetchOp copies a
+/// tt.load's pointer and mask but not its `other`, and a descriptor load's
+/// descriptor and indices. A prefetch already in the body reads all of its
+/// operands.
+static SmallVector<Value> getPrefetchedOperands(Operation *op) {
+  if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
+    SmallVector<Value> operands{loadOp.getPtr()};
+    if (Value mask = loadOp.getMask())
+      operands.push_back(mask);
+    return operands;
+  }
+  return SmallVector<Value>(op->getOperands());
+}
+
+/// Add the in-block slice of the operands `op`'s prefetch reads
+/// (getPrefetchedOperands) to `deps`. `op` itself is added only when those
+/// operands reach it through iter_args.
+static void addPrefetchOperandDeps(Operation *op, DenseSet<Operation *> &deps,
+                                   bool includeArg) {
+  for (Value operand : getPrefetchedOperands(op)) {
     Operation *defOp = getDefOp(operand, op, includeArg);
     if (defOp && defOp->getBlock() == op->getBlock())
       addDep(defOp, deps, includeArg);
@@ -679,15 +694,17 @@ static void addOperandDeps(Operation *op, DenseSet<Operation *> &deps,
 /// schedule puts the prefetch's backward slice in stage 0, which runs
 /// numStages - 1 iterations ahead (ahead of the stores of earlier
 /// iterations), and the slice it reaches through iter_args in stage 1. The
-/// prefetch is built from a subset of `load`'s operands, so the slice of
-/// `load`'s operands through iter_args covers both. It holds `load` itself
-/// when its result feeds its own address; createSchedule then puts `load` in
-/// two stages and the expander rejects the loop, so for such a load this
-/// check only keeps a stray prefetch out. At numStages 2, stage 1 is the last
-/// stage, so a load reached only through iter_args runs in its own iteration,
-/// where scheduleKeepsLoadOrder checks it. predicateOp masks only tt.load and
-/// prefetches, so any other op with effects in the slice, tt.descriptor_load
-/// included, would also run in the prologue, unmasked.
+/// slice of the operands the prefetch reads (getPrefetchedOperands) through
+/// iter_args covers both. It holds `load` itself when its result feeds its own
+/// address; createSchedule then puts `load` in two stages and the expander
+/// rejects the loop, so for such a load this check only keeps a stray prefetch
+/// out. At numStages 2, stage 1 is the last stage, so a load reached only
+/// through iter_args runs in its own iteration, where scheduleKeepsLoadOrder
+/// checks it. A tt.load's `other` is not copied into the prefetch: it stays
+/// with the load in the last stage, where scheduleKeepsLoadOrder checks it too.
+/// predicateOp masks only tt.load and prefetches, so any other op with effects
+/// in the slice, tt.descriptor_load included, would also run in the prologue,
+/// unmasked.
 /// `bodyMayClobber` caches whether an op in the body may clobber a global
 /// read; it holds only while the body is unchanged, and
 /// preProcessLoopAndGetSchedule changes the body only after
@@ -696,8 +713,8 @@ static bool addressSliceBlocksPrefetch(scf::ForOp forOp, Operation *load,
                                        int numStages,
                                        std::optional<bool> &bodyMayClobber) {
   DenseSet<Operation *> deps, sameIteration;
-  addOperandDeps(load, deps, /*includeArg=*/true);
-  addOperandDeps(load, sameIteration, /*includeArg=*/false);
+  addPrefetchOperandDeps(load, deps, /*includeArg=*/true);
+  addPrefetchOperandDeps(load, sameIteration, /*includeArg=*/false);
   for (Operation *op : deps) {
     if (isa<tt::LoadOp, tt::DescriptorLoadOp>(op)) {
       if (numStages <= 2 && !sameIteration.contains(op))
@@ -906,11 +923,11 @@ static bool scheduleKeepsLoadOrder(scf::ForOp forOp, int numStages,
       LDBG("Not pipelining: the address of " << op << " may change");
       return false;
     }
-    addOperandDeps(&op, moved, /*includeArg=*/true);
+    addPrefetchOperandDeps(&op, moved, /*includeArg=*/true);
   }
 
   for (const PrefetchCandidate &candidate : candidates)
-    addOperandDeps(candidate.op, moved, /*includeArg=*/true);
+    addPrefetchOperandDeps(candidate.op, moved, /*includeArg=*/true);
 
   // Early loads after the first op that stays in place and may clobber a
   // global read keep their place, unless a prefetch slice moves them; the
