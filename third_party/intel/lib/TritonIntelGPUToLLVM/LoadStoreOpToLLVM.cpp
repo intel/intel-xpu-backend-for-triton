@@ -4559,8 +4559,9 @@ struct StoreOpToBlockIOConversion
     int64_t pitch = rowStride * elemSizeInBits / 8;
     std::optional<int64_t> pitchBytes;
     if (!op->hasAttr(TritonIntelGPUDialect::getBlockIOStrideAttrName()) &&
-        rowStride > 0 && pitch >= 64 && pitch <= kMax2DBlockField &&
-        pitch % 16 == 0)
+        rowStride > 0 &&
+        isBlockPitchSupported(pitch, /*hasRuntimeStride=*/false, 0,
+                              get2DBlockIOPitchAlignment(op)))
       pitchBytes = pitch;
     StoreBoundaryClamp clamp = matchStoreBoundaryClamp(
         op, contiguousDim, pitchBytes,

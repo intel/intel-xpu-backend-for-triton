@@ -203,11 +203,11 @@ Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
 /// Whether a 2D block surface supports this row pitch. Shared by
 /// MaterializeBlockPointer and LowerTo2DBlockLoad so they cannot drift.
 /// A constant pitch must be >= 64 bytes, meet the target alignment and fit in
-/// 24 bits. The default alignment preserves pre-Xe3p behavior.
+/// 24 bits.
 /// A runtime pitch needs a stride value and a full row of >= 64 bytes.
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
                            bool hasRuntimeStride, int64_t fullRowBytes,
-                           unsigned pitchAlignment = 16);
+                           unsigned pitchAlignment);
 
 /// Whether the stride-one index `v` is provably a multiple of `divisor`.
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,

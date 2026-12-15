@@ -626,7 +626,8 @@ private:
           // Same check as LowerTo2DBlockLoad for a runtime pitch.
           if (outer && inner && outer->isProperAncestor(inner) &&
               ttgi::isBlockPitchSupported(std::nullopt,
-                                          /*hasRuntimeStride=*/true, rowBytes))
+                                          /*hasRuntimeStride=*/true, rowBytes,
+                                          ttgi::get2DBlockIOPitchAlignment(op)))
             outer->removeAttr("tt.flatten");
         }
   }
@@ -760,7 +761,8 @@ private:
     std::optional<int64_t> pitchBytes;
     if (stride > 0)
       pitchBytes = stride * elemBits / 8;
-    if (!ttgi::isBlockPitchSupported(pitchBytes, /*hasRuntimeStride=*/false, 0))
+    if (!ttgi::isBlockPitchSupported(pitchBytes, /*hasRuntimeStride=*/false, 0,
+                                     ttgi::get2DBlockIOPitchAlignment(op)))
       return false;
     ttgi::StoreBoundaryClamp clamp = ttgi::matchStoreBoundaryClamp(
         op, contiguousDim, pitchBytes, axisInfoAnalysis);
