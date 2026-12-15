@@ -213,6 +213,29 @@ def _count_2d_block_loads(llir):
     return llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
 
 
+@triton.jit(do_not_specialize_on_alignment=["batch_stride"])
+def _batch_stride_packed_load_kernel(x_ptr, out_ptr, batch_stride, BATCH: tl.constexpr):
+    desc = tl.make_tensor_descriptor(x_ptr, shape=[2, 32, 64], strides=[batch_stride, 64, 1], block_shape=[1, 32, 8])
+    tile = tl.reshape(desc.load([BATCH, 0, 2]), (32, 8))
+    rows = tl.arange(0, 32)
+    cols = tl.arange(0, 8)
+    tl.store(out_ptr + rows[:, None] * 8 + cols[None, :], tile)
+
+
+@pytest.mark.parametrize("batch_stride", [2048, 2049])
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_tdesc_packed_load_runtime_batch_stride(batch_stride, batch, device, with_allocator):
+    # A 2049-element batch stride moves the second f32 batch by 4 bytes modulo
+    # 8; rounding a compensated d64 X down would return the preceding element.
+    x = torch.arange(batch_stride + 32 * 64, dtype=torch.float32, device=device)
+    out = torch.empty((32, 8), dtype=torch.float32, device=device)
+    _batch_stride_packed_load_kernel[(1, )](x, out, batch_stride, batch, num_warps=4)
+    expected = x[batch * batch_stride:batch * batch_stride + 32 * 64].reshape(32, 64)[:, 2:10]
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
 @triton.jit
 def _loop_carried_index_kernel(a_ptr, b_ptr, c_ptr, M, N, KA, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                                BLOCK_K: tl.constexpr, NITER: tl.constexpr, STEP: tl.constexpr):

@@ -4268,12 +4268,21 @@ struct DescriptorStoreOpToBlockIOConversion
     assert(!useVNNIFormat && "2D block store does not support VNNI");
     unsigned packedElemSizeInBits = elemSizeInBits * numPackedVals;
 
-    AxisInfo *colInfo =
-        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
-            .getAxisInfo(op.getIndices().back());
-    if (packedElemSizeInBits > 32 &&
+    auto &axisInfo =
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass);
+    AxisInfo *colInfo = axisInfo.getAxisInfo(op.getIndices().back());
+    if (numPackedVals > 1 &&
         (!colInfo || colInfo->getDivisibility(0) % numPackedVals))
       return failure();
+    if (needs2DBlockIOAlignmentCompensation(op) && packedElemSizeInBits > 32) {
+      // Descriptor divisibility includes the base and every non-column stride,
+      // so it conservatively covers all batch offsets folded into the base.
+      AxisInfo *descInfo = axisInfo.getAxisInfo(op.getDesc());
+      unsigned col = op.getIndices().size() - 1;
+      if (!descInfo || col >= descInfo->getRank() ||
+          descInfo->getDivisibility(col) % (packedElemSizeInBits / 8))
+        return failure();
+    }
 
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);

@@ -197,6 +197,20 @@ bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                               Value v, unsigned divisor);
 
+/// Whether the descriptor base and batch contributions are provably aligned to
+/// a packed element of `packedVals` result elements. Includes layout offsets in
+/// retained dimensions other than `rowDim` and `colDim`, which are descriptor
+/// dimensions excluded from stride/index checks. Does not check column X or
+/// pitch. Leading descriptor dimensions absent from `resultTy` are dropped.
+bool isDescriptorBaseAlignedToPacking(
+    triton::MakeTensorDescOp desc, ValueRange indices,
+    RankedTensorType resultTy, unsigned packedVals, unsigned rowDim,
+    unsigned colDim, triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+
+/// Whether a scalar or integer attribute is divisible, treating null as zero.
+bool isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
+                          triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+
 /// Build `stride * elemSizeInBytes` as an i32; null for non-integer stride.
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
                             unsigned elemSizeInBytes);
