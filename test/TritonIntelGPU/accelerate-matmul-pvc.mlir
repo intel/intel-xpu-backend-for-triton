@@ -623,6 +623,69 @@ module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32
 
 // -----
 
+// COM: A dot fed by the previous iteration's dot through the scf.for iter_args is chained too. Here Q.K^T is
+// COM: issued one tile ahead and carried to the next iteration, as in a software-pipelined attention loop. Both
+// COM: dots must get the same warps, or P changes layout through shared memory in every iteration (#9304).
+// CHECK: #[[$DPAS_LC:.+]] = #ttig.dpas<{{.*}}warpsPerCTA = [8, 1]{{.*}}>
+// CHECK-NOT: #ttig.dpas
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 8], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, "ttig.support_subgroup_matrix_multiply_accumulate"} {
+  // CHECK-LABEL: chained_dot_loop_carried
+  tt.func public @chained_dot_loop_carried(
+    %q: tensor<128x64xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>,
+    %k: tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>,
+    %v: tensor<128x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>,
+    %n: i32) -> tensor<128x128xf32, #blocked1> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %cst_1 = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked1>
+    %res:2 = scf.for %i = %c0 to %n step %c1 iter_args(%qk = %cst_0, %acc = %cst_1) -> (tensor<128x128xf32, #blocked>, tensor<128x128xf32, #blocked1>) : i32 {
+      // CHECK: tt.dot {{.*}} -> tensor<128x128xf32, #[[$DPAS_LC]]>
+      %qk_next = tt.dot %q, %k, %cst_0 {inputPrecision = 0 : i32, maxNumImpreciseAcc = 0 : i32} :
+        tensor<128x64xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+      %p = arith.truncf %qk : tensor<128x128xf32, #blocked> to tensor<128x128xf16, #blocked>
+      %pa = ttg.convert_layout %p : tensor<128x128xf16, #blocked> -> tensor<128x128xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>>
+      // CHECK: tt.dot {{.*}} -> tensor<128x128xf32, #[[$DPAS_LC]]>
+      %acc_next = tt.dot %pa, %v, %acc {inputPrecision = 0 : i32, maxNumImpreciseAcc = 0 : i32} :
+        tensor<128x128xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>> * tensor<128x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> -> tensor<128x128xf32, #blocked1>
+      scf.yield %qk_next, %acc_next : tensor<128x128xf32, #blocked>, tensor<128x128xf32, #blocked1>
+    }
+    tt.return %res#1 : tensor<128x128xf32, #blocked1>
+  }
+}
+
+// -----
+
+// COM: A dot whose A operand is its own result from the previous iteration. The chain is a cycle, which the
+// COM: chained-dot classification must end, and the dot is chained along A.
+// CHECK: #[[$DPAS_SELF:.+]] = #ttig.dpas<{{.*}}warpsPerCTA = [8, 1]{{.*}}>
+// CHECK-NOT: #ttig.dpas
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, "ttig.support_subgroup_matrix_multiply_accumulate"} {
+  // CHECK-LABEL: chained_dot_self_loop_carried
+  tt.func public @chained_dot_self_loop_carried(
+    %x0: tensor<128x128xf16, #blocked>,
+    %w: tensor<128x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>,
+    %n: i32) -> tensor<128x128xf16, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %res = scf.for %i = %c0 to %n step %c1 iter_args(%x = %x0) -> (tensor<128x128xf16, #blocked>) : i32 {
+      %xa = ttg.convert_layout %x : tensor<128x128xf16, #blocked> -> tensor<128x128xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+      // CHECK: tt.dot {{.*}} -> tensor<128x128xf32, #[[$DPAS_SELF]]>
+      %d = tt.dot %xa, %w, %cst {inputPrecision = 0 : i32, maxNumImpreciseAcc = 0 : i32} :
+        tensor<128x128xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+      %t = arith.truncf %d : tensor<128x128xf32, #blocked> to tensor<128x128xf16, #blocked>
+      scf.yield %t : tensor<128x128xf16, #blocked>
+    }
+    tt.return %res : tensor<128x128xf16, #blocked>
+  }
+}
+
+// -----
+
 // COM: Attention decode shapes: chained dot(dot(Q, K), V) with M == 1. Since M cannot hold
 // COM: more than one warp, all warps must stay on M so that both dots share a single DPAS
 // COM: layout. Spreading them over N instead splits the K dimension of the second dot and
@@ -676,6 +739,41 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
     %r = tt.dot %c, %arg2, %cst_1 {inputPrecision = 0 : i32, maxNumImpreciseAcc = 0 : i32} :
       tensor<4x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>> * tensor<32x512xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> -> tensor<4x512xf32, #blocked1>
     tt.return %r : tensor<4x512xf32, #blocked1>
+  }
+}
+
+// -----
+
+// COM: The MLA decode chain (#8125) with Q.K^T issued one tile ahead and carried to the next iteration: the
+// COM: producer still finds its too-wide consumer and goes along N with it.
+// CHECK-DAG: #[[$QK_LC:.+]] = #ttig.dpas<{{.*}}warpsPerCTA = [1, 4]{{.*}}>
+// CHECK-DAG: #[[$PV_LC:.+]] = #ttig.dpas<{{.*}}warpsPerCTA = [1, 4]{{.*}}>
+// CHECK-NOT: #ttig.dpas
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, "ttig.support_subgroup_matrix_multiply_accumulate"} {
+  // CHECK-LABEL: chained_dot_decode_mla_loop_carried
+  tt.func public @chained_dot_decode_mla_loop_carried(
+    %q: tensor<4x512xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>,
+    %k: tensor<512x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>,
+    %v: tensor<32x512xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>,
+    %n: i32) -> tensor<4x512xf32, #blocked1> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %cst_0 = arith.constant dense<0.000000e+00> : tensor<4x32xf32, #blocked>
+    %cst_1 = arith.constant dense<0.000000e+00> : tensor<4x512xf32, #blocked1>
+    %res:2 = scf.for %i = %c0 to %n step %c1 iter_args(%qk = %cst_0, %acc = %cst_1) -> (tensor<4x32xf32, #blocked>, tensor<4x512xf32, #blocked1>) : i32 {
+      // CHECK: tt.dot {{.*}} -> tensor<4x32xf32, #[[$QK_LC]]>
+      %qk_next = tt.dot %q, %k, %cst_0 {inputPrecision = 0 : i32, maxNumImpreciseAcc = 0 : i32} :
+        tensor<4x512xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<512x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<4x32xf32, #blocked>
+      %t = arith.truncf %qk : tensor<4x32xf32, #blocked> to tensor<4x32xbf16, #blocked>
+      %c = ttg.convert_layout %t : tensor<4x32xbf16, #blocked> -> tensor<4x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>>
+      // CHECK: tt.dot {{.*}} -> tensor<4x512xf32, #[[$PV_LC]]>
+      %acc_next = tt.dot %c, %v, %acc {inputPrecision = 0 : i32, maxNumImpreciseAcc = 0 : i32} :
+        tensor<4x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>> * tensor<32x512xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> -> tensor<4x512xf32, #blocked1>
+      scf.yield %qk_next, %acc_next : tensor<4x32xf32, #blocked>, tensor<4x512xf32, #blocked1>
+    }
+    tt.return %res#1 : tensor<4x512xf32, #blocked1>
   }
 }
 

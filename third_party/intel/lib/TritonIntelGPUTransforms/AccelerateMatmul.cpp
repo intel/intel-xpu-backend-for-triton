@@ -85,21 +85,82 @@ unsigned getOpsPerChannel(Type elemType, bool supportsFP8) {
 }
 
 SetVector<Operation *> getChainedDotOps(Value operand) {
-  auto filter = [&operand](Operation *op) {
-    return op->getParentRegion() == operand.getParentRegion();
+  Region *region = operand.getParentRegion();
+  BackwardSliceOptions options;
+  options.filter = [region](Operation *op) {
+    return op->getParentRegion() == region;
   };
   SetVector<Operation *> slice;
-  if (getBackwardSlice(operand, &slice, {filter}).succeeded()) {
-    SetVector<Operation *> dotOps;
-    for (Operation *op : slice) {
-      if (isa<tt::DotOp, tt::DotScaledOp>(op)) {
-        dotOps.insert(op);
+  if (getBackwardSlice(operand, &slice, options).failed()) {
+    LDBG("getBackwardSlice failed for operand: " << operand);
+    return {};
+  }
+  // A value carried by the enclosing scf.for comes from the previous
+  // iteration's yield: follow it, so that a dot fed by an earlier iteration's
+  // dot (a software-pipelined attention loop) is still seen as chained.
+  if (auto forOp = dyn_cast_or_null<scf::ForOp>(region->getParentOp())) {
+    options.inclusive = true;
+    DenseSet<Value> followed;
+    for (bool changed = true; changed;) {
+      changed = false;
+      // The slice leaves out the op that defines `operand`: scan its operands
+      // too.
+      SmallVector<Value> uses{operand};
+      if (Operation *def = operand.getDefiningOp())
+        llvm::append_range(uses, def->getOperands());
+      for (Operation *op : slice)
+        llvm::append_range(uses, op->getOperands());
+      for (Value v : uses) {
+        auto arg = dyn_cast<BlockArgument>(v);
+        if (!arg || arg.getOwner() != forOp.getBody())
+          continue;
+        OpOperand *yielded = forOp.getTiedLoopYieldedValue(arg);
+        if (!yielded || !followed.insert(arg).second)
+          continue;
+        if (getBackwardSlice(yielded->get(), &slice, options).failed())
+          return {};
+        changed = true;
       }
     }
-    return dotOps;
   }
-  LDBG("getBackwardSlice failed for operand: " << operand);
-  return {};
+  SetVector<Operation *> dotOps;
+  for (Operation *op : slice) {
+    if (isa<tt::DotOp, tt::DotScaledOp>(op)) {
+      dotOps.insert(op);
+    }
+  }
+  return dotOps;
+}
+
+/// The ops in the region of \p dotOp that use its result, as by
+/// getForwardSlice. Through the values the enclosing scf.for yields, the slice
+/// goes on into the next iteration, as getChainedDotOps does backwards.
+SetVector<Operation *> getChainedForwardSlice(Operation *dotOp) {
+  Region *region = dotOp->getParentRegion();
+  ForwardSliceOptions options;
+  options.filter = [region](Operation *op) {
+    return op->getParentRegion() == region;
+  };
+  SetVector<Operation *> slice;
+  getForwardSlice(dotOp, &slice, options);
+  auto forOp = dyn_cast<scf::ForOp>(dotOp->getParentOp());
+  if (!forOp)
+    return slice;
+  Operation *yield = forOp.getBody()->getTerminator();
+  DenseSet<unsigned> followed;
+  for (bool changed = true; changed && slice.contains(yield);) {
+    changed = false;
+    for (OpOperand &yielded : yield->getOpOperands()) {
+      Operation *def = yielded.get().getDefiningOp();
+      if (!def || (def != dotOp && !slice.contains(def)) ||
+          !followed.insert(yielded.getOperandNumber()).second)
+        continue;
+      getForwardSlice(forOp.getRegionIterArg(yielded.getOperandNumber()),
+                      &slice, options);
+      changed = true;
+    }
+  }
+  return slice;
 }
 
 std::pair<Value, Value> getDotOperands(Operation *dotOp) {
@@ -175,20 +236,16 @@ ChainedDotKind computeChainedDotKind(Operation *dotOp,
   if (auto it = cache.find(dotOp); it != cache.end())
     return it->second;
 
+  // Loop-carried chains can be cyclic: mark the dot before recursing, so that
+  // re-entering it reads NoChained instead of recursing forever.
+  cache.try_emplace(dotOp, ChainedDotKind::NoChained);
   ChainedDotKind dotChainedType = computeChainedDotKindFromSlices(dotOp, cache);
-  // Recursion computeChainedDotKind -> computeChainedDotKindFromSlices ->
-  // computeChainedDotKind is bounded by the backward-slice. No re-entering of
-  // DotOp. DotOp output cannot be used by same DotOp.
-  cache.try_emplace(dotOp, dotChainedType);
+  cache[dotOp] = dotChainedType;
   return dotChainedType;
 }
 
 ChainedDotKind computeChainedDotKindFromSlices(Operation *dotOp,
                                                ChainedDotKindMap &cache) {
-  auto filter = [&dotOp](Operation *op) {
-    return op->getParentRegion() == dotOp->getParentRegion();
-  };
-
   auto [operandA, operandB] = getDotOperands(dotOp);
 
   auto chainedDotOpsA = getChainedDotOps(operandA);
@@ -211,9 +268,7 @@ ChainedDotKind computeChainedDotKindFromSlices(Operation *dotOp,
         updateChainedDotFlags(chainedDotOpsB))
       return ChainedDotKind::ChainedMixedAB;
 
-    SetVector<Operation *> forwardSlice;
-    getForwardSlice(dotOp, &forwardSlice, {filter});
-    for (Operation *forwardOp : forwardSlice) {
+    for (Operation *forwardOp : getChainedForwardSlice(dotOp)) {
       if (!isa<tt::DotOp, tt::DotScaledOp>(forwardOp))
         continue;
 
@@ -710,13 +765,8 @@ private:
 
   /// Dots whose A operand is computed from this dot.
   static SmallVector<Operation *> getConsumersAlongA(Operation *dotOp) {
-    auto filter = [&dotOp](Operation *op) {
-      return op->getParentRegion() == dotOp->getParentRegion();
-    };
-    SetVector<Operation *> forwardSlice;
-    getForwardSlice(dotOp, &forwardSlice, {filter});
     SmallVector<Operation *> consumers;
-    for (Operation *op : forwardSlice)
+    for (Operation *op : getChainedForwardSlice(dotOp))
       if (isa<tt::DotOp, tt::DotScaledOp>(op) &&
           getChainedDotOps(getDotOperands(op).first).contains(dotOp))
         consumers.push_back(op);
