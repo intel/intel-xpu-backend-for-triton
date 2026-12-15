@@ -3,26 +3,55 @@
 Nightly benchmark regression monitoring for Triton benchmark results. It reads measurements, aggregates them
 into one point per night, and gates each series against its own recent history.
 
-## Install
+## Install and run
 
 ```
 pip install -e benchmarks/benchmark_monitor
+python -m benchmark_monitor --artifacts DIR --catalog ci-catalog.yaml --scope ci-b580-micro --as-of 2026-11-16 --format md
 ```
 
-Runtime dependency: `pyyaml`. Python 3.11 or newer.
+`DIR` is searched recursively for `*-report.csv` files (wide or long format), for example the unzipped
+`benchmark-reports-triton` artifact of a `triton-benchmarks.yml` run. A scope selects reports by `tags`, and the
+shipped `nightly-b580-micro` scope selects `client`. The benchmark workflows tag their runs `ci` (scheduled),
+`pr-<n>` or `test`, so for those artifacts use a catalog with a scope on the tag you want: copy
+`benchmark_monitor/catalog/default.yaml` to `ci-catalog.yaml` and add this line under `scopes:`
+
+```
+  ci-b580-micro: {source: micro, platform: b580, tags: [ci], benchmarks: ["*"]}
+```
+
+Other flags: `--format md|json`, `--out PATH`, `--history-days N` (calendar days read before `--as-of`; default 3 x the largest
+catalog window, 0 = all history, negative is rejected; the gate's `window` counts points, so gaps need a wider span) and
+`--catalog PATH` (default: the shipped catalog). A file that is not a known report format, lacks an identity column
+(`benchmark` and `params` for wide, `benchmark`, `run_uuid` and `value_name` for long) or has rows with an unparsable timestamp is
+skipped in whole or in part and listed under the report's warnings.
+
+Exit codes: 0 whenever a report is written, regressions included (read the report, not the exit code, to find
+regressions); 2 for a bad argument, catalog or unreadable report (`error: ...` on stderr).
+
+Timestamps without a UTC offset are read as UTC. Both report writers stamp local `datetime.now()`, so a runner whose
+clock is not UTC shifts which night its runs land in.
+
+Runtime dependency: `pyyaml`; Python 3.11 or newer.
 
 ## The catalog
 
-`benchmark_monitor/catalog/default.yaml` is the single place that says what is monitored and how strictly:
+`benchmark_monitor/catalog/default.yaml` says what is monitored and how strictly:
 
-- `defaults`, `families` (benchmark-name globs), `benchmarks` (exact names) and `platforms` set the gate thresholds. They are
-  resolved in that order; within `families` the first match in declaration order wins.
-- `metrics` declares every metric the monitor may see and whether higher is better. A metric with `gate: false`
-  is recorded but never gated. A metric that is not declared is an error, never a guess.
+- `defaults`, `families` (benchmark-name globs), `benchmarks` (exact names) and `platforms` set the gate thresholds, resolved in
+  that order. Within `families` the first match in declaration order wins.
+- `metrics` declares every metric the monitor may see and whether higher is better. `gate: false` records a
+  metric without gating it. `signed: true` marks a metric whose zero and negative values are real
+  (`ns_per_arg`, a difference of two timings); for every other metric a value <= 0 is an absent placeholder and is dropped. An undeclared metric is skipped with one warning, never guessed.
 - `scopes` choose the series to monitor (source, platform, tags, benchmark globs).
 
 `catalog/schema.json` describes the file for editors. A site can add platforms, scopes and `importance` through overlays, but an
 overlay cannot change thresholds.
+
+## Sources
+
+Anything that yields `Observation` objects for a scope and a date range can feed the monitor, for example a
+database-backed source: implement the `Source` protocol in `benchmark_monitor.source`.
 
 ## Tests
 
