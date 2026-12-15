@@ -1995,16 +1995,14 @@ static bool isExpensiveMathOp(Operation *op) {
              math::SqrtOp, math::RsqrtOp, math::ErfOp, math::CbrtOp>(op);
 }
 
-static int64_t getByteCount(Value result, int64_t minElementCount = 0,
+static int64_t getByteCount(RankedTensorType tensorTy,
+                            int64_t minElementCount = 0,
                             int64_t minBitWidth = 0) {
-  int64_t elementCount = 0;
+  int64_t elementCount = tensorTy.getNumElements();
   int64_t dtypeBitWidth = 0;
-  if (auto tensorTy = dyn_cast<RankedTensorType>(result.getType())) {
-    elementCount = tensorTy.getNumElements();
-    auto elemType = tensorTy.getElementType();
-    if (!isa<tt::PointerType>(elemType)) {
-      dtypeBitWidth = getIntOrFloatOrPtrBitWidth(elemType);
-    }
+  auto elemType = tensorTy.getElementType();
+  if (!isa<tt::PointerType>(elemType)) {
+    dtypeBitWidth = getIntOrFloatOrPtrBitWidth(elemType);
   }
   if (elementCount < minElementCount) {
     elementCount = minElementCount;
@@ -2015,6 +2013,15 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
   return (elementCount * dtypeBitWidth) >> 3;
 }
 
+static int64_t getByteCount(Value result, int64_t minElementCount = 0,
+                            int64_t minBitWidth = 0) {
+  if (auto tensorTy = dyn_cast<RankedTensorType>(result.getType()))
+    return getByteCount(tensorTy, minElementCount, minBitWidth);
+  return (std::max<int64_t>(minElementCount, 0) *
+          std::max<int64_t>(minBitWidth, 0)) >>
+         3;
+}
+
 // Cost per byte of a sub-group shuffle convert, relative to load (8) / arith
 // (1) / SLM (96). Set by cost-model reasoning: a shuffle is a small multiple
 // of a register move, far below an SLM round-trip. No current representative
@@ -2023,14 +2030,15 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
 // (#7731).
 static constexpr int64_t SHUFFLE_RATE = 2;
 
-/// Compute the cost of a ConvertLayoutOp with source \p convertSrc producing a
-/// tensor with encoding \p resultEncoding. \p convertCostCache is a pass-level
-/// memoization cache keyed by (srcType, resultEncoding); the cost is a pure
-/// function of these two values so it is always safe to reuse a cached result.
+/// Compute the cost of a ConvertLayoutOp from a tensor of type \p srcType
+/// (placed in the region of \p scope) producing a tensor with encoding
+/// \p resultEncoding. \p convertCostCache is a pass-level memoization cache
+/// keyed by (srcType, resultEncoding); the cost is a pure function of these two
+/// values so it is always safe to reuse a cached result. The cost depends on
+/// the direction of the convert, so price the convert that is built.
 static int64_t getConvertCost(
-    Value convertSrc, Attribute resultEncoding,
+    RankedTensorType srcType, Attribute resultEncoding, Operation *scope,
     DenseMap<std::pair<Type, Attribute>, int64_t> &convertCostCache) {
-  auto srcType = cast<RankedTensorType>(convertSrc.getType());
   // Consult the pass-level cache before doing any layout computation.
   std::pair<Type, Attribute> cacheKey{srcType, resultEncoding};
   if (auto it = convertCostCache.find(cacheKey); it != convertCostCache.end())
@@ -2053,11 +2061,9 @@ static int64_t getConvertCost(
   // convert look worth removing and drive over-rematerialization (the `>=`
   // gate in isRematBeneficial; cf. @reduce_cvt2).
   if (!reordersRegisters &&
-      ttgi::cvtIsSubGroupShuffle(
-          srcType, resultType,
-          ttgi::isLTS(convertSrc.getParentRegion()->getParentOp()))) {
+      ttgi::cvtIsSubGroupShuffle(srcType, resultType, ttgi::isLTS(scope))) {
     int64_t shuffleBytes =
-        getByteCount(convertSrc, /*minElementCount=*/1, /*minBitWidth=*/32);
+        getByteCount(srcType, /*minElementCount=*/1, /*minBitWidth=*/32);
     cost = SHUFFLE_RATE * shuffleBytes;
   } else {
     // The minimum element count models the SLM round-trip granularity (one
@@ -2069,7 +2075,7 @@ static int64_t getConvertCost(
     // (#7540). The minimum bit width still applies, as sub-word values occupy a
     // full register.
     int64_t minElementCount = reordersRegisters ? 0 : 32;
-    int64_t convertLayoutBytes = getByteCount(convertSrc, minElementCount, 32);
+    int64_t convertLayoutBytes = getByteCount(srcType, minElementCount, 32);
     // 32 × bytes × 3 = 96 × bytes is a coarse model for the SLM round-trip
     // rate (one load + one store through shared memory, plus synchronisation
     // barrier). The 32× base factor and ×3 multiplier should be refined with
@@ -2081,9 +2087,20 @@ static int64_t getConvertCost(
   return cost;
 }
 
+static int64_t getConvertCost(
+    Value convertSrc, Attribute resultEncoding,
+    DenseMap<std::pair<Type, Attribute>, int64_t> &convertCostCache) {
+  return getConvertCost(
+      cast<RankedTensorType>(convertSrc.getType()), resultEncoding,
+      convertSrc.getParentRegion()->getParentOp(), convertCostCache);
+}
+
 /// Compute the set of values in \p slice that are transitively used outside
 /// the slice (excluding uses by \p convertOp). Values used only within the
-/// slice are "slice-only" and don't contribute to rematerialization cost.
+/// slice are "slice-only" and don't contribute to rematerialization cost. The
+/// outside uses of the values in \p movedBoundary, if given, are not counted:
+/// the caller redirects them to a convert of the new value (see
+/// getMovableBoundary), so they keep nothing of the old slice alive.
 static SetVector<Value>
 getNonSliceOnlyValues(const SetVector<Value> &slice,
                       ttg::ConvertLayoutOp convertOp,
@@ -2134,11 +2151,65 @@ static unsigned getCostFactor(Value result, Attribute rematEncoding) {
   return std::max(1u, newElemsPerThread / oldElemsPerThread);
 }
 
+/// Whether \p load, relabeled to the encoding \p layout gives it, still lowers
+/// to a 2D block load. This is the layout-dependent part of the check
+/// LowerTo2DBlockLoad makes, so that the two cannot drift apart: a load whose
+/// only user is a tt.trans of the inner two dims folds into a transposed 2D
+/// block load, whatever the row-major tile check says of the load itself.
+static bool lowersTo2DBlockLoad(tt::DescriptorLoadOp load,
+                                const DenseMap<Value, Attribute> &layout) {
+  auto loadTy = cast<RankedTensorType>(load.getType());
+  if (auto it = layout.find(load.getResult()); it != layout.end())
+    loadTy = loadTy.cloneWithEncoding(it->second);
+  if (load->hasOneUse())
+    if (auto trans = dyn_cast<tt::TransOp>(*load->getUsers().begin());
+        trans && ttgi::isInnerDimsTranspose(trans.getOrder()))
+      if (auto it = layout.find(trans.getResult()); it != layout.end()) {
+        auto transTy = trans.getType().cloneWithEncoding(it->second);
+        if (ttgi::isDescriptorLoadTileLowerable(load, transTy,
+                                                /*transposed=*/true))
+          return true;
+      }
+  return ttgi::isDescriptorLoadTileLowerable(load, loadTy);
+}
+
+/// The work a relabeled tt.reduce adds when its operand moves to the encoding
+/// \p layout gives it: the reduction along the axis is priced like the one
+/// isRematBeneficial charges for a duplicated reduce (lanes, plus the warps
+/// that exchange through SLM at the SLM rate), and only the increase over the
+/// old layout counts.
+static int64_t
+getRelabeledReduceCost(tt::ReduceOp reduce,
+                       const DenseMap<Value, Attribute> &layout) {
+  Value src = reduce.getOperands().front();
+  auto it = layout.find(src);
+  if (it == layout.end())
+    return 0;
+  auto srcTy = cast<RankedTensorType>(src.getType());
+  unsigned axis = reduce.getAxis();
+  auto cost = [&](Attribute encoding) {
+    return int64_t(ttg::getThreadsPerWarp(encoding, srcTy.getShape())[axis]) +
+           8 * int64_t(ttg::getWarpsPerCTA(encoding, srcTy.getShape())[axis]);
+  };
+  return std::max<int64_t>(0, cost(it->second) - cost(srcTy.getEncoding()));
+}
+
 /// Determine whether rematerializing \p slice into the encodings in \p layout
 /// is beneficial given that it will eliminate \p convertOp. \p newCvtCost is
 /// the cost the caller adds on top of what is priced here: the new convert ops
 /// it creates, and any other work the relabeled slice does that this function
 /// does not see (it prices a load only when the load is duplicated).
+///
+/// \p movedBoundary, if given, is the set of values the caller moves instead
+/// of cloning (see getMovableBoundary): their outside uses keep none of the
+/// old slice alive, so nothing is duplicated and the slice-only work is
+/// priced as relabeled, including the reductions whose layout changes.
+///
+/// A duplicated 2D block I/O descriptor load that would lower to a gather in
+/// its new layout is never worth cloning (issue #9092), whatever the cost.
+/// Then the function returns false, and sets \p vetoedGatherLoad (if given)
+/// to whether the cost model alone would have accepted: the only case in which
+/// the caller may move the slice instead.
 static bool isRematBeneficial(
     ttg::ConvertLayoutOp convertOp, const SetVector<Value> &slice,
     const DenseMap<Value, Attribute> &layout, int64_t newCvtCost,
@@ -2181,6 +2252,12 @@ static bool isRematBeneficial(
       continue;
     }
 
+    // A moved reduce is not duplicated, but it runs in the new layout, which
+    // may split its axis across more lanes or warps.
+    if (movedBoundary)
+      if (auto reduceOp = dyn_cast<tt::ReduceOp>(op))
+        rematerialisationCost += getRelabeledReduceCost(reduceOp, layout);
+
     // If all of the results of the op are only used within the slice, when we
     // rematerialise, this operation does not get duplicated so it does not
     // contribute to our cost model.
@@ -2188,30 +2265,20 @@ static bool isRematBeneficial(
       continue;
 
     // `block_io` makes a load look free to canBeRemat because a 2D block
-    // message would be shared with the original. When the new layout does not
-    // pass the 2D block tile validation the clone lowers to a gather and reads
-    // the tile a second time (issue #9092): keep the convert instead.
+    // message would be shared with the original. When the load would lower to
+    // a gather in its new layout, the clone reads the tile a second time
+    // (issue #9092). It is vetoed here and not in isExpensiveLoadOrStore,
+    // which would anchor the load for every other user too: that regressed
+    // loads whose rematerialization is free of duplication. The load is still
+    // priced as the old model priced it, so that the caller can tell whether
+    // the veto is what stands in the way.
     if (auto descLoad = dyn_cast<tt::DescriptorLoadOp>(op);
-        descLoad &&
-        op->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName())) {
-      Value result = descLoad.getResult();
-      auto loadTy = cast<RankedTensorType>(result.getType());
-      auto it = layout.find(result);
-      if (it != layout.end())
-        loadTy = loadTy.cloneWithEncoding(it->second);
-      auto enc = dyn_cast_if_present<ttg::DistributedEncodingTrait>(
-          loadTy.getEncoding());
-      unsigned rank = loadTy.getRank();
-      if (enc && rank >= 2 &&
-          !ttgi::validate2DBlockLoadTile(
-              enc.toLinearLayout(loadTy.getShape()), rank - 1,
-              loadTy.getElementTypeBitWidth(), loadTy,
-              op->hasAttr(
-                  ttgi::TritonIntelGPUDialect::getOneMatrixPerLoadAttrName()),
-              /*maskAxisInfo=*/nullptr, /*innerRowDimOnly=*/true)) {
-        duplicatesGatherLoad = true;
-        continue;
-      }
+        descLoad && descLoad.getType().getRank() >= 2 &&
+        op->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName()) &&
+        !lowersTo2DBlockLoad(descLoad, layout)) {
+      duplicatesGatherLoad = true;
+      rematerialisationCost += 8 * getByteCount(descLoad.getResult());
+      continue;
     }
 
     if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp,
@@ -2291,12 +2358,16 @@ static bool rematDegradesLoad(const SetVector<Value> &slice,
   return false;
 }
 
-/// Collect the values of \p slice that are used outside it, when those are all
-/// small enough to convert back to their own layout for a few cents, so that
+/// Collect the values of \p slice that are used outside it (the boundary), if
+/// they are all small enough to be converted back to their own layout, so that
 /// the slice can be moved to the new layout rather than cloned next to the old
-/// one (\p cost receives what the converts cost). Returns false when the slice
-/// cannot be moved: it has control flow or an already rematerialized value, or
-/// a value that leaves it is too large (or the whole result is unused).
+/// one: the caller builds a convert of each boundary value from its new layout
+/// to its old one for the outside users, and the old slice dies. \p cost
+/// receives the price of those converts. Returns false when the slice cannot be
+/// moved: it has control flow, a block argument or an already rematerialized
+/// value, a boundary value is larger than 1 KiB, the source of \p convertOp is
+/// itself on the boundary (the move would only swap the convert for its
+/// inverse), or nothing leaves the slice.
 static bool getMovableBoundary(
     const SetVector<Value> &slice, const DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
@@ -2310,9 +2381,8 @@ static bool getMovableBoundary(
   SetVector<Operation *> sliceOps;
   for (Value v : slice) {
     Operation *op = v.getDefiningOp();
-    if (!op || op->getNumRegions() != 0 && !isa<tt::ReduceOp>(op))
-      return false;
-    if (isa<scf::SCFDialect>(op->getDialect()))
+    // Regions are control flow, except the combiner of a reduce.
+    if (!op || (op->getNumRegions() != 0 && !isa<tt::ReduceOp>(op)))
       return false;
     sliceOps.insert(op);
   }
@@ -2322,10 +2392,19 @@ static bool getMovableBoundary(
     });
     if (!usedOutside)
       continue;
-    if (getByteCount(v) > MaxBoundaryBytes || !layout.lookup(v))
+    if (v == convertOp.getSrc())
       return false;
+    // The same minimum bit width as the price of the convert, so that a tensor
+    // of pointers counts as the 32-bit elements it is converted as.
+    if (getByteCount(v, /*minElementCount=*/0, /*minBitWidth=*/32) >
+        MaxBoundaryBytes)
+      return false;
+    // Price the convert that is built: from the new layout to the old one.
+    auto oldTy = cast<RankedTensorType>(v.getType());
+    cost += getConvertCost(
+        oldTy.cloneWithEncoding(layout.lookup(v)), oldTy.getEncoding(),
+        v.getParentRegion()->getParentOp(), convertCostCache);
     boundary.insert(v);
-    cost += getConvertCost(v, layout.lookup(v), convertCostCache);
   }
   return !boundary.empty();
 }
@@ -2408,11 +2487,11 @@ void LayoutRematerialization::backwardRematerialization(
   if (!isRematBeneficial(convertOp, slice, layout, /*newCvtCost=*/0,
                          convertCostCache, /*movedBoundary=*/nullptr,
                          &vetoedGatherLoad)) {
-    // Only where cloning was ruled out because it would duplicate a gather
-    // load (otherwise the cost model has already weighed the convert and
-    // found it cheaper): the slice may still move. When only small values
-    // leave it, convert those back to their old layout and let the old slice
-    // die instead of keeping it next to the new one.
+    // Only where the cost model would have cloned the slice but for the gather
+    // load it duplicates (otherwise it has already weighed the convert and
+    // found it cheaper, and nothing changes): the slice may still move. When
+    // only small values leave it, convert those back to their old layout and
+    // let the old slice die instead of keeping it next to the new one.
     int64_t boundaryCost = 0;
     if (!vetoedGatherLoad ||
         !getMovableBoundary(slice, layout, existingRemats, convertOp,

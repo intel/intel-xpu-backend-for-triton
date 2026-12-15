@@ -1060,32 +1060,13 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
   return true;
 }
 
-bool isDescriptorLoadLowerableTo2DBlock(
-    triton::DescriptorLoadOp op, RankedTensorType tensorTy,
-    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
+bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
+                                   RankedTensorType tensorTy, bool transposed) {
   if (!isBlockIOEligible(op, tensorTy))
     return false;
 
   unsigned rank = tensorTy.getRank();
   unsigned elemSizeInBits = tensorTy.getElementTypeBitWidth();
-
-  // Find all MakeTensorDescOps that could define this descriptor.
-  Value desc = op.getDesc();
-  triton::intel::DescriptorDefinitions defs =
-      triton::intel::findDescriptorDefinitions(desc);
-  if (defs.empty()) {
-    LDBG("Could not find MakeTensorDescOp for: " << *op);
-    return false;
-  }
-
-  if (!defs.consistentPadding()) {
-    LDBG("Inconsistent padding across descriptor candidates for: " << *op);
-    return false;
-  }
-
-  auto descType = cast<triton::TensorDescType>(desc.getType());
-  unsigned descRank = descType.getBlockType().getRank();
-  assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
   // Validate that tile computation will succeed during LLVM lowering.
   bool oneMatrixPerLoadForBT =
@@ -1121,6 +1102,48 @@ bool isDescriptorLoadLowerableTo2DBlock(
       return false;
     }
   }
+
+  return true;
+}
+
+bool isDescriptorLoadLowerableTo2DBlock(
+    triton::DescriptorLoadOp op, RankedTensorType tensorTy,
+    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
+  if (!isDescriptorLoadTileLowerable(op, tensorTy, transposed))
+    return false;
+
+  unsigned rank = tensorTy.getRank();
+  unsigned elemSizeInBits = tensorTy.getElementTypeBitWidth();
+
+  // Find all MakeTensorDescOps that could define this descriptor.
+  Value desc = op.getDesc();
+  triton::intel::DescriptorDefinitions defs =
+      triton::intel::findDescriptorDefinitions(desc);
+  if (defs.empty()) {
+    LDBG("Could not find MakeTensorDescOp for: " << *op);
+    return false;
+  }
+
+  if (!defs.consistentPadding()) {
+    LDBG("Inconsistent padding across descriptor candidates for: " << *op);
+    return false;
+  }
+
+  auto descType = cast<triton::TensorDescType>(desc.getType());
+  unsigned descRank = descType.getBlockType().getRank();
+  assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
+
+  // The tile checks passed, so the layout is a distributed encoding.
+  bool oneMatrixPerLoadForBT =
+      op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
+  unsigned contiguousDim = transposed ? rank - 2 : rank - 1;
+  LinearLayout llEncoding =
+      cast<triton::gpu::DistributedEncodingTrait>(tensorTy.getEncoding())
+          .toLinearLayout(tensorTy.getShape());
+  BlockIOTileSizeInfo sizeInfo =
+      getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
+                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
+                             /*innerRowDimOnly=*/true);
 
   AxisInfo *colInfo =
       axisInfoAnalysis.getAxisInfo(op.getIndices()[descRank - 1]);

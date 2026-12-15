@@ -156,6 +156,17 @@ bool isBlockIOEligible(OpTy loadOp, RankedTensorType tensorTy) {
   return isBlockIOEligible(loadOp.getOperation(), tensorTy);
 }
 
+/// Return true if the tile of \p op, loaded as \p tensorTy, passes the 2D block
+/// I/O checks that need no descriptor definition or axis info: the load is
+/// block I/O eligible, its layout passes the tile validation, and the tile uses
+/// only the inner two dims. This is the layout-dependent part of
+/// isDescriptorLoadLowerableTo2DBlock, for callers that must decide whether a
+/// load would lower to a 2D block load in a layout it does not have yet.
+/// \p transposed is as for isDescriptorLoadLowerableTo2DBlock.
+bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
+                                   RankedTensorType tensorTy,
+                                   bool transposed = false);
+
 /// Return true if LowerTo2DBlockLoad would rewrite \p op to ttig.2d_block_load
 /// with result type \p tensorTy, which may differ from op.getType(). Emits no
 /// diagnostics and skips the 16-byte pitch check, which the pass reports as an
