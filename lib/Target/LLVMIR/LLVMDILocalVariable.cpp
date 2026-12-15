@@ -2,6 +2,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Support/LLVM.h"
@@ -53,10 +54,18 @@ static bool isIntermediateOfNamedValue(Value value, NameLoc nameLoc) {
   auto [name, file, line] = getVariableKey(nameLoc);
   SmallVector<Value> worklist{value};
   while (!worklist.empty()) {
-    for (Operation *user : worklist.pop_back_val().getUsers()) {
+    for (OpOperand &use : worklist.pop_back_val().getUses()) {
+      Operation *user = use.getOwner();
       if (isa<UnrealizedConversionCastOp>(user)) {
         llvm::append_range(worklist, user->getResults());
         continue;
+      }
+      if (auto branch = dyn_cast<BranchOpInterface>(user)) {
+        std::optional<BlockArgument> arg =
+            branch.getSuccessorBlockArgument(use.getOperandNumber());
+        NameLoc argLoc = arg ? getStatementNameLoc(arg->getLoc()) : NameLoc();
+        if (argLoc && argLoc.getName() == name)
+          continue;
       }
       NameLoc userLoc = getStatementNameLoc(user->getLoc());
       if (!userLoc)
@@ -409,8 +418,7 @@ struct LLVMDILocalVariablePass
         // (e.g., from external function declarations for GPU builtins).
         assert((inTy.isIntOrFloat() || isa<mlir::VectorType>(inTy)) &&
                "Expected scalar or vector types");
-        // A bool argument is widened like other bools (see `widenBool`).
-        LLVM::DITypeAttr tyAttr = convertValueType(context, inTy);
+        LLVM::DITypeAttr tyAttr = convertType(context, inTy);
         types.push_back(tyAttr);
       }
     }
@@ -462,10 +470,13 @@ struct LLVMDILocalVariablePass
     // isRecSelf=true placeholder (these are nested inside the definition and
     // resolved during translation).
     unsigned resNum = funcOp.getNumResults() ? funcOp.getNumResults() : 1;
+    SmallVector<Type> sigTypes(funcOp.getResultTypes());
+    sigTypes.resize(resNum);
+    llvm::append_range(sigTypes, funcOp.getArgumentTypes());
     SmallVector<LLVM::DITypeAttr> argTypeAttrs(subroutineTypeAttr.getTypes());
-    for (auto [argIdx, argTy] : llvm::enumerate(funcOp.getArgumentTypes()))
-      if (argTy.isInteger(1) && resNum + argIdx < argTypeAttrs.size())
-        argTypeAttrs[resNum + argIdx] = convertValueType(context, argTy);
+    for (auto [idx, ty] : llvm::enumerate(sigTypes))
+      if (ty && ty.isInteger(1) && idx < argTypeAttrs.size())
+        argTypeAttrs[idx] = convertValueType(context, ty);
     subroutineTypeAttr = LLVM::DISubroutineTypeAttr::get(
         context, subroutineTypeAttr.getCallingConvention(), argTypeAttrs);
 

@@ -480,3 +480,104 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     llvm.return
   } loc(#loc)
 }
+
+// -----
+
+// COM: A loop takes the name of its loop-carried variable (`acc`), so the
+// COM: branches and the induction variable update lowered from it carry `acc`
+// COM: with the line of the loop. The loop body's `acc` is passed to the block
+// COM: argument `acc` and is described; the loop's own values are not.
+#loc = loc("loop.py":1:0)
+#loc1 = loc("loop.py":2:0)
+#loc2 = loc("loop.py":3:0)
+#loc3 = loc("loop.py":4:0)
+#loc4 = loc("acc"(#loc1))
+#loc5 = loc("acc"(#loc2))
+#loc6 = loc("acc"(#loc3))
+#loc7 = loc("k"(#loc2))
+// CHECK-COUNT-1: name = "acc"
+// CHECK-NOT: name = "acc"
+// CHECK: llvm.func @loop_kernel
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @loop_kernel(%arg0: i32, %arg1: i32) {
+    // CHECK-NOT: llvm.intr.dbg.value
+    // CHECK: %[[ACC:.*]] = llvm.add %acc, %arg0
+    // CHECK-NEXT: llvm.intr.dbg.value #{{.*}} = %[[ACC]] : i32
+    // CHECK-NOT: llvm.intr.dbg.value
+    // CHECK: llvm.return
+    llvm.br ^bb1(%arg0, %arg1 : i32, i32) loc(#loc5)
+  ^bb1(%k: i32 loc(#loc7), %acc: i32 loc(#loc4)):
+    %0 = llvm.icmp "slt" %k, %arg1 : i32 loc(#loc5)
+    llvm.cond_br %0, ^bb2, ^bb3 loc(#loc5)
+  ^bb2:
+    %1 = llvm.add %acc, %arg0 : i32 loc(#loc6)
+    %2 = llvm.add %k, %arg0 : i32 loc(#loc5)
+    llvm.br ^bb1(%2, %1 : i32, i32) loc(#loc5)
+  ^bb3:
+    llvm.return
+  } loc(#loc)
+}
+
+// -----
+
+// COM: A tensor of bools is an array of bools in their storage size, with one
+// COM: zext per element.
+#loc = loc("bool_tensor.py":1:0)
+#loc1 = loc("bool_tensor.py":2:0)
+#loc2 = loc("m"(#loc1))
+// CHECK: #[[BOOL:di_basic_type[0-9]*]] = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "bool", sizeInBits = 8, encoding = DW_ATE_boolean>
+// CHECK: #[[ARRAY:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_array_type, {{.*}}baseType = #[[BOOL]], sizeInBits = 16, elements = #llvm.di_subrange<count = 2 : i64>>
+// CHECK: name = "m", {{.*}}type = #[[ARRAY]]>
+// CHECK: llvm.func @bool_tensor_kernel
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @bool_tensor_kernel(%arg0: i32, %arg1: i32) {
+    // CHECK: %[[M0:.*]] = llvm.zext %{{.*}} : i1 to i8
+    // CHECK-NEXT: llvm.intr.dbg.value #{{.*}} #llvm.di_expression<[DW_OP_LLVM_fragment(0, 8)]> = %[[M0]] : i8
+    // CHECK: %[[M1:.*]] = llvm.zext %{{.*}} : i1 to i8
+    // CHECK-NEXT: llvm.intr.dbg.value #{{.*}} #llvm.di_expression<[DW_OP_LLVM_fragment(8, 8)]> = %[[M1]] : i8
+    %0 = llvm.icmp "slt" %arg0, %arg1 : i32 loc(#loc2)
+    %1 = llvm.icmp "sgt" %arg0, %arg1 : i32 loc(#loc2)
+    %2 = llvm.mlir.undef : !llvm.struct<(i1, i1)> loc(#loc2)
+    %3 = llvm.insertvalue %0, %2[0] : !llvm.struct<(i1, i1)> loc(#loc2)
+    %4 = llvm.insertvalue %1, %3[1] : !llvm.struct<(i1, i1)> loc(#loc2)
+    llvm.return
+  } loc(#loc)
+}
+
+// -----
+
+// COM: A tensor of pointers is an array of pointers, sized from the data
+// COM: layout.
+#loc = loc("pointer_tensor.py":1:0)
+#loc1 = loc("pointer_tensor.py":2:0)
+#loc2 = loc("p"(#loc1))
+// CHECK: #[[PTR:di_derived_type[0-9]*]] = #llvm.di_derived_type<tag = DW_TAG_pointer_type, {{.*}}sizeInBits = 64
+// CHECK: #[[ARRAY:di_composite_type[0-9]*]] = #llvm.di_composite_type<tag = DW_TAG_array_type, {{.*}}baseType = #[[PTR]], sizeInBits = 128, elements = #llvm.di_subrange<count = 2 : i64>>
+// CHECK: name = "p", {{.*}}type = #[[ARRAY]]>
+// CHECK: llvm.func @pointer_tensor_kernel
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @pointer_tensor_kernel(%arg0: !llvm.ptr<1>, %arg1: !llvm.ptr<1>) {
+    // CHECK: llvm.intr.dbg.value #{{.*}} #llvm.di_expression<[DW_OP_LLVM_fragment(0, 64)]> = %arg0 : !llvm.ptr<1>
+    // CHECK: llvm.intr.dbg.value #{{.*}} #llvm.di_expression<[DW_OP_LLVM_fragment(64, 64)]> = %arg1 : !llvm.ptr<1>
+    %0 = llvm.mlir.undef : !llvm.struct<(ptr<1>, ptr<1>)> loc(#loc2)
+    %1 = llvm.insertvalue %arg0, %0[0] : !llvm.struct<(ptr<1>, ptr<1>)> loc(#loc2)
+    %2 = llvm.insertvalue %arg1, %1[1] : !llvm.struct<(ptr<1>, ptr<1>)> loc(#loc2)
+    llvm.return
+  } loc(#loc)
+}
+
+// -----
+
+// COM: A bool result is described in its storage size, like bool arguments.
+// COM: With no variables in the function, its aliases print after it.
+#loc = loc("bool_result.py":1:0)
+// CHECK: llvm.func @bool_result_func
+// CHECK: #[[BOOL:di_basic_type[0-9]*]] = #llvm.di_basic_type<tag = DW_TAG_base_type, name = "bool", sizeInBits = 8, encoding = DW_ATE_boolean>
+// CHECK: #[[SIG:di_subroutine_type[0-9]*]] = #llvm.di_subroutine_type<callingConvention = DW_CC_normal, types = #[[BOOL]], #{{.*}}, #{{.*}}>
+// CHECK: #llvm.di_subprogram<recId = {{[^,]*}}, id = {{.*}}name = "bool_result_func", {{.*}}type = #[[SIG]]
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  llvm.func @bool_result_func(%arg0: i32, %arg1: i32) -> i1 {
+    %0 = llvm.icmp "slt" %arg0, %arg1 : i32
+    llvm.return %0 : i1
+  } loc(#loc)
+}

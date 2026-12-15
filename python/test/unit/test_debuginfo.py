@@ -80,7 +80,12 @@ def tensor_variable_kernel(x_ptr, out_ptr, sum_ptr, n_elements, BLOCK_SIZE: tl.c
     tl.store(sum_ptr, total)
 
 
-@pytest.mark.skipif(not is_xpu(), reason="uses XPU sub-group sizes")
+def has_sub_group_size(size):
+    return is_xpu() and size in triton.runtime.driver.active.get_current_target().arch.get("sub_group_sizes", [])
+
+
+# A marker, not `pytest.skip()`: under TEST_UNSKIP, `pytest.skip()` does nothing (python/test/conftest.py).
+@pytest.mark.skipif(not has_sub_group_size(16), reason="needs an XPU with sub-group size 16")
 @pytest.mark.parametrize("elems_per_thread", [1, 16])
 def test_tensor_variable_debuginfo(elems_per_thread, device, monkeypatch):
     monkeypatch.setenv("LLVM_EXTRACT_DI_LOCAL_VARIABLES", "1")
@@ -88,9 +93,6 @@ def test_tensor_variable_debuginfo(elems_per_thread, device, monkeypatch):
     monkeypatch.setenv("TRITON_DISABLE_LINE_INFO", "0")
     # GPUTarget.warp_size is a fixed 32 on XPU, so pass the sub-group size explicitly.
     num_warps, warp_size = 4, 16
-    sizes = triton.runtime.driver.active.get_current_target().arch.get("sub_group_sizes", [])
-    if warp_size not in sizes:
-        pytest.skip("sub-group size 16 is not supported")
     block = elems_per_thread * num_warps * warp_size
     x = torch.rand(block, device=device)
     out = torch.empty_like(x)
