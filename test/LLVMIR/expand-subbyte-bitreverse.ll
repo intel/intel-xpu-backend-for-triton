@@ -24,6 +24,20 @@ define i3 @bitrev_i3(i3 %x) {
   ret i3 %r
 }
 
+; i1 is widened too: SPIR-V has no OpBitReverse on OpTypeBool, and -O3 keeps
+; `bitreverse.i1`.
+; CHECK-LABEL: @bitrev_i1
+define i1 @bitrev_i1(i1 %x) {
+; CHECK-NOT: call i1 @llvm.bitreverse.i1
+; CHECK:     [[ZEXT:%.*]] = zext i1 %x to i32
+; CHECK:     [[REV:%.*]]  = call i32 @llvm.bitreverse.i32(i32 [[ZEXT]])
+; CHECK:     [[SHR:%.*]]  = lshr i32 [[REV]], 31
+; CHECK:     [[RES:%.*]]  = trunc i32 [[SHR]] to i1
+; CHECK:     ret i1 [[RES]]
+  %r = call i1 @llvm.bitreverse.i1(i1 %x)
+  ret i1 %r
+}
+
 ; Ensure >=8-bit widths are not touched.
 ; CHECK-LABEL: @bitrev_i8
 define i8 @bitrev_i8(i8 %x) {
@@ -52,6 +66,7 @@ define <4 x i4> @bitrev_v4i4(<4 x i4> %x) {
   ret <4 x i4> %r
 }
 
+declare i1  @llvm.bitreverse.i1(i1)
 declare i3  @llvm.bitreverse.i3(i3)
 declare i4  @llvm.bitreverse.i4(i4)
 declare i8  @llvm.bitreverse.i8(i8)
