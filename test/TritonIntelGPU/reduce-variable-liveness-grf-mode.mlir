@@ -347,6 +347,7 @@ module attributes {ttig.support_2d_block_io, ttig.default_grf_count = 192 : i32,
     %4:2 = scf.for %arg3 = %c0_i32 to %c128_i32 step %c128_i32 iter_args(%arg4 = %cst, %arg5 = %c0_i32) -> (tensor<128x128xf32, #dpas7>, i32)  : i32 {
       // CHECK:      scf.for
       // SINK7:      tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
+      // SINK7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
       // KEEP7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
       %7 = arith.addi %arg5, %c128_i32 : i32
       ttig.descriptor_prefetch %1[%7, %c0_i32] : !tt.tensordesc<64x128xf16>
@@ -386,6 +387,7 @@ module attributes {ttig.support_2d_block_io, ttig.default_grf_count = 192 : i32,
       ttig.descriptor_prefetch %1[%c0_i32, %c0_i32] : !tt.tensordesc<64x16xf16>
       %4 = tt.descriptor_load %1[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x16xf16> -> tensor<64x16xf16, #dot1_8>
       // SINK8:      tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
+      // SINK8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
       // KEEP8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
       %5 = tt.dot %2, %4, %arg3, inputPrecision = tf32 : tensor<8x64xf16, #dot0_8> * tensor<64x16xf16, #dot1_8> -> tensor<8x16xf32, #dpas8>
       scf.yield %5 : tensor<8x16xf32, #dpas8>
