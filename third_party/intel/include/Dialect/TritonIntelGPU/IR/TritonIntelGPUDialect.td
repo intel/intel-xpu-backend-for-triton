@@ -232,6 +232,13 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.chained_dot_kind";
     }
 
+    /// Get the name of the attribute AccelerateMatmul uses to mark the
+    /// tt.dot_scaled ops it lowers as emulated bf16/fp16 x mxfp4 dots, so that
+    /// whether to transpose them and whether to emulate them is decided once.
+    static constexpr llvm::StringRef getEmulatedMixedFp4AttrName() {
+      return "ttig.emulated_mixed_fp4";
+    }
+
     /// Get the name of the attribute used to propagate the padding option
     /// from MakeTensorDescOp to descriptor load/store operations.
     static constexpr llvm::StringRef getDescPaddingAttrName() {
