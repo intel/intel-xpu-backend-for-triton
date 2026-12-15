@@ -6,17 +6,25 @@ import triton
 import sys
 import subprocess
 import os
-from triton._internal_testing import is_interpreter, run_in_process
+from triton._internal_testing import ChildProcessExitError, is_interpreter, run_in_process
 from triton.runtime.errors import InterpreterError
 
 pytestmark = pytest.mark.usefixtures("process_pool")
 
 # XPU device-side asserts abort the process: SIGABRT on POSIX, STATUS_STACK_BUFFER_OVERRUN on Windows.
 XPU_ASSERT_EXIT_CODES = (0xC0000409, ) if sys.platform == "win32" else (-signal.SIGABRT, )
-XPU_ASSERT_EXIT_CODE_RE = "|".join(map(str, XPU_ASSERT_EXIT_CODES))
 # On Windows, some executed asserts (observed in two test_device_assert cases on A770 and B580)
 # terminate the process with STATUS_BREAKPOINT instead.
 XPU_DEVICE_ASSERT_EXIT_CODES = XPU_ASSERT_EXIT_CODES + ((0x80000003, ) if sys.platform == "win32" else ())
+
+
+def _assert_xpu_assert_aborts(fn, args, message, env=None):
+    # XPU device-side asserts abort the child, so it dies without returning a result (issue #2755).
+    with pytest.raises(ChildProcessExitError) as exc_info:
+        run_in_process(fn, args, env=env)
+    assert exc_info.value.exitcode in XPU_ASSERT_EXIT_CODES, exc_info.value
+    stderr = exc_info.value.driver_stderr_output
+    assert f"Assertion `{message}` failed" in stderr, stderr
 
 
 def _run_expect_zero_device_assert(device):
@@ -43,9 +51,8 @@ def _run_expect_zero_device_assert(device):
 @pytest.mark.interpreter
 def test_expect_zero_device_assert(device):
     if device == 'xpu':
-        # XPU device-side asserts abort the process via SIGABRT, not a RuntimeError (issue #2755).
-        with pytest.raises(RuntimeError, match=rf"exited with code ({XPU_ASSERT_EXIT_CODE_RE}) "):
-            run_in_process(_run_expect_zero_device_assert, (device, ), env={"TRITON_DEBUG": "1"})
+        _assert_xpu_assert_aborts(_run_expect_zero_device_assert, (device, ),
+                                  "expect_zero expected x == 0 where mask is true", env={"TRITON_DEBUG": "1"})
         return
 
     result = run_in_process(_run_expect_zero_device_assert, (device, ), env={"TRITON_DEBUG": "1"})
@@ -170,10 +177,7 @@ def _assert_overflow_result(result, debug, should_overflow, dtype, op):
 def _check_overflow(x, y, x_dtype, y_dtype, debug, should_overflow, op, device):
     args = (x, y, x_dtype, y_dtype, debug, op, device)
     if should_overflow and debug and device == 'xpu':
-        # XPU device-side asserts abort the child via SIGABRT, so it dies without
-        # returning a result (issue #2755).
-        with pytest.raises(RuntimeError, match=rf"exited with code ({XPU_ASSERT_EXIT_CODE_RE}) "):
-            run_in_process(_run_overflow, args)
+        _assert_xpu_assert_aborts(_run_overflow, args, f"{x_dtype} overflow detected for operation {op}")
         return
 
     result = run_in_process(_run_overflow, args)

@@ -1,3 +1,4 @@
+import contextlib
 import multiprocessing
 import os
 import time
@@ -6,7 +7,7 @@ import pytest
 import triton
 import triton.language as tl
 from triton.compiler import ASTSource
-from triton._internal_testing import run_in_process, use_process_pool
+from triton._internal_testing import ChildProcessExitError, run_in_process, use_process_pool
 
 target = triton.runtime.driver.active.get_current_target()
 start_method = 'fork' if 'fork' in multiprocessing.get_all_start_methods() else 'spawn'
@@ -35,6 +36,22 @@ def test_run_in_process_terminates_stalled_children(monkeypatch):
     monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "0.05")
     with pytest.raises(TimeoutError, match="test subprocess sleep exceeded"):
         run_in_process(time.sleep, args=(60, ))
+
+
+def write_to_stderr_and_exit(message):
+    # Exit without returning a result, as a child that a device assert aborts does.
+    os.write(2, message.encode())
+    os._exit(3)
+
+
+@pytest.mark.parametrize("pool", [False, True])
+def test_run_in_process_reports_the_stderr_of_a_child_that_exits(pool, monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "30")
+    with use_process_pool(__name__) if pool else contextlib.nullcontext():
+        with pytest.raises(ChildProcessExitError, match="exited with code 3 without returning a result") as exc_info:
+            run_in_process(write_to_stderr_and_exit, args=("message from the child", ))
+    assert exc_info.value.exitcode == 3
+    assert exc_info.value.driver_stderr_output == "message from the child"
 
 
 def test_replenishing_process_pool_reuses_clean_processes() -> None:
