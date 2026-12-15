@@ -1,8 +1,10 @@
 """A GEMM epilogue that adds a broadcast bias (addmm with bias strides (0, 1)) through a full BLOCK_M x BLOCK_N
-pointer tensor with repeated addresses. The bias load feeds the DPAS accumulator, so it must not be a layout anchor:
-it is loaded in the DPAS encoding and the epilogue needs no layout conversion."""
+pointer tensor with repeated addresses, or a [1, BLOCK_N] row. Checks the results against torch.addmm.
 
-import re
+This backport does not include the layout (cost model) changes of #8888/#8950, so the layout is not asserted. A
+bias loaded through a full BLOCK_M x BLOCK_N pointer tensor stays in the blocked layout here and its messages are not
+shared; only test_row_bias_epilogue (the [1, BLOCK_N] row) reaches the shared load. The shared masked lowering is
+covered by test/TritonIntelGPU/2d-block-load-to-llvm.mlir."""
 
 import pytest
 import torch
@@ -81,15 +83,7 @@ def _has_dpas_and_2d_block_io():
     return arch.get('has_2d_block_io', False) and arch.get('has_subgroup_matrix_multiply_accumulate', False)
 
 
-def _bias_load_feeds_dot_in_dpas(ttgir):
-    # The bias is the only tt.load; it must produce the dot's (DPAS) encoding, with no layout conversion left.
-    dot_enc = re.search(r"= tt\.dot .* -> tensor<[^,]+, (#\w+)>", ttgir).group(1)
-    load_enc = re.search(r"= tt\.load .* : tensor<[^,]+, (#\w+)>", ttgir).group(1)
-    assert load_enc == dot_enc, f"bias loaded in {load_enc}, dot result in {dot_enc}"
-    assert "ttg.convert_layout" not in ttgir
-
-
-@pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="the bias is loaded in the DPAS encoding")
+@pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="needs DPAS and 2D block IO")
 @pytest.mark.parametrize("desc_store", [False, True])
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K, num_warps", [
     (64, 64, 32, 4),
@@ -111,23 +105,14 @@ def test_broadcast_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, 
     assert bias.stride() == (0, 1)
 
     grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(M, BLOCK_M))
-    kernel = _addmm_broadcast_bias_kernel[grid](a, b, c, bias, M, N, K, a.stride(0), b.stride(0), c.stride(0),
-                                                stride_bias_m=bias.stride(0), BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
-                                                BLOCK_K=BLOCK_K, DESC_STORE=desc_store, num_warps=num_warps,
-                                                num_stages=2)
+    _addmm_broadcast_bias_kernel[grid](a, b, c, bias, M, N, K, a.stride(0), b.stride(0), c.stride(0),
+                                       stride_bias_m=bias.stride(0), BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+                                       DESC_STORE=desc_store, num_warps=num_warps, num_stages=2)
 
     torch.testing.assert_close(c.float(), torch.addmm(bias, a, b).float(), atol=5e-2, rtol=1e-2)
-    # M and N are runtime values here. With an M that is not a multiple of 16 the row mask changes within a block load
-    # message, and with an N that is not one the column mask does too, so the bias is not a row-major 2D block load
-    # whose messages share one load: costed by its distinct addresses, it may stay an anchor.
-    ttgir = kernel.asm["ttgir"]
-    if M % 16 == 0 and N % 16 == 0:
-        _bias_load_feeds_dot_in_dpas(ttgir)
-    else:
-        assert 'ttig.block_io = "row_major"' not in re.search(r"= tt\.load .*", ttgir).group(0)
 
 
-@pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="the bias is loaded in the DPAS encoding")
+@pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="needs DPAS and 2D block IO")
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K, num_warps", [(64, 64, 64, 16), (64, 64, 64, 4), (64, 256, 64, 16)])
 @pytest.mark.parametrize("M, N, K", [(256, 256, 128), (65, 129, 64), (200, 300, 96), (256, 300, 96)])
 def test_row_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, device, with_allocator):
@@ -146,7 +131,7 @@ def test_row_bias_epilogue(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, device
     torch.testing.assert_close(c.float(), torch.addmm(bias, a, b).float(), atol=5e-2, rtol=1e-2)
 
 
-@pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="the bias is loaded in the DPAS encoding")
+@pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="needs DPAS and 2D block IO")
 @pytest.mark.parametrize("other", [None, 0.0, 3.0])
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K, num_warps", [
     (64, 64, 32, 4),
@@ -171,10 +156,10 @@ def test_broadcast_bias_masked_rows(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, other,
     bias = bias_row.expand(M, N)
 
     grid = (triton.cdiv(N, BLOCK_N), triton.cdiv(M, BLOCK_M))
-    kernel = _addmm_windowed_bias_kernel[grid](a, b, c, bias, M, N, K, a.stride(0), b.stride(0), c.stride(0), row_lo,
-                                               row_hi, n_valid, stride_bias_m=bias.stride(0), BLOCK_M=BLOCK_M,
-                                               BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K, HAS_OTHER=other is not None,
-                                               OTHER=0.0 if other is None else other, num_warps=num_warps, num_stages=2)
+    _addmm_windowed_bias_kernel[grid](a, b, c, bias, M, N, K, a.stride(0), b.stride(0), c.stride(0), row_lo, row_hi,
+                                      n_valid, stride_bias_m=bias.stride(0), BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N,
+                                      BLOCK_K=BLOCK_K, HAS_OTHER=other is not None,
+                                      OTHER=0.0 if other is None else other, num_warps=num_warps, num_stages=2)
 
     rows = torch.arange(M, device=device)[:, None]
     cols = torch.arange(N, device=device)[None, :]
@@ -182,7 +167,3 @@ def test_broadcast_bias_masked_rows(BLOCK_M, BLOCK_N, BLOCK_K, num_warps, other,
     expected_bias = torch.where(valid, bias.float(), 0.0 if other is None else other)
     ref = (a.float() @ b.float() + expected_bias).to(torch.float16)
     torch.testing.assert_close(c, ref, atol=5e-2, rtol=1e-2)
-    ttgir = kernel.asm["ttgir"]
-    _bias_load_feeds_dot_in_dpas(ttgir)
-    # A 2D block load: in the DPAS encoding its messages that differ only in their rows share one load.
-    assert 'ttig.block_io = "row_major"' in re.search(r"= tt\.load .*", ttgir).group(0)
