@@ -87,8 +87,8 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "RegisterPressureAnalysis and supportsSubGroupBlockIO)">,
     Option<"defaultGRFCount", "default-grf-count", "unsigned", /*default*/"0",
            "GRF count the register-pressure budget of a \"default\" or \"auto\" kernel "
-           "assumes on the device; 0 (the default) means unknown, so the module attribute "
-           "is left unstamped and RegisterPressureAnalysis's 128 fallback applies">
+           "assumes: 128, 160, 192, 256 or 512; any other value means 128 (0, the default, "
+           "leaves the attribute unstamped)">
   ];
 }
 
