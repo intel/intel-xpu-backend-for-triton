@@ -1716,10 +1716,9 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
             props['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] or "float4" != A_DATA_TYPE
             or "float4" != B_DATA_TYPE)
         if not native and not (WITH_A_SCALE and WITH_B_SCALE):
-            pytest.xfail("None scale has not been tested on XPU without native scaled DPAS (#9079)")
+            pytest.xfail("None scale has not been tested on XPU without native scaled DPAS")
         if not native and not (A_DATA_TYPE == "float8e5" and B_DATA_TYPE == "float4"):
-            pytest.xfail(f"(A: {A_DATA_TYPE}, B: {B_DATA_TYPE}) has not been tested on XPU without native scaled DPAS "
-                         "(#9079)")
+            pytest.xfail(f"(A: {A_DATA_TYPE}, B: {B_DATA_TYPE}) has not been tested on XPU without native scaled DPAS")
         if ((BLOCK_M, BLOCK_N, BLOCK_K) == (128, 256, 256) and triton.runtime.driver.active.utils.get_device_properties(
                 triton.runtime.driver.active.get_current_device())["max_shared_mem"] < 196608):
             pytest.xfail("XPU: Not enough shared memory")
