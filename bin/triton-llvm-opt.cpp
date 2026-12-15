@@ -70,8 +70,13 @@ static cl::opt<bool> ExpandSubByteBitwiseAnd(
 
 static cl::opt<bool> ExpandSubByteVectorBitcast(
     "expand-subbyte-vector-bitcast",
-    llvm::cl::desc("rewrite `bitcast <K x i1> to <M x iN>` fed to "
-                   "extractelement + icmp onto the source i1 lanes"),
+    llvm::cl::desc("rewrite `bitcast <K x i1> to iN / <M x iN>` onto the "
+                   "source i1 lanes"),
+    cl::init(false));
+
+static cl::opt<bool> ExpandSubByteCtpop(
+    "expand-subbyte-ctpop",
+    llvm::cl::desc("widen sub-byte llvm.ctpop.iN through i32"),
     cl::init(false));
 
 static cl::opt<bool> LegalizeI1VectorMemory(
@@ -124,6 +129,8 @@ static std::function<Error(Module *)> makeOptimizingPipeline() {
       mpm.addPass(ExpandSubByteBitwiseAndPass());
     if (ExpandSubByteVectorBitcast)
       mpm.addPass(ExpandSubByteVectorBitcastPass());
+    if (ExpandSubByteCtpop)
+      mpm.addPass(ExpandSubByteCtpopPass());
     if (LegalizeI1VectorMemory)
       mpm.addPass(LegalizeI1VectorMemoryPass());
     if (ExpandFmaToContractPair)
