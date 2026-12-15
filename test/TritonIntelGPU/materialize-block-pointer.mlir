@@ -25,7 +25,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// COM: Case 29 has an unpadded FP16 row pitch of 5080 bytes.
+// COM: An unpadded FP16 row pitch of 5080 bytes is aligned on CRI.
 #pitch_blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.2d_block_io_base_alignment = 4 : i32, ttig.2d_block_io_pitch_alignment = 4 : i32} {
   // CHECK-LABEL: @xe3p_pitch

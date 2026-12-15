@@ -16,6 +16,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     %v = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #dot0>
     tt.return %v : tensor<64x32xf16, #dot0>
   }
+
+  // CHECK-LABEL: @pointer_load_pitch_5080
+  tt.func @pointer_load_pitch_5080(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<64x32xf16, #dot0> {
+    %rows = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %cols = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>>
+    %stride = arith.constant dense<2540> : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %rowoff = arith.muli %rows, %stride : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>>
+    %r = tt.expand_dims %rowoff {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #dot0}>> -> tensor<64x1xi32, #dot0>
+    %c = tt.expand_dims %cols {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dot0}>> -> tensor<1x32xi32, #dot0>
+    %rb = tt.broadcast %r : tensor<64x1xi32, #dot0> -> tensor<64x32xi32, #dot0>
+    %cb = tt.broadcast %c : tensor<1x32xi32, #dot0> -> tensor<64x32xi32, #dot0>
+    %off = arith.addi %rb, %cb : tensor<64x32xi32, #dot0>
+    %ptr = tt.splat %base : !tt.ptr<f16> -> tensor<64x32x!tt.ptr<f16>, #dot0>
+    %ptrs = tt.addptr %ptr, %off : tensor<64x32x!tt.ptr<f16>, #dot0>, tensor<64x32xi32, #dot0>
+    // CHECK: %[[PITCH:.*]] = arith.constant 5080 : i32
+    // CHECK: ttig.2d_block_load_from_ptr {{.*}}, %[[PITCH]],
+    %v = tt.load %ptrs {ttig.block_io = "row_major"} : tensor<64x32x!tt.ptr<f16>, #dot0>
+    tt.return %v : tensor<64x32xf16, #dot0>
+  }
 }
 
 // -----

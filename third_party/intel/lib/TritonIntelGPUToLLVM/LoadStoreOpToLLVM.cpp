@@ -1006,8 +1006,8 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
   //
   // A runtime pitch cannot be range-checked at compile time and the verifier
   // only checks constant pitches, so we reuse the load path guards: the
-  // 16-byte alignment is proven by MaterializeBlockPointer, and the
-  // full_row >= 64 check below covers the minimum. Only prefetch uses this;
+  // target-specific pitch alignment is proven by MaterializeBlockPointer, and
+  // the full_row >= 64 check below covers the minimum. Only prefetch uses this;
   // the store path still needs a constant pitch.
   Value getRuntimePitch(ConversionPatternRewriter &rewriter, Value ptr,
                         unsigned elemSizeInBits, unsigned dim,
