@@ -442,9 +442,10 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                  f"{self.device_arch}")
         # See `default_grf_count_for`; an override wins and must be a GRF mode the target accepts.
         dev_prop['default_grf_count'] = tgt_prop.get('default_grf_count', default_grf_count_for(self.device_arch))
-        if str(dev_prop['default_grf_count']) not in dev_prop['grf_modes']:
+        grf_counts = tuple(int(mode) for mode in dev_prop['grf_modes'])
+        if dev_prop['default_grf_count'] not in grf_counts:
             raise AssertionError(f"invalid default_grf_count {dev_prop['default_grf_count']!r}: must be one of "
-                                 f"{dev_prop['grf_modes']} on {self.device_arch}")
+                                 f"{grf_counts} on {self.device_arch}")
         return dev_prop
 
     def parse_options(self, opts) -> Any:

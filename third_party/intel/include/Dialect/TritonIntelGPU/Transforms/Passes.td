@@ -266,7 +266,7 @@ def TritonIntelGPUHoistLayoutConversions
 
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
-           "GRF mode ('default', 'auto', '128', '256' or '512')">,
+           "GRF mode ('default', 'auto', '128', '160', '192', '256' or '512')">,
     Option<"inLoopSink", "in-loop-sink", "bool", /*default*/"true",
            "Whether ReduceVariableLiveness will sink in-loop dot operand "
            "loads; when false, the count charges every load from its "
@@ -633,7 +633,7 @@ def TritonIntelGPUReduceVariableLiveness
 
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
-           "GRF mode ('default', 'auto', '128', '256' or '512')">,
+           "GRF mode ('default', 'auto', '128', '160', '192', '256' or '512')">,
     Option<"disableInLoopSink", "disable-in-loop-sink", "bool",
            /*default*/"false",
            "Leave dot operand loads already inside a loop in place">,

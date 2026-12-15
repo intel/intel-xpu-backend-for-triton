@@ -207,6 +207,9 @@ def test_explicit_default_grf_count_wins_and_is_validated():
     assert _backend(GPUTarget("xpu", {**cap, "default_grf_count": 256}, 32)).properties["default_grf_count"] == 256
     with pytest.raises(AssertionError, match="invalid default_grf_count"):
         _backend(GPUTarget("xpu", {**cap, "default_grf_count": 100}, 32))
+    # A count must be an int, as `grf_register_size` must; the string of a valid mode is rejected.
+    with pytest.raises(AssertionError, match="invalid default_grf_count"):
+        _backend(GPUTarget("xpu", {**cap, "default_grf_count": "256"}, 32))
 
 
 def test_max_grf_mode_override_needs_a_retry_flag(monkeypatch, fresh_driver_target):

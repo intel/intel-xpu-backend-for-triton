@@ -93,6 +93,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
     // COM: this directive is the first KEEP2 one in the block, so its search range
     // COM: starts at the CHECK-LABEL rather than part-way down the function.
     // KEEP2-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK2-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK2:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK2-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // KEEP2:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
@@ -133,6 +134,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x128xf16>
     // KEEP3-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<64x64xf16>
+    // SINK3-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<64x64xf16>
     // SINK3:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<64x64xf16>
     // SINK3-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<64x64xf16>
     // KEEP3:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<64x64xf16>
@@ -179,6 +181,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 4 : i32, "ttg.thr
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <8x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x16xf16>
     // KEEP4-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<8x64xf16>
+    // SINK4-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
     // SINK4:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>
     // SINK4-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
     // KEEP4:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>
@@ -220,6 +223,7 @@ module attributes {ttig.support_2d_block_io, ttig.max_grf_mode = "512", "ttg.num
     // COM: this directive is the first KEEP5 one in the block, so its search range
     // COM: starts at the CHECK-LABEL rather than part-way down the function.
     // KEEP5-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK5-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK5:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK5-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // KEEP5:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
@@ -259,6 +263,7 @@ module attributes {ttig.support_2d_block_io, ttig.max_grf_mode = "256", ttig.grf
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <128x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x128xf16>
     // KEEP6-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK6-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK6:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK6-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // KEEP6:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
@@ -333,6 +338,7 @@ module attributes {ttig.support_2d_block_io, ttig.default_grf_count = 192 : i32,
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <128x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x128xf16>
     // KEEP7-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK7:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // KEEP7:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
@@ -370,6 +376,7 @@ module attributes {ttig.support_2d_block_io, ttig.default_grf_count = 192 : i32,
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <8x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x16xf16>
     // KEEP8-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<8x64xf16>
+    // SINK8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
     // SINK8:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>
     // SINK8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
     // KEEP8:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>

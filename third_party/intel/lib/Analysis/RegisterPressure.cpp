@@ -83,7 +83,8 @@ RegisterPressureAnalysis::getGRFBytesPerHardwareThread(StringRef grfMode,
           explicitGRFModeToBytes(grfMode, registerSizeBytes))
     return explicitBytes;
   assert((grfMode == "default" || grfMode == "auto") &&
-         "grfMode must be an explicit mode (\"128\"/\"256\"/\"512\"), "
+         "grfMode must be an explicit mode "
+         "(\"128\"/\"160\"/\"192\"/\"256\"/\"512\"), "
          "\"default\", or \"auto\"");
   // IGC grows a "default" kernel's GRF count for free up to the largest one
   // with 128 GRF's threads per EU; past it, a larger count costs threads or
