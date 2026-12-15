@@ -10,9 +10,10 @@ from pathlib import Path
 import pytest
 
 from benchmark_monitor import SeriesKey, Status, Thresholds, Verdict, load_catalog
-from benchmark_monitor.__main__ import history_start, main
+from benchmark_monitor.__main__ import main
+from benchmark_monitor.pipeline import history_start
 from benchmark_monitor.report import Report
-from benchmark_monitor.sink import JsonSink, MarkdownSink
+from benchmark_monitor.sink import JsonSink, MarkdownSink, _by_case
 from benchmark_monitor.source import ArtifactSource, CsvReportSource
 
 HOST = {"gpu_device": "Intel(R) Arc(TM) B580 Graphics", "torch_version": "2.9", "agama_version": ""}
@@ -209,6 +210,83 @@ def test_socket_blocked_in_process(tmp_path, cat, monkeypatch):
     assert list(CsvReportSource([p], cat).observations(scope(cat, "nightly-b580-micro"), D1, D2))
 
 
+def _suppression_report(n_new=12):
+    from benchmark_monitor.suppress import Confirmed, StormDigest, SuppressionResult  # pylint: disable=import-outside-toplevel
+    th = Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, True)
+
+    def reg(i):
+        key = SeriesKey("micro", "b580", "client", f"gemm-{i}", "triton", "tflops", "{}")
+        return Verdict(key, D1, Status.REGRESSION, 10.0 + i, -5.0, 10.0, 0.1, 9, th)
+
+    new = tuple(reg(i) for i in range(n_new))
+    sup = SuppressionResult(new=new, confirmed=(Confirmed(new[0].key, new[0], 2, D1), ), sustained=(reg(40), ),
+                            muted=(reg(41), ), storms=(StormDigest("flash-attn", 11, 9.5, 20.0), ),
+                            storm_nights=frozenset({D1}), suspect={"micro": "partial run"})
+    return Report(date(2026, 11, 16), new, sup, ("careful", ))
+
+
+def test_sinks_render_suppression_sections_short():
+    out = io.StringIO()
+    MarkdownSink(out).emit(_suppression_report())
+    text = out.getvalue()
+    for title in ("## New (12)", "## Confirmed (1)", "## Sustained (1)", "## Muted (flip-flop) (1)", "## Storms (1)",
+                  "## Warnings"):
+        assert title in text
+    assert "- ... and 2 more" in text and "flash-attn: 11 new" in text and "2 nights since 2026-11-01" in text
+
+
+def test_json_sink_serialises_suppression(tmp_path):
+    path = tmp_path / "s.json"
+    JsonSink(path).emit(_suppression_report(2))
+    data = json.loads(path.read_text())
+    assert data["suppression"]["storm_nights"] == ["2026-11-01"] and len(data["suppression"]["new"]) == 2
+    assert data["suppression"]["confirmed"][0]["streak"] == 2
+
+
+def test_cli_rejects_nights_below_one(tmp_path, capsys):
+    assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--nights", "0"]) == 2
+    assert "--nights must be at least 1, got 0" in capsys.readouterr().err
+
+
+def _metric_report():
+    from benchmark_monitor.suppress import Confirmed, SuppressionResult  # pylint: disable=import-outside-toplevel
+    th = Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, True)
+
+    def reg(bench, metric, drop, params="{}"):
+        key = SeriesKey("micro", "b580", "client", bench, "triton", metric, params)
+        return Verdict(key, D1, Status.REGRESSION, drop, -5.0, 10.0, 0.1, 9, th)
+
+    new = (reg("b-attn", "gbps", 9.0), reg("a-gemm", "tflops", 12.0), reg("b-attn", "tflops", 9.1),
+           reg("a-gemm", "gbps", 12.0), reg("c-add", "gbps", 9.1, '{"n":1}'), reg("c-add", "gbps", 9.1, '{"n":0}'))
+    sup = SuppressionResult(new=new, confirmed=tuple(Confirmed(v.key, v, 2, D1) for v in new[:3]), sustained=(),
+                            muted=(), storms=(), storm_nights=frozenset(), suspect={})
+    return Report(date(2026, 11, 16), new, sup, ())
+
+
+def test_sink_lists_each_case_once_with_all_its_metrics():
+    out = io.StringIO()
+    MarkdownSink(out).emit(_metric_report())
+    text = out.getvalue()
+    assert "4 regressing cases tonight (6 series); 4 new." in text
+    assert "## New (4, 6 series)" in text
+    assert "- a-gemm / b580 / triton `{}`: gbps -12.0%, tflops -12.0%" in text  # tie on drop: metric name order
+    assert "- b-attn / b580 / triton `{}`: tflops -9.1%, gbps -9.0%" in text
+    assert text.count("a-gemm / b580 / triton") == 2  # New and Confirmed only
+    assert "## Confirmed (2, 3 series)" in text
+    assert "b-attn / b580 / triton `{}`: gbps -9.0% (2 nights since 2026-11-01), tflops -9.1% (2 nights since 2026-11-01)" in text
+
+
+def test_case_order_is_deterministic():
+    vs = list(_metric_report().suppression.new)
+    first = [label for label, _ in _by_case(vs)]
+    assert first == [label for label, _ in _by_case(reversed(vs))]
+    # drop desc, then benchmark, then params
+    assert first == [
+        "a-gemm / b580 / triton `{}`", "b-attn / b580 / triton `{}`", "c-add / b580 / triton `{\"n\":0}`",
+        "c-add / b580 / triton `{\"n\":1}`"
+    ]
+
+
 def test_markdown_table_identifies_series_and_escapes_cells():
     key = SeriesKey("third_party", "b580", "ci|x", "moe", "triton-td", "tflops", '{"label":"a|b`c\nd"}')
     th = Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, True)
@@ -247,8 +325,120 @@ def test_cli_gappy_series_keeps_enough_points_for_the_window(tmp_path):
     assert main(argv) == 0
     data = json.loads(out.read_text())
     assert data["counts"] == {"regression": 1} and data["verdicts"][0]["n_history"] == 11
-    assert main(argv + ["--history-days", "20", "--out", str(out)]) == 0  # the old behaviour: masked
-    assert json.loads(out.read_text())["counts"] == {"insufficient_history": 1}
+
+
+def _signed_report(higher_is_better):
+    from benchmark_monitor.suppress import SuppressionResult  # pylint: disable=import-outside-toplevel
+    th = Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, higher_is_better)
+    metric = "tflops" if higher_is_better else "time_us"
+    key = SeriesKey("micro", "b580", "client", "gemm", "triton", metric, "{}")
+    v = Verdict(key, D1, Status.REGRESSION, 9.1 if higher_is_better else 20.0, -5.0, 10.0, 0.1, 9, th)
+    return Report(date(2026, 11, 16), (v, ), SuppressionResult(new=(v, ), sustained=(v, ), muted=(v, )))
+
+
+def test_sink_prints_actual_direction_of_change():
+    out = io.StringIO()
+    MarkdownSink(out).emit(_signed_report(True))
+    assert out.getvalue().count("tflops -9.1%") == 3  # a fall of a higher-is-better metric
+    out = io.StringIO()
+    MarkdownSink(out).emit(_signed_report(False))
+    assert out.getvalue().count("time_us +20.0%") == 3  # a rise of a lower-is-better metric: worse
+    assert "time_us -20.0%" not in out.getvalue()
+
+
+def _families_report():
+    from benchmark_monitor.suppress import ConfirmedFamily, SuppressionResult  # pylint: disable=import-outside-toplevel
+
+    keys = tuple(
+        SeriesKey("micro", "b580", "client", f"flash-attn-{i}", "triton", m, "{}")
+        for i in range(5)
+        for m in ("tflops", "gbps"))
+    fam = ConfirmedFamily("micro", "flash-attn", D2, D1, keys)
+    return Report(date(2026, 11, 20), (), SuppressionResult(confirmed_families=(fam, )))
+
+
+def test_confirmed_families_in_markdown_and_json(tmp_path):
+    out = io.StringIO()
+    MarkdownSink(out).emit(_families_report())
+    text = out.getvalue()
+    assert "## Confirmed families (1)" in text
+    assert "flash-attn (micro): storm night 2026-11-01, confirmed 2026-11-20, 5 cases" in text  # 10 series, 5 cases
+    assert "flash-attn-0 / b580 / triton" in text and "flash-attn-3" not in text and "... and 2 more" in text
+    path = tmp_path / "f.json"
+    JsonSink(path).emit(_families_report())
+    fam = json.loads(path.read_text())["suppression"]["confirmed_families"][0]
+    assert (fam["family"], fam["source"], fam["night"], fam["n_cases"]) == ("flash-attn", "micro", "2026-11-20", 5)
+    assert len(fam["top_cases"]) == 3
+
+
+def test_no_families_section_without_the_field():
+    out = io.StringIO()
+    MarkdownSink(out).emit(_metric_report())  # a result without confirmed_families
+    assert "Confirmed families" not in out.getvalue()
+
+
+def test_storm_scenario_renders_one_confirmed_family(tmp_path):
+    """A 12-case family storm on night S, still regressing on S+1, through the real suppress.apply."""
+    from benchmark_monitor.suppress import SuppressConfig, apply  # pylint: disable=import-outside-toplevel
+    th = Thresholds(5.0, 3.0, 5, 20, 15.0, 0.05, True)
+    storm, tonight = date(2026, 11, 9), date(2026, 11, 10)
+
+    def verdicts(day, status):
+        out = [
+            Verdict(SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", f'{{"case":"g{j:02d}"}}'), day,
+                    status, 10.0, -4.0, 10.0, 0.1, 20, th) for j in range(12)
+        ]
+        return out + [
+            Verdict(SeriesKey("micro", "b580", "client", "filler", "triton", "tflops", f'{{"case":"ok{j}"}}'), day,
+                    Status.OK, 0.0, 0.0, 10.0, 0.1, 20, th) for j in range(100)
+        ]
+
+    hist = {storm: verdicts(storm, Status.REGRESSION), tonight: verdicts(tonight, Status.REGRESSION)}
+    sup = apply(hist, SuppressConfig(), tonight)
+    assert len(sup.confirmed_families) == 1 and not sup.confirmed
+    report = Report(tonight, tuple(hist[tonight]), sup)
+    out = io.StringIO()
+    MarkdownSink(out).emit(report)
+    text = out.getvalue()
+    assert "## Confirmed families (1)" in text
+    assert "gemm (micro): storm night 2026-11-09, confirmed 2026-11-10, 12 cases" in text
+    path = tmp_path / "s.json"
+    JsonSink(path).emit(report)
+    fams = json.loads(path.read_text())["suppression"]["confirmed_families"]
+    assert len(fams) == 1 and (fams[0]["family"], fams[0]["n_cases"]) == ("gemm", 12)
+
+
+def _same_shape_report(*keys):
+    from benchmark_monitor.suppress import SuppressionResult  # pylint: disable=import-outside-toplevel
+    th = Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, True)
+    new = tuple(Verdict(k, D1, Status.REGRESSION, 12.0, -5.0, 10.0, 0.1, 9, th) for k in keys)
+    return Report(date(2026, 11, 16), new, SuppressionResult(new=new))
+
+
+def test_labels_tell_compilers_of_one_shape_apart():
+    keys = [SeriesKey("third_party", "b580", "client", "gemm", c, "tflops", '{"m":1}') for c in ("triton", "onednn")]
+    text = MarkdownSink(io.StringIO()).render(_same_shape_report(*keys))
+    assert "- gemm / b580 / triton `{\"m\":1}`: tflops -12.0%" in text
+    assert "- gemm / b580 / onednn `{\"m\":1}`: tflops -12.0%" in text
+    assert "## New (2)" in text and "[third_party, client]" not in text  # no source/tag noise without a clash
+
+
+def test_labels_add_source_and_tag_only_when_they_clash():
+    keys = [
+        SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", "{}"),
+        SeriesKey("third_party", "b580", "ci", "gemm", "triton", "tflops", "{}"),
+    ]
+    text = MarkdownSink(io.StringIO()).render(_same_shape_report(*keys))
+    assert "- gemm / b580 / triton `{}` [micro, client]: tflops -12.0%" in text
+    assert "- gemm / b580 / triton `{}` [third_party, ci]: tflops -12.0%" in text
+
+
+def test_json_confirmed_families_keep_series_keys(tmp_path):
+    path = tmp_path / "k.json"
+    JsonSink(path).emit(_families_report())
+    fam = json.loads(path.read_text())["suppression"]["confirmed_families"][0]
+    assert len(fam["keys"]) == 10 and fam["n_cases"] == 5  # per series, plus the grouped summary
+    assert fam["keys"][0]["benchmark"] == "flash-attn-0" and fam["keys"][0]["metric"] == "tflops"
 
 
 def test_signed_metric_keeps_zero_and_negative_values(tmp_path, cat):
@@ -283,11 +473,113 @@ def test_cli_flags_negative_ns_per_arg_regression(tmp_path):
     assert data["verdicts"][0]["key"]["metric"] == "ns_per_arg" and data["verdicts"][0]["n_history"] == 11
 
 
+def _th(higher=True):
+    return Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, higher)
+
+
+def test_labels_in_bullets_are_escaped():
+    """Artifact text must not break a bullet across lines, close its code span or start a heading."""
+    from benchmark_monitor.suppress import Confirmed, SuppressionResult  # pylint: disable=import-outside-toplevel
+    key = SeriesKey("micro", "b580", "client", "gemm\n# x", "triton\n## y", "tflops", '{"a": "`\nb"}')
+    v = Verdict(key, D1, Status.REGRESSION, 9.0, -5.0, 10.0, 0.1, 9, _th())
+    sup = SuppressionResult(new=(v, ), confirmed=(Confirmed(key, v, 2, D1), ), sustained=(v, ))
+    text = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), sup, ("scope `a\n# w", )))
+    assert "gemm # x / b580 / triton ## y `{\"a\": \"' b\"}`: tflops -9.0%" in text
+    assert text.count("gemm # x") == 3  # New, Confirmed, Sustained: one line each
+    assert not [line for line in text.splitlines() if line.startswith(("# x", "## y", "# w"))]
+    assert "- scope 'a # w" in text
+
+
+def test_confirmed_rows_show_the_change():
+    text = MarkdownSink(io.StringIO()).render(_signed_report(False))
+    assert "time_us +20.0% (2 nights since" not in text  # no confirmed rows in this report
+    from benchmark_monitor.suppress import Confirmed, SuppressionResult  # pylint: disable=import-outside-toplevel
+    rep = _signed_report(False)
+    v = rep.verdicts[0]
+    sup = SuppressionResult(confirmed=(Confirmed(v.key, v, 2, D1), ))
+    text = MarkdownSink(io.StringIO()).render(Report(rep.as_of, rep.verdicts, sup))
+    assert "- gemm / b580 / triton `{}`: time_us +20.0% (2 nights since 2026-11-01)" in text
+
+
+def test_json_sink_writes_non_finite_numbers_as_null(tmp_path):
+    from benchmark_monitor.suppress import SuppressionResult  # pylint: disable=import-outside-toplevel
+    key = SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", "{}")
+    v = Verdict(key, D1, Status.REGRESSION, float("inf"), float("nan"), float("-inf"), 0.1, 9, _th())
+    path = tmp_path / "n.json"
+    JsonSink(path).emit(Report(date(2026, 11, 16), (v, ), SuppressionResult(new=(v, ))))
+    text = path.read_text()
+    assert "NaN" not in text and "Infinity" not in text
+    row = json.loads(text, parse_constant=pytest.fail)["verdicts"][0]  # strict: parse_constant fires on nan/inf
+    assert row["drop_pct"] is None and row["z"] is None and row["baseline_median"] is None
+
+
+def test_cli_rejects_huge_nights_and_clamps_huge_history(tmp_path, capsys):
+    base = ["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]
+    assert main(base + ["--nights", "99999999"]) == 2
+    assert capsys.readouterr().err.startswith("error:")
+    assert main(base + ["--history-days", "99999999999"]) == 0  # beyond year 1 reads everything, no traceback
+
+
+def test_header_counts_storm_flags_and_pluralises():
+    from benchmark_monitor.suppress import StormDigest, SuppressionResult  # pylint: disable=import-outside-toplevel
+    key = SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", "{}")
+    v = Verdict(key, D1, Status.REGRESSION, 19.0, -5.0, 10.0, 0.1, 9, _th())
+    sup = SuppressionResult(storms=(StormDigest("flash-attn", 12, 19.0, 30.0), ))
+    text = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), sup))
+    assert "1 regressing case tonight (1 series); 0 new, 12 new series folded into storms." in text
+    assert "flash-attn: 12 new, median 19.0% worse, worst 30.0% worse" in text  # no sign: a family mixes directions
+    sourced = SuppressionResult(storms=(StormDigest("gemm", 10, 8.0, 9.0, "micro"), ))
+    assert "gemm (micro): 10 new" in MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), sourced))
+    plain = MarkdownSink(io.StringIO()).render(Report(date(2026, 11, 16), (v, ), SuppressionResult(new=(v, ))))
+    assert "1 regressing case tonight (1 series); 1 new." in plain and "storms" not in plain
+
+
+def test_confirmed_family_top_cases_are_the_worst_first():
+    rep = _families_report()
+    drops = {0: 5.0, 1: 7.0, 2: 30.0, 3: 6.0, 4: 20.0}  # flash-attn-2 is the worst case, then -4, -1
+    verdicts = tuple(
+        Verdict(k, D2, Status.REGRESSION, drops[int(k.benchmark[-1])], -5.0, 10.0, 0.1, 9, _th())
+        for k in rep.suppression.confirmed_families[0].keys)
+    rep = Report(rep.as_of, verdicts, rep.suppression)
+    text = MarkdownSink(io.StringIO()).render(rep)
+    top = next(line for line in text.splitlines() if "flash-attn (micro)" in line)
+    assert top.index("flash-attn-2") < top.index("flash-attn-4") < top.index(
+        "flash-attn-1") and "flash-attn-0" not in top
+    path = io.StringIO()
+    JsonSink(path).emit(rep)
+    assert [
+        c.split(" / ")[0] for c in json.loads(path.getvalue())["suppression"]["confirmed_families"][0]["top_cases"]
+    ] == ["flash-attn-2", "flash-attn-4", "flash-attn-1"]
+
+
+def test_suspect_sources_and_held_warnings_reach_the_markdown():
+    from benchmark_monitor.pipeline import run  # pylint: disable=import-outside-toplevel
+    from datetime import timezone  # pylint: disable=import-outside-toplevel
+    from benchmark_monitor import Observation  # pylint: disable=import-outside-toplevel
+
+    class Gappy:  # runs five nights ago, then tonight with a drop: a 5-day data gap
+
+        def observations(self, sc, _start, end):
+            key = SeriesKey(sc.source, sc.platform, "client", "gemm", "triton", "tflops", "{}")
+            for i in range(30):
+                day = end - timedelta(days=5 + i)
+                yield Observation(key, f"r{i}", datetime(day.year, day.month, day.day, 3, tzinfo=timezone.utc), 10.0)
+            yield Observation(key, "now", datetime(end.year, end.month, end.day, 3, tzinfo=timezone.utc), 5.0)
+
+    rep = run(load_catalog(), Gappy(), ["nightly-b580-micro"], date(2026, 11, 20), 1)
+    text = MarkdownSink(io.StringIO()).render(rep)
+    assert "## Suspect sources (1)" in text and "- micro: previous data night is 5 days back" in text
+    assert "micro: 1 new flag(s) held back, previous data night is 5 days back" in text  # result.warnings
+    assert "0 new" in text
+
+
 def test_history_start_clamps_overflow_and_cli_rejects_negative_days(tmp_path, capsys):
     assert history_start(date(2026, 11, 30), 10**6, 20) == date.min
     assert history_start(date(2026, 11, 30), 10**12, 20) == date.min
     assert history_start(date(1, 1, 1), None, 20) == date.min
-    assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--as-of", "0001-01-01"]) == 0
+    # warm-up nights before 0001-01-01 do not exist: a clean error, not a traceback
+    assert main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--as-of", "0001-01-01"]) == 2
+    assert capsys.readouterr().err.startswith("error:")
     with pytest.raises(SystemExit) as exc:
         main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--history-days", "-1"])
     assert exc.value.code == 2 and "error:" in capsys.readouterr().err

@@ -1,7 +1,7 @@
 # benchmark_monitor
 
 Nightly benchmark regression monitoring for Triton benchmark results. It reads measurements, aggregates them
-into one point per night, and gates each series against its own recent history.
+into one point per night, gates each series against its own recent history, and suppresses repeat alerts.
 
 ## Install and run
 
@@ -20,9 +20,12 @@ shipped `nightly-b580-micro` scope selects `client`. The benchmark workflows tag
   ci-b580-micro: {source: micro, platform: b580, tags: [ci], benchmarks: ["*"]}
 ```
 
-Other flags: `--format md|json`, `--out PATH`, `--history-days N` (calendar days read before `--as-of`; default 3 x the largest
-catalog window, 0 = all history, negative is rejected; the gate's `window` counts points, so gaps need a wider span) and
-`--catalog PATH` (default: the shipped catalog). A file that is not a known report format, lacks an identity column
+Other flags: `--nights N` (nights to report, default 30; the pipeline also gates hidden warm-up nights
+before them, `max(flip_days, coverage_history)` + `max_gap_days` + `confirm_nights`, so the first reported night has
+its full suppression look-back), `--history-days N` (calendar days read before the first gated night, warm-up
+included; default 3 x the largest catalog window, 0 = all history, negative is rejected; the gate's `window` counts
+points, so gaps need a wider span), `--format md|json`, `--out PATH` and `--catalog PATH` (default: the shipped
+catalog). A file that is not a known report format, lacks an identity column
 (`benchmark` and `params` for wide, `benchmark`, `run_uuid` and `value_name` for long) or has rows with an unparsable timestamp is
 skipped in whole or in part and listed under the report's warnings.
 
@@ -43,7 +46,11 @@ Runtime dependency: `pyyaml`; Python 3.11 or newer.
 - `metrics` declares every metric the monitor may see and whether higher is better. `gate: false` records a
   metric without gating it. `signed: true` marks a metric whose zero and negative values are real
   (`ns_per_arg`, a difference of two timings); for every other metric a value <= 0 is an absent placeholder and is dropped. An undeclared metric is skipped with one warning, never guessed.
-- `scopes` choose the series to monitor (source, platform, tags, benchmark globs).
+- `scopes` choose the series to monitor (source, platform, tags, benchmark globs). `expected_nightly: false` marks a
+  scope that is not expected every night (weekly, say). A source reached only through such scopes is "sparse": a
+  gap between its runs is not read as a bad run, so its regressions are reported rather than held. One nightly
+  scope on a source keeps the gap check for all of it. A scope with `source: artifact` reads both `micro` and
+  `third_party` files, so it counts for both.
 
 `catalog/schema.json` describes the file for editors. A site can add platforms, scopes and `importance` through overlays, but an
 overlay cannot change thresholds.
