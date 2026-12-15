@@ -1178,7 +1178,8 @@ def test_deactivate(tmp_path: pathlib.Path, device: str):
     proton.deactivate(session_id)
     torch.randn((10, 10), device=device)
     proton.activate(session_id)
-    torch.zeros((10, 10), device=device)
+    # torch.ones, not zeros: zeros is a memset on XPU (not a kernel), which Proton does not report.
+    torch.ones((10, 10), device=device)
     proton.deactivate(session_id)
     proton.finalize()
     with temp_file.open() as f:
@@ -2052,7 +2053,8 @@ def test_periodic_flushing(tmp_path, fresh_knobs, data_format, buffer_size, devi
         if i != 0 and i % 500 == 0:
             proton.data.advance_phase(session=session)
         with proton.scope(f"test_{i}", metrics={"count": 1}):
-            torch.zeros((100), device=device)
+            # torch.ones, not zeros: zeros is a memset on XPU (not a kernel), which Proton does not report.
+            torch.ones((100), device=device)
 
     proton.finalize(output_format=data_format)
 
@@ -2098,7 +2100,7 @@ def test_periodic_flushing_multithread(tmp_path, fresh_knobs, data_format, devic
     # Fill this thread's activity buffers with records of phase 1.
     for i in range(3000):
         with proton.scope(f"test_{i}"):
-            torch.zeros((100), device=device)
+            torch.ones((100), device=device)
 
     proton.finalize(output_format=data_format)
 
@@ -2155,7 +2157,7 @@ def test_periodic_flushing_hook_multithread(tmp_path, fresh_knobs, device: str):
         # Fill this thread's activity buffers with records of phase 1.
         for i in range(3000):
             with proton.scope(f"test_{i}"):
-                torch.zeros((100), device=device)
+                torch.ones((100), device=device)
     finally:
         resume.set()
         thread.join()

@@ -46,6 +46,8 @@ echo "Applying PyTorch patches in $REPO_ROOT"
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/9177
 apply_patch patch/202206.patch
 
-# The dill-based by-value pickling fallback hits a thread-local, so upstream skips this subprocess test on cpu/cuda but not xpu.
-# Drop once xpu is added to the skip in test_compile_subprocess.py.
-apply_patch patch/skip-regional-fallback-xpu.patch
+# Triton's CompiledKernel gained an RLock (`_init_lock`) and a launcher in `_run`/`_launcher`
+# (triton-lang/triton#13087). TritonCompileResult.__getstate__ copies kernel.__dict__, so
+# pickling a precompiled template choice fails with "cannot pickle '_thread.RLock' object".
+# Drop once PyTorch handles these fields upstream.
+apply_patch patch/compiled-kernel-init-lock.patch
