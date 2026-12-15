@@ -92,6 +92,7 @@ Capabilities queried via Level Zero and set as module attributes:
 | `has_subgroup_matrix_multiply_accumulate` | `ttig.support_subgroup_matrix_multiply_accumulate` | DPAS support |
 | `has_subgroup_matrix_multiply_accumulate_bfloat8` | `ttig.support_subgroup_matrix_multiply_accumulate_bf8` | BF8/HF8 in DPAS (Xe3P+) |
 | `has_subgroup_scaled_matrix_multiply_accumulate` | `ttig.support_subgroup_scaled_matrix_multiply_accumulate` | Block Scale DPAS (BDPAS) |
+| `has_subgroup_scaled_matrix_multiply_accumulate_fp4` (default if absent: `device_arch == "cri"`) | `ttig.support_subgroup_scaled_matrix_multiply_accumulate_fp4` | FP4 (E2M1) operands in Block Scale DPAS |
 | `has_2d_block_io` | `ttig.support_2d_block_io` | 2D block load/store/prefetch |
 | `has_16bit_atomics` | `ttig.support_16bit_atomics` | Native 16-bit atomic operations |
 | `has_bfloat16_arithmetic` | `ttig.support_bfloat16_arithmetic` | BF16 native arithmetic |

@@ -355,8 +355,10 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                                                            False)
         dev_prop['has_subgroup_scaled_matrix_multiply_accumulate'] = probed[
             'has_subgroup_scaled_matrix_multiply_accumulate']
+        # CRI's block scaled DPAS takes FP4 operands, but nothing reports that to the backend yet: a stopgap default
+        # until the driver does (#9299). Keyed on `device_arch`, like `l1_store_write_bypass` below.
         dev_prop['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] = tgt_prop.get(
-            'has_subgroup_scaled_matrix_multiply_accumulate_fp4', False)
+            'has_subgroup_scaled_matrix_multiply_accumulate_fp4', self.device_arch == "cri")
         dev_prop['has_f4_conversions'] = probed['has_f4_conversions']
         dev_prop['has_f8_conversions'] = probed['has_f8_conversions']
         dev_prop['has_256b_prefetch'] = probed['has_256b_prefetch']
