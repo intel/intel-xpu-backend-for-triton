@@ -1060,10 +1060,12 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
   return true;
 }
 
-bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
-                                   RankedTensorType tensorTy, bool transposed) {
+/// isDescriptorLoadTileLowerable, returning the tile size it validated.
+static std::optional<BlockIOTileSizeInfo>
+getLowerableDescriptorLoadTile(triton::DescriptorLoadOp op,
+                               RankedTensorType tensorTy, bool transposed) {
   if (!isBlockIOEligible(op, tensorTy))
-    return false;
+    return std::nullopt;
 
   unsigned rank = tensorTy.getRank();
   unsigned elemSizeInBits = tensorTy.getElementTypeBitWidth();
@@ -1077,7 +1079,7 @@ bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
       tensorTy.getEncoding());
   if (!encoding) {
     LDBG("Not a distributed encoding: " << tensorTy);
-    return false;
+    return std::nullopt;
   }
   LinearLayout llEncoding = encoding.toLinearLayout(tensorTy.getShape());
   if (!validate2DBlockLoadTile(llEncoding, contiguousDim, elemSizeInBits,
@@ -1085,7 +1087,7 @@ bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
                                /*maskAxisInfo=*/nullptr,
                                /*innerRowDimOnly=*/true)) {
     LDBG("Tile validation failed for descriptor load: " << *op);
-    return false;
+    return std::nullopt;
   }
 
   BlockIOTileSizeInfo sizeInfo =
@@ -1099,17 +1101,24 @@ bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
     int innerDimStart = static_cast<int>(rank - 2);
     if (sizeInfo.rowDim < innerDimStart || sizeInfo.colDim < innerDimStart) {
       LDBG("Batch dim in tile for descriptor load: " << *op);
-      return false;
+      return std::nullopt;
     }
   }
 
-  return true;
+  return sizeInfo;
+}
+
+bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
+                                   RankedTensorType tensorTy, bool transposed) {
+  return getLowerableDescriptorLoadTile(op, tensorTy, transposed).has_value();
 }
 
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
     triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
-  if (!isDescriptorLoadTileLowerable(op, tensorTy, transposed))
+  std::optional<BlockIOTileSizeInfo> sizeInfo =
+      getLowerableDescriptorLoadTile(op, tensorTy, transposed);
+  if (!sizeInfo)
     return false;
 
   unsigned rank = tensorTy.getRank();
@@ -1133,23 +1142,11 @@ bool isDescriptorLoadLowerableTo2DBlock(
   unsigned descRank = descType.getBlockType().getRank();
   assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
-  // The tile checks passed, so the layout is a distributed encoding.
-  bool oneMatrixPerLoadForBT =
-      op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
-  unsigned contiguousDim = transposed ? rank - 2 : rank - 1;
-  LinearLayout llEncoding =
-      cast<triton::gpu::DistributedEncodingTrait>(tensorTy.getEncoding())
-          .toLinearLayout(tensorTy.getShape());
-  BlockIOTileSizeInfo sizeInfo =
-      getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
-                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
-                             /*innerRowDimOnly=*/true);
-
   AxisInfo *colInfo =
       axisInfoAnalysis.getAxisInfo(op.getIndices()[descRank - 1]);
-  if (elemSizeInBits * sizeInfo.numElemPerPackedVal > 32 &&
+  if (elemSizeInBits * sizeInfo->numElemPerPackedVal > 32 &&
       (!colInfo ||
-       colInfo->getDivisibility(0) % sizeInfo.numElemPerPackedVal)) {
+       colInfo->getDivisibility(0) % sizeInfo->numElemPerPackedVal)) {
     LDBG(
         "Column not divisible by the d64 packing for descriptor load: " << *op);
     return false;

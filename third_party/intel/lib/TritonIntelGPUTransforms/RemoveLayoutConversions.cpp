@@ -1995,9 +1995,8 @@ static bool isExpensiveMathOp(Operation *op) {
              math::SqrtOp, math::RsqrtOp, math::ErfOp, math::CbrtOp>(op);
 }
 
-static int64_t getByteCount(RankedTensorType tensorTy,
-                            int64_t minElementCount = 0,
-                            int64_t minBitWidth = 0) {
+static int64_t getByteCount(RankedTensorType tensorTy, int64_t minElementCount,
+                            int64_t minBitWidth) {
   int64_t elementCount = tensorTy.getNumElements();
   int64_t dtypeBitWidth = 0;
   auto elemType = tensorTy.getElementType();

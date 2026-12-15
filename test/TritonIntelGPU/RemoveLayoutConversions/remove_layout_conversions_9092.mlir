@@ -73,8 +73,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 }
 
 // CHECK-LABEL: tt.func public @k
-// CHECK: tt.descriptor_load {{.*}} -> tensor<32x128xbf16, #[[L1:blocked[0-9]*]]>
-// CHECK: tt.descriptor_load {{.*}} -> tensor<32x128xbf16, #[[L2:blocked[0-9]*]]>
+// CHECK: tt.descriptor_load {{.*}} -> tensor<32x128xbf16,
+// CHECK: tt.descriptor_load {{.*}} -> tensor<32x128xbf16,
+// CHECK-NOT: tt.descriptor_load
 // CHECK-NOT: ttg.convert_layout {{.*}}32x128
 // CHECK: tt.descriptor_store
 
@@ -120,7 +121,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // -----
 
 // COM: A long elementwise chain makes recomputing the slice in the store layout costlier than the tile
-// COM: convert, so the cost model rejects the move: IR is unchanged.
+// COM: convert, so the cost model rejects the rematerialization (before the move is considered): the load
+// COM: is not cloned and the tile convert stays.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
