@@ -115,7 +115,7 @@ Value convertFp32ToBf16(Location loc, ConversionPatternRewriter &rewriter,
   TritonLLVMIRRewriter b(loc, rewriter);
   // Intel SPIR-V extension only supports round-to-nearest-even
   // LLVM fptrunc operation also assumes round-to-nearest mode
-  if (rounding == RoundingMode::RTNE && v.getDefiningOp()) {
+  if (rounding == RoundingMode::RTNE) {
     StringRef attrName = triton::gpu::intel::TritonIntelGPUDialect::
         getSupportBFloat16ConversionAttrName();
     auto result = convertWithFunctionCall(b, v, "__spirv_ConvertFToBF16INTEL",
@@ -123,7 +123,7 @@ Value convertFp32ToBf16(Location loc, ConversionPatternRewriter &rewriter,
     if (result)
       return b.bitcast(result, bf16_ty);
 
-    auto op = v.getDefiningOp();
+    Operation *op = rewriter.getInsertionBlock()->getParentOp();
     if (mlir::LLVM::intel::hasModuleAttr(op, attrName))
       return LLVM::FPTruncOp::create(rewriter, loc, bf16_ty, v);
   }
