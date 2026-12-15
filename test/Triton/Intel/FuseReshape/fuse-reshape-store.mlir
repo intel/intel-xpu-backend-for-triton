@@ -241,6 +241,51 @@ tt.func public @noSinkTwoOtherOperands(%arg0: !tt.tensordesc<1x128x64xf32>, %arg
 
 // -----
 
+// COM: A chain of several unary ops sinks as a whole.
+tt.func public @sinkThroughUnaryChain(%arg0: !tt.tensordesc<1x128x64xbf16>, %arg1: tensor<128x64xf32>, %arg2: i32) {
+  %0 = tt.reshape %arg1 : tensor<128x64xf32> -> tensor<1x128x64xf32>
+  %1 = arith.negf %0 : tensor<1x128x64xf32>
+  %2 = math.exp %1 : tensor<1x128x64xf32>
+  %3 = arith.truncf %2 : tensor<1x128x64xf32> to tensor<1x128x64xbf16>
+  tt.descriptor_store %arg0[%arg2, %arg2, %arg2], %3 : !tt.tensordesc<1x128x64xbf16>, tensor<1x128x64xbf16>
+  tt.return
+}
+// CHECK-LABEL: sinkThroughUnaryChain
+// CHECK-NOT: tt.reshape
+// CHECK: %[[NEG:.*]] = arith.negf %arg1 : tensor<128x64xf32>
+// CHECK: %[[EXP:.*]] = math.exp %[[NEG]] : tensor<128x64xf32>
+// CHECK: %[[CAST:.*]] = arith.truncf %[[EXP]] : tensor<128x64xf32> to tensor<128x64xbf16>
+// CHECK: tt.descriptor_store {{.*}}, %[[CAST]] : !tt.tensordesc<1x128x64xbf16>, tensor<128x64xbf16>
+
+// -----
+
+// COM: The block has more leading unit dims than the stored value, so the
+// COM: store keeps its rank-3 value.
+tt.func public @noSinkBlockShapeMismatch(%arg0: !tt.tensordesc<1x1x128x64xbf16>, %arg1: tensor<128x64xf32>, %arg2: i32) {
+  %0 = tt.reshape %arg1 : tensor<128x64xf32> -> tensor<1x128x64xf32>
+  %1 = arith.truncf %0 : tensor<1x128x64xf32> to tensor<1x128x64xbf16>
+  tt.descriptor_store %arg0[%arg2, %arg2, %arg2, %arg2], %1 : !tt.tensordesc<1x1x128x64xbf16>, tensor<1x128x64xbf16>
+  tt.return
+}
+// CHECK-LABEL: noSinkBlockShapeMismatch
+// CHECK: tt.descriptor_store {{.*}}, %1 : !tt.tensordesc<1x1x128x64xbf16>, tensor<1x128x64xbf16>
+
+// -----
+
+// COM: Every operand is a constant or a splat, so there is no promotion to
+// COM: reach and nothing moves.
+tt.func public @noSinkWithoutPromotion(%arg0: !tt.tensordesc<1x128x64xf32>, %arg1: f32, %arg2: i32) {
+  %cst = arith.constant dense<1.000000e+00> : tensor<1x128x64xf32>
+  %0 = tt.splat %arg1 : f32 -> tensor<1x128x64xf32>
+  %1 = arith.addf %0, %cst : tensor<1x128x64xf32>
+  tt.descriptor_store %arg0[%arg2, %arg2, %arg2], %1 : !tt.tensordesc<1x128x64xf32>, tensor<1x128x64xf32>
+  tt.return
+}
+// CHECK-LABEL: noSinkWithoutPromotion
+// CHECK: tt.descriptor_store {{.*}}, %1 : !tt.tensordesc<1x128x64xf32>, tensor<1x128x64xf32>
+
+// -----
+
 // COM: The sink crosses only elementwise ops and tt.broadcast, so a tt.trans
 // COM: keeps the rank-3 store.
 tt.func public @noSinkThroughTrans(%arg0: !tt.tensordesc<1x64x128xf32>, %arg1: tensor<128x64xf32>, %arg2: i32) {

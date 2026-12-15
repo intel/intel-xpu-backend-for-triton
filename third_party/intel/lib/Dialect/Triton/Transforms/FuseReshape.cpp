@@ -917,27 +917,39 @@ static bool commutesWithUnitDimDrop(Operation *op) {
 
 /// The ops from a `tt.descriptor_load` up to the one defining `v`, load first,
 /// through which a reshape dropping `v`'s leading unit dim can be hoisted, or
-/// an empty list if there are none.
-static SmallVector<Operation *> matchChainToDescriptorLoad(Value v) {
+/// an empty list if there are none. `failed`, if given, collects the values of
+/// a failed walk: a walk depends only on its start value, so it fails from each
+/// of them, and a later walk stops at one.
+static SmallVector<Operation *>
+matchChainToDescriptorLoad(Value v, DenseSet<Value> *failed = nullptr) {
   SmallVector<Operation *> chain;
+  SmallVector<Value> visited;
+  auto fail = [&]() -> SmallVector<Operation *> {
+    if (failed)
+      failed->insert(visited.begin(), visited.end());
+    return {};
+  };
   for (Value cur = v;;) {
+    if (failed && failed->contains(cur))
+      return fail();
+    visited.push_back(cur);
     Operation *defOp = cur.getDefiningOp();
     if (!defOp || !cur.hasOneUse() || hasRankIndexedHint(defOp))
-      return {};
+      return fail();
     chain.push_back(defOp);
     if (isa<tt::DescriptorLoadOp>(defOp))
       break;
     if (auto transOp = dyn_cast<tt::TransOp>(defOp)) {
       if (transOp.getOrder()[0] != 0)
-        return {};
+        return fail();
       cur = transOp.getSrc();
       continue;
     }
     if (!commutesWithUnitDimDrop(defOp))
-      return {};
+      return fail();
     cur = singleNonRebuildableOperand(defOp);
     if (!cur)
-      return {};
+      return fail();
   }
   std::reverse(chain.begin(), chain.end());
   return chain;
@@ -1044,11 +1056,10 @@ struct SinkChain {
 };
 
 /// Match the ops between a `tt.descriptor_store` and the leading-unit-dim
-/// promotion its rank-3 value comes from: single-use `tt.broadcast` ops whose
-/// result keeps the unit dim, and single-use elementwise ops whose other tensor
-/// operands are constants, splats, or values `matchChainToDescriptorLoad` can
-/// bring to rank 2 at their load. A bare `tt.reshape` is left to
-/// `foldReshapeIntoDescriptorStores`.
+/// promotion its rank-3 value comes from: single-use `tt.broadcast` ops, and
+/// single-use elementwise ops whose other tensor operands are constants,
+/// splats, or values `matchChainToDescriptorLoad` can bring to rank 2 at their
+/// load. A bare `tt.reshape` is left to `foldReshapeIntoDescriptorStores`.
 static std::optional<SinkChain> matchSinkChain(tt::DescriptorStoreOp storeOp) {
   RankedTensorType ty = storeOp.getSrc().getType();
   if (ty.getRank() != 3 || ty.getDimSize(0) != 1 ||
@@ -1056,6 +1067,9 @@ static std::optional<SinkChain> matchSinkChain(tt::DescriptorStoreOp storeOp) {
     return std::nullopt;
 
   SinkChain chain;
+  // Each chain value is also an operand of the op after it, so without this
+  // every op would walk the chain below it again.
+  DenseSet<Value> failed;
   for (Value cur = storeOp.getSrc();;) {
     if (Value src = getUnitDimPromotionSource(cur)) {
       if (chain.ops.empty() && cur.getDefiningOp<tt::ReshapeOp>())
@@ -1068,9 +1082,9 @@ static std::optional<SinkChain> matchSinkChain(tt::DescriptorStoreOp storeOp) {
     Operation *defOp = cur.getDefiningOp();
     if (!defOp || !cur.hasOneUse() || hasRankIndexedHint(defOp))
       return std::nullopt;
+    // The stored value has a unit leading dim, and the verifiers keep it on
+    // every value in between, so a broadcast here never widens it.
     if (auto broadcastOp = dyn_cast<tt::BroadcastOp>(defOp)) {
-      if (broadcastOp.getType().getDimSize(0) != 1)
-        return std::nullopt;
       chain.ops.push_back(defOp);
       cur = broadcastOp.getSrc();
       continue;
@@ -1080,7 +1094,7 @@ static std::optional<SinkChain> matchSinkChain(tt::DescriptorStoreOp storeOp) {
     Value next;
     for (Value operand : defOp->getOperands()) {
       if (!isa<RankedTensorType>(operand.getType()) || isRebuildable(operand) ||
-          !matchChainToDescriptorLoad(operand).empty())
+          !matchChainToDescriptorLoad(operand, &failed).empty())
         continue;
       if (next)
         return std::nullopt;
