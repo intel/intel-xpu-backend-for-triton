@@ -19,6 +19,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
+#include <numeric>
 #include <optional>
 
 #define DEBUG_TYPE "tritonintelgpu-lower-to-2d-block-load"
@@ -83,6 +84,39 @@ static Value createZeroSplat(OpBuilder &builder, Location loc,
   Value zeroVal =
       arith::ConstantOp::create(builder, loc, cast<TypedAttr>(zeroAttr));
   return tt::SplatOp::create(builder, loc, tensorTy, zeroVal);
+}
+
+/// Axis info of the mask forwarded for a boundary-check load: the AND of its
+/// leftover conjuncts \p extraPreds, each as `materializeExtraPred` rebuilds
+/// it (broadcast to \p maskTy from its unbroadcast source). The LLVM lowering
+/// sizes its tile with this mask's axis info, so this pass has to as well.
+/// Only the constancy is used for tile sizing: a broadcast dim is constant
+/// across its whole extent, and an AND is constant where both operands are
+/// (the gcd, as in the axis analysis). Returns std::nullopt if a conjunct has
+/// no axis info.
+static std::optional<tt::AxisInfo>
+getExtraPredsAxisInfo(ArrayRef<Value> extraPreds, RankedTensorType maskTy,
+                      tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  unsigned rank = maskTy.getRank();
+  SmallVector<int64_t> constancy(maskTy.getShape());
+  for (Value pred : extraPreds) {
+    Value src = pred;
+    if (src.getType() != maskTy)
+      while (auto bcast = src.getDefiningOp<tt::BroadcastOp>())
+        src = bcast.getSrc();
+    // Every conjunct, peeled or not, is a ranked tensor of the mask's rank.
+    auto srcTy = cast<RankedTensorType>(src.getType());
+    tt::AxisInfo *info = axisInfoAnalysis.getAxisInfo(src);
+    if (!info)
+      return std::nullopt;
+    for (unsigned d = 0; d < rank; ++d) {
+      int64_t c = (srcTy.getDimSize(d) == 1) ? maskTy.getDimSize(d)
+                                             : info->getConstancy(d);
+      constancy[d] = std::gcd(constancy[d], c);
+    }
+  }
+  SmallVector<int64_t> ones(rank, 1);
+  return tt::AxisInfo(ones, ones, constancy);
 }
 
 struct TritonIntelGPULowerTo2DBlockLoadPass
@@ -651,7 +685,8 @@ private:
 
     // A boundary-check mask can become `base_height` / `base_width` instead
     // of per-element masking (hardware zero-fill). Decided up front so
-    // tile-size computation below can treat this load as unmasked.
+    // tile-size computation below sizes the tile with only the conjuncts the
+    // bounds leave over, or treats the load as unmasked when there are none.
     std::optional<ttgi::BoundaryMaskInfo> boundaryMask;
     if (op.getMask() && rank >= 2) {
       unsigned pitchTensorDim =
@@ -673,11 +708,27 @@ private:
     }
 
     // Retrieve mask axis info to validate tile constraints consistently
-    // with the downstream LLVM lowering. Skipped for a boundary-check mask:
-    // its bounds are handled via base_height/base_width below, not by
-    // clamping the tile.
+    // with the downstream LLVM lowering, which sizes its tile with the axis
+    // info of the mask it receives. For a boundary-check mask that is the AND
+    // of its leftover uniform conjuncts (`extraPreds`, forwarded below), or no
+    // mask info when there are none, since the bounds become
+    // base_height/base_width.
+    std::optional<tt::AxisInfo> extraPredsAxisInfo;
+    if (boundaryMask && !boundaryMask->extraPreds.empty()) {
+      extraPredsAxisInfo = getExtraPredsAxisInfo(
+          boundaryMask->extraPreds,
+          cast<RankedTensorType>(op.getMask().getType()), axisInfoAnalysis);
+      if (!extraPredsAxisInfo) {
+        // A conjunct the analysis did not reach: no tile can be proven uniform
+        // along it, so keep the whole mask.
+        LDBG("No axis info for a leftover mask conjunct: " << *op);
+        boundaryMask = std::nullopt;
+      }
+    }
     tt::AxisInfo *maskAxisInfo = nullptr;
-    if (op.getMask() && !boundaryMask)
+    if (boundaryMask)
+      maskAxisInfo = extraPredsAxisInfo ? &*extraPredsAxisInfo : nullptr;
+    else if (op.getMask())
       maskAxisInfo = axisInfoAnalysis.getAxisInfo(op.getMask());
 
     // Whether this load was annotated by the 1D→2D reshape in
@@ -732,12 +783,21 @@ private:
         ((boundaryMask->rowBound && boundaryMask->boundedDim != pitchDim) ||
          (boundaryMask->colBound &&
           (isTranspose ? rowDim : colDim) != contiguousDim));
-    if (boundOnWrongDim) {
+    // A rank > 2 row bound with a forwarded predicate puts the tile's rows on
+    // the bounded dim, and a short one there costs more than the masked
+    // path's one-row messages: in a loop, 2-row tiles ran at 0.60x-0.79x of
+    // the masked path on BMG and CRI, 4-row tiles at 0.92x and up.
+    constexpr int kMinRowBoundTileHeight = 4;
+    bool rowBoundTileTooShort = !boundOnWrongDim && boundaryMask &&
+                                boundaryMask->rowBound &&
+                                !boundaryMask->extraPreds.empty() && rank > 2 &&
+                                tileHeight < kMinRowBoundTileHeight;
+    if (boundOnWrongDim || rowBoundTileTooShort) {
       LDBG("Boundary-check mask bounds dims "
            << boundaryMask->boundedDim << "/" << contiguousDim
-           << " but the tile's surface dims differ; falling back to masked "
-              "load: "
-           << *op);
+           << (boundOnWrongDim ? " but the tile's surface dims differ"
+                               : " with a tile too short for its row bound")
+           << "; falling back to masked load: " << *op);
       boundaryMask = std::nullopt;
       maskAxisInfo = axisInfoAnalysis.getAxisInfo(op.getMask());
       if (!ttgi::validate2DBlockLoadTile(llEncoding, contiguousDim,
