@@ -13,6 +13,7 @@ import subprocess
 import sys
 import textwrap
 
+import numpy as np
 import pytest
 import torch
 
@@ -67,6 +68,76 @@ def test_cumsum_i32(M, num_warps, reverse, device):
 
 
 @triton.jit
+def _add(a, b):
+    return a + b
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("M, num_warps", SEAM_PARAMS)
+def test_cumsum_negative_zero(M, num_warps, dtype, reverse, device):
+    """Float add must not use the hardware scan: it turns a prefix of only -0.0 into +0.0.
+
+    IGC seeds the scan with +0.0 and adds each lane's own value to the exclusive prefix, so
+    `-0.0 + +0.0` loses the sign (intel-xpu-backend-for-triton#9237). IEEE, CUDA and the shuffle
+    scan keep it. A prefix that also holds a +0.0 or cancelling values sums to +0.0.
+    """
+
+    @triton.jit
+    def kernel(out_ptr, in_ptr, M: tl.constexpr, REVERSE: tl.constexpr):
+        offs = tl.arange(0, M)
+        tl.store(out_ptr + offs, tl.associative_scan(tl.load(in_ptr + offs), 0, _add, reverse=REVERSE))
+
+    cancel = torch.full((M, ), -0.0)
+    cancel[M // 3], cancel[M // 3 + 1] = 1.0, -1.0  # -0.0 up to here, then non-zero, then back to zero
+    inputs = {
+        "all-neg-zero": torch.full((M, ), -0.0),
+        "all-pos-zero": torch.zeros(M),
+        "neg-then-pos-zero": torch.cat([torch.full((M // 2, ), -0.0),
+                                        torch.zeros(M - M // 2)]),
+        "neg-zero-then-cancel": cancel,
+    }
+    for name, x in inputs.items():
+        x = x.to(dtype).to(device)
+        out = torch.empty_like(x)
+        kernel_ = kernel[(1, )](out, x, M, reverse, num_warps=num_warps)
+        assert M >= num_warps * kernel_.metadata.threads_per_warp, "layout broadcasts: case no longer reaches the gate"
+        assert not _GROUP_OP.findall(kernel_.asm["llir"]), "float add reached the hardware scan"
+        # Not `torch.cumsum`: the CPU kernel seeds with +0.0 itself. numpy folds left to right.
+        xs = x.float().cpu().numpy()
+        ref = np.cumsum(xs[::-1] if reverse else xs, dtype=np.float32)
+        ref = torch.from_numpy((ref[::-1] if reverse else ref).copy())
+        assert torch.equal(torch.signbit(out.float().cpu()), torch.signbit(ref)), name
+        torch.testing.assert_close(out.float().cpu(), ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("M, num_warps", SEAM_PARAMS)
+def test_cumprod_f32_negative_zero(M, num_warps, reverse, device):
+    """Float mul keeps the hardware scan: its identity (1.0) leaves every value, `-0.0` included, unchanged."""
+
+    @triton.jit
+    def kernel(out_ptr, in_ptr, M: tl.constexpr, REVERSE: tl.constexpr):
+        offs = tl.arange(0, M)
+        tl.store(out_ptr + offs, tl.associative_scan(tl.load(in_ptr + offs), 0, _mul, reverse=REVERSE))
+
+    first, mid = torch.ones(M), torch.ones(M)
+    first[0] = -0.0
+    mid[M // 2] = -0.0
+    both = first.clone()
+    both[M // 2] = -0.0  # -0.0 * -0.0 -> +0.0
+    for name, x in {"neg-zero-first": first, "neg-zero-middle": mid, "two-neg-zeros": both}.items():
+        x = x.to(device)
+        out = torch.empty_like(x)
+        _assert_builtin(kernel[(1, )](out, x, M, reverse, num_warps=num_warps), M, num_warps, "FMul")
+        xs = x.cpu().numpy()
+        ref = np.cumprod(xs[::-1] if reverse else xs, dtype=np.float32)
+        ref = torch.from_numpy((ref[::-1] if reverse else ref).copy())
+        assert torch.equal(torch.signbit(out.cpu()), torch.signbit(ref)), name
+        torch.testing.assert_close(out.cpu(), ref, atol=0, rtol=0)
+
+
+@triton.jit
 def _and(a, b):
     return a & b
 
@@ -84,11 +155,6 @@ def _xor(a, b):
 @triton.jit
 def _mul(a, b):
     return a * b
-
-
-@triton.jit
-def _add(a, b):
-    return a + b
 
 
 # The `i1` combines, with the builtin each must lower to. `i1` add is mod 2.

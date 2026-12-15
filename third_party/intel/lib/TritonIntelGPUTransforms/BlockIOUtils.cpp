@@ -55,8 +55,8 @@ bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
 // getFinalValue now stops at such an argument, and the dataflow analysis -
 // which trusts tt.divisibility hints - must still agree; being a conjunction it
 // can only refuse more. isDivisible is kept rather than replaced because
-// it also refuses a nested-loop induction variable that the analysis would
-// admit, so dropping it would widen the gate; it is not kept for soundness.
+// it also refuses forms the analysis would admit (an arith.shli, for one), so
+// dropping it would widen the gate; it is not kept for soundness.
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                               Value v, unsigned divisor) {
   // Note for future callers: an unknown divisibility is reported as 1, so
@@ -1576,9 +1576,9 @@ std::optional<RowLimitMaskInfo> matchRowLimitMask(Value mask, Value other,
 
 /// Whether \p v is a multiple of \p divisor: a constant by its value, a null
 /// one being a bare `arange`'s zero base. A scalar needs both checks, as in
-/// `isDescriptorIndexAligned`: the dataflow analysis trusts `tt.divisibility`
-/// hints, and `isDivisible` refuses some induction variables the analysis
-/// admits, so the conjunction only refuses more than either alone.
+/// `isDescriptorIndexAligned`: `isDivisible` refuses some forms the analysis
+/// admits (an `arith.shli`, for one), so the conjunction only refuses more
+/// than either alone.
 static bool
 isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
                      triton::intel::ModuleAxisInfoAnalysis &axisInfo) {

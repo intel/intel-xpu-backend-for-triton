@@ -105,9 +105,7 @@ static std::optional<MemOpPointers> getMemOpPointers(Operation *op) {
       .Case<tt::DescriptorLoadOp, tt::DescriptorStoreOp, tt::DescriptorGatherOp,
             tt::DescriptorScatterOp, tt::DescriptorReduceOp,
             ttgi::DescriptorGatherOp, ttgi::DescriptorScatterOp>(
-          [&](auto op) -> MemOpPointers {
-            return {descPointer(op.getDesc())};
-          })
+          [&](auto op) -> MemOpPointers { return {descPointer(op.getDesc())}; })
       .Case<tt::CallOp>([&](tt::CallOp call) -> std::optional<MemOpPointers> {
         MemOpPointers ptrs;
         for (Value operand : call.getOperands()) {
