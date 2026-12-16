@@ -50,8 +50,11 @@ def test_run_in_process_reports_the_stderr_of_a_child_that_exits(pool, monkeypat
     with use_process_pool(__name__) if pool else contextlib.nullcontext():
         with pytest.raises(ChildProcessExitError, match="exited with code 3 without returning a result") as exc_info:
             run_in_process(write_to_stderr_and_exit, args=("message from the child", ))
+        # The next task runs, in the pool's spare process when there is a pool.
+        after = run_in_process(write_process_id_to_stderr)
     assert exc_info.value.exitcode == 3
     assert exc_info.value.driver_stderr_output == "message from the child"
+    assert after.exc is None
 
 
 def test_replenishing_process_pool_reuses_clean_processes() -> None:

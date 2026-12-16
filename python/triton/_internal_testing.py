@@ -558,6 +558,9 @@ class ReplenishingProcessPool:
                 exc = task_pipe.recv()
             except EOFError:
                 process.join()
+                task_pipe.close()
+                self.worker = self.spare
+                self.spare = self._start_process()
                 raise _child_exit_error(process, stderr_file) from None
             with open(stderr_file, "r") as f:
                 stderr = f.read()
