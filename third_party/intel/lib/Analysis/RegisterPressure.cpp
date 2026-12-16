@@ -43,7 +43,22 @@ unsigned RegisterPressureAnalysis::getPerThreadSizeInBytes(Type type) {
   return 0;
 }
 
-static constexpr unsigned SmallestGRFModeRegisters = 128;
+static bool isExplicitGRFCount(uint64_t count) {
+  return count == 128 || count == 160 || count == 192 || count == 256 ||
+         count == 512;
+}
+
+/// `ttig.default_grf_count`, or 128 if absent or not an explicit mode.
+static unsigned getDefaultGRFCount(ModuleOp mod) {
+  constexpr unsigned fallbackCount = 128;
+  if (auto countAttr = mod->getAttrOfType<IntegerAttr>(
+          TritonIntelGPUDialect::getDefaultGRFCountAttrName())) {
+    uint64_t count = countAttr.getValue().getLimitedValue();
+    if (isExplicitGRFCount(count))
+      return count;
+  }
+  return fallbackCount;
+}
 
 /// Maps an explicit GRF mode string ("128"/"160"/"192"/"256"/"512") to its
 /// exact per-hardware-thread budget in bytes (one hardware thread executes a
@@ -55,8 +70,7 @@ static constexpr unsigned SmallestGRFModeRegisters = 128;
 static unsigned explicitGRFModeToBytes(StringRef grfMode,
                                        unsigned registerSizeBytes) {
   unsigned mode = 0;
-  if (grfMode.getAsInteger(10, mode) ||
-      (mode != 128 && mode != 160 && mode != 192 && mode != 256 && mode != 512))
+  if (grfMode.getAsInteger(10, mode) || !isExplicitGRFCount(mode))
     return 0;
   return mode * registerSizeBytes;
 }
@@ -69,11 +83,13 @@ RegisterPressureAnalysis::getGRFBytesPerHardwareThread(StringRef grfMode,
           explicitGRFModeToBytes(grfMode, registerSizeBytes))
     return explicitBytes;
   assert((grfMode == "default" || grfMode == "auto") &&
-         "grfMode must be an explicit mode (\"128\"/\"256\"/\"512\"), "
+         "grfMode must be an explicit mode "
+         "(\"128\"/\"160\"/\"192\"/\"256\"/\"512\"), "
          "\"default\", or \"auto\"");
-  // On BMG, PVC and DG2 "default" starts at the smallest mode and moves up
-  // only if that build spills; "auto" uses the same budget.
-  return SmallestGRFModeRegisters * registerSizeBytes;
+  // IGC grows a "default" kernel's GRF count for free up to the largest one
+  // with 128 GRF's threads per EU; past it, a larger count costs threads or
+  // comes only from a spill-driven rebuild. "auto" uses the same budget.
+  return getDefaultGRFCount(mod) * registerSizeBytes;
 }
 
 unsigned RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes(StringRef grfMode,
