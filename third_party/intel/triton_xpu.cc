@@ -200,8 +200,6 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
       gpu::intel::createTritonIntelGPUMaterializeBlockPointer, bool);
   ADD_PASS_WRAPPER_0("add_tail_unaligned_width_loads",
                      gpu::intel::createTritonIntelGPUTailUnalignedWidthLoads);
-  ADD_PASS_WRAPPER_0("add_optimize_reduction_locality",
-                     gpu::intel::createTritonIntelGPUOptimizeReductionLocality);
   ADD_PASS_WRAPPER_0("add_lower_to_2d_block_load",
                      gpu::intel::createTritonIntelGPULowerTo2DBlockLoad);
   ADD_PASS_OPTION_WRAPPER_2(

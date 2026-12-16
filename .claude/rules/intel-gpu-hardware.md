@@ -141,7 +141,6 @@ Intel GPUs load dot operands directly into registers from memory (no intermediat
 ### Optimization Passes for Register Pressure
 - `ReduceVariableLiveness`: minimizes live register ranges
 - `ReduceDataDuplication`: eliminates redundant register copies
-- `OptimizeReductionLocality`: improves cache locality for reductions
 
 ## Compilation Pipeline
 
@@ -169,7 +168,7 @@ combine_tensor_select_and_if → optimize_thread_locality →
 optimize_dot_operands(upstream) → cse → prefetch → optimize_dot_operands(upstream) →
 remove_layout_conversions → reduce_data_duplication →
 reorder_instructions → cse → symbol_dce → sccp → canonicalizer →
-[optimize_reduction_locality] → arith_emulate_unsupported_floats(bf16→f32)
+arith_emulate_unsupported_floats(bf16→f32)
 ```
 
 ### Stage 3: LLIR (LLVM IR)

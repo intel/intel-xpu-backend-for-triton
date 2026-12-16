@@ -111,7 +111,6 @@ Module attributes for device capabilities are listed in `intel-gpu-hardware.md` 
 | ReduceDataDuplication | `tritonintelgpu-reduce-data-duplication` | OpRewritePattern (greedy) | — |
 | Pipeline | `tritonintelgpu-pipeline` | Loop transform + options | `support_2d_block_io` |
 | ReduceVariableLiveness | `tritonintelgpu-reduce-variable-liveness` | Manual walk + reorder | — |
-| OptimizeReductionLocality | `tritonintelgpu-optimize-reduction-locality` | Manual walk + reshape | — |
 | RewriteStackPtr | `tritonintelgpu-rewrite-stack-ptr` | Manual walk + symbol replace | — |
 | AnnotateModule | `triton-annotate-module` | Attribute annotation (struct options) | — |
 
@@ -173,7 +172,6 @@ TTGIR passes:
 - `-tritonintelgpu-pipeline`
 - `-tritonintelgpu-reduce-data-duplication`
 - `-tritonintelgpu-reduce-variable-liveness`
-- `-tritonintelgpu-optimize-reduction-locality`
 
 Conversion passes:
 - `--convert-triton-intel-gpu-to-llvm`

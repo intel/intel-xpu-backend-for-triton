@@ -11,7 +11,6 @@ add_triton_library(TritonIntelGPUTransforms
   LowerTo2DBlockLoad.cpp
   MarkFastMathReassocBarriers.cpp
   MaterializeBlockPointer.cpp
-  OptimizeReductionLocality.cpp
   Pipeliner/MatmulLoopPipeline.cpp
   Pipeliner/PrefetchCostModel.cpp
   Pipeliner/SoftwarePipeliner.cpp

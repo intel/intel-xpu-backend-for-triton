@@ -56,7 +56,6 @@ INVALIDATING_KNOBS = {
     "disable_store_l1_write_back",
     "dump_shader_info",
     "fast_math",
-    "opt_reduction_locality",
 }
 
 # Same, for cache-affecting env vars the backend reads directly rather than
@@ -110,9 +109,8 @@ CACHE_NEUTRAL_KNOBS = {
 }
 
 
-# A `tl.dot` feeding a row-wise `tl.sum`, so that
-# `-tritonintelgpu-optimize-reduction-locality` -- which only matches a
-# reduction whose operand carries a DPAS encoding -- really does rewrite it.
+# Any kernel will do: the knob `test_knob_changes_the_compile_cache_key` sets
+# adds `-cl-opt-disable` to the IGC build flags of every kernel.
 @triton.jit
 def _dot_reduce_kernel(a_ptr, b_ptr, y_ptr):
     offs = tl.arange(0, 64)
@@ -202,7 +200,7 @@ def test_backend_hash_follows_env(monkeypatch):
     # JITFunction.device_caches keeps one backend per device, so hash() must not be cached.
     backend = make_backend(driver.active.get_current_target())
     before = backend.hash()
-    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_IGC_OPT", "1")
     assert backend.hash() != before
 
 
@@ -210,13 +208,13 @@ def test_backend_hash_follows_env(monkeypatch):
 def test_knob_changes_the_compile_cache_key(monkeypatch):
     """End-to-end check that a knob in `INVALIDATING_KNOBS` moves the key.
 
-    `TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY` stands in for the group: it adds
-    a pass that measurably changes `_dot_reduce_kernel`'s TTGIR and SPIR-V, yet
-    before #6790 the key was byte-identical with the knob on and off, so the
-    second run was served the first run's binary.
+    `TRITON_INTEL_DISABLE_IGC_OPT` stands in for the group: it adds
+    `-cl-opt-disable` to `_dot_reduce_kernel`'s IGC build flags, yet before
+    #6790 the key was byte-identical with the knob on and off, so the second
+    run was served the first run's kernel, built without the flag.
     """
     before = _cache_key()
-    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_IGC_OPT", "1")
     assert _cache_key() != before
 
 
