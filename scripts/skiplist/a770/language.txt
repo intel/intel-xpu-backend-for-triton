@@ -27,11 +27,6 @@ python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-2-.*-int8-int8-1
 python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-2-.*-float16-float32-1-None"]@regexp
 python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-4-.*-int8-int8-1-None"]@regexp
 
-# https://github.com/intel/intel-xpu-backend-for-triton/issues/9328
-# test_dot: IGC 2.42.6 fails with "Double type is not supported"
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e5-float32-1-None]
-python/test/unit/language/test_core.py::test_dot[1-128-128-64-4-False-False-chain-dot-ieee-float8e4nv-float32-1-None]
-
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/9233
 # test_cast: widening casts give wrong results
 python/test/unit/language/test_core.py::test_cast[r"1-u?int8-u?int(16|32|64)-"]@regexp
