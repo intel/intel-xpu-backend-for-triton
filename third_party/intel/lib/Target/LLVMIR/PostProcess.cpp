@@ -159,7 +159,9 @@ void expandSubByteCtpop(Module &module) {
 // SPV_INTEL_int4 does not permit OpBitwiseAnd on sub-byte OpTypeInt. Widen
 // through i32:
 //   zext iN -> i32 (both operands); and i32; trunc i32 -> iN
-// Handles scalar iN and <K x iN> vectors uniformly.
+// Handles scalar iN and <K x iN> vectors uniformly. `and i1` and
+// `and <K x i1>` are left alone: the SPIR-V translator emits them as
+// OpLogicalAnd on OpTypeBool.
 void expandSubByteBitwiseAnd(Module &module) {
   SmallVector<BinaryOperator *> ands;
 
@@ -167,8 +169,9 @@ void expandSubByteBitwiseAnd(Module &module) {
     for (auto &block : func)
       for (auto &inst : block)
         if (inst.getOpcode() == Instruction::And)
-          if (getSubByteIntElement(inst.getType()))
-            ands.push_back(cast<BinaryOperator>(&inst));
+          if (IntegerType *elemTy = getSubByteIntElement(inst.getType()))
+            if (!elemTy->isIntegerTy(1))
+              ands.push_back(cast<BinaryOperator>(&inst));
 
   for (BinaryOperator *op : ands) {
     IRBuilder<> builder(op);
