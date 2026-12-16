@@ -84,7 +84,11 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "width in bytes of one GRF register on the device (32 or 64); 0 (the default) "
            "means unknown, so the module attribute is left unstamped and "
            "getGRFRegisterSizeBytes's 32-byte fallback applies (read by "
-           "RegisterPressureAnalysis and supportsSubGroupBlockIO)">
+           "RegisterPressureAnalysis and supportsSubGroupBlockIO)">,
+    Option<"defaultGRFCount", "default-grf-count", "unsigned", /*default*/"0",
+           "GRF count the register-pressure budget of a \"default\" or \"auto\" kernel "
+           "assumes: 128, 160, 192, 256 or 512; any other value means 128 (0, the default, "
+           "leaves the attribute unstamped)">
   ];
 }
 

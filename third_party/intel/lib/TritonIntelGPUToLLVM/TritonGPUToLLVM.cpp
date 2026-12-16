@@ -23,7 +23,8 @@
 
 #include "intel/include/Analysis/Allocation.h"
 #include "intel/include/Analysis/Membar.h"
-#include "intel/include/Analysis/MembarAnalysis.h"
+#include "triton/Analysis/BufferRegion.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -114,9 +115,15 @@ struct ConvertTritonGPUToLLVM
     // Allocate shared memory and set barrier
     ModuleAllocation allocation(
         mod, ::mlir::triton::intel::allocationAnalysisScratchSizeFn);
-    mlir::triton::intel::ModuleMembarAnalysis(allocation,
-                                              ::mlir::intel::membarFilter)
-        .run();
+    auto solver = createDataFlowSolver();
+    auto *regions = solver->load<triton::BufferRegionAnalysis>(
+        triton::BufferRegionAnalysis::Mode::AllMemory, &allocation);
+    if (failed(solver->initializeAndRun(mod))) {
+      mod.emitError("failed to analyze shared memory buffer regions");
+      return signalPassFailure();
+    }
+    if (failed(::mlir::intel::placeBarriers(allocation, *regions)))
+      return signalPassFailure();
 
     // A gpu-scope release does not evict L1 lines that a store wrote back on
     // request, because IGC derives the evict from the default store policy

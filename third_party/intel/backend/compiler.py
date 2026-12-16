@@ -93,6 +93,9 @@ class XPUOptions:
     # Width in bytes of one GRF register on this target (32 or 64), from
     # `properties['grf_register_size']` (see `grf_register_size_for`).
     grf_register_size: int = 64
+    # GRF count a 'default' or 'auto' kernel's register-pressure budget assumes, from
+    # `properties['default_grf_count']` (see `default_grf_count_for`).
+    default_grf_count: int = 128
 
     def __post_init__(self):
         default_libdir = Path(__file__).parent / 'lib'
@@ -195,6 +198,33 @@ RETRY_GRF_MODES = tuple(mode for mode in GRF_MODE_BUILD_FLAGS if mode != 'auto')
 
 def grf_modes_for(device_arch: str | None) -> tuple[str, ...]:
     return GRF_MODES.get(device_arch, DEFAULT_GRF_MODES)
+
+
+# IGC's (GRF count, hardware threads per EU) pairs for each `device_arch`, from the public IGC sources: the VRT mode
+# tables in visa/include/VRTModeTable.h (Xe3, NVL, Xe3P) and the vISA GRF configs in visa/G4_Kernel.cpp for the
+# older platforms. Restated here because neither Level Zero nor IGC reports which thread count goes with which GRF
+# count.
+_XE_GRF_THREADS = ((128, 8), (256, 4))
+_XE3_GRF_THREADS = ((32, 10), (64, 10), (96, 10), (128, 8), (160, 6), (192, 5), (256, 4))
+_NVL_GRF_THREADS = _XE3_GRF_THREADS + ((320, 3), (448, 2), (512, 2))
+GRF_THREADS_PER_EU = {
+    "ptl_h": _XE3_GRF_THREADS,
+    "ptl_u": _XE3_GRF_THREADS,
+    "nvl_s": _NVL_GRF_THREADS,
+    "nvl_u": _NVL_GRF_THREADS,
+    "nvl_p": _NVL_GRF_THREADS,
+    "cri": ((32, 8), (64, 8), (96, 8), (128, 8), (160, 8), (192, 8), (256, 4), (512, 4)),
+}
+
+
+def default_grf_count_for(device_arch: str | None) -> int:
+    """
+    GRF count the register-pressure passes budget a 'default' or 'auto' kernel for: the largest one with as many
+    hardware threads per EU as 128 GRF, since a larger count costs no threads (IGC's `getNumGRFPerThread` grows its
+    own default up to it the same way). 192 on CRI, 128 on every other target.
+    """
+    table = dict(GRF_THREADS_PER_EU.get(device_arch, _XE_GRF_THREADS))
+    return max(count for count, threads in table.items() if threads == table[128])
 
 
 def get_max_grf_mode(arch: dict) -> str:
@@ -412,6 +442,12 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         if grf_register_size not in (32, 64):
             raise AssertionError(f"invalid grf_register_size {grf_register_size!r}: must be one of (32, 64) on "
                                  f"{self.device_arch}")
+        # See `default_grf_count_for`; an override wins and must be a GRF mode the target accepts.
+        dev_prop['default_grf_count'] = tgt_prop.get('default_grf_count', default_grf_count_for(self.device_arch))
+        grf_counts = tuple(int(mode) for mode in dev_prop['grf_modes'])
+        if dev_prop['default_grf_count'] not in grf_counts:
+            raise AssertionError(f"invalid default_grf_count {dev_prop['default_grf_count']!r}: must be one of "
+                                 f"{grf_counts} on {self.device_arch}")
         return dev_prop
 
     def parse_options(self, opts) -> Any:
@@ -422,6 +458,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         args["max_grf_mode"] = self.properties['max_grf_mode']
         args["local_mem_size"] = self.properties['local_mem_size']
         args["grf_register_size"] = self.properties['grf_register_size']
+        args["default_grf_count"] = self.properties['default_grf_count']
         grf_mode = args.get("grf_mode", XPUOptions.grf_mode)
         if grf_mode not in ("default", "auto") and grf_mode not in (grf_modes := self.properties['grf_modes']):
             raise RuntimeError(f"Unknown grf_mode: {grf_mode}; expected 'default', 'auto' or one of {grf_modes} "
@@ -582,6 +619,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         module_opts.block_io_base_alignment = properties["block_io_base_alignment"]
         module_opts.max_grf_mode = opt.max_grf_mode
         module_opts.grf_register_size = opt.grf_register_size
+        module_opts.default_grf_count = opt.default_grf_count
 
     @classmethod
     @track
@@ -801,8 +839,30 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttgpuir.add_mark_fast_math_reassoc_barriers(pm)
         intel.passes.ttgpuir.add_to_llvmir(pm, options.dynamic_shared_memory)
         intel.passes.ttgpuir.add_gen_to_llvm(pm)
+
+        if knobs.compilation.dump_ir_extract_di_local_variables:
+            # Attach variable debug info while each thread's slice of a tensor is still a single struct; the
+            # canonicalizer below folds those structs into scalars. The DI passes must run in separate pass
+            # managers, otherwise they crash without an error message (possibly an MLIR or pybind11 bug).
+            # `rewrite_stack_ptr` may append the shared memory argument, so it runs first: the subprogram's type is
+            # built from the argument list.
+            intel.passes.ttgpuir.add_rewrite_stack_ptr(pm)
+            pm.run(mod, 'make_llir.to_llvm')
+            if not knobs.compilation.disable_line_info:
+                pm = ir.pass_manager(mod.context)
+                pm.enable_debug()
+                passes.llvmir.add_di_scope(pm)
+                pm.run(mod, 'make_llir.disable_line_info')
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
+            passes.llvmir.add_di_local_variable(pm)
+            pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
+
         passes.common.add_canonicalizer(pm)
-        intel.passes.ttgpuir.add_rewrite_stack_ptr(pm)
+        if not knobs.compilation.dump_ir_extract_di_local_variables:
+            intel.passes.ttgpuir.add_rewrite_stack_ptr(pm)
         passes.common.add_cse(pm)
         passes.convert.add_arith_to_llvmir(pm)
         passes.common.add_canonicalizer(pm)
@@ -814,24 +874,6 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
         instrument(pm, point="llvmir-to-llvm", context=mod.context)
         pm.run(mod, 'make_llir')
-
-        if knobs.compilation.dump_ir_extract_di_local_variables:
-            # comments below on why separate it
-            if not knobs.compilation.disable_line_info:
-                pm = ir.pass_manager(mod.context)
-                pm.enable_debug()
-                passes.llvmir.add_di_scope(pm)
-                pm.run(mod, 'make_llir.disable_line_info')
-
-            # insert dbg intrinsic with several DI Attribute including source
-            # var name and type info note: unknown reason for now, but this
-            # pass and add_di_scope has to be run separately, otherwise if we
-            # put them into previous pipline, it trigger a segmentfault without
-            # any error message; could be due to a bug in mlir or pybind11
-            pm = ir.pass_manager(mod.context)
-            pm.enable_debug()
-            passes.llvmir.add_di_local_variable(pm)
-            pm.run(mod, 'make_llir.dump_ir_extract_di_local_variables')
 
         # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
         llvm.init_targets()
@@ -887,7 +929,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Triton and the Gluon stage lists uniformly. Carried downstream to
         # `make_zebin`'s retry below and to `driver.c`'s JIT retry via the
         # `load_binary` metadata argument.
-        # Any mode above 128 GRFs lowers thread occupancy, so num_warps > 32 becomes unlaunchable.
+        # 256 and 512 GRF halve the threads per EU, so num_warps > 32 cannot launch; 160 and 192 are
+        # rejected as well, not yet shown to launch on CRI.
         if options.grf_mode in ('160', '192', '256', '512') and options.num_warps > 32:
             raise RuntimeError(f"grf_mode = {options.grf_mode} cannot be used with num_warps > 32")
         # When the consumer doesn't understand SPV_INTEL_maximum_registers, a non-default mode

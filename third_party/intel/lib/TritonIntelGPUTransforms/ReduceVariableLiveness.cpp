@@ -537,8 +537,8 @@ public:
 
     Operation *rootOperation = getOperation();
     ModuleOp mod = getOperation();
-    // "default"/"auto" get the 128-register budget: sinking against a larger
-    // one leaves the pressure that would push the build to a larger mode.
+    // Sinking against a larger budget leaves the pressure that pushes the
+    // build to a mode with fewer threads.
     unsigned perLaneGRFBudget =
         ttgi::RegisterPressureAnalysis::getPerLaneGRFBudgetInBytes(grfMode,
                                                                    mod);
