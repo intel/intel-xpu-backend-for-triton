@@ -141,7 +141,8 @@ jobs:
     env:
       # Warmup and the real run must both use native code generation: it is part of the compile cache key.
       TRITON_XPU_GEN_NATIVE_CODE: 1
-      # test-triton.sh sets it for the real run and it is part of the cache key, so warmup must match.
+      # Part of the cache key. test-triton.sh sets it for the intel, language, scaled_dot and tutorials runs but not
+      # for gluon and triton_kernels, so for them this job-level value is what makes the warmup keys match.
       TRITON_DISABLE_LINE_INFO: 1
       # `fresh_knobs` drops TRITON_XPU_GEN_NATIVE_CODE; the plugin restores it for warmed tests, as on Linux.
       PYTEST_ADDOPTS: "-p triton._compile_warmup"
@@ -244,7 +245,8 @@ jobs:
           pip install -r scripts\requirements-test.txt
           pip uninstall pytest_forked -y
 
-      # Same suites, directories and filters as the real core run (scripts/test-triton.sh), so the cache keys match.
+      # Same suites, directories and filters as the real runs in scripts/test-triton.sh, so the cache keys match.
+      # Keep the two in sync: a filter changed only there brings back the slow path without any error.
       - name: Warm compile cache
         if: ${{ !cancelled() }}
         continue-on-error: true
@@ -253,7 +255,8 @@ jobs:
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           $ws = "${{ env.NEW_WORKSPACE }}".Replace('\', '/')
           $sl = "$ws/scripts/skiplist/${{ inputs.skip_list }}"
-          $workers = [int]([int]$env:NUMBER_OF_PROCESSORS * 0.6)
+          $workers = [int][math]::Floor([int]$env:NUMBER_OF_PROCESSORS * 0.6)
+          $global:failed = @()
           function Warm($dir, $name, $targets) {
             $skip = @()
             if (Test-Path "$sl/$name.txt") { $skip += "--skip-from-file=$sl/$name.txt" }
@@ -261,6 +264,7 @@ jobs:
             if ($skip) { $skip += "--select-fail-on-missing" }
             Push-Location "$ws/$dir"
             pytest -p triton._compile_warmup -s --tb=line --warmup-only --warmup-workers $workers --device xpu @skip @targets
+            if ($LASTEXITCODE) { $global:failed += $name }
             Pop-Location
           }
           Warm python/test/unit intel @('intel/')
@@ -271,6 +275,8 @@ jobs:
           Warm python/test/gluon gluon @('.')
           Warm python/triton_kernels triton_kernels @('tests', '-k', 'not test_mxfp')
           Warm python/test/tutorials tutorials @('test_tutorials.py', '--tutorial06-mode', 'fa_only')
+          # continue-on-error keeps the job going, but the step must not look green when a warmup failed.
+          if ($global:failed) { Write-Host "::error::Warmup failed for: $($global:failed -join ', ')"; exit 1 }
 
       - name: Run core tests
         if: ${{ !cancelled() }}
@@ -312,7 +318,7 @@ jobs:
           # Disable interactive plot window
           $env:MPLBACKEND = "Agg"
           # Compile the configs of @triton.autotune kernels in parallel before benchmarking them
-          $env:TRITON_AUTOTUNE_WARMUP_WORKERS = [int]([int]$env:NUMBER_OF_PROCESSORS * 0.6)
+          $env:TRITON_AUTOTUNE_WARMUP_WORKERS = [int][math]::Floor([int]$env:NUMBER_OF_PROCESSORS * 0.6)
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --tutorial --tutorial06-run-mode skip
 
