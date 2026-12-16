@@ -159,17 +159,29 @@ loop_unroll
 annotate_module
 --- main pass manager ---
 convert_to_ttgpuir →
-coalesce → remove_layout_conversions →
-accelerate_matmul → materialize_block_pointer → remove_layout_conversions →
-pipeline(num_stages, use_barrier) →
-[reduce_variable_liveness] → fuse_nested_loops →
-canonicializer → triton_licm → canonicalizer →
+coalesce → share_descriptor_vector_width → rewrite_tensor_descriptor_gather_scatter →
+[widen_load_store_encoding] → remove_layout_conversions →
+[canonicalize_pointers → canonicalizer] →
+accelerate_matmul → stage_large_fma_dots_via_slm → tail_unaligned_width_loads →
+materialize_block_pointer → remove_layout_conversions →
+fold_fp_to_fp → hoist_layout_conversions →
+[assign_latencies → schedule_loops] →
+pipeline(num_stages, use_barrier, tile_barrier) →
+[reduce_variable_liveness] → [code_sinking] →
+loop_aware_cse → fuse_nested_loops →
+canonicalizer → triton_licm → canonicalizer →
 combine_tensor_select_and_if → optimize_thread_locality →
 optimize_dot_operands(upstream) → cse → prefetch → optimize_dot_operands(upstream) →
-remove_layout_conversions → reduce_data_duplication →
-reorder_instructions → cse → symbol_dce → sccp → canonicalizer →
-arith_emulate_unsupported_floats(bf16→f32)
+remove_layout_conversions → [annotate_cache_control] → reduce_data_duplication →
+reorder_instructions → loop_aware_cse → symbol_dce → sccp → canonicalizer →
+arith_emulate_unsupported_floats(bf16→f32) →
+[fp_sanitizer → remove_layout_conversions → canonicalizer → cse]
 ```
+Bracketed passes are conditional. On by default: `reduce_variable_liveness` and `annotate_cache_control`
+(off with `TRITON_INTEL_DISABLE_ANNOTATE_CACHE_CONTROL`). Off by default: `canonicalize_pointers`
+(on with `TRITON_INTEL_DISABLE_CANONICALIZE_POINTERS=0`), `assign_latencies`/`schedule_loops`
+(`TRITON_INTEL_ANNOTATE_LATENCIES=1`), `code_sinking` (`TRITON_INTEL_ENABLE_CODE_SINKING`) and the `fpsan`
+tail. `widen_load_store_encoding` runs on targets with 256-bit load/store (`has_256b_load_store`).
 
 ### Stage 3: LLIR (LLVM IR)
 ```
