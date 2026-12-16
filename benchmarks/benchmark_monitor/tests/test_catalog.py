@@ -310,6 +310,7 @@ def test_schema_agrees_with_loader():
         good.replace("defaults:\n", "defaults_gone:\n"),
         good.replace("expected_nightly: true", "expected_nightly: 'true'", 1),
         good.replace("signed: true", "signed: 'yes'"),
+        good.replace("version: 1", "version: true"),  # True == 1 in Python; the schema says const 1
     ]
     for text in bad:
         assert list(validator.iter_errors(yaml.safe_load(text))), text
