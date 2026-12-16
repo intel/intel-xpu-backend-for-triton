@@ -143,6 +143,8 @@ jobs:
       TRITON_XPU_GEN_NATIVE_CODE: 1
       # test-triton.sh sets it for the real run and it is part of the cache key, so warmup must match.
       TRITON_DISABLE_LINE_INFO: 1
+      # `fresh_knobs` drops TRITON_XPU_GEN_NATIVE_CODE; the plugin restores it for warmed tests, as on Linux.
+      PYTEST_ADDOPTS: "-p triton._compile_warmup"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -251,7 +253,7 @@ jobs:
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           $ws = "${{ env.NEW_WORKSPACE }}".Replace('\', '/')
           $sl = "$ws/scripts/skiplist/${{ inputs.skip_list }}"
-          $workers = [int]($env:NUMBER_OF_PROCESSORS * 0.6)
+          $workers = [int]([int]$env:NUMBER_OF_PROCESSORS * 0.6)
           function Warm($dir, $name, $targets) {
             $skip = @()
             if (Test-Path "$sl/$name.txt") { $skip += "--skip-from-file=$sl/$name.txt" }
@@ -310,7 +312,7 @@ jobs:
           # Disable interactive plot window
           $env:MPLBACKEND = "Agg"
           # Compile the configs of @triton.autotune kernels in parallel before benchmarking them
-          $env:TRITON_AUTOTUNE_WARMUP_WORKERS = [int]($env:NUMBER_OF_PROCESSORS * 0.6)
+          $env:TRITON_AUTOTUNE_WARMUP_WORKERS = [int]([int]$env:NUMBER_OF_PROCESSORS * 0.6)
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --tutorial --tutorial06-run-mode skip
 
@@ -364,7 +366,7 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: true
           path: |
-            ${{ env.NEW_WORKSPACE }}\reports\*\*.csv
+            ${{ env.NEW_WORKSPACE }}\reports\**\*.csv
             ${{ env.NEW_WORKSPACE }}\reports\.env
 
       - name: Clean up workspace
