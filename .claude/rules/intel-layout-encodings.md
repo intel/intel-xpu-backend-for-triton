@@ -165,22 +165,22 @@ SwizzledSharedEncodingAttr::get(ctx, dotOpEnc, shape, sharedOrder, CGALayout, el
 
 The builder extracts `dotOpEnc.getKWidth()` and calls the backend-specific `composeSharedLayoutForOperand()` method to compute `vec`, `perPhase`, and `maxPhase` swizzle parameters.
 
-### Bank Conflict Avoidance via Padding
+### Sub-Group Transpose Row Pitch
 
-For sub-group transpose operations through SLM, rows are padded (`getSubGroupTransposeRowLength()`
-in `third_party/intel/lib/Analysis/Utility.cpp`, shared by the allocation analysis and the lowering):
+For sub-group transpose operations through SLM, every row starts 16-byte aligned
+(`getSubGroupTransposeRowLength()` in `third_party/intel/lib/Analysis/Utility.cpp`, shared by the
+allocation analysis and the lowering):
 ```
-padding = max(1, 4 / bytesPerElement)   // 4 for i8, 2 for i16, 1 for i32/i64
-rowLength = threadsPerWarp + padding
+rowLength = alignTo(threadsPerWarp * bytesPerElement, 16) / bytesPerElement
 numMatrixCells = (numElements / subGroupSize) * rowLength
 scratchBytes = numMatrixCells * bytesPerElement
 ```
 
-The padding keeps adjacent rows on different SLM banks (the pitch in dwords is odd for 1-, 2- and
-4-byte elements; 8-byte elements keep their 136-byte pitch) and, for sub-dword element types, keeps
-every row dword-aligned. Each lane loads its row as one vector, and the load states the alignment
-the pitch guarantees, `max(4, bytesPerElement)`, rather than the vector type's natural alignment
-(issue #8749: a 17-byte i8 pitch returned data shifted by `address % 4`).
+Sub-group block writes require 16-byte-aligned rows (#9244). A row of 16 or 32 elements is already a
+multiple of 16 bytes, so rows are not padded; on BMG the unpadded rows were as fast as or faster than
+rows padded against bank conflicts, for every element size. Each lane loads its row as vectors, and
+the load states the 16-byte alignment the pitch guarantees rather than the vector type's natural
+alignment (issue #8749: a 17-byte i8 pitch returned data shifted by `address % 4`).
 
 ### Shared Memory Order
 
@@ -302,8 +302,10 @@ Uses LinearLayout composition: `dstLayout.invertAndCompose(srcLayout)`. Valid sh
 When source and destination layouts differ by a transpose:
 
 1. **Store phase**: Each thread stores its elements to SLM at `row * rowLength + col`
-   - `rowLength = getSubGroupTransposeRowLength(threadsPerWarp, bytesPerElement)` (padding for
-     bank conflicts and dword-aligned rows, see "Bank Conflict Avoidance via Padding")
-   - Uses `SubGroupBlockWriteOp` for efficient writes
+   - `rowLength = getSubGroupTransposeRowLength(threadsPerWarp, bytesPerElement)` (16-byte-aligned
+     rows, see "Sub-Group Transpose Row Pitch")
+   - Uses `SubGroupBlockWriteOp`; at SIMD32 on 32-byte GRF targets, where IGC rejects block writes,
+     each lane stores its own element of every row instead, and the sub-group synchronizes
+     (`__spirv_ControlBarrier`, scope Subgroup) before and after the row loads
 2. **Load phase**: Each thread loads back in the transposed order using vectorized loads
 3. Supports both 8/16/32/64-bit integer elements and bitcastable float types

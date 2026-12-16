@@ -1,6 +1,7 @@
 // Pins `getGRFBytesPerHardwareThread`'s budget table: every GRF mode times the
 // register width from `ttig.grf_register_size`, with "default" and "auto" at
-// the 128-register budget and an absent or invalid width at 32 B.
+// the `ttig.default_grf_count` budget (128 registers if absent or invalid) and
+// an absent or invalid width at 32 B.
 #include "intel/include/Analysis/RegisterPressure.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "mlir/IR/Builders.h"
@@ -62,8 +63,31 @@ TEST_F(RegisterPressureGRFModeTest, ExplicitModes32ByteRegisters) {
 }
 
 TEST_F(RegisterPressureGRFModeTest, DefaultAndAutoUse128Registers) {
-  // A "default" or "auto" compile starts at 128 registers.
+  // Without `ttig.default_grf_count`, "default" and "auto" get 128 registers.
   auto module = createModule(64);
+  EXPECT_EQ(budgetBytes(*module, "default"), 8192u);
+  EXPECT_EQ(budgetBytes(*module, "auto"), 8192u);
+}
+
+TEST_F(RegisterPressureGRFModeTest, DefaultGRFCountSetsDefaultAndAutoBudget) {
+  // CRI's 192: the largest GRF count with 128 GRF's threads per EU.
+  for (int registerSize : {64, 32}) {
+    auto module = createModule(registerSize);
+    (*module)->setAttr(TritonIntelGPUDialect::getDefaultGRFCountAttrName(),
+                       builder->getI32IntegerAttr(192));
+    EXPECT_EQ(budgetBytes(*module, "default"), 192u * registerSize);
+    EXPECT_EQ(budgetBytes(*module, "auto"), 192u * registerSize);
+    // Explicit modes keep their own count.
+    EXPECT_EQ(budgetBytes(*module, "128"), 128u * registerSize);
+  }
+}
+
+TEST_F(RegisterPressureGRFModeTest, InvalidDefaultGRFCountFallsBackTo128) {
+  // Only explicit GRF modes are known counts; anything else is treated as
+  // absent.
+  auto module = createModule(64);
+  (*module)->setAttr(TritonIntelGPUDialect::getDefaultGRFCountAttrName(),
+                     builder->getI32IntegerAttr(100));
   EXPECT_EQ(budgetBytes(*module, "default"), 8192u);
   EXPECT_EQ(budgetBytes(*module, "auto"), 8192u);
 }
