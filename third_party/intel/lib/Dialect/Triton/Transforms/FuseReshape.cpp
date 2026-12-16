@@ -406,10 +406,10 @@ private:
 
     tt::TensorDescType descTy = makeTensorDescOp->getResult().getType();
     auto tensorTy = cast<RankedTensorType>(descTy.getBlockType());
-    // `tt.descriptor_load` only requires a matching element type and count, so
-    // the block shape may differ from the loaded shape (e.g. a rank-reducing
-    // load). The collapsed dimension is found in the loaded shape while the
-    // fusion indexes the descriptor's shape/strides, so the two must agree.
+    // The loaded shape may drop leading unit dims of the block shape (a
+    // rank-reducing load). The collapsed dimension is found in the loaded shape
+    // while the fusion indexes the descriptor's shape/strides, so the two must
+    // agree.
     if (!llvm::equal(tensorTy.getShape(), descLoadOp.getType().getShape()))
       return false;
 
@@ -506,11 +506,13 @@ private:
   /// range instead, which is what makes it pad on both lowering paths.
   ///
   /// The floor is a multiple of the merged dimension's block extent so that
-  /// `DescriptorLoadOpConversion`'s static mask classification is unchanged: it
-  /// asks `ttgi::isDivisible` about the emitted shape and index, `arith.addi`
-  /// is an AND over its operands there, and a floor that is not a multiple of
-  /// the block would demote the dimension to per-element masking for every
-  /// fused load with a dynamic collapsed shape - not just the empty ones.
+  /// the static mask classification of the descriptor-load fallbacks
+  /// (LowerTo2DBlockLoad's tt.load lowering and DescriptorLoadOpConversion) is
+  /// unchanged: they ask `ttgi::isDivisible` about the emitted shape and index,
+  /// `arith.addi` is an AND over its operands there, and a floor that is not a
+  /// multiple of the block would demote the dimension to per-element masking
+  /// for every fused load with a dynamic collapsed shape - not just the empty
+  /// ones.
   static std::optional<int64_t> emptyExtentFloor(RankedTensorType tensorTy,
                                                  unsigned collapsedDim) {
     int64_t blockExtent = tensorTy.getDimSize(collapsedDim + 1);
@@ -905,6 +907,54 @@ static Value singleNonRebuildableOperand(Operation *op) {
   return found;
 }
 
+/// Dropping a leading unit dim keeps the element order, so it commutes with
+/// any single-result elementwise op but inline asm, which receives its
+/// elements grouped by thread.
+static bool commutesWithUnitDimDrop(Operation *op) {
+  return op->hasTrait<OpTrait::Elementwise>() && op->getNumResults() == 1 &&
+         !isa<tt::ElementwiseInlineAsmOp>(op);
+}
+
+/// The ops from a `tt.descriptor_load` up to the one defining `v`, load first,
+/// through which a reshape dropping `v`'s leading unit dim can be hoisted, or
+/// an empty list if there are none. `failed`, if given, collects the values of
+/// a failed walk: a walk depends only on its start value, so it fails from each
+/// of them, and a later walk stops at one.
+static SmallVector<Operation *>
+matchChainToDescriptorLoad(Value v, DenseSet<Value> *failed = nullptr) {
+  SmallVector<Operation *> chain;
+  SmallVector<Value> visited;
+  auto fail = [&]() -> SmallVector<Operation *> {
+    if (failed)
+      failed->insert(visited.begin(), visited.end());
+    return {};
+  };
+  for (Value cur = v;;) {
+    if (failed && failed->contains(cur))
+      return fail();
+    visited.push_back(cur);
+    Operation *defOp = cur.getDefiningOp();
+    if (!defOp || !cur.hasOneUse() || hasRankIndexedHint(defOp))
+      return fail();
+    chain.push_back(defOp);
+    if (isa<tt::DescriptorLoadOp>(defOp))
+      break;
+    if (auto transOp = dyn_cast<tt::TransOp>(defOp)) {
+      if (transOp.getOrder()[0] != 0)
+        return fail();
+      cur = transOp.getSrc();
+      continue;
+    }
+    if (!commutesWithUnitDimDrop(defOp))
+      return fail();
+    cur = singleNonRebuildableOperand(defOp);
+    if (!cur)
+      return fail();
+  }
+  std::reverse(chain.begin(), chain.end());
+  return chain;
+}
+
 /// The ops from `reshapeOp`'s `tt.descriptor_load` up to the reshape, load
 /// first, or an empty list if the reshape cannot be hoisted.
 static SmallVector<Operation *> matchHoistChain(tt::ReshapeOp reshapeOp) {
@@ -914,33 +964,11 @@ static SmallVector<Operation *> matchHoistChain(tt::ReshapeOp reshapeOp) {
       reshapeOp.getType().getShape() != srcTy.getShape().drop_front())
     return {};
 
-  SmallVector<Operation *> chain;
-  for (Value cur = reshapeOp.getSrc();;) {
-    Operation *defOp = cur.getDefiningOp();
-    if (!defOp || !cur.hasOneUse() || hasRankIndexedHint(defOp))
-      return {};
-    chain.push_back(defOp);
-    if (isa<tt::DescriptorLoadOp>(defOp))
-      break;
-    if (auto transOp = dyn_cast<tt::TransOp>(defOp)) {
-      if (transOp.getOrder()[0] != 0)
-        return {};
-      cur = transOp.getSrc();
-      continue;
-    }
-    // Dropping a leading unit dim keeps the element order, so it commutes
-    // with any single-result elementwise op but inline asm, which receives
-    // its elements grouped by thread.
-    if (!defOp->hasTrait<OpTrait::Elementwise>() ||
-        defOp->getNumResults() != 1 || isa<tt::ElementwiseInlineAsmOp>(defOp))
-      return {};
-    cur = singleNonRebuildableOperand(defOp);
-    if (!cur)
-      return {};
-  }
+  // A reshape right on the load needs no hoisting.
+  SmallVector<Operation *> chain =
+      matchChainToDescriptorLoad(reshapeOp.getSrc());
   if (chain.size() < 2)
     return {};
-  std::reverse(chain.begin(), chain.end());
   return chain;
 }
 
@@ -1003,6 +1031,137 @@ static void hoistUnitDimReshapesToDescriptorLoads(ModuleOp moduleOp) {
   tt::intel::eraseOperations(cleanUp);
 }
 
+/// The rank-2 value that `v` promotes to rank 3 by prepending a unit dim, with
+/// `tt.reshape` or `tt.expand_dims`, or null.
+static Value getUnitDimPromotionSource(Value v) {
+  auto ty = cast<RankedTensorType>(v.getType());
+  Value src;
+  if (auto reshapeOp = v.getDefiningOp<tt::ReshapeOp>())
+    src = reshapeOp.getSrc();
+  else if (auto expandOp = v.getDefiningOp<tt::ExpandDimsOp>())
+    src = expandOp.getSrc();
+  if (!src || ty.getRank() != 3 || ty.getDimSize(0) != 1 ||
+      cast<RankedTensorType>(src.getType()).getShape() !=
+          ty.getShape().drop_front())
+    return {};
+  return src;
+}
+
+/// A promotion of `src` to rank 3 and the ops from it to a
+/// `tt.descriptor_store`, promotion side first.
+struct SinkChain {
+  Value src;
+  Value promoted;
+  SmallVector<Operation *> ops;
+};
+
+/// Match the ops between a `tt.descriptor_store` and the leading-unit-dim
+/// promotion its rank-3 value comes from: single-use `tt.broadcast` ops, and
+/// single-use elementwise ops whose other tensor operands are constants,
+/// splats, or values `matchChainToDescriptorLoad` can bring to rank 2 at their
+/// load. A bare `tt.reshape` is left to `foldReshapeIntoDescriptorStores`.
+static std::optional<SinkChain> matchSinkChain(tt::DescriptorStoreOp storeOp) {
+  RankedTensorType ty = storeOp.getSrc().getType();
+  if (ty.getRank() != 3 || ty.getDimSize(0) != 1 ||
+      ty.getShape() != storeOp.getDesc().getType().getBlockType().getShape())
+    return std::nullopt;
+
+  SinkChain chain;
+  // Each chain value is also an operand of the op after it, so without this
+  // every op would walk the chain below it again.
+  DenseSet<Value> failed;
+  for (Value cur = storeOp.getSrc();;) {
+    if (Value src = getUnitDimPromotionSource(cur)) {
+      if (chain.ops.empty() && cur.getDefiningOp<tt::ReshapeOp>())
+        return std::nullopt;
+      std::reverse(chain.ops.begin(), chain.ops.end());
+      chain.src = src;
+      chain.promoted = cur;
+      return chain;
+    }
+    Operation *defOp = cur.getDefiningOp();
+    if (!defOp || !cur.hasOneUse() || hasRankIndexedHint(defOp))
+      return std::nullopt;
+    // The stored value has a unit leading dim, and the verifiers keep it on
+    // every value in between, so a broadcast here never widens it.
+    if (auto broadcastOp = dyn_cast<tt::BroadcastOp>(defOp)) {
+      chain.ops.push_back(defOp);
+      cur = broadcastOp.getSrc();
+      continue;
+    }
+    if (!commutesWithUnitDimDrop(defOp))
+      return std::nullopt;
+    Value next;
+    for (Value operand : defOp->getOperands()) {
+      if (!isa<RankedTensorType>(operand.getType()) || isRebuildable(operand) ||
+          !matchChainToDescriptorLoad(operand, &failed).empty())
+        continue;
+      if (next)
+        return std::nullopt;
+      next = operand;
+    }
+    if (!next)
+      return std::nullopt;
+    chain.ops.push_back(defOp);
+    cur = next;
+  }
+}
+
+/// Rewrite a `matchSinkChain` chain at rank 2 and store its result. Constants
+/// and splats are rebuilt at rank 2. A value from a descriptor load gets a
+/// `tt.reshape` dropping its unit dim, which
+/// `hoistUnitDimReshapesToDescriptorLoads` moves to the load through the ops
+/// in between; on a value taken straight from the load, Combine folds it into
+/// the load. The promotion and the rebuilt originals are queued in `cleanUp`.
+static void rewriteSinkChain(tt::DescriptorStoreOp storeOp,
+                             const SinkChain &chain,
+                             SmallPtrSetImpl<Operation *> &cleanUp) {
+  OpBuilder builder(storeOp.getContext());
+  Value prev = chain.promoted;
+  Value cur = chain.src;
+  cleanUp.insert(chain.promoted.getDefiningOp());
+  for (Operation *op : chain.ops) {
+    for (OpOperand &operand : op->getOpOperands()) {
+      Value v = operand.get();
+      if (v == prev) {
+        operand.set(cur);
+        continue;
+      }
+      if (!isa<RankedTensorType>(v.getType()))
+        continue;
+      if (isRebuildable(v)) {
+        operand.set(rebuildAtRank2(builder, v));
+        cleanUp.insert(v.getDefiningOp());
+        continue;
+      }
+      builder.setInsertionPoint(op);
+      operand.set(tt::ReshapeOp::create(
+          builder, op->getLoc(), dropUnitDim(v.getType()).getShape(), v));
+    }
+    prev = cur = op->getResult(0);
+    cur.setType(dropUnitDim(cur.getType()));
+  }
+  storeOp.getSrcMutable().assign(cur);
+}
+
+/// Store a rank-2 value where a `tt.descriptor_store` stores its promotion to
+/// rank 3 through the ops `matchSinkChain` accepts, so that
+/// `foldReshapeIntoDescriptorStores`' rank-reduced store also covers
+/// `tt.expand_dims`, and a cast, an epilogue or a `tt.broadcast` after the
+/// promotion.
+static void sinkUnitDimPromotionsToDescriptorStores(ModuleOp moduleOp) {
+  SmallVector<std::pair<tt::DescriptorStoreOp, SinkChain>> chains;
+  moduleOp.walk([&](tt::DescriptorStoreOp storeOp) {
+    if (std::optional<SinkChain> chain = matchSinkChain(storeOp))
+      chains.emplace_back(storeOp, std::move(*chain));
+  });
+
+  SmallPtrSet<Operation *, 8> cleanUp;
+  for (auto &[storeOp, chain] : chains)
+    rewriteSinkChain(storeOp, chain, cleanUp);
+  tt::intel::eraseOperations(cleanUp);
+}
+
 /// Store `%x` directly where a `tt.descriptor_store` stores a `tt.reshape(%x)`
 /// that only prepends unit dims, making the store rank-reduced. A rank-1 `%x`
 /// is not folded: the 2D block store needs a rank-2 value.
@@ -1035,6 +1194,9 @@ struct TritonIntelFuseReshape
 public:
   void runOnOperation() final {
     ModuleOp moduleOp = getOperation();
+    // First, so the reshapes it adds on loaded operands are hoisted to their
+    // loads below; a reshape right on a load is left to Combine to fold.
+    sinkUnitDimPromotionsToDescriptorStores(moduleOp);
     hoistUnitDimReshapesToDescriptorLoads(moduleOp);
     FuseReshapeWithLoad fuser;
     fuser.run(moduleOp);

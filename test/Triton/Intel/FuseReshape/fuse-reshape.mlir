@@ -194,30 +194,6 @@ tt.func public @noFuseRankReducingDescriptor(%arg0: tensor<128x256xbf16>, %arg1:
 
 // -----
 
-// COM: Do not fuse when the block shape puts the unit extent in a different
-// COM: dimension than the loaded shape: the reshape drops 1, the descriptor 0.
-tt.func public @noFuseBlockShapeMismatch(%arg0: tensor<128x256xbf16>, %arg1: !tt.ptr<bf16>) {
-  %c0_i32 = arith.constant 0 : i32
-  %c3_i32 = arith.constant 3 : i32
-  %c64_i32 = arith.constant 64 : i32
-  %c128_i32 = arith.constant 128 : i32
-  %c1024_i32 = arith.constant 1024 : i32
-  %c1_i64 = arith.constant 1 : i64
-  %c128_i64 = arith.constant 128 : i64
-  %c8192_i64 = arith.constant 8192 : i64
-  %cst = arith.constant dense<0.000000e+00> : tensor<64x256xf32>
-  %0 = tt.make_tensor_descriptor %arg1, [%c1024_i32, %c64_i32, %c128_i32], [%c8192_i64, %c128_i64, %c1_i64] : <bf16>, <1x64x128xbf16>
-  %1 = tt.descriptor_load %0[%c0_i32, %c3_i32, %c0_i32] : !tt.tensordesc<1x64x128xbf16> -> tensor<64x1x128xbf16>
-  %2 = tt.reshape %1 : tensor<64x1x128xbf16> -> tensor<64x128xbf16>
-  %3 = tt.dot %2, %arg0, %cst, inputPrecision = tf32 : tensor<64x128xbf16> * tensor<128x256xbf16> -> tensor<64x256xf32>
-  tt.return
-}
-// CHECK-LABEL: noFuseBlockShapeMismatch
-// CHECK: tt.descriptor_load
-// CHECK: tt.reshape
-
-// -----
-
 // COM: Case 2 (issue #8001): a negative outer stride must not fuse. The ratio
 // COM: is an unsigned division and `isDivisible` compares its operands as
 // COM: unsigned, so without the sign reject the fused block reads as padding.
@@ -971,7 +947,7 @@ tt.func public @fuseNegativeCollapsedOffset(%arg0: tensor<16x16xf32>, %arg1: !tt
 // COM: `merged * nonEmpty + floor * (1 - nonEmpty)` with
 // COM: `nonEmpty = extui(cmpi sgt)`, never an `arith.select`: `ttgi::isDivisible`
 // COM: understands `muli` (either operand) and `addi` (both) but not `select`, so
-// COM: a select would silently change what `DescriptorLoadOpConversion` decides
+// COM: a select would silently change what the descriptor-load fallback decides
 // COM: about the emitted shape. That argument is about the stride-one dimension
 // COM: and so does not bite on this case, where the collapse of dimension 0 puts
 // COM: the merged extent in the height; `fuseDynamicCollapsedShapeMiddleDim` is
@@ -1536,7 +1512,7 @@ tt.func public @noFuseMiddleDimFloorPastPitch(%arg0: tensor<32x16xf32>, %arg1: !
 // COM: The middle-dimension counterpart of `fuseDynamicCollapsedShape`, where the
 // COM: `isDivisible` argument for the multiply-based form is load-bearing: the
 // COM: merged extent *is* the stride-one dimension here, so the emitted shape is
-// COM: what `DescriptorLoadOpConversion` asks about when it classifies the mask.
+// COM: what the descriptor-load fallback asks about when it classifies the mask.
 // COM: Both terms stay multiples of the 16-element block extent - `merged`
 // COM: because `shapes[2]` is, and the floor by construction - so the
 // COM: classification is the one the unfused load got.

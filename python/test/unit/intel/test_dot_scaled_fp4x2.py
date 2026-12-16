@@ -6,6 +6,8 @@ the same result bit for bit (issue #8557: the fp4e2m1x2 variant aborted the
 compile on an element bit-width assert).
 """
 
+import re
+
 import pytest
 import torch
 
@@ -92,10 +94,6 @@ def _fp4x2(x, use_fp4x2):
     return x.view(torch.float4_e2m1fn_x2) if use_fp4x2 else x
 
 
-def _target_arch():
-    return triton.runtime.driver.active.get_current_target().arch
-
-
 def _check_same(run):
     c_u8, kernel_u8 = run(False)
     c_fp4x2, kernel_fp4x2 = run(True)
@@ -106,9 +104,9 @@ def _check_same(run):
     # Both variants must take the DPAS path wherever the target has DPAS. With a
     # minimum sub-group size of 8 (DG2, ARL-H) DPAS needs 8 threads per warp,
     # which these kernels do not use.
-    arch = _target_arch()
-    expect_dpas = bool(arch.get("has_subgroup_matrix_multiply_accumulate", False)) and min(
-        arch.get("sub_group_sizes") or [16]) >= 16
+    ttgir = kernel_u8.asm["ttgir"]
+    expect_dpas = (re.search(r"ttig\.support_subgroup_matrix_multiply_accumulate\b", ttgir) is not None
+                   and int(re.search(r"ttig\.min_sg_size = (\d+)", ttgir).group(1)) >= 16)
     assert ("#ttig.dpas<" in kernel_u8.asm["ttgir"]) == expect_dpas
     assert ("#ttig.dpas<" in kernel_fp4x2.asm["ttgir"]) == expect_dpas
     torch.testing.assert_close(c_fp4x2, c_u8, atol=0, rtol=0)
@@ -204,7 +202,7 @@ def test_fp4x2_load_store(mask, num_rows, device):
     # Start from all-ones bytes so that stored zero padding is visible.
     y = torch.full_like(x, 0xFF)
     kernel = _copy[(1, )](_fp4x2(x, True), _fp4x2(y, True), num_rows, M, N, mask)
-    if mask != "none" and _target_arch().get("has_2d_block_io", False):
+    if mask != "none" and re.search(r"ttig\.support_2d_block_io\b", kernel.asm["ttgir"]):
         # MaterializeBlockPointer must still mark the masked load for block
         # IO, which it does only after its mask and pitch checks pass. The
         # store gets the attribute too, so check the load line itself.

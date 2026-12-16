@@ -57,6 +57,8 @@ TEST:
     --sglang-gdn
     --sglang-kda
     --sglang-spec
+    --sglang-memory
+    --sglang-diffusion
     --sglang-e2e
     --install-sglang
     --install-sgl-kernel-xpu
@@ -122,6 +124,8 @@ TEST_SGLANG_MAMBA=false
 TEST_SGLANG_GDN=false
 TEST_SGLANG_KDA=false
 TEST_SGLANG_SPEC=false
+TEST_SGLANG_MEMORY=false
+TEST_SGLANG_DIFFUSION=false
 TEST_SGLANG_E2E=false
 INSTALL_SGLANG=false
 INSTALL_SGL_KERNEL_XPU=false
@@ -331,6 +335,16 @@ while (( $# != 0 )); do
       ;;
     --sglang-spec)
       TEST_SGLANG_SPEC=true
+      TEST_DEFAULT=false
+      shift
+      ;;
+    --sglang-memory)
+      TEST_SGLANG_MEMORY=true
+      TEST_DEFAULT=false
+      shift
+      ;;
+    --sglang-diffusion)
+      TEST_SGLANG_DIFFUSION=true
       TEST_DEFAULT=false
       shift
       ;;
@@ -687,7 +701,7 @@ run_language_tests() {
 }
 
 run_matmul_tests() {
-  run_language_test matmul -k "not test_mxfp and not test_preshuffle_scale_mxfp_cdna4 or test_mxfp8_mxfp4_matmul"
+  run_language_test matmul -k "not test_mxfp or test_mxfp8_mxfp4_matmul"
 }
 
 run_scaled_dot_tests() {
@@ -805,8 +819,11 @@ run_proton_tests() {
   echo "***************************************************"
   cd $TRITON_PROJ/third_party/proton/test
 
+  # The faulthandler watchdog works while the hung thread holds the GIL, which pytest-timeout's thread method cannot handle.
+  # FIXME: Remove the faulthandler options once CI has PTI 1.3 (expected in oneAPI 2026.3, #9007)
   TRITON_TEST_SUITE=proton \
-    run_pytest_command -vvv test_api.py test_cmd.py test_instrumentation.py test_lib.py test_profile.py test_viewer.py --device xpu -s
+    run_pytest_command -vvv test_api.py test_cmd.py test_instrumentation.py test_lib.py test_profile.py test_viewer.py --device xpu -s \
+    -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
 }
 
 run_tutorial_tests() {
@@ -1010,6 +1027,8 @@ run_sglang_tests() {
   run_sglang_gdn_tests
   run_sglang_kda_tests
   run_sglang_spec_tests
+  run_sglang_memory_tests
+  run_sglang_diffusion_tests
   run_sglang_e2e_tests
 }
 
@@ -1024,11 +1043,14 @@ run_sglang_attention_tests() {
   # against HF-style torch references, and is the only thing here that covers
   # get_num_kv_splits_triton. sglang-test-fix.patch makes it device-agnostic.
   # test_fp4_indexer.py is left out: it imports sgl_kernel, which is not installed.
+  # test_compute_position.py is added by sglang-test-fix.patch: no SGLang test
+  # checks compute_position_kernel.
   TRITON_TEST_SUITE=sglang_attention \
     run_pytest_command -vvv \
       test/registered/attention/test_create_kvindices.py \
       test/registered/attention/test_triton_attention_kernels.py \
-      test/registered/attention/unittests/dense/test_triton.py
+      test/registered/attention/unittests/dense/test_triton.py \
+      test/registered/kernels/ops/attention/test_compute_position.py
 }
 
 run_sglang_quant_tests() {
@@ -1083,10 +1105,22 @@ run_sglang_gdn_tests() {
   echo "********************************************************"
 
   enter_sglang_test_env
-  # Gated delta rule (fla kernels, with XPU overrides upstream).
+  # Gated delta rule (fla kernels, with XPU overrides upstream), plus the other
+  # Triton kernels of the Qwen3.5 hybrid layers: the GDN projection splits and
+  # gated RMSNorm, and the QK norm and sigmoid output gate of the attention
+  # layers. sglang-test-fix.patch makes them device-agnostic.
+  # test/manual/layers/test_fused_sigmoid_mul.py is not registered upstream, but
+  # it is the only test of the 3D strided gate qwen3_5.py passes; it already
+  # uses get_device().
   TRITON_TEST_SUITE=sglang_gdn \
     run_pytest_command -vvv \
-      test/registered/attention/test_chunk_gated_delta_rule.py
+      test/registered/attention/test_chunk_gated_delta_rule.py \
+      test/registered/attention/test_gdn_fused_split_head_ratios.py \
+      test/registered/attention/test_gdn_prefill_layout.py \
+      test/registered/kernels/ops/attention/test_gdn_mis_output.py \
+      test/registered/kernels/ops/elementwise/test_sigmoid_gate_mul.py \
+      test/manual/layers/test_fused_sigmoid_mul.py \
+      test/registered/kernels/ops/layernorm/test_fused_qk_gemma_rmsnorm_gate.py
 }
 
 run_sglang_kda_tests() {
@@ -1113,6 +1147,38 @@ run_sglang_spec_tests() {
       test/registered/spec/dspark/test_dspark_kernel_parity.py
 }
 
+run_sglang_memory_tests() {
+  echo "********************************************************"
+  echo "******  Running SGLang memory tests              *******"
+  echo "********************************************************"
+
+  enter_sglang_test_env
+  # Paged KV allocator kernels (alloc_extend_kernel, alloc_decode_kernel) against
+  # a scalar oracle. sglang-test-fix.patch makes the test device-agnostic, and
+  # adds test_write_req_to_token_pool.py: no SGLang test checks that kernel.
+  TRITON_TEST_SUITE=sglang_memory \
+    run_pytest_command -vvv \
+      test/registered/kernels/ops/memory/test_paged_allocator.py \
+      test/registered/kernels/ops/memory/test_write_req_to_token_pool.py
+}
+
+run_sglang_diffusion_tests() {
+  echo "********************************************************"
+  echo "******  Running SGLang diffusion tests           *******"
+  echo "********************************************************"
+
+  enter_sglang_test_env
+  # Wan causal-VAE cache kernels (Wan2.2 VAE encode/decode).
+  # Only these tests of test_layout.py: the rest of the file covers CUDA-only kernels.
+  # Wan DiT RoPE: test_rotary_embedding.py is added by sglang-test-fix.patch, as
+  # no SGLang test checks _rotary_embedding_kernel.
+  TRITON_TEST_SUITE=sglang_diffusion \
+    run_pytest_command -vvv \
+      test/registered/kernels/ops/diffusion/test_layout.py::test_cat_pad_channels_last_3d_bitwise \
+      test/registered/kernels/ops/diffusion/test_layout.py::test_dup_up3d_add_bitwise \
+      test/registered/kernels/ops/diffusion/test_rotary_embedding.py
+}
+
 run_sglang_e2e_tests() {
   echo "********************************************************"
   echo "******  Running SGLang end-to-end tests          *******"
@@ -1120,9 +1186,9 @@ run_sglang_e2e_tests() {
 
   enter_sglang_test_env
   # The only suite that runs a real forward pass, so the only one that reaches
-  # compute_position_kernel and write_req_to_token_pool_triton: every other suite
-  # builds ForwardBatch directly and passes positions in by hand. Launches a
-  # server and downloads weights, unlike the kernel suites.
+  # compute_position_kernel and write_req_to_token_pool_triton through the
+  # serving path; their values are checked in the attention and memory suites.
+  # Launches a server and downloads weights, unlike the kernel suites.
   TRITON_TEST_SUITE=sglang_e2e \
     run_pytest_command -vvv \
       test/registered/xpu/test_xpu_basic.py
@@ -1138,6 +1204,7 @@ run_liger_install() {
     cd Liger-Kernel
     git checkout "$(<../benchmarks/third_party/liger/liger-pin.txt)"
     echo "Liger-Kernels commit: '$(git rev-parse HEAD)'"
+    # liger-fix.patch is anchored to the commit in liger-pin.txt; regenerate it when the pin changes
     git apply ../benchmarks/third_party/liger/liger-fix.patch --allow-empty
     cd ..
   fi
@@ -1145,7 +1212,8 @@ run_liger_install() {
   if ! pip list | grep "liger_kernel" ; then
     # Liger requires transformers<5.0
     # https://github.com/linkedin/Liger-Kernel/issues/978
-    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets -e Liger-Kernel
+    # pillow: without it the multimodal tests (llava, mllama, paligemma, gemma3) fail or are skipped
+    pip install 'compressed-tensors<0.15' 'transformers<5.0' 'pandas<3.0' datasets pillow -e Liger-Kernel
   fi
 }
 
@@ -1157,6 +1225,8 @@ run_liger_tests() {
 
   run_liger_install
   run_test_deps_install
+  # Needed for --skip-from-file with scripts/skiplist/*/liger.txt
+  pip install 'pytest-skip>=0.3.0'
   TRITON_TEST_SUITE=liger \
     run_pytest_command -vvv Liger-Kernel/test/
 }
@@ -1678,6 +1748,12 @@ test_triton() {
   fi
   if [ "$TEST_SGLANG_SPEC" == true ]; then
     run_sglang_spec_tests
+  fi
+  if [ "$TEST_SGLANG_MEMORY" == true ]; then
+    run_sglang_memory_tests
+  fi
+  if [ "$TEST_SGLANG_DIFFUSION" == true ]; then
+    run_sglang_diffusion_tests
   fi
   if [ "$TEST_SGLANG_E2E" == true ]; then
     run_sglang_e2e_tests

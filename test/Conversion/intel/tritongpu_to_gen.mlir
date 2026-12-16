@@ -252,7 +252,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: global_load_store_no_vec
   tt.func @global_load_store_no_vec(%arg0: !tt.ptr<f32> {tt.divisibility = 4 : i32}, %arg1: !tt.ptr<f32> {tt.divisibility = 4 : i32}, %arg2: !tt.ptr<f32> {tt.divisibility = 4 : i32}, %arg3: i32) {
     %c256_i32 = arith.constant 256 : i32
@@ -266,17 +266,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     %7 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<256x!tt.ptr<f32>, #blocked0>
     %8 = tt.addptr %7, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
-    // Load 4 elements from vector0
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
-
-    // Load 4 elements from vector1
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
-    // CHECK: llvm.load %{{.*}} <alignment = 4> : !llvm.ptr<1> -> i32
+    // Each lane holds one f32 of a contiguous row: 4 sub-group block reads per
+    // vector instead of per-lane loads.
+    // CHECK-COUNT-8: llvm.call spir_funccc @_Z29intel_sub_group_block_read_uiPU3AS1j
+    // CHECK-NOT: llvm.load
     %9 = tt.load %6 : tensor<256x!tt.ptr<f32>, #blocked0>
     %10 = tt.load %8 : tensor<256x!tt.ptr<f32>, #blocked0>
     %11 = arith.addf %9, %10 : tensor<256xf32, #blocked0>
@@ -2174,6 +2167,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttig.sup
     // CHECK: [[MAX:%.*]] = llvm.intr.maxnum(%{{.*}}, %{{.*}}) : (bf16, bf16) -> bf16
     // CHECK: llvm.intr.minnum([[MAX]], %{{.*}}) : (bf16, bf16) -> bf16
     %0 = tt.clampf %x, %lo, %hi, propagateNan = none : tensor<128xbf16, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: W/A for the SPIR-V translator (#9201), which lowers `llvm.exp2.bf16` only after another bf16 operation has
+// COM: added the BFloat16ArithmeticINTEL capability: a bf16 `math.exp2` is computed in f32 and rounded back.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttig.support_bfloat16_conversion} {
+  // CHECK-LABEL: @exp2_bf16
+  tt.func @exp2_bf16(%x: tensor<128xbf16, #blocked>) {
+    // CHECK-NOT: llvm.intr.exp2({{.*}}) : (bf16) -> bf16
+    // CHECK: [[X:%.*]] = llvm.call spir_funccc @_Z27__spirv_ConvertBF16ToFINTELs(%{{.*}})
+    // CHECK: [[EXP:%.*]] = llvm.intr.exp2([[X]]) : (f32) -> f32
+    // CHECK: llvm.call spir_funccc @_Z27__spirv_ConvertFToBF16INTELf([[EXP]])
+    // CHECK-NOT: llvm.intr.exp2({{.*}}) : (bf16) -> bf16
+    %0 = math.exp2 %x : tensor<128xbf16, #blocked>
     tt.return
   }
 }

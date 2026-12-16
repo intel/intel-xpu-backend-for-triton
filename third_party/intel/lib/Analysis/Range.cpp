@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: third_party/amd/lib/Analysis/RangeAnalysis.cpp
+// copied-from-sha256: e57a553596fb4d43ef51a40982de3933a270032e09227798eb9e5e437610949c
+// clang-format on
 #include "third_party/intel/include/Analysis/Range.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"

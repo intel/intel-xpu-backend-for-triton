@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 
+from triton._internal_testing import xpu_properties
 from triton.backends.intel.errors import WorkGroupSizeOutOfResources
 from triton.runtime.errors import OutOfResources
 
@@ -15,18 +16,14 @@ pytestmark = pytest.mark.skipif(not (hasattr(torch, "xpu") and torch.xpu.is_avai
                                 reason="Intel XPU device not available")
 
 
-def _target_arch():
-    return triton.runtime.driver.active.get_current_target().arch
-
-
 def _num_warps_filling_work_group():
     """The largest num_warps that fits a work-group at the smallest sub-group size.
 
     At 32 threads per warp the same num_warps needs twice the work-items.
     """
-    arch = _target_arch()
-    num_warps = arch["max_work_group_size"] // min(arch["sub_group_sizes"])
-    if 32 not in arch["sub_group_sizes"] or num_warps > arch["max_num_sub_groups"]:
+    props = xpu_properties()
+    num_warps = props["max_work_group_size"] // min(props["sub_group_sizes"])
+    if 32 not in props["sub_group_sizes"] or num_warps > props["max_num_sub_groups"]:
         pytest.skip("target cannot express num_warps * 32 > max_work_group_size with a valid num_warps")
     return num_warps
 
@@ -34,7 +31,7 @@ def _num_warps_filling_work_group():
 def _has_dpas():
     # Evaluated at collection time: must not raise without a usable device.
     try:
-        return bool(_target_arch().get("has_subgroup_matrix_multiply_accumulate", False))
+        return bool(xpu_properties()["has_subgroup_matrix_multiply_accumulate"])
     except Exception:
         return False
 
@@ -82,7 +79,7 @@ def test_sub_32_dpas_oversized_work_group_raises(device, fresh_triton_cache):
     with pytest.raises(OutOfResources, match="work-group size") as excinfo:
         _dot_kernel[(1, )](a, b, c, BLOCK=128, num_warps=num_warps, sub_32_dpas=True)
     msg = str(excinfo.value)
-    max_work_group_size = _target_arch()["max_work_group_size"]
+    max_work_group_size = xpu_properties()["max_work_group_size"]
     assert f"num_warps={num_warps} * warp_size=32" in msg
     assert f"num_warps <= {max_work_group_size // 32} or warp_size=16" in msg
     assert "TRITON_INTEL_ENABLE_DPAS_FOR_WARP_SIZE_32" in msg

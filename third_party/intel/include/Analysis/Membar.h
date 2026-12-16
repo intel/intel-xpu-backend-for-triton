@@ -4,18 +4,30 @@
 #include "triton/Analysis/Allocation.h"
 
 namespace mlir {
-class Operation;
-struct AllocationSlice;
+namespace triton {
+class BufferRegionAnalysis;
+namespace membar {
+struct SMemAccess;
+}
+} // namespace triton
 namespace intel {
 /// Intel-specific callback to filter operations that need no barriers between
 /// each other.
 ///
 /// This is useful as the granularity to check whether barriers are needed is
 /// quite coarse. The filter will return true if no barrier is needed between
-/// `lhsOp` and `rhsOp`.
-bool membarFilter(Operation *lhsOp, Operation *rhsOp, bool /*lhsOpIsRead*/,
-                  bool /*rhsOpIsRead*/, Allocation *allocation,
-                  const AllocationSlice &, const AllocationSlice &);
+/// the operations that issue `source` and `sink`.
+bool membarFilter(const triton::membar::SMemAccess &source,
+                  const triton::membar::SMemAccess &sink,
+                  Allocation & /*allocation*/);
+
+/// Place shared memory barriers with the upstream Membar cut solver, like
+/// membar::placeBarriers in Shared mode with `membarFilter`. Three things
+/// differ on Intel: `membarFilter` also sees implicit scratch, only workgroup
+/// barriers are placed, and when it costs nothing extra, no barrier goes
+/// between a shared memory read and the last use of what it read.
+LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
+                            triton::BufferRegionAnalysis &regions);
 } // namespace intel
 } // namespace mlir
 

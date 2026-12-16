@@ -1,9 +1,13 @@
 import pathlib
+import re
+import signal
+import sys
 
 import pytest
 import torch
 import triton
 import triton.language as tl
+from triton._internal_testing import run_in_process
 from triton.language.extra import libdevice
 from triton.runtime.errors import OutOfResources
 
@@ -2177,3 +2181,204 @@ def test_regression_8430_fp_predicates_half_precision(device, fn, dtype):
     kernel[(1, )](x, out, fn=fn, BLOCK=x.numel())
 
     assert torch.equal(out.cpu(), ref.cpu())
+
+
+@pytest.mark.parametrize("cache_modifier", ["", ".ca", ".cs"])
+@pytest.mark.parametrize("BLOCK, MASKED", [(1, False), (128, False), (1, True)])
+def test_volatile_load_sees_store_from_other_program(cache_modifier, BLOCK, MASKED, device):
+    """A volatile load must not hit a stale L1 line: L1 is not coherent across
+    Xe-cores. Program 0 sets a flag with an atomic once every other program
+    has read it once; the others poll it with a volatile load. With the load
+    L1 cached, the pollers keep reading the stale 0. Both waits are bounded,
+    so a failure shows as unset entries instead of a hang; the poll bound is
+    much larger than program 0's, so a late flag does not fail the test.
+    Volatile wins over a cache modifier that asks for L1 caching. BLOCK > 1
+    polls a tensor of flags (vector loads). MASKED uses a mask that is true
+    but not known at compile time (the branch-guarded load). The LLIR check
+    makes the codegen part independent of whether the race shows here.
+    """
+
+    @triton.jit
+    def kernel(flag_ptr, ready_ptr, seen_ptr, iters_ptr, n, CACHE: tl.constexpr, BLOCK: tl.constexpr,
+               MASKED: tl.constexpr, WAIT_ITERS: tl.constexpr, POLL_ITERS: tl.constexpr):
+        pid = tl.program_id(0)
+        if BLOCK == 1:
+            flags = flag_ptr
+        else:
+            flags = flag_ptr + tl.arange(0, BLOCK)
+        if MASKED:
+            m = n > 0
+        else:
+            m = None
+        if pid == 0:
+            ready = tl.atomic_add(ready_ptr, 0, sem="relaxed")
+            i = 0
+            while (ready < tl.num_programs(0) - 1) & (i < WAIT_ITERS):
+                ready = tl.atomic_add(ready_ptr, 0, sem="relaxed")
+                i += 1
+            tl.atomic_xchg(flags, 1, sem="relaxed")
+            tl.store(seen_ptr, ready)
+            tl.store(iters_ptr, i)
+        else:
+            if BLOCK == 1:
+                seen = tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE)
+            else:
+                seen = tl.min(tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE), axis=0)
+            tl.atomic_add(ready_ptr, 1, sem="relaxed")
+            i = 0
+            while (seen == 0) & (i < POLL_ITERS):
+                if BLOCK == 1:
+                    seen = tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE)
+                else:
+                    seen = tl.min(tl.load(flags, mask=m, volatile=True, cache_modifier=CACHE), axis=0)
+                i += 1
+            tl.store(seen_ptr + pid, seen)
+            tl.store(iters_ptr + pid, i)
+
+    num_programs = 32
+    flag = torch.zeros(BLOCK, dtype=torch.int32, device=device)
+    ready = torch.zeros(1, dtype=torch.int32, device=device)
+    # Entry 0: how many pollers program 0 saw check in, and its wait tries; entry pid: the poller's result and tries.
+    seen = torch.zeros(num_programs, dtype=torch.int32, device=device)
+    iters = torch.zeros(num_programs, dtype=torch.int32, device=device)
+    # n = 2: the mask is true, and n is not 1 (which would be specialized to a constant).
+    h = kernel[(num_programs, )](flag, ready, seen, iters, 2, CACHE=cache_modifier, BLOCK=BLOCK, MASKED=MASKED,
+                                 WAIT_ITERS=1 << 20, POLL_ITERS=1 << 23, num_warps=1)
+    seen, iters = seen.cpu(), iters.cpu()
+    missed = seen[1:] == 0
+    assert not missed.any(), (f"pollers that never saw the flag: {missed.sum().item()}; program 0 saw "
+                              f"{seen[0].item()} of {num_programs - 1} check in after {iters[0].item()} tries; "
+                              f"their poll tries: {iters[1:][missed].tolist()}")
+
+    # Every volatile load in the final LLIR carries L1UC_L3C: CacheControlLoadINTEL (6442)
+    # for level 0 (L1) Uncached (0) and level 1 (L3) Cached (1).
+    llir = h.asm["llir"]
+    loads = re.findall(r"= load volatile [^\n]*", llir)
+    assert loads, "no volatile load in the LLIR"
+    l1uc = set(re.findall(r"^(!\d+) = !\{i32 6442, i32 0, i32 0, i32 0\}$", llir, re.M))
+    l3c = set(re.findall(r"^(!\d+) = !\{i32 6442, i32 1, i32 1, i32 0\}$", llir, re.M))
+    for load in loads:
+        md = re.search(r"!spirv\.DecorationCacheControlINTEL (!\d+)", load)
+        assert md, f"volatile load without cache control: {load}"
+        node = re.search(rf"^{md.group(1)} = !\{{(.*)\}}$", llir, re.M)
+        ops = set(re.findall(r"!\d+", node.group(1))) if node else set()
+        assert ops & l1uc and ops & l3c, f"volatile load not L1UC_L3C: {load}"
+
+
+# A sub-byte bitcast of i1 lanes and a sub-byte `ctpop` call: the forms IGC fails on (#9270).
+_SUB_BYTE_I1_BITCAST = re.compile(r"bitcast <\d+ x i1> %[\w.]+ to (i[2-7]\b|<\d+ x i[2-7]>)")
+_SUB_BYTE_CTPOP_CALL = re.compile(r"call [^\n]*@llvm\.ctpop\.(v\d+)?i[2-7]\(")
+# XPU device-side asserts abort the process: SIGABRT on POSIX; on Windows STATUS_STACK_BUFFER_OVERRUN, or
+# STATUS_BREAKPOINT for some executed asserts (see test_debug.py).
+_XPU_ASSERT_EXIT_CODES = (0xC0000409, 0x80000003) if sys.platform == "win32" else (-signal.SIGABRT, )
+_XPU_ASSERT_EXIT_CODE_RE = "|".join(map(str, _XPU_ASSERT_EXIT_CODES))
+
+
+def _skip_without_sub_group_size_32():
+    if 32 not in triton.runtime.driver.active.get_current_target().arch["sub_group_sizes"]:
+        pytest.skip("sub-group size 32 is not supported by the device")
+
+
+@triton.jit
+def _or_combine_9270(a, b):
+    return a | b
+
+
+@triton.jit
+def _xor_combine_9270(a, b):
+    return a ^ b
+
+
+@triton.jit
+def _and_combine_9270(a, b):
+    return a & b
+
+
+@pytest.mark.parametrize("hot", [[], [0], [1], [0, 1], [-1]])
+@pytest.mark.parametrize("block", [64, 128, 256])
+@pytest.mark.parametrize("op", ["or", "xor", "and"])
+def test_regression_9270_bool_reduce_per_thread(op, block, hot, device):
+    """An `|`, `^` or `&` reduction of an int16 compare at BLOCK // 32 elements per thread: 2, 4 or 8. `hot` lists
+    the elements over the bound: the first thread's first two elements, alone and together, and the last element.
+    """
+    _skip_without_sub_group_size_32()
+
+    @triton.jit
+    def kernel(x_ptr, out_ptr, BLOCK: tl.constexpr, OP: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        x = tl.load(x_ptr + offs)
+        if OP == "or":
+            r = tl.reduce(x > 100, 0, _or_combine_9270)
+        elif OP == "xor":
+            r = tl.reduce(x > 100, 0, _xor_combine_9270)
+        else:
+            r = tl.reduce(x <= 100, 0, _and_combine_9270)
+        tl.store(out_ptr, r.to(tl.int32))
+
+    x = torch.zeros(block, dtype=torch.int16, device=device)
+    x[hot] = 101
+    out = torch.full((1, ), -1, dtype=torch.int32, device=device)
+    compiled = kernel[(1, )](x, out, BLOCK=block, OP=op, num_warps=1, warp_size=32)
+    assert out.item() == {"or": int(len(hot) > 0), "xor": len(hot) % 2, "and": int(not hot)}[op]
+    per_thread = block // 32
+    assert f"sizePerThread = [{per_thread}]" in compiled.asm["ttgir"], "the elements per thread changed"
+    llir = compiled.asm["llir"]
+    if per_thread == 2:
+        assert "extractelement <2 x i1>" in llir, "the bitcast of the two lanes was not rewritten"
+    if op == "xor" and per_thread < 8:
+        assert re.search(r"trunc i8 %[\w.]+ to i2\b", llir), "the ctpop's operand was not built from the lanes"
+        assert "@llvm.ctpop.i32(" in llir, "the sub-byte ctpop was not widened"
+    assert not _SUB_BYTE_I1_BITCAST.search(llir)
+    assert not _SUB_BYTE_CTPOP_CALL.search(llir)
+
+
+@triton.jit
+def _bounds_check_kernel_9270(idx_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    idx = tl.load(idx_ptr + offs, mask)
+    tl.device_assert(((0 <= idx) & (idx < 30000)) | ~mask, "index out of bounds")
+    tl.store(out_ptr + offs, idx, mask)
+
+
+def _run_bounds_check_9270(dtype, bad, device):
+    # `n` divisible by 16 gives a thread's two elements one mask, so they load as one vector.
+    n = 1024
+    idx = torch.arange(n, dtype=dtype, device=device)
+    if bad is not None:
+        idx[bad] = 30000
+    out = torch.zeros_like(idx)
+    compiled = _bounds_check_kernel_9270[(triton.cdiv(n, 64), )](idx, out, n, BLOCK=64, num_warps=1, warp_size=32,
+                                                                 debug=True, sanitize_overflow=False)
+    # A stream wait reports a fired device assert; `torch.xpu.synchronize()` does not (see test_debug.py).
+    torch.xpu.current_stream().synchronize()
+    return idx, out, compiled
+
+
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int64])
+def test_regression_9270_device_assert_two_elements_per_thread(dtype, device):
+    """The bounds check Inductor emits for an indirect index (#9270:
+    AlbertForMaskedLM's embedding), on an index loaded two elements per
+    thread. The assert ORs a thread's two failing elements, which LLVM folds
+    into the same `bitcast <2 x i1> to i2`. Every index is in range, so the
+    assert must not fire.
+    """
+    _skip_without_sub_group_size_32()
+    idx, out, compiled = _run_bounds_check_9270(dtype, None, device)
+    assert torch.equal(out.cpu(), idx.cpu())
+    assert "__devicelib_assert_fail" in compiled.asm["llir"], "the assert was dropped"
+    assert "sizePerThread = [2]" in compiled.asm["ttgir"], "no longer two elements per thread"
+    assert "extractelement <2 x i1>" in compiled.asm["llir"], "the OR over the two lanes was not rewritten"
+    assert not _SUB_BYTE_I1_BITCAST.search(compiled.asm["llir"])
+
+
+@pytest.mark.parametrize("bad", [0, 1, 1023])
+@pytest.mark.parametrize("dtype", [torch.int16, torch.int64])
+def test_regression_9270_device_assert_fires_two_elements_per_thread(dtype, bad, device):
+    """The same bounds check with one index out of range: either element of the
+    first thread, or the last element. The rewritten OR over a thread's two
+    elements must still fire the assert, which aborts the process.
+    """
+    _skip_without_sub_group_size_32()
+    with pytest.raises(RuntimeError, match=rf"exited with code ({_XPU_ASSERT_EXIT_CODE_RE}) "):
+        run_in_process(_run_bounds_check_9270, (dtype, bad, device))

@@ -5,6 +5,7 @@ Stream K is a approach that aims to resovle quantization inefficiency in GPU wor
 This script implements a Stream K GEMM with tensor descriptors to achieve better hardware utilization.
 """
 
+import functools
 from typing import List
 
 import torch
@@ -220,6 +221,16 @@ def zero_streamk_tiles(
 # ---------------------------------------------------------------------------
 
 
+def num_xe_cores() -> int:
+    return _num_xe_cores(triton.runtime.driver.active.get_current_device())
+
+
+@functools.cache
+def _num_xe_cores(device: int) -> int:  # cached per device: `get_current_target` is the current device's
+    target = triton.runtime.driver.active.get_current_target()
+    return triton.compiler.make_backend(target).properties['gpu_subslice_count']
+
+
 def should_use_streamk(M: int, N: int, K: int) -> bool:
     """Whether stream-K is expected to beat the data-parallel GEMM kernel for a plain 2D GEMM of this shape.
 
@@ -234,7 +245,7 @@ def should_use_streamk(M: int, N: int, K: int) -> bool:
     if DEVICE != 'xpu' or M % BLOCK_SIZES['BLOCK_SIZE_M'] or N % BLOCK_SIZES['BLOCK_SIZE_N'] or K % BLOCK_SIZES[
             'BLOCK_SIZE_K']:
         return False
-    num_xe_core = torch.xpu.get_device_capability(0)['gpu_subslice_count']
+    num_xe_core = num_xe_cores()
     total_tiles = (M // BLOCK_SIZES['BLOCK_SIZE_M']) * (N // BLOCK_SIZES['BLOCK_SIZE_N'])
     last_wave = total_tiles % num_xe_core
     return (total_tiles >= 2 * num_xe_core and 0 < last_wave <= num_xe_core // 2
@@ -243,7 +254,7 @@ def should_use_streamk(M: int, N: int, K: int) -> bool:
 
 def matmul(a: torch.Tensor, b: torch.Tensor, c: torch.Tensor):
     if DEVICE == 'xpu':
-        num_xe_core = torch.xpu.get_device_capability(0)['gpu_subslice_count']
+        num_xe_core = num_xe_cores()
     else:
         num_xe_core = torch.cuda.get_device_properties(0).multi_processor_count
     streamk_programs = num_xe_core

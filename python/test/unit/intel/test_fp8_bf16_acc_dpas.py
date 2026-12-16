@@ -17,7 +17,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_compile_warmup, is_xpu
+from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
 
 FP8_PAIRS = [(torch.float8_e5m2, torch.float8_e5m2), (torch.float8_e4m3fn, torch.float8_e4m3fn),
              (torch.float8_e4m3fn, torch.float8_e5m2), (torch.float8_e5m2, torch.float8_e4m3fn)]
@@ -47,10 +47,10 @@ def _fp8_dot(a_ptr, b_ptr, c_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.conste
 @pytest.mark.parametrize("a_dtype, b_dtype", FP8_PAIRS)
 @pytest.mark.enable_warmup
 def test_fp8_dot_bf16_acc_dpas(a_dtype, b_dtype, device):
-    arch = triton.runtime.driver.active.get_current_target().arch
-    if not arch["has_subgroup_matrix_multiply_accumulate"]:
+    props = xpu_properties()
+    if not props["has_subgroup_matrix_multiply_accumulate"]:
         pytest.skip("needs DPAS")
-    if arch.get("has_subgroup_matrix_multiply_accumulate_bfloat8", False):
+    if props["has_subgroup_matrix_multiply_accumulate_bfloat8"]:
         pytest.skip("fp8 x fp8 -> bf16 uses fp8 DPAS on this target")
     M, N, K = 128, 128, 128
     BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 32
@@ -82,10 +82,10 @@ def test_fp8_dot_bf16_acc_dpas(a_dtype, b_dtype, device):
                                               (torch.float8_e5m2, torch.float8_e4m3fn)])
 @pytest.mark.enable_warmup
 def test_mixed_fp8_dot_fp32_acc_dpas(a_dtype, b_dtype, device):
-    arch = triton.runtime.driver.active.get_current_target().arch
-    if not arch["has_subgroup_matrix_multiply_accumulate"]:
+    props = xpu_properties()
+    if not props["has_subgroup_matrix_multiply_accumulate"]:
         pytest.skip("needs DPAS")
-    if arch.get("has_subgroup_matrix_multiply_accumulate_bfloat8", False):
+    if props["has_subgroup_matrix_multiply_accumulate_bfloat8"]:
         pytest.skip("mixed fp8 x fp8 -> fp32 uses fp8 DPAS on this target")
     M, N, K = 128, 128, 128
     BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 32
@@ -118,8 +118,8 @@ def test_mixed_fp8_dot_fp32_acc_dpas(a_dtype, b_dtype, device):
                                               (torch.float8_e5m2, torch.float8_e4m3fn)])
 @pytest.mark.enable_warmup
 def test_mixed_fp8_dot_native_dpas(a_dtype, b_dtype, acc_dtype, device):
-    arch = triton.runtime.driver.active.get_current_target().arch
-    if not arch.get("has_subgroup_matrix_multiply_accumulate_bfloat8", False):
+    props = xpu_properties()
+    if not props["has_subgroup_matrix_multiply_accumulate_bfloat8"]:
         pytest.skip("needs fp8 DPAS")
     M, N, K = 128, 128, 128
     BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 32

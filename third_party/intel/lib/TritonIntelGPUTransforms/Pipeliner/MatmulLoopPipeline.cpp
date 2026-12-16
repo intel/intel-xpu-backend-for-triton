@@ -2,6 +2,7 @@
 #include "Schedule.h"
 #include "include/triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
+#include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "mlir/Dialect/SCF/Transforms/Transforms.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -32,7 +33,8 @@ namespace ttg = mlir::triton::gpu;
 namespace ttgi = mlir::triton::gpu::intel;
 namespace prefetchcost = mlir::triton::gpu::intel::prefetchcost;
 
-static ttg::DotOperandEncodingAttr allTransitiveUsesHaveDotEncoding(Value val);
+static Attribute allTransitiveUsesHaveDotLayout(Value val,
+                                                bool viaLinear = false);
 
 namespace {
 
@@ -59,7 +61,7 @@ struct PrefetchCandidate {
 
   /// Whether all transitive uses of \p op's result feed a dot operation.
   static bool feedsDot(Operation *op) {
-    return allTransitiveUsesHaveDotEncoding(op->getResult(0)) != nullptr;
+    return allTransitiveUsesHaveDotLayout(op->getResult(0)) != nullptr;
   }
 };
 
@@ -190,16 +192,18 @@ static bool isLoopInvariant(scf::ForOp forOp, Value v, unsigned depth = 0) {
 
 /// 16-bit DPAS-equivalent work of one iteration over the dots in \p forOp, or
 /// nullopt unless every dot is a DPAS dot fed by \p candidates through layout
-/// conversions in the body, and every candidate feeds one: the model prices dot
-/// operands only. Candidates that feed a B operand are added to \p feedsB.
+/// conversions and tt.trans in the body, and every candidate feeds one: the
+/// model prices dot operands only. Candidates that feed a B operand are added
+/// to \p feedsB.
 static std::optional<double>
 getDotFlopsPerIter(scf::ForOp forOp, ArrayRef<PrefetchCandidate> candidates,
                    SmallPtrSetImpl<Operation *> &feedsB) {
   auto traceToCandidate = [&](Value v) -> Operation * {
-    while (auto cvt = v.getDefiningOp<ttg::ConvertLayoutOp>()) {
-      if (cvt->getBlock() != forOp.getBody())
+    while (Operation *op = v.getDefiningOp()) {
+      if (!isa<ttg::ConvertLayoutOp, tt::TransOp>(op) ||
+          op->getBlock() != forOp.getBody())
         break;
-      v = cvt.getSrc();
+      v = op->getOperand(0);
     }
     Operation *def = v.getDefiningOp();
     return llvm::any_of(candidates,
@@ -390,9 +394,8 @@ collectPrefetchCandidates(scf::ForOp forOp, int numStages,
 ///      operands -- see collectPrefetchCandidates.
 static bool annotationsAreUsable(scf::ForOp forOp,
                                  ArrayRef<PrefetchCandidate> candidates) {
-  // (1) Env-var gate. Read with std::getenv to match compiler.py's
-  // `os.environ.get(...) == "1"` semantics and avoid the assertIsRecognized
-  // allowlist in mlir::triton::tools::getBoolEnv.
+  // (1) Env-var gate. Exactly "1", as compiler.py's
+  // `os.environ.get(...) == "1"`.
   const char *envVal = std::getenv("TRITON_INTEL_ANNOTATE_LATENCIES");
   if (!envVal || std::strcmp(envVal, "1") != 0) {
     LDBG(
@@ -444,7 +447,7 @@ static void appendToYield(scf::ForOp forOp, ArrayRef<Value> newOperands) {
   yieldOp->erase();
 }
 
-static ttg::DotOperandEncodingAttr getDotEncodingFromUser(Operation *user) {
+static Attribute getDotLayoutFromUser(Operation *user, bool viaLinear) {
   if (user->getNumResults() != 1)
     return nullptr;
 
@@ -454,22 +457,40 @@ static ttg::DotOperandEncodingAttr getDotEncodingFromUser(Operation *user) {
     return nullptr;
 
   Attribute layout = tensorType.getEncoding();
-  return isa<ttg::SharedEncodingTrait, ttg::BlockedEncodingAttr>(layout)
-             ? allTransitiveUsesHaveDotEncoding(res)
-             : llvm::dyn_cast_or_null<ttg::DotOperandEncodingAttr>(layout);
+  if (isa<ttg::SharedEncodingTrait, ttg::BlockedEncodingAttr,
+          ttg::LinearEncodingAttr>(layout))
+    return allTransitiveUsesHaveDotLayout(
+        res, viaLinear || isa<ttg::LinearEncodingAttr>(layout));
+  // Through a linear layout, the dot-operand value must still reach a
+  // tt.dot_scaled.
+  if (viaLinear && isa<ttg::DotOperandEncodingAttr>(layout))
+    return allTransitiveUsesHaveDotLayout(res, viaLinear);
+  return llvm::dyn_cast_or_null<ttg::DotOperandEncodingAttr>(layout);
 }
 
-/// If all the transitive uses of the given value are used by a convert to the
-/// same dot operand encoding, return the encoding. Otherwise return nullptr.
-static ttg::DotOperandEncodingAttr allTransitiveUsesHaveDotEncoding(Value val) {
-  ttg::DotOperandEncodingAttr attr{nullptr};
+/// If all the transitive uses of the given value are the A or B operand of a
+/// dot in the same layout, return that layout. Otherwise return nullptr.
+/// \p viaLinear: whether the uses are reached through a value in a linear
+/// layout, which only the packed mxfp4 B of an emulated mixed tt.dot_scaled
+/// has: such uses are followed to a tt.dot_scaled only.
+static Attribute allTransitiveUsesHaveDotLayout(Value val, bool viaLinear) {
+  Attribute attr;
   LDBG("Checking users of " << val);
+  Attribute encoding = cast<RankedTensorType>(val.getType()).getEncoding();
   for (Operation *user : val.getUsers()) {
-    ttg::DotOperandEncodingAttr dotAttr =
-        isa<triton::DotOp>(user)
-            ? dyn_cast<ttg::DotOperandEncodingAttr>(
-                  cast<RankedTensorType>(val.getType()).getEncoding())
-            : getDotEncodingFromUser(user);
+    Attribute dotAttr;
+    if (isa<triton::DotOp>(user)) {
+      if (!viaLinear)
+        dotAttr = dyn_cast<ttg::DotOperandEncodingAttr>(encoding);
+    } else if (auto scaledDot = dyn_cast<triton::DotScaledOp>(user)) {
+      // A tt.dot_scaled takes its A and B operands in dot-operand layouts, or,
+      // for the packed mxfp4 B of an emulated mixed dot, a linear one; its
+      // scales are not followed.
+      if (val == scaledDot.getA() || val == scaledDot.getB())
+        dotAttr = encoding;
+    } else {
+      dotAttr = getDotLayoutFromUser(user, viaLinear);
+    }
     if (!dotAttr || (attr != nullptr && attr != dotAttr)) {
       LDBG("no dot attribute found for user: " << *user);
       return nullptr;
@@ -731,6 +752,57 @@ createSchedule(scf::ForOp forOp, int numStages) {
   return schedule;
 }
 
+/// Give a load with a boundary-check mask (see `ttgi::matchBoundaryCheckMask`)
+/// its own copy of the mask computation. The load and its prefetch otherwise
+/// share the mask, which the schedule puts in the prefetch's stage, so the
+/// expander carries it into the load's stage as a loop iteration argument.
+/// LowerTo2DBlockLoad cannot see the compare through that, and keeps the
+/// per-element mask instead of absorbing it into the 2D block surface. The
+/// copy lands in the load's stage, where the expander offsets the induction
+/// variable to the load's own iteration.
+static void rematerializeBoundaryMask(scf::ForOp forOp, tt::LoadOp loadOp) {
+  Value mask = loadOp.getMask();
+  auto tensorTy = dyn_cast<RankedTensorType>(loadOp.getType());
+  if (!mask || forOp.isDefinedOutsideOfLoop(mask) || !tensorTy ||
+      tensorTy.getRank() < 2 ||
+      !loadOp->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName()))
+    return;
+  unsigned rank = tensorTy.getRank();
+  unsigned contiguousDim = ttgi::isMemoryRowMajor(loadOp) ? rank - 1 : rank - 2;
+  // A broadcast pitch dim only refuses a row bound, which LowerTo2DBlockLoad
+  // checks again; assuming none here at worst copies a mask it keeps.
+  if (!ttgi::matchBoundaryCheckMask(mask, loadOp.getOther(),
+                                    tensorTy.getShape(), contiguousDim,
+                                    /*pitchDimIsBroadcast=*/false, loadOp))
+    return;
+
+  // The in-loop slice of the mask. Each value it reads must be the induction
+  // variable or defined outside the loop: another iteration argument would
+  // be read in the load's stage at a different iteration than the mask was.
+  Block *body = forOp.getBody();
+  DenseSet<Operation *> slice;
+  SmallVector<Value> worklist{mask};
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (forOp.isDefinedOutsideOfLoop(v) || v == forOp.getInductionVar())
+      continue;
+    Operation *def = v.getDefiningOp();
+    if (!def || def->getBlock() != body || def->getNumRegions() != 0 ||
+        !isMemoryEffectFree(def))
+      return;
+    if (slice.insert(def).second)
+      llvm::append_range(worklist, def->getOperands());
+  }
+
+  OpBuilder builder(loadOp);
+  IRMapping mapping;
+  for (Operation &op : body->without_terminator())
+    if (slice.contains(&op))
+      builder.clone(op, mapping);
+  loadOp.getMaskMutable().assign(mapping.lookup(mask));
+  LDBG("Rematerialized boundary-check mask for: " << *loadOp);
+}
+
 bool ttgi::preProcessLoopAndGetSchedule(scf::ForOp &forOp, int numStages,
                                         const PipelineTarget &target,
                                         mlir::scf::PipeliningOption &options) {
@@ -777,6 +849,9 @@ bool ttgi::preProcessLoopAndGetSchedule(scf::ForOp &forOp, int numStages,
 
   // 2. Create the prefetching operations for the loads collected.
   createPrefetchOps(forOp, candidates, useAnnotations);
+  for (const PrefetchCandidate &candidate : candidates)
+    if (auto loadOp = dyn_cast<tt::LoadOp>(candidate.op))
+      rematerializeBoundaryMask(forOp, loadOp);
 
   // 3. Create the final schedule for the kernel loop. This will dictate the
   // stages and order of operations to the pipeline expander.

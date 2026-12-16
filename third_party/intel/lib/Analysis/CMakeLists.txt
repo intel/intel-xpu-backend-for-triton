@@ -20,6 +20,7 @@ add_triton_library(TritonIntelAnalysis
     TritonGPUOpInterfacesIncGen
 
     LINK_LIBS PUBLIC
+    TritonAnalysis
     TritonIR
     TritonIntelGPUIR
 )

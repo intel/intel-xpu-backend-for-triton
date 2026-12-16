@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: third_party/amd/lib/TritonAMDGPUTransforms/CanonicalizePointers.cpp
+// copied-from-sha256: 775f613e29759d472c435476aae50c791b5023c22a7751eccace3a981c8c4155
+// clang-format on
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -20,6 +24,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/Triton/IR/Types.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"

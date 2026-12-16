@@ -12,6 +12,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
+#include "triton/Tools/LinearLayout.h"
 
 #include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
 
@@ -19,7 +20,13 @@ namespace mlir {
 class ConversionPatternRewriter;
 }
 
+namespace mlir::triton {
+class DescriptorLoadOp;
+}
+
 namespace mlir::triton::gpu::intel {
+
+class RegisterPressureAnalysis;
 
 // If the given type is a pointer of tensors, return the pointee type.
 // Otherwise, attempt to cast the given type to a ranked tensor and return the
@@ -32,6 +39,26 @@ bool isDivisible(Value value, int64_t divisor);
 
 // Infers the encoding of the source of op given the result encoding.
 Attribute inferSrcEncoding(Operation *op, Attribute encoding);
+
+/// Convert gather/scatter x offsets to the dim-1 slice of `valueType`.
+Value buildConvertedXOffsets(OpBuilder &builder, Location loc, Value xOffsets,
+                             RankedTensorType valueType);
+
+// One sub-group block write: element i of lane l stores register regs[i]
+// at tile (row, col + l + i * threadsPerWarp), for warp 0, block 0.
+struct ScatterBlockWriteRun {
+  SmallVector<unsigned> regs;
+  int32_t row;
+  int32_t col;
+};
+
+// nullopt unless rank 2, 16- or 32-bit elements, tpw * elemBytes >= 16,
+// lane bases exactly {0,1},{0,2},...,{0,tpw/2}, and
+// isPermutationMatrixLayout. Covers every canonical register exactly once.
+// Canonical means no free-variable bit. Each row's chains of columns tpw apart
+// are cut greedily into runs of 8, 4, 2, 1. srcTy needs a distributed encoding.
+std::optional<SmallVector<ScatterBlockWriteRun>>
+getScatterBlockWriteRuns(RankedTensorType srcTy);
 
 // Retuns true if the operation is an expensive load or store operation.
 bool isExpensiveLoadOrStore(Operation *op);
@@ -47,6 +74,11 @@ struct CachePolicy {
 // they decode to the hardware default.
 CachePolicy getCachePolicy(Attribute cachePolicy);
 
+// Returns true if `op` is a load that must read memory afresh, as a poll of a
+// flag set by another work-group does: it is volatile or has the `.cv` cache
+// modifier.
+bool isVolatileOrCVLoad(Operation *op);
+
 // Returns true if the tensor type has a dot dpas encoding.
 bool hasDotDpasEncoding(RankedTensorType tensorType);
 
@@ -58,7 +90,8 @@ std::optional<DotOperandEncodingAttr>
 getDotEncoding(RankedTensorType tensorType);
 
 // Get backward slice of tensor values starting from the root node along with
-// encoding propagation.
+// encoding propagation. The traversal stops at an operand for which
+// `getExistingConversion` returns an existing converted value.
 LogicalResult getConvertBackwardSlice(
     OpOperand &root, SetVector<Value> &slice, Attribute rootEncoding,
     DenseMap<Value, Attribute> &layout,
@@ -123,6 +156,22 @@ calculateDPASRepetitions(ArrayRef<int64_t> shape, DpasEncodingAttr::OpIdx opIdx,
 // writes are ignored: prefetches declare them only to survive CSE/DCE. Shared
 // memory writes are ignored if `ignoreSharedMemory`.
 bool mayWriteMemory(Operation *op, bool ignoreSharedMemory = false);
+
+/// The operation ReduceVariableLiveness's in-loop sink moves \p loadOp before,
+/// or null when that pass keeps \p loadOp in place, as it decides from
+/// \p analysis (defined in ReduceVariableLiveness.cpp).
+Operation *getInLoopSinkTarget(triton::DescriptorLoadOp loadOp,
+                               const RegisterPressureAnalysis &analysis,
+                               unsigned perLaneGRFBudget);
+
+// The layout of the packed mxfp4 B operand of a bf16 or fp16 x mxfp4
+// tt.dot_scaled emulated with DPAS of the 16-bit type: that of the 16-bit B
+// operand \p dotEnc of the unpacked shape, whose two values of a byte
+// (consecutive along K) are consecutive registers of a lane, with that register
+// bit divided out. \p packedShape: the shape of the packed operand, [K / 2, N].
+std::optional<LinearLayout>
+getEmulatedMixedFp4OperandLayout(ArrayRef<int64_t> packedShape,
+                                 DotOperandEncodingAttr dotEnc);
 
 } // namespace mlir::triton::gpu::intel
 

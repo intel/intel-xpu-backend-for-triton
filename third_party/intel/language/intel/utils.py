@@ -7,8 +7,8 @@ _READ_CLOCK = "_Z27__spirv_ReadClockKHR_Rulongi"
 _SCOPE_DEVICE = 1
 # The LTS driver does not implement the standard builtin.
 _READ_CYCLE_COUNTER = "__builtin_IB_read_cycle_counter"
-_SLICE_ID = "__builtin_IB_slice_id"
-_DUAL_SUBSLICE_ID = "__builtin_IB_dual_subslice_id"
+_SLICE_ID = "_Z18intel_get_slice_idv"
+_DUAL_SUBSLICE_ID = "_Z26intel_get_dual_subslice_idv"
 
 # Widest sub-slice field across supported architectures is 5 bits (Xe2).
 _SUBSLICE_ID_BITS = 8
@@ -82,12 +82,10 @@ def convert_float_to_fp8e4b15(arg, fp_downcast_rounding, _semantic):
 @core.builtin
 def convert_custom_float8(arg, dst_ty, fp_downcast_rounding=None, _semantic=None):
     if arg.type.scalar.is_fp8e4b15():
-        if not (dst_ty.scalar.is_fp16() or dst_ty.scalar.is_fp32()):
-            raise AssertionError
+        if dst_ty.scalar in (core.float4e2m1x2, core.float8e8m0fnu):
+            raise ValueError(f"Cannot cast {arg.type.scalar} to {dst_ty.scalar}")
         upcast_val = convert_fp8e4b15_to_float16(arg, _semantic=_semantic)
-        if dst_ty.scalar.is_fp32():
-            upcast_val = upcast_val.to(core.float32, _semantic=_semantic)
-        return upcast_val
+        return upcast_val.to(dst_ty.scalar, _semantic=_semantic)
 
     if dst_ty.scalar.is_fp8e4b15():
         if not (arg.type.scalar.is_fp16() or arg.type.scalar.is_fp32()):

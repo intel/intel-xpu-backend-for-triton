@@ -6,7 +6,8 @@ from contextlib import contextmanager
 
 import pytest
 
-from triton.language.target_info import is_xpu_cri
+import triton
+from triton.language.target_info import current_target
 
 TRITON_KERNEL_RUNNER_PATH = os.getenv("TRITON_KERNEL_RUNNER_PATH")
 TRITON_KERNEL_RUNNER_TESTS = os.getenv("TRITON_KERNEL_RUNNER_TESTS")
@@ -15,7 +16,11 @@ if not TRITON_KERNEL_RUNNER_TESTS:
 
 SPIRV_CLI_ARGS = {os.path.join(TRITON_KERNEL_RUNNER_TESTS, "dot"): ["-o", "tensor_3", "-p", "-v", "expected_output.pt"]}
 
-LARGE_GRF_FLAG = "-cl-intel-512-GRF-per-thread" if is_xpu_cri() else "-cl-intel-256-GRF-per-thread"
+# `current_target()` is None without an active driver; the CLI-only tests still run then.
+_TARGET = current_target()
+_MAX_GRF_MODE = (triton.compiler.make_backend(_TARGET).properties["max_grf_mode"]
+                 if _TARGET is not None and _TARGET.backend == "xpu" else "256")
+LARGE_GRF_FLAG = f"-cl-intel-{_MAX_GRF_MODE}-GRF-per-thread"
 
 requires_runner = pytest.mark.skipif(not os.path.exists(TRITON_KERNEL_RUNNER_PATH),
                                      reason="TritonKernelRunner executable not found")

@@ -4,6 +4,7 @@
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/LinearLayoutConversions.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
 #include "triton/Analysis/Utility.h"
@@ -785,13 +786,6 @@ struct TritonIntelGPUInferLayoutInterface
       dstEnc = getDefaultBlockedEncoding(context, dstShape, numWarps,
                                          threadsPerWarp, numCTAs);
       return success();
-    }
-
-    // Feature flag to disable this routine while it's relatively new.
-    // TODO(jlebar): Remove this once we're confident in the code.
-    if (triton::tools::getBoolEnv(
-            "TRITON_DISABLE_RESHAPE_ENCODING_INFERENCE")) {
-      return failure();
     }
 
     // Cowardly refuse to handle encodings with multiple CTAs.  CTAsPerCGA
