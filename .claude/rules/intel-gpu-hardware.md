@@ -30,7 +30,7 @@ Each hardware thread has a private register file. **Do not guess** GRF register 
 1. Compile with no GRF flag (IGC sizes it, up to 192 GRF on CRI without losing threads)
 2. Extract spill size from ZEBIN `.ze_info` section (AOT) or query Level Zero
    `spillMemSize` (JIT) — both are **bytes per hardware thread**
-3. If the spill reaches **1024 B per hardware thread** → recompile with the
+3. If the spill reaches **256 B per hardware thread** → recompile with the
    largest GRF mode this target auto-escalates to (256-GRF on every non-`cri`
    target; 512-GRF on `cri`; see the `GRF_MODES` table in `compiler.py`,
    exposed as `properties['max_grf_mode']`)
@@ -43,24 +43,12 @@ report: `REBUILD_SPILL_BYTES_PER_THREAD` in `compiler.py` and
 input to the gate — only to `n_spills`' presentation (`Spills::slotsPerLane` in
 `driver.c`, the only producer of `n_spills` on either path).
 
-1024 B is the largest threshold that keeps every *accepted* kernel strictly below
-PyTorch inductor's `spill_threshold` (16 dword-equivalents/lane by default off HIP) at
-every width the backend can compile at. SIMD16 is the binding case, being the narrowest
-(`warp_size` defaults to 32 and `setThreadsPerWarp` only ever lowers it to 16): 16
-slots/lane is 16 × 4 × 16 = 1024 B there, so 1025 would let a SIMD16 kernel reach
-inductor's threshold on the default-GRF build. Inductor prunes strictly above 16, so
-this leaves a slot of margin at SIMD16, and the threshold only prunes configs from
-inductor's timing contest — a spill below it is not one inductor has approved.
+256 B: spilling kernels ran faster at 256 GRF down to a 256 B spill (issue #7821). Keep
+it at most 1024 B (16 slots/lane at SIMD16, inductor's `spill_threshold`), and in bytes,
+not slots, so it does not move with the sub-group size (issue #8077).
 
-Bytes, not slots, is what makes that bound hold: 16 slots/lane is 2048 B at SIMD32, so
-comparing slots at the *compiled* width lets the byte budget float up with it. #7959 did
-exactly that and the gate went silent from 1024 B up to 2175 B at SIMD32 — the band
-issue #8077 reported as an inductor regression. Taking the minimum over widths means the
-wider width fires early (8 slots/lane at SIMD32), the safe direction.
-
-Rolling only. On LTS, `accepts_default_grf` rebuilds for **any** positive spill
-(issue #8106); `driver.c` takes no `is_lts` input at all, so the two gates are not
-symmetric there.
+On LTS, `accepts_default_grf` (AOT) rebuilds for **any** positive spill (issue #8106);
+`driver.c` (JIT) takes no `is_lts` input and applies 256 B on every driver line.
 
 ### Constraints
 - **256-GRF and 512-GRF require `num_warps ≤ 32`** (256-GRF and, on CRI, 512-GRF halve the hardware threads available per subslice, capping the launchable work-group size below what `num_warps > 32` needs; see the occupancy column in `.claude/reference/hardware-reference.md`'s GRF mode table)
