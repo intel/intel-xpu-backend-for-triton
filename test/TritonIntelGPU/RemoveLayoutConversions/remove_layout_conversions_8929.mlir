@@ -2,6 +2,7 @@
 
 // COM: https://github.com/intel/intel-xpu-backend-for-triton/issues/8929
 // COM: rewriteSlice may reuse only the existing conversions the slice walk accepted.
+// COM: The 1-D tests need 1024 elements: at 32, the cost model rejects their rewrites.
 
 // CHECK: #[[$DST:.+]] = #ttg.blocked<{sizePerThread = [8]
 #src = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
@@ -10,7 +11,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // COM: %c1 dominates only %e2's use of %x2: the walk accepts it there first, and
   // COM: the later rejection at %e1 must still win.
   // CHECK-LABEL: @accept_then_reject
-  // CHECK: %[[S:.+]] = tt.splat %arg0 : f32 -> tensor<32xf32, #[[$DST]]>
+  // CHECK: %[[S:.+]] = tt.splat %arg0 : f32 -> tensor<1024xf32, #[[$DST]]>
   // CHECK: %[[A:.+]] = math.exp %[[S]] :
   // CHECK: %[[X:.+]] = math.exp %[[A]] :
   // CHECK: %[[E1:.+]] = arith.extf %[[X]] :
@@ -18,31 +19,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-NEXT: %[[E2:.+]] = arith.extf %[[X]] :
   // CHECK-NEXT: %[[SUM:.+]] = arith.addf %[[E1]], %[[E2]] :
   // CHECK-NEXT: tt.return %[[C1]], %[[SUM]] :
-  tt.func public @accept_then_reject(%s: f32) -> (tensor<32xf32, #dst>, tensor<32xf64, #dst>) {
-    %x0 = tt.splat %s : f32 -> tensor<32xf32, #src>
-    %x1 = math.exp %x0 : tensor<32xf32, #src>
-    %x2 = math.exp %x1 : tensor<32xf32, #src>
-    %e1 = arith.extf %x2 : tensor<32xf32, #src> to tensor<32xf64, #src>
-    %c1 = ttg.convert_layout %x2 : tensor<32xf32, #src> -> tensor<32xf32, #dst>
-    %e2 = arith.extf %x2 : tensor<32xf32, #src> to tensor<32xf64, #src>
-    %sum = arith.addf %e1, %e2 : tensor<32xf64, #src>
-    %c2 = ttg.convert_layout %sum : tensor<32xf64, #src> -> tensor<32xf64, #dst>
-    tt.return %c1, %c2 : tensor<32xf32, #dst>, tensor<32xf64, #dst>
+  tt.func public @accept_then_reject(%s: f32) -> (tensor<1024xf32, #dst>, tensor<1024xf64, #dst>) {
+    %x0 = tt.splat %s : f32 -> tensor<1024xf32, #src>
+    %x1 = math.exp %x0 : tensor<1024xf32, #src>
+    %x2 = math.exp %x1 : tensor<1024xf32, #src>
+    %e1 = arith.extf %x2 : tensor<1024xf32, #src> to tensor<1024xf64, #src>
+    %c1 = ttg.convert_layout %x2 : tensor<1024xf32, #src> -> tensor<1024xf32, #dst>
+    %e2 = arith.extf %x2 : tensor<1024xf32, #src> to tensor<1024xf64, #src>
+    %sum = arith.addf %e1, %e2 : tensor<1024xf64, #src>
+    %c2 = ttg.convert_layout %sum : tensor<1024xf64, #src> -> tensor<1024xf64, #dst>
+    tt.return %c1, %c2 : tensor<1024xf32, #dst>, tensor<1024xf64, #dst>
   }
   // COM: Same, with the rejection visited first: the later accept must not override it.
   // CHECK-LABEL: @reject_then_accept
   // CHECK: arith.extf %[[X:.+]] :
   // CHECK: arith.extf %[[X]] :
-  tt.func public @reject_then_accept(%s: f32) -> (tensor<32xf32, #dst>, tensor<32xf64, #dst>) {
-    %x0 = tt.splat %s : f32 -> tensor<32xf32, #src>
-    %x1 = math.exp %x0 : tensor<32xf32, #src>
-    %x2 = math.exp %x1 : tensor<32xf32, #src>
-    %e1 = arith.extf %x2 : tensor<32xf32, #src> to tensor<32xf64, #src>
-    %c1 = ttg.convert_layout %x2 : tensor<32xf32, #src> -> tensor<32xf32, #dst>
-    %e2 = arith.extf %x2 : tensor<32xf32, #src> to tensor<32xf64, #src>
-    %sum = arith.addf %e2, %e1 : tensor<32xf64, #src>
-    %c2 = ttg.convert_layout %sum : tensor<32xf64, #src> -> tensor<32xf64, #dst>
-    tt.return %c1, %c2 : tensor<32xf32, #dst>, tensor<32xf64, #dst>
+  tt.func public @reject_then_accept(%s: f32) -> (tensor<1024xf32, #dst>, tensor<1024xf64, #dst>) {
+    %x0 = tt.splat %s : f32 -> tensor<1024xf32, #src>
+    %x1 = math.exp %x0 : tensor<1024xf32, #src>
+    %x2 = math.exp %x1 : tensor<1024xf32, #src>
+    %e1 = arith.extf %x2 : tensor<1024xf32, #src> to tensor<1024xf64, #src>
+    %c1 = ttg.convert_layout %x2 : tensor<1024xf32, #src> -> tensor<1024xf32, #dst>
+    %e2 = arith.extf %x2 : tensor<1024xf32, #src> to tensor<1024xf64, #src>
+    %sum = arith.addf %e2, %e1 : tensor<1024xf64, #src>
+    %c2 = ttg.convert_layout %sum : tensor<1024xf64, #src> -> tensor<1024xf64, #dst>
+    tt.return %c1, %c2 : tensor<1024xf32, #dst>, tensor<1024xf64, #dst>
   }
 }
 
@@ -57,14 +58,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK: ttg.convert_layout
   // CHECK: %[[K:.+]] = ttg.convert_layout
   // CHECK-NEXT: arith.extf %[[K]] :
-  tt.func public @failed_inner_walk_reject(%arg0: tensor<32xf32, #src>) -> (tensor<32xf32, #dst>, tensor<32xf64, #dst>) {
-    %v = arith.negf %arg0 : tensor<32xf32, #src>
-    %e2 = arith.extf %v : tensor<32xf32, #src> to tensor<32xf64, #src>
-    %k = ttg.convert_layout %v : tensor<32xf32, #src> -> tensor<32xf32, #dst>
-    %e1 = arith.extf %v : tensor<32xf32, #src> to tensor<32xf64, #src>
-    %w = arith.addf %e1, %e2 : tensor<32xf64, #src>
-    %c = ttg.convert_layout %w : tensor<32xf64, #src> -> tensor<32xf64, #dst>
-    tt.return %k, %c : tensor<32xf32, #dst>, tensor<32xf64, #dst>
+  tt.func public @failed_inner_walk_reject(%arg0: tensor<1024xf32, #src>) -> (tensor<1024xf32, #dst>, tensor<1024xf64, #dst>) {
+    %v = arith.negf %arg0 : tensor<1024xf32, #src>
+    %e2 = arith.extf %v : tensor<1024xf32, #src> to tensor<1024xf64, #src>
+    %k = ttg.convert_layout %v : tensor<1024xf32, #src> -> tensor<1024xf32, #dst>
+    %e1 = arith.extf %v : tensor<1024xf32, #src> to tensor<1024xf64, #src>
+    %w = arith.addf %e1, %e2 : tensor<1024xf64, #src>
+    %c = ttg.convert_layout %w : tensor<1024xf64, #src> -> tensor<1024xf64, #dst>
+    tt.return %k, %c : tensor<1024xf32, #dst>, tensor<1024xf64, #dst>
   }
 }
 

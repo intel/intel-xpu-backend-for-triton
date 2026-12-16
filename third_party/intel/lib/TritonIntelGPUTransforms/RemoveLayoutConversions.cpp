@@ -35,7 +35,9 @@
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/Support/MathExtras.h"
 #include <deque>
+#include <limits>
 
 namespace mlir::triton::gpu::intel {
 #define GEN_PASS_DEF_TRITONINTELGPUREMOVELAYOUTCONVERSIONS
@@ -2015,8 +2017,51 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
   return (elementCount * dtypeBitWidth) >> 3;
 }
 
+// Trip count assumed for a loop whose trip count is not static.
+static constexpr int64_t UNKNOWN_TRIP_COUNT = 16;
+
+// The product of two non-negative costs, saturated at the largest int64_t.
+static int64_t mulCost(int64_t a, int64_t b) {
+  int64_t product;
+  if (llvm::MulOverflow(a, b, product))
+    return std::numeric_limits<int64_t>::max();
+  return product;
+}
+
+// The sum of two non-negative costs, saturated at the largest int64_t.
+static int64_t addCost(int64_t a, int64_t b) {
+  int64_t sum;
+  if (llvm::AddOverflow(a, b, sum))
+    return std::numeric_limits<int64_t>::max();
+  return sum;
+}
+
+/// Estimated number of times \p op runs per kernel launch: the product of the
+/// trip counts of the scf.for and scf.while ops around it.
+static int64_t getExecutionCount(Operation *op) {
+  int64_t count = 1;
+  for (Operation *parent = op->getParentOp();
+       parent && !isa<tt::FuncOp>(parent); parent = parent->getParentOp()) {
+    if (auto forOp = dyn_cast<scf::ForOp>(parent)) {
+      int64_t tripCount = UNKNOWN_TRIP_COUNT;
+      if (std::optional<APInt> staticTripCount = forOp.getStaticTripCount())
+        tripCount = staticTripCount->getLimitedValue(
+            std::numeric_limits<int64_t>::max());
+      count = mulCost(count, tripCount);
+    } else if (isa<scf::WhileOp>(parent)) {
+      count = mulCost(count, UNKNOWN_TRIP_COUNT);
+    }
+  }
+  return count;
+}
+
+/// Weigh \p cost, the price of one run of \p op, by how many times \p op runs.
+static int64_t weighCost(int64_t cost, Operation *op) {
+  return mulCost(cost, getExecutionCount(op));
+}
+
 // Cost per byte of a sub-group shuffle convert, relative to load (8) / arith
-// (1) / SLM (96). Set by cost-model reasoning: a shuffle is a small multiple
+// (1). Set by cost-model reasoning: a shuffle is a small multiple
 // of a register move, far below an SLM round-trip. No current representative
 // kernel produces a shuffle convert that reaches this path, so the value could
 // not be tuned from a benchmark sweep; refine if such a workload surfaces
@@ -2026,7 +2071,8 @@ static constexpr int64_t SHUFFLE_RATE = 2;
 /// Compute the cost of a ConvertLayoutOp with source \p convertSrc producing a
 /// tensor with encoding \p resultEncoding. \p convertCostCache is a pass-level
 /// memoization cache keyed by (srcType, resultEncoding); the cost is a pure
-/// function of these two values so it is always safe to reuse a cached result.
+/// function of these two values (srcType's encoding fixes the warp count it
+/// reads) so it is always safe to reuse a cached result.
 static int64_t getConvertCost(
     Value convertSrc, Attribute resultEncoding,
     DenseMap<std::pair<Type, Attribute>, int64_t> &convertCostCache) {
@@ -2059,23 +2105,22 @@ static int64_t getConvertCost(
     int64_t shuffleBytes =
         getByteCount(convertSrc, /*minElementCount=*/1, /*minBitWidth=*/32);
     cost = SHUFFLE_RATE * shuffleBytes;
+  } else if (reordersRegisters) {
+    // Not a cost estimate: the lowering only renames SSA values, but remat
+    // decisions taken at this price have effects the gate does not model, such
+    // as which loads stay 2D block loads. No SLM element floor applies (#7540).
+    cost = 96 * getByteCount(convertSrc, /*minElementCount=*/0,
+                             /*minBitWidth=*/32);
   } else {
-    // The minimum element count models the SLM round-trip granularity (one
-    // element per bank). A convert that only reorders registers within a thread
-    // performs no SLM round-trip, so that floor does not apply to it: it
-    // inflated the cost of tiny converts (e.g. a single-element reduction
-    // result) by orders of magnitude, which made rematerialization duplicate a
-    // global load and a reduction in order to remove an almost-free convert
-    // (#7540). The minimum bit width still applies, as sub-word values occupy a
-    // full register.
-    int64_t minElementCount = reordersRegisters ? 0 : 32;
-    int64_t convertLayoutBytes = getByteCount(convertSrc, minElementCount, 32);
-    // 32 × bytes × 3 = 96 × bytes is a coarse model for the SLM round-trip
-    // rate (one load + one store through shared memory, plus synchronisation
-    // barrier). The 32× base factor and ×3 multiplier should be refined with
-    // measured Intel SLM load/store and synchronisation costs on each target
-    // architecture (#7731).
-    cost = 32 * convertLayoutBytes * 3;
+    // An SLM round trip costs 1,712.8 per warp, as every warp runs its two
+    // barriers, plus 11.1793 per byte (arith ops cost 1 per byte). At 8 warps
+    // this is the B580 fit of 13,702.5, with bytes counted with these floors.
+    int64_t convertLayoutBytes =
+        getByteCount(convertSrc, /*minElementCount=*/32, /*minBitWidth=*/32);
+    assert(0 <= convertLayoutBytes && convertLayoutBytes < (int64_t{1} << 40) &&
+           "convert too large to price");
+    int64_t numWarps = ttg::lookupNumWarps(convertSrc.getParentRegion());
+    cost = (17128125 * numWarps + 111793 * convertLayoutBytes) / 10000;
   }
   convertCostCache[cacheKey] = cost;
   return cost;
@@ -2130,9 +2175,10 @@ static unsigned getCostFactor(Value result, Attribute rematEncoding) {
 
 /// Determine whether rematerializing \p slice into the encodings in \p layout
 /// is beneficial given that it will eliminate \p convertOp. \p newCvtCost is
-/// the cost the caller adds on top of what is priced here: the new convert ops
-/// it creates, and any other work the relabeled slice does that this function
-/// does not see (it prices a load only when the load is duplicated).
+/// what the caller adds: the new convert ops it creates and any work of the
+/// relabeled slice not seen here (a load is priced here only if duplicated).
+/// Each cost is weighted by how often its op runs (callers weigh \p newCvtCost)
+/// and elementwise ops count in the convert's unit.
 static bool isRematBeneficial(
     ttg::ConvertLayoutOp convertOp, const SetVector<Value> &slice,
     const DenseMap<Value, Attribute> &layout, int64_t newCvtCost,
@@ -2144,8 +2190,10 @@ static bool isRematBeneficial(
     if (Operation *op = v.getDefiningOp())
       sliceOps.insert(op);
 
-  int64_t convertLayoutCost = getConvertCost(
-      convertOp.getSrc(), convertOp.getType().getEncoding(), convertCostCache);
+  int64_t convertLayoutCost = weighCost(
+      getConvertCost(convertOp.getSrc(), convertOp.getType().getEncoding(),
+                     convertCostCache),
+      convertOp);
   int64_t rematerialisationCost = newCvtCost;
 
   for (Operation *op : sliceOps) {
@@ -2162,11 +2210,14 @@ static bool isRematBeneficial(
       // pays only the per-thread work the new layout adds over the old one.
       int64_t multiplier = isExpensiveMathOp(op) ? 8 : 1;
       for (Value result : op->getResults()) {
-        int64_t cost = multiplier * getByteCount(result);
+        int64_t cost =
+            mulCost(multiplier, getByteCount(result, /*minElementCount=*/0,
+                                             /*minBitWidth=*/32));
         unsigned factor = getCostFactor(result, layout.lookup(result));
         if (!isOpUsedOutsideSlice)
           factor -= 1;
-        rematerialisationCost += cost * factor;
+        rematerialisationCost = addCost(rematerialisationCost,
+                                        weighCost(mulCost(cost, factor), op));
       }
       continue;
     }
@@ -2180,7 +2231,8 @@ static bool isRematBeneficial(
     if (isa<tt::LoadOp, tt::DescriptorLoadOp, tt::DescriptorGatherOp,
             ttgi::DescriptorGatherOp, ttg::LocalLoadOp>(op)) {
       for (Value result : op->getResults())
-        rematerialisationCost += 8 * getByteCount(result);
+        rematerialisationCost = addCost(
+            rematerialisationCost, weighCost(8 * getByteCount(result), op));
     } else if (isa<tt::ReduceOp>(op)) {
       auto reduceOp = dyn_cast<tt::ReduceOp>(op);
       ReduceOpHelper helper(reduceOp);
@@ -2188,8 +2240,10 @@ static bool isRematBeneficial(
         LDBG("  skipped rematerialization due to non-associative reduce");
         return false;
       }
-      rematerialisationCost += helper.getIntraWarpSizeWithUniqueData();
-      rematerialisationCost += 8 * helper.getInterWarpSizeWithUniqueData();
+      int64_t intra = helper.getIntraWarpSizeWithUniqueData();
+      int64_t inter = helper.getInterWarpSizeWithUniqueData();
+      rematerialisationCost =
+          addCost(rematerialisationCost, weighCost(intra + 8 * inter, op));
     }
   }
 
@@ -2198,6 +2252,9 @@ static bool isRematBeneficial(
     DBGS() << "  rematerialisation cost: " << rematerialisationCost << "\n";
   });
 
+  // A saturated remat cost may exceed any convert cost, saturated or not.
+  if (rematerialisationCost == std::numeric_limits<int64_t>::max())
+    return false;
   return convertLayoutCost >= rematerialisationCost;
 }
 
@@ -2520,19 +2577,18 @@ LogicalResult LayoutRematerialization::rematerializeUpToAnchors(
   // isRematBeneficial prices a load only when it is duplicated. The scale
   // layout replicates the tensor, so a load relabeled into it, or into a
   // layout inferred from it through shape ops, reads each element once per
-  // replica: charge every relabeled load for the reads this adds. Each
-  // replicated element is a per-lane gather, so it is priced at 32 bits at
-  // least, as the convert it replaces is.
+  // replica: charge each replica past the first as isRematBeneficial charges
+  // a duplicated load, 8 per byte read.
   int64_t scaleLoadCost = 0;
   if (isScale) {
     for (Value v : slice) {
       Operation *op = v.getDefiningOp();
       if (!op || !isRelabeledLoad(op))
         continue;
-      scaleLoadCost += 8 *
-                       getByteCount(v, /*minElementCount=*/0,
-                                    /*minBitWidth=*/32) *
-                       (getCostFactor(v, layout.lookup(v)) - 1);
+      scaleLoadCost = addCost(
+          scaleLoadCost, weighCost(8 * getByteCount(v) *
+                                       (getCostFactor(v, layout.lookup(v)) - 1),
+                                   op));
     }
   }
   if (anchorCvtCost >
@@ -2790,8 +2846,10 @@ void LayoutRematerialization::hoistConvertOnTopOfExtOrBroadcast(
                                              slice, layout, existingRemats)))
         continue;
       extOrBroadcastOps.emplace_back(op, srcEncoding);
-      newCvtCost +=
-          getConvertCost(op->getOperand(0), srcEncoding, convertCostCache);
+      newCvtCost = addCost(
+          newCvtCost, weighCost(getConvertCost(op->getOperand(0), srcEncoding,
+                                               convertCostCache),
+                                op));
     }
   }
 

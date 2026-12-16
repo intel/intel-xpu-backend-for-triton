@@ -164,15 +164,13 @@ tt.func @hoist_above_broadcast(%arg0: tensor<1024x1xf32, #layout2>, %arg1: f32) 
   tt.return %3 : tensor<1024x128xf32, #layout3>
 }
 
-// Hoist the convert on top of each ext when the new converts cost less in total.
-// CHECK-LABEL: hoist_above_multiple_ext
-tt.func @hoist_above_multiple_ext(%arg0: tensor<1024xi16, #layout0>, %arg1: tensor<1024xi16, #layout0>) -> tensor<1024xi64, #layout1> {
-// CHECK: %[[CVT0:.+]] = ttg.convert_layout %arg0
-// CHECK: arith.extsi %[[CVT0]]
-// CHECK: %[[CVT1:.+]] = ttg.convert_layout %arg1
-// CHECK: arith.extui %[[CVT1]]
+// The two new converts (2 * 52641) cost more than the convert after the addi (98432).
+// CHECK-LABEL: dont_hoist_above_two_ext
+tt.func @dont_hoist_above_two_ext(%arg0: tensor<1024xi16, #layout0>, %arg1: tensor<1024xi16, #layout0>) -> tensor<1024xi64, #layout1> {
 // CHECK-NOT: ttg.convert_layout
-// CHECK: tt.return
+// CHECK: %[[SUM:.+]] = arith.addi %{{.+}}, %{{.+}} : tensor<1024xi64, #{{.+}}>
+// CHECK: %[[CVT:.+]] = ttg.convert_layout %[[SUM]]
+// CHECK: tt.return %[[CVT]]
   %0 = arith.extsi %arg0 : tensor<1024xi16, #layout0> to tensor<1024xi64, #layout0>
   %1 = arith.extui %arg1 : tensor<1024xi16, #layout0> to tensor<1024xi64, #layout0>
   %2 = arith.addi %0, %1 : tensor<1024xi64, #layout0>
@@ -399,22 +397,20 @@ tt.func @loop(%arg0: !tt.ptr<f32>, %arg1: i32, %arg2: !tt.ptr<f32>, %arg3: i32, 
 }
 }
 
+// COM: The last convert stays: no for support, or the addf runs 32 times (524288 > 190012).
 // CHECK-LABEL: loop_if
 // CHECK-NOT: ttg.convert_layout
 //     CHECK: [[LOOP:%.*]]:2 = scf.for
 // CHECK-NOT:   ttg.convert_layout
 //     CHECK:   scf.if
-//     FOR-SUPPORT: ttg.convert_layout
 //     CHECK:     scf.yield
 // CHECK-NEXT:  else
 // CHECK-NEXT:    scf.yield
 // CHECK-NOT:     ttg.convert_layout
 //     CHECK:   scf.yield
-// FOR-SUPPORT-NOT: ttg.convert_layout
-//     FOR-SUPPORT: tt.store {{.*}}, [[LOOP]]#{{[0-9]+}} :
-// NO-FOR-SUPPORT-NOT: ttg.convert_layout
-//     NO-FOR-SUPPORT: [[CVT:%.*]] = ttg.convert_layout [[LOOP]]#0 : tensor<64x64xf32, {{.*}}> -> tensor<64x64xf32, [[$col_layout_novec]]>
-//     NO-FOR-SUPPORT: tt.store {{.*}}, [[CVT]] :
+// CHECK-NOT: ttg.convert_layout
+//     CHECK: [[CVT:%.*]] = ttg.convert_layout [[LOOP]]#0 : tensor<64x64xf32, {{.*}}> -> tensor<64x64xf32, [[$col_layout_novec]]>
+//     CHECK: tt.store {{.*}}, [[CVT]] :
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
 tt.func @loop_if(%arg0: !tt.ptr<f32>, %arg1: i32, %arg2: !tt.ptr<f32>, %arg3: i32, %arg4: i32) {
   %cst = arith.constant dense<true> : tensor<64x64xi1, #blocked1>
@@ -2623,7 +2619,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
-#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+// COM: threadsPerWarp = [8, 2] keeps rematerializing the i1 convert (262464) cheaper than the
+// COM: convert (402400); with [16, 1] it would cost 524576 and the convert would stay.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [4, 1], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked2 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
@@ -3320,9 +3318,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
 //   256 >= 2048 → FALSE → hoist BLOCKED; the convert stays on the f64 result.
 //
 // Before #8272 the extf was charged zero (slice-only) and the hoist fired
-// (256 >= 128). The test still guards the shuffle branch of getConvertCost:
-// under the SLM rate (96×) the convert cost would be 12288 >= 2048 and the
-// hoist would fire.
+// (256 >= 128). @fewer_registers_than_lanes guards the shuffle branch of
+// getConvertCost.
 
 // CHECK-LABEL: @shuffle_hoist_extf_lane_replication
 // COM: extf is not hoisted: it stays before the convert_layout.
@@ -3761,5 +3758,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     %q = tt.addptr %p, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>, tensor<16x16xi32, #blocked1_nolts>
     tt.store %q, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>
     tt.return
+  }
+}
+
+// -----
+
+// A register reorder keeps the price 96 * 4096 = 393216, so duplicating the two math.exp
+// (65536) to remove it pays off; at the SLM convert price (52641) the convert would stay.
+
+#X = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#Y = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [0, 1]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @remat_removes_register_reorder
+  // CHECK-NOT: ttg.convert_layout
+  tt.func @remat_removes_register_reorder(%s: f32) -> (tensor<32x32xf32, #X>, tensor<32x32xf32, #Y>) {
+    %0 = tt.splat %s : f32 -> tensor<32x32xf32, #X>
+    %1 = math.exp %0 : tensor<32x32xf32, #X>
+    %2 = math.exp %1 : tensor<32x32xf32, #X>
+    %3 = ttg.convert_layout %2 : tensor<32x32xf32, #X> -> tensor<32x32xf32, #Y>
+    tt.return %2, %3 : tensor<32x32xf32, #X>, tensor<32x32xf32, #Y>
   }
 }
