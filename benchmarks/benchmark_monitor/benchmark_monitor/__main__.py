@@ -13,6 +13,8 @@ from benchmark_monitor.pipeline import run
 from benchmark_monitor.sink import JsonSink, MarkdownSink
 from benchmark_monitor.source import ArtifactSource
 
+MAX_NIGHTS = 366  # suppression replays every night against its look-back (quadratic): a year is plenty
+
 
 def _non_negative_int(text: str) -> int:
     value = int(text)
@@ -28,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scope", required=True)
     ap.add_argument("--as-of", type=date.fromisoformat, default=None, help="YYYY-MM-DD (default: today, UTC)")
     ap.add_argument("--nights", type=int, default=30,
-                    help="nights of verdict history to evaluate and suppress over (>= 1)")
+                    help=f"nights of verdict history to evaluate and suppress over (1..{MAX_NIGHTS})")
     ap.add_argument(
         "--history-days", type=_non_negative_int, default=None, help=
         "calendar days of history to read before the first evaluated night (default: 3 x the largest catalog window; "
@@ -53,6 +55,9 @@ def _run(args: argparse.Namespace) -> int:
         return 2
     if args.nights < 1:
         print(f"error: --nights must be at least 1, got {args.nights}", file=sys.stderr)
+        return 2
+    if args.nights > MAX_NIGHTS:
+        print(f"error: --nights must be at most {MAX_NIGHTS}, got {args.nights}", file=sys.stderr)
         return 2
     as_of = args.as_of or datetime.now(timezone.utc).date()
     try:
