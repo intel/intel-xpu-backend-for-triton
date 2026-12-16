@@ -92,6 +92,14 @@ def TritonIntelFuseReshape
         tt.descriptor_store %desc[%b, %y, %z], %r : !tt.tensordesc<1x128x64xf16>, tensor<1x128x64xf16>
     becomes:
         tt.descriptor_store %desc[%b, %y, %z], %x : !tt.tensordesc<1x128x64xf16>, tensor<128x64xf16>
+
+    The same rank-reduced store is reached when elementwise operations (a cast, an epilogue) or
+    tt.broadcast operations follow a tt.reshape or tt.expand_dims that prepends a unit dimension
+    to a rank-2 value: those operations are retyped to rank 2 and the store takes their result.
+    Their other tensor operands must be constants or splats, rebuilt at rank 2, or come from a
+    tt.descriptor_load, in which case they get a reshape dropping the unit dimension that ends up
+    folded into the load. Inline asm, multi-result operations, operations with other users, and
+    tt.contiguity, tt.divisibility or tt.constancy on any of these operations block it.
   }];
 
   let dependentDialects = [
@@ -200,11 +208,12 @@ def TritonIntelSimplifySignedArithmetic
 
 def TritonIntelLoopInvariantCodeMotion
     : Pass<"triton-intel-licm", "mlir::ModuleOp"> {
-  let summary = "Core's triton-licm, leaving ops marked tt.no_licm in their loop";
+  let summary = "Core's triton-licm, leaving ops marked tt.no_licm in their loop and loads the loop may clobber";
   let description = [{
     A copy of core's triton-licm (lib/Dialect/Triton/Transforms/LoopInvariantCodeMotion.cpp) that does not move
     an op carrying the `tt.no_licm` attribute out of its loop. TritonIntelGPUHoistLayoutConversions stamps that
-    attribute on the layout conversions it decides to leave in place.
+    attribute on the layout conversions it decides to leave in place. A load leaves its loop only when
+    mayClobberGlobalRead reports no op in the loop that may change what it reads.
   }];
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }

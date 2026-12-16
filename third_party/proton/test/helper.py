@@ -7,7 +7,8 @@ from helper_kernels import custom_add, matmul_kernel
 
 
 def main():
-    a = torch.zeros(1, device="xpu")
+    # torch.ones, not zeros: zeros is a memset on XPU (not a kernel), which Proton does not report.
+    a = torch.ones(1, device="xpu")
     with proton.scope("test"):
         custom_add[(1, )](a)
 
