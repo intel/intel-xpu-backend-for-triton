@@ -84,7 +84,10 @@ unsigned getOpsPerChannel(Type elemType, bool supportsFP8) {
          dpasElemBitWidths;
 }
 
-SetVector<Operation *> getChainedDotOps(Value operand) {
+/// The dots in the backward slice of \p operand. With \p acrossIterations, the
+/// slice goes on through the iter_args of the enclosing scf.for.
+SetVector<Operation *> getChainedDotOps(Value operand,
+                                        bool acrossIterations = true) {
   Region *region = operand.getParentRegion();
   BackwardSliceOptions options;
   options.filter = [region](Operation *op) {
@@ -98,9 +101,12 @@ SetVector<Operation *> getChainedDotOps(Value operand) {
   // A value carried by the enclosing scf.for comes from the previous
   // iteration's yield: follow it, so that a dot fed by an earlier iteration's
   // dot (a software-pipelined attention loop) is still seen as chained.
-  if (auto forOp = dyn_cast_or_null<scf::ForOp>(region->getParentOp())) {
+  if (auto forOp = dyn_cast_or_null<scf::ForOp>(region->getParentOp());
+      forOp && acrossIterations) {
     options.inclusive = true;
     DenseSet<Value> followed;
+    // Iter_args yielded as another iter_arg, carried one more iteration back.
+    SmallVector<Value> carried;
     for (bool changed = true; changed;) {
       changed = false;
       // The slice leaves out the op that defines `operand`: scan its operands
@@ -108,6 +114,7 @@ SetVector<Operation *> getChainedDotOps(Value operand) {
       SmallVector<Value> uses{operand};
       if (Operation *def = operand.getDefiningOp())
         llvm::append_range(uses, def->getOperands());
+      llvm::append_range(uses, carried);
       for (Operation *op : slice)
         llvm::append_range(uses, op->getOperands());
       for (Value v : uses) {
@@ -117,7 +124,9 @@ SetVector<Operation *> getChainedDotOps(Value operand) {
         OpOperand *yielded = forOp.getTiedLoopYieldedValue(arg);
         if (!yielded || !followed.insert(arg).second)
           continue;
-        if (getBackwardSlice(yielded->get(), &slice, options).failed())
+        if (isa<BlockArgument>(yielded->get()))
+          carried.push_back(yielded->get());
+        else if (getBackwardSlice(yielded->get(), &slice, options).failed())
           return {};
         changed = true;
       }
@@ -147,16 +156,19 @@ SetVector<Operation *> getChainedForwardSlice(Operation *dotOp) {
   if (!forOp)
     return slice;
   Operation *yield = forOp.getBody()->getTerminator();
-  DenseSet<unsigned> followed;
+  DenseSet<Value> followed;
   for (bool changed = true; changed && slice.contains(yield);) {
     changed = false;
     for (OpOperand &yielded : yield->getOpOperands()) {
+      // The slice reaches a yielded value that is the dot's result, a result
+      // of an op in the slice, or an iter_arg the slice was continued from.
       Operation *def = yielded.get().getDefiningOp();
-      if (!def || (def != dotOp && !slice.contains(def)) ||
-          !followed.insert(yielded.getOperandNumber()).second)
+      bool reached = def ? def == dotOp || slice.contains(def)
+                         : followed.contains(yielded.get());
+      BlockArgument arg = forOp.getRegionIterArg(yielded.getOperandNumber());
+      if (!reached || !followed.insert(arg).second)
         continue;
-      getForwardSlice(forOp.getRegionIterArg(yielded.getOperandNumber()),
-                      &slice, options);
+      getForwardSlice(arg, &slice, options);
       changed = true;
     }
   }
@@ -203,7 +215,19 @@ static unsigned clampToPowerOfTwo(unsigned value) {
   return value == 0 ? 1 : llvm::bit_floor(value);
 }
 
-using ChainedDotKindMap = llvm::DenseMap<Operation *, ChainedDotKind>;
+/// The chained-dot kinds computed so far. A loop-carried chain can be a cycle,
+/// and the dots of a cycle get the same kind, as each merges the others'. As in
+/// Tarjan's algorithm, a dot whose chains reach a dot still being classified
+/// waits on `stack` until the first dot of its cycle is complete, and then gets
+/// that dot's kind.
+struct ChainedDotKindMap {
+  llvm::DenseMap<Operation *, ChainedDotKind> kinds;
+  SmallVector<Operation *> stack;
+  // The position of each dot of `stack`.
+  llvm::DenseMap<Operation *, unsigned> index;
+  // The lowest position in `stack` the dot being classified has reached.
+  unsigned low = 0;
+};
 
 ChainedDotKind computeChainedDotKindFromSlices(Operation *dotOp,
                                                ChainedDotKindMap &cache);
@@ -233,14 +257,30 @@ ChainedDotKind computeChainedDotKind(Operation *dotOp,
                                      ChainedDotKindMap &cache) {
   if (!dotOp || !isa<tt::DotOp, tt::DotScaledOp>(dotOp))
     return ChainedDotKind::NoChained;
-  if (auto it = cache.find(dotOp); it != cache.end())
+  if (auto it = cache.kinds.find(dotOp); it != cache.kinds.end())
     return it->second;
+  // A dot of a cycle the walk is in: its kind is not complete yet, and reading
+  // NoChained ends the recursion.
+  if (auto it = cache.index.find(dotOp); it != cache.index.end()) {
+    cache.low = std::min(cache.low, it->second);
+    return ChainedDotKind::NoChained;
+  }
 
-  // Loop-carried chains can be cyclic: mark the dot before recursing, so that
-  // re-entering it reads NoChained instead of recursing forever.
-  cache.try_emplace(dotOp, ChainedDotKind::NoChained);
+  unsigned index = cache.stack.size();
+  cache.index[dotOp] = index;
+  cache.stack.push_back(dotOp);
+  unsigned outerLow = std::exchange(cache.low, index);
   ChainedDotKind dotChainedType = computeChainedDotKindFromSlices(dotOp, cache);
-  cache[dotOp] = dotChainedType;
+  unsigned low = std::exchange(cache.low, std::min(outerLow, cache.low));
+  if (low == index) {
+    // The first dot of its cycle: its kind is complete, and is the kind of the
+    // dots waiting for it.
+    for (Operation *op : llvm::drop_begin(cache.stack, index)) {
+      cache.kinds[op] = dotChainedType;
+      cache.index.erase(op);
+    }
+    cache.stack.truncate(index);
+  }
   return dotChainedType;
 }
 
@@ -250,11 +290,14 @@ ChainedDotKind computeChainedDotKindFromSlices(Operation *dotOp,
 
   auto chainedDotOpsA = getChainedDotOps(operandA);
   bool chainedDotA = !chainedDotOpsA.empty();
-  auto chainedDotOpsB = getChainedDotOps(operandB);
+  // Chains along B are followed within an iteration only: for a state carried
+  // as a B operand, warps on N trade shared-memory exchanges for spills, which
+  // does not pay in every kernel.
+  auto chainedDotOpsB = getChainedDotOps(operandB, /*acrossIterations=*/false);
   bool chainedDotB = !chainedDotOpsB.empty();
   if (!(chainedDotA && chainedDotB)) {
     // Not mixed yet: merge chained kinds from backward-slice DotOps.
-    // Termination relies on backward-slice acyclicity.
+    // A loop-carried chain can be a cycle: see ChainedDotKindMap.
     auto updateChainedDotFlags = [&](auto &chainedDotOps) {
       for (Operation *op : chainedDotOps) {
         if (mergeChainedDotFlags(computeChainedDotKind(op, cache), chainedDotA,
@@ -275,7 +318,8 @@ ChainedDotKind computeChainedDotKindFromSlices(Operation *dotOp,
       auto [forwardOperandA, forwardOperandB] = getDotOperands(forwardOp);
       auto forwardChainedDotOpsA = getChainedDotOps(forwardOperandA);
       chainedDotA |= forwardChainedDotOpsA.contains(dotOp);
-      auto forwardChainedDotOpsB = getChainedDotOps(forwardOperandB);
+      auto forwardChainedDotOpsB =
+          getChainedDotOps(forwardOperandB, /*acrossIterations=*/false);
       chainedDotB |= forwardChainedDotOpsB.contains(dotOp);
       if (chainedDotA && chainedDotB)
         break;
