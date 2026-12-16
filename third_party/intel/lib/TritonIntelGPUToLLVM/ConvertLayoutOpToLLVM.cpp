@@ -363,9 +363,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
               LLVM::GEPNoWrapFlags::inbounds);
     Value base = subGroupBasePtr;
     // IGC rejects SIMD32 block writes on 32-byte GRF targets. Lane `l` then
-    // stores element `l` of the row itself, as the block write would. Either
-    // way the sub-group synchronizes so the per-lane row loads see every lane's
-    // stores.
+    // stores element `l` of the row itself, as the block write would, and the
+    // sub-group synchronizes so the per-lane row loads see every lane's stores.
     bool useBlockWrite = intel::supportsSubGroupBlockIO(mod);
     auto subGroupBarrier = [&] {
       spirv::ControlBarrierOp::create(
@@ -388,7 +387,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
                    LLVM::GEPNoWrapFlags::inbounds);
     }
 
-    subGroupBarrier();
+    if (!useBlockWrite)
+      subGroupBarrier();
 
     // Load from matrix, non-trasposed.
 
@@ -440,7 +440,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     // buffer before every lane has loaded its rows. This barrier is also what
     // lets `areSafeToOverlapSubGroupTransposeOps` (Analysis/Membar.cpp) drop
     // the workgroup barrier between back-to-back transposes at one offset.
-    subGroupBarrier();
+    if (!useBlockWrite)
+      subGroupBarrier();
     return unwrapFromVectors(loc, transposedVecs, rewriter);
   }
 

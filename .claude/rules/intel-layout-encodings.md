@@ -305,8 +305,7 @@ When source and destination layouts differ by a transpose:
    - `rowLength = getSubGroupTransposeRowLength(threadsPerWarp, bytesPerElement)` (16-byte-aligned
      rows, see "Sub-Group Transpose Row Pitch")
    - Uses `SubGroupBlockWriteOp`; at SIMD32 on 32-byte GRF targets, where IGC rejects block writes,
-     each lane stores its own element of every row instead
-2. **Load phase**: Each thread loads back in the transposed order using vectorized loads, between two
-   sub-group barriers (`__spirv_ControlBarrier`, scope Subgroup), so back-to-back transposes need no
-   workgroup barrier
+     each lane stores its own element of every row instead, and the sub-group synchronizes
+     (`__spirv_ControlBarrier`, scope Subgroup) before and after the row loads
+2. **Load phase**: Each thread loads back in the transposed order using vectorized loads
 3. Supports both 8/16/32/64-bit integer elements and bitcastable float types

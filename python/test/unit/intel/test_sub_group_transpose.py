@@ -67,10 +67,6 @@ module attributes {{"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = {warps} : i32, t
 }}
 """
 
-# The sub-group barrier (scope Subgroup, AcquireRelease | WorkgroupMemory) the SLM sub-group transpose puts around
-# its row loads; nothing else in these kernels emits it.
-_SUB_GROUP_BARRIER = "@_Z22__spirv_ControlBarrieriii(i32 3, i32 3, i32 264)"
-
 _TRANSPOSE_DTYPES = {
     "i8": torch.uint8, "i16": torch.int16, "f16": torch.float16, "bf16": torch.bfloat16, "i32": torch.int32, "f32":
     torch.float32
@@ -84,10 +80,7 @@ _TRANSPOSE_DTYPES = {
 def test_sub_group_transpose_through_slm(ty, num_warps, warp_size, device, tmp_path):
     """Each lane's row of a `warp_size`-wide tile comes back as a column, for every element size.
 
-    The copy through local memory must be exact; before the fix the 1- and 2-byte rows were not
-    dword-aligned and lane `l` got its rows shifted by `l % 4` (zero-filled) or `l % 2`. The rows are now 16-byte
-    aligned, as sub-group block writes require (#9244). At SIMD32 on 32-byte GRF targets IGC rejects the block writes,
-    so each lane stores its element. Either way the sub-group synchronizes around its row loads.
+    At SIMD32 on 32-byte GRF targets IGC rejects the block writes, so each lane stores its element.
     """
     if warp_size not in triton.runtime.driver.active.get_current_target().arch["sub_group_sizes"]:
         pytest.skip(f"sub-group size {warp_size} is not supported by the device")
@@ -96,8 +89,10 @@ def test_sub_group_transpose_through_slm(ty, num_warps, warp_size, device, tmp_p
     path.write_text(_TRANSPOSE_TTGIR.format(ty=ty, rows=rows, warps=num_warps, w=warp_size))
     kernel = triton.compile(str(path))
     llir = kernel.asm["llir"]
-    assert _SUB_GROUP_BARRIER in llir, "the conversion did not take the sub-group transpose"
-    assert ("intel_sub_group_block_write" in llir) == supports_sg_block_io(warp_size)
+    if supports_sg_block_io(warp_size):
+        assert "intel_sub_group_block_write" in llir, "the conversion did not take the sub-group transpose"
+    else:
+        assert "intel_sub_group_block_write" not in llir and "__spirv_ControlBarrier" in llir
 
     torch.manual_seed(0)
     dtype = _TRANSPOSE_DTYPES[ty]
