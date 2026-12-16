@@ -125,8 +125,9 @@ void expandSubByteBitReverse(Module &module) {
 // SPV_INTEL_int4 does not permit OpBitwiseAnd on sub-byte OpTypeInt. Widen
 // through i32:
 //   zext iN -> i32 (both operands); and i32; trunc i32 -> iN
-// Handles scalar iN and <K x iN> vectors uniformly. `and i1` is left alone:
-// the SPIR-V translator emits it as OpLogicalAnd on OpTypeBool.
+// Handles scalar iN and <K x iN> vectors uniformly. `and i1` and
+// `and <K x i1>` are left alone: the SPIR-V translator emits them as
+// OpLogicalAnd on OpTypeBool.
 void expandSubByteBitwiseAnd(Module &module) {
   SmallVector<BinaryOperator *> ands;
 
