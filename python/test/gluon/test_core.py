@@ -32,6 +32,8 @@ from triton._internal_testing import (
     is_hopper_or_newer,
     is_hopper,
     skip_if_unsupported_cluster_size,
+    is_xpu,
+    xpu_properties,
 )
 from triton.backends.compiler import GPUTarget
 from triton.compiler import max_shared_mem
@@ -488,6 +490,8 @@ def test_inline_asm_once_per_thread(warp_specialized, device):
 @pytest.mark.parametrize("tensor", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_atomic_bitwise_float_bits(op, tensor, dtype, device):
+    if is_xpu() and dtype == torch.float64 and not xpu_properties()["has_fp64"]:
+        pytest.xfail("float64 not supported on current xpu hardware")
 
     @gluon.jit
     def kernel(X, Old, N: ttgl.constexpr, LAYOUT: ttgl.constexpr, OP: ttgl.constexpr):
@@ -5080,6 +5084,9 @@ def test_reduce_noncommutative(n, order, warps_per_cta, tuple_reduce, device):
 @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
 @pytest.mark.parametrize("warps_per_cta", [[4, 1], [1, 4]])
 def test_reduce_commutative_complex_product(n, order, warps_per_cta, device):
+    if is_xpu() and not xpu_properties()["has_fp64"]:
+        # The reference is computed in float64.
+        pytest.xfail("float64 not supported on current xpu hardware")
 
     @gluon.jit
     def combine(ar, ai, br, bi):
