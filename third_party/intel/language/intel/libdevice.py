@@ -1104,7 +1104,6 @@ _LOG2E = 1.4426950408889634  # rounds to fp32 0x3FB8AA3B
 _LOG2E_LO = 1.925963033500011e-08  # log2(e) - fp32(log2(e))
 _LN2 = 0.6931471805599453
 _EXP_OVF_BITS = 0x42B17218  # 88.72283935546875: the first x with fl(x * log2e) >= 128, where exp2(t) = inf
-_EXP_ZERO_BITS = 0xC2D00000  # -104.0: exp(x) rounds to 0 for x <= -104 (the first nonzero is at -103.972)
 
 
 def _exp_f32(x, _semantic):
@@ -1124,10 +1123,11 @@ def _exp_f32(x, _semantic):
     pass can change its precision. `math.fma` would be split into a separate multiply and add on Intel (which
     can give 0 here), and fast math (TRITON_INTEL_FAST_MATH) would let LLVM rewrite the `math` ops.
 
-    Special inputs: for x >= 88.7228 (overflow, +inf, NaN) and x <= -104 (underflow, -inf), exp2(t) is the
-    right result (inf, 0 or NaN) but the correction can turn it into NaN, so those inputs return exp2(t). The
-    test is on the integer bits of x, because fast math assumes there are no NaNs and would delete a float
-    NaN check.
+    Special inputs: for x >= 88.7228 (overflow, +inf, NaN), exp2(t) = inf is the right result but the
+    correction can turn it into NaN, so those inputs return exp2(t). The test is on the integer bits of x,
+    because fast math assumes there are no NaNs and would delete a float NaN check. For very negative x,
+    exp2(t) = 0 and the correction is capped at 1 with fmin, so 0 * correction stays 0 when the correction is
+    inf or NaN (x = -inf, or x < -2.36e38 where t = -inf). OpenCL fmin returns 1 for a NaN operand.
 
     Max error over all fp32 inputs is 2.21 ulp (PVC), almost all of it from the hardware exp2 itself.
     """
@@ -1143,8 +1143,7 @@ def _exp_f32(x, _semantic):
         return splat(b.get_fp32(v), ty)
 
     def i32(bits):
-        # get_int32 takes a signed value.
-        return splat(b.get_int32(bits - (1 << 32) if bits >= (1 << 31) else bits), ity)
+        return splat(b.get_int32(bits), ity)
 
     def fma(p, q, r):
         return b.create_extern_elementwise("", "", "_Z15__spirv_ocl_fmafff", [p, q, r], ty, True)
@@ -1154,10 +1153,10 @@ def _exp_f32(x, _semantic):
     e = fma(x.handle, log2e, b.create_fneg(t))
     e = fma(x.handle, f32(_LOG2E_LO), e)
     p = b.create_extern_elementwise("", "", "_Z16__spirv_ocl_exp2f", [t], ty, True)
-    y = fma(p, b.create_fmul(e, f32(_LN2)), p)
+    c = b.create_extern_elementwise("", "", "_Z16__spirv_ocl_fminff", [b.create_fmul(e, f32(_LN2)), f32(1.0)], ty, True)
+    y = fma(p, c, p)
 
-    xi = b.create_bitcast(x.handle, ity)
-    special = b.create_or(b.create_icmpSGE(xi, i32(_EXP_OVF_BITS)), b.create_icmpUGE(xi, i32(_EXP_ZERO_BITS)))
+    special = b.create_icmpSGE(b.create_bitcast(x.handle, ity), i32(_EXP_OVF_BITS))
     return core.tensor(b.create_select(special, p, y), x.type)
 
 
