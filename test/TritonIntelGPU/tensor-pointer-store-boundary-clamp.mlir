@@ -546,8 +546,8 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32
 
 // -----
 
-// A 5080-byte pitch requires CRI's four-byte rule for both annotation and
-// clamp lowering. The runtime column bound forces the clamp path.
+// COM: A 5080-byte pitch requires CRI's four-byte rule for both annotation and
+// COM: clamp lowering. The runtime column bound forces the clamp path.
 #blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [1, 16], warpsPerCTA = [8, 2], order = [1, 0]}>
 #row = #ttg.slice<{dim = 1, parent = #blocked}>
 #col = #ttg.slice<{dim = 0, parent = #blocked}>

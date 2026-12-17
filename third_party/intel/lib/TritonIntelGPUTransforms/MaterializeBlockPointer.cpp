@@ -39,6 +39,8 @@ namespace mlir::triton::gpu::intel {
 
 namespace {
 
+constexpr unsigned baseAlignment = 4;
+
 /// True if `TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS` is explicitly set to a
 /// falsy value. When that env var is "0" (e.g. on the CRI simulator to avoid
 /// a hang), `LoadStoreOpToLLVM.cpp::isBlockIOCandidate()` rejects non-DPAS
@@ -413,7 +415,6 @@ private:
 
     // Batch offsets are folded into the surface base. Require the contributing
     // strides to preserve its 4-byte alignment independently of row pitch.
-    constexpr unsigned baseAlignment = 4;
     if (!areDescriptorBatchStridesAligned(op, tensorType, defs, rank,
                                           axisInfoAnalysis, baseAlignment)) {
       LDBG("Batch stride is not " << baseAlignment << "-byte aligned: " << *op);
@@ -522,8 +523,7 @@ private:
     // Determine if LoadOp is row-major or column-major.
     tt::intel::StrideInfo *strideInfo = strideAnalysis.getStrideInfo(ptr);
     unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(op);
-    constexpr unsigned baseAlignment = 4;
-    auto isMajor = [rank, &strideInfo, pitchAlignment, baseAlignment](
+    auto isMajor = [rank, &strideInfo, pitchAlignment](
                        RankedTensorType tensorTy, unsigned fastChangeDim,
                        const tt::AxisInfo &axisInfo) {
       assert((fastChangeDim == rank - 1 || fastChangeDim == rank - 2) &&
@@ -892,7 +892,6 @@ private:
     }
     const tt::AxisInfo *baseInfo =
         axisInfoAnalysis.getAxisInfo(addPtrOp.getPtr());
-    constexpr unsigned baseAlignment = 4;
     if (!baseInfo || baseInfo->getDivisibility(0) % baseAlignment != 0) {
       LDBG("Base is not provably " << baseAlignment << "-byte aligned");
       return std::nullopt;
@@ -1414,7 +1413,6 @@ private:
 
     // CRI accepts a 4-byte base. On targets requiring 64 bytes, lowering
     // rounds the base down and adjusts the surface width and X coordinate.
-    constexpr unsigned baseAlignment = 4;
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp d) {
           return isDescriptorAligned(axisInfoAnalysis, d.getBase(),
                                      baseAlignment);
