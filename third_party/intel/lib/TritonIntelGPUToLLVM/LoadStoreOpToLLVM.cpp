@@ -6268,8 +6268,8 @@ struct Subgroup2DBlockLoadFromPtrOpConversion
       // Widening it would admit columns past the bound, so move the surface
       // origin left by the shortfall instead: the right edge stays on the
       // bound and the columns gained lie left of the tile, where no message
-      // reads. The width is a whole number of 4-byte granules, so X stays
-      // aligned.
+      // reads. LowerTo2DBlockLoad checks that the column limit preserves
+      // alignment to the packed instruction element size.
       Value adjustedBaseWidth;
       if (isColLimitWidth) {
         Value shortfallBytes =

@@ -71,7 +71,11 @@ bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
   return isDivisible(triton::intel::getFinalValue(v), divisor);
 }
 
-bool isDescriptorBaseAlignedToPacking(
+/// Check the descriptor base and non-surface index/stride contributions.
+/// Retained dimensions can also contribute layout offsets; leading descriptor
+/// dimensions absent from resultTy still contribute through their indices.
+/// Column X and row pitch are checked separately.
+static bool isDescriptorBaseAlignedToPacking(
     triton::MakeTensorDescOp desc, ValueRange indices,
     RankedTensorType resultTy, unsigned packedVals, unsigned rowDim,
     unsigned colDim, triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
@@ -1198,9 +1202,9 @@ bool isDescriptorLoadLowerableTo2DBlock(
   }
 
   unsigned packedBits = elemSizeInBits * packedVals;
-  // Pre-CRI compensation adds the base's byte remainder to X. For d64, the
-  // logical 4-byte base alignment is insufficient: the base and every batch
-  // contribution must preserve 8-byte alignment to keep packed X exact.
+  // Base-alignment compensation adds the base's byte remainder to X. For d64,
+  // the logical 4-byte base alignment is insufficient: the base and every
+  // batch contribution must preserve 8-byte alignment to keep packed X exact.
   // Checking the descriptor column alone is therefore insufficient, even when
   // it is zero: a 4-byte base remainder cannot be represented in d64 X units.
   if (needs2DBlockIOAlignmentCompensation(op) && packedBits > 32) {
@@ -1231,7 +1235,8 @@ bool isDescriptorLoadLowerableTo2DBlock(
   //
   // Not checked here:
   //  - Non-foldable (runtime) values are trusted to be in range.
-  //  - Alignment (base 4B, width multiple of 4B):
+  //  - General alignment (base 4B, width multiple of 4B), beyond the
+  //    compensated packed-base check above:
   //    in the normal pipeline MaterializeBlockPointer checks it before it
   //    tags the load (runtime values rely on the tt.make_tensor_descriptor
   //    16-byte contract); hand-tagged IR is not re-checked here.
