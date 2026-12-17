@@ -2084,15 +2084,12 @@ class TritonSemantic(Generic[TensorTy]):
         base_rem = self.mod(base_addr, align_bytes)
         self.device_assert(self.equal(base_rem, zero), "Tensor descriptor base pointer must be 16-byte aligned", None)
 
-        pitch_alignment = self.builder.codegen_fns.get("tensor_descriptor_pitch_alignment", lambda: 16)()
-        pitch_align_bytes = self.make_scalar(pitch_alignment, tl.int64)
         for source, stride in zip(stride_sources[:-1], strides[:-1]):
             if isinstance(tl._unwrap_if_constexpr(source), int):
                 continue
             byte_stride = self.mul(stride, elem_bytes, sanitize_overflow=False)
-            rem = self.mod(byte_stride, pitch_align_bytes)
-            self.device_assert(self.equal(rem, zero),
-                               f"Tensor descriptor strides must be {pitch_alignment}-byte aligned", None)
+            rem = self.mod(byte_stride, align_bytes)
+            self.device_assert(self.equal(rem, zero), "Tensor descriptor strides must be 16-byte aligned", None)
 
     def make_tensor_descriptor(self, base: TensorTy, shape: List[TensorTy], strides: List[TensorTy],
                                block_shape: List[tl.constexpr], padding_option: str = "zero",
