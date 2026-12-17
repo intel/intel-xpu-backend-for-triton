@@ -555,6 +555,35 @@ void fixSubGroupMangling(Module &module) {
   }
 }
 
+// Linked SYCL device libraries (e.g. libtriton_ishmem_device.bc) bring their own
+// `!spirv.Source = !{!{i32 4 /*OpenCL_CPP*/, ...}}`, which lands ahead of the
+// kernel's OpenCL_C entry. The SPIR-V translator takes the source language from
+// the first entry and maps OpenCL C builtins (`_Z7barrierj`,
+// `_Z17sub_group_shufflelj`, `_Z29intel_sub_group_block_read_uiPU3AS1j`, ...)
+// to SPIR-V only for OpenCL_C, leaving them as unresolved imports otherwise
+// (ZE_RESULT_ERROR_INVALID_MODULE_UNLINKED at load). The kernel is OpenCL C,
+// and the SYCL libraries call `__spirv_*` directly, so keep the OpenCL_C entry.
+void keepOpenCLCSourceLanguage(Module &module) {
+  NamedMDNode *source = module.getNamedMetadata("spirv.Source");
+  if (!source || source->getNumOperands() < 2)
+    return;
+  constexpr uint64_t kSourceLanguageOpenCL_C = 3;
+  MDNode *openclC = nullptr;
+  for (MDNode *entry : source->operands()) {
+    if (entry->getNumOperands() == 0)
+      continue;
+    auto *lang = mdconst::dyn_extract<ConstantInt>(entry->getOperand(0));
+    if (lang && lang->getZExtValue() == kSourceLanguageOpenCL_C) {
+      openclC = entry;
+      break;
+    }
+  }
+  if (!openclC)
+    return;
+  source->clearOperands();
+  source->addOperand(openclC);
+}
+
 void postProcessLLVMIR(llvm::Module &mod) {
   // __devicelib_assert_fail must be a declaration so that
   // IGC can replace it with a runtime assert function.
@@ -587,6 +616,9 @@ void postProcessLLVMIR(llvm::Module &mod) {
 
   // Repair no-parameter subgroup name manglings before SPIR-V translation.
   fixSubGroupMangling(mod);
+
+  // Translate OpenCL C builtins even when SYCL bitcode was linked in.
+  keepOpenCLCSourceLanguage(mod);
 }
 
 } // namespace mlir::triton::intel
