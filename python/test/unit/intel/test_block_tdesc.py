@@ -231,9 +231,11 @@ def test_tdesc_packed_load_runtime_batch_stride(batch_stride, batch, device, wit
     # 8; rounding a compensated d64 X down would return the preceding element.
     x = torch.arange(batch_stride + 32 * 64, dtype=torch.float32, device=device)
     out = torch.empty((32, 8), dtype=torch.float32, device=device)
-    _batch_stride_packed_load_kernel[(1, )](x, out, batch_stride, batch, num_warps=4)
+    kernel = _batch_stride_packed_load_kernel[(1, )](x, out, batch_stride, batch, num_warps=4)
     expected = x[batch * batch_stride:batch * batch_stride + 32 * 64].reshape(32, 64)[:, 2:10]
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    if batch == 0:
+        assert _count_2d_block_loads(kernel.asm["llir"]) > 0
 
 
 @triton.jit

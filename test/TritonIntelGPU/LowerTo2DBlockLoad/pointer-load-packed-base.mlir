@@ -78,6 +78,43 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %b = tt.load %ptr, %mask8, %zero {ttig.block_io = "row_major"} : tensor<32x32x!tt.ptr<i8>, #blocked>
     tt.return
   }
+
+  // CHECK-LABEL: tt.func @i8_d64_column_clamp_base_alignment
+  // CRI-LABEL: tt.func @i8_d64_column_clamp_base_alignment
+  tt.func @i8_d64_column_clamp_base_alignment(%src: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %bound: i32 {tt.divisibility = 8 : i32}, %off4: i32 {tt.divisibility = 4 : i32}, %off8: i32 {tt.divisibility = 8 : i32}) {
+    %stride = arith.constant dense<64> : tensor<32x1xi32, #blocked>
+    %zero = arith.constant dense<0> : tensor<32x32xi8, #blocked>
+    %r = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %row = tt.expand_dims %r {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<32x1xi32, #blocked>
+    %rowoff = arith.muli %row, %stride : tensor<32x1xi32, #blocked>
+    %c = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %col = tt.expand_dims %c {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x32xi32, #blocked>
+    %rb = tt.broadcast %rowoff : tensor<32x1xi32, #blocked> -> tensor<32x32xi32, #blocked>
+    %cb = tt.broadcast %col : tensor<1x32xi32, #blocked> -> tensor<32x32xi32, #blocked>
+    %off = arith.addi %rb, %cb : tensor<32x32xi32, #blocked>
+    %base = tt.splat %src : !tt.ptr<i8> -> tensor<32x32x!tt.ptr<i8>, #blocked>
+    %ptr = tt.addptr %base, %off : tensor<32x32x!tt.ptr<i8>, #blocked>, tensor<32x32xi32, #blocked>
+    %b = tt.splat %bound : i32 -> tensor<1x32xi32, #blocked>
+    %o4 = tt.splat %off4 : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %o8 = tt.splat %off8 : i32 -> tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %c4 = arith.addi %c, %o4 : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %c8 = arith.addi %c, %o8 : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %col4 = tt.expand_dims %c4 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x32xi32, #blocked>
+    %col8 = tt.expand_dims %c8 {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x32xi32, #blocked>
+    %cmp4 = arith.cmpi slt, %col4, %b : tensor<1x32xi32, #blocked>
+    %cmp8 = arith.cmpi slt, %col8, %b : tensor<1x32xi32, #blocked>
+    %mask4 = tt.broadcast %cmp4 : tensor<1x32xi1, #blocked> -> tensor<32x32xi1, #blocked>
+    %mask8 = tt.broadcast %cmp8 : tensor<1x32xi1, #blocked> -> tensor<32x32xi1, #blocked>
+    // CHECK: tt.load
+    // CRI: tt.load
+    %a = tt.load %ptr, %mask4, %zero {ttig.block_io = "row_major"} : tensor<32x32x!tt.ptr<i8>, #blocked>
+    // CHECK: ttig.2d_block_load_from_ptr
+    // CHECK-SAME: ttig.block_io_runtime_col_limit
+    // CRI: ttig.2d_block_load_from_ptr
+    // CRI-SAME: ttig.block_io_runtime_col_limit
+    %bval = tt.load %ptr, %mask8, %zero {ttig.block_io = "row_major"} : tensor<32x32x!tt.ptr<i8>, #blocked>
+    tt.return
+  }
 }
 
 // -----
