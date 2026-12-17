@@ -17,6 +17,7 @@
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
+#include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/GPUToTritonGEN/GPUToTritonGENPass.h"
 #include "intel/include/TritonGENToLLVM/TritonGENToLLVMPass.h"
@@ -156,6 +157,17 @@ struct ConvertTritonGPUToLLVM
             .wasInterrupted())
       mod->removeAttr(l1WriteBackAttr);
 
+    // Unlike loads, whose block I/O eligibility is decided by earlier
+    // transforms, descriptor stores select the block I/O path during LLVM
+    // conversion. Analyze their descriptor definitions separately so the
+    // lowering only consumes the proof. Run before function conversion, which
+    // can obscure argument divisibility information needed for that proof.
+    auto packedAlignment = [&] {
+      mlir::triton::intel::ModuleAxisInfoAnalysis axisInfo(mod);
+      return mlir::triton::gpu::intel::PackedDescriptorStoreAlignmentAnalysis(
+          mod, axisInfo);
+    }();
+
     // Lower functions
     {
       mlir::LowerToLLVMOptions option(context);
@@ -195,9 +207,9 @@ struct ConvertTritonGPUToLLVM
 
     RewritePatternSet patterns(context);
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
-    pipelineManager.populateConversionPatterns(patterns, axisInfoAnalysis,
-                                               strideAnalysis, typeConverter,
-                                               *targetInfo, benefit);
+    pipelineManager.populateConversionPatterns(
+        patterns, axisInfoAnalysis, strideAnalysis, packedAlignment,
+        typeConverter, *targetInfo, benefit);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
       return signalPassFailure();

@@ -107,6 +107,30 @@ bool isDescriptorBaseAlignedToPacking(
   return true;
 }
 
+PackedDescriptorStoreAlignmentAnalysis::PackedDescriptorStoreAlignmentAnalysis(
+    ModuleOp module, triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+  module.walk([&](triton::DescriptorStoreOp op) {
+    auto tensorType = cast<RankedTensorType>(op.getSrc().getType());
+    unsigned elemBits = tensorType.getElementTypeBitWidth();
+    unsigned descRank = op.getIndices().size();
+    if (tensorType.getRank() != 2 || descRank < 2 || elemBits < 8 ||
+        elemBits > 64 || 64 % elemBits)
+      return;
+    auto defs = triton::intel::findDescriptorDefinitions(op.getDesc());
+    if (defs.allSatisfy([&](triton::MakeTensorDescOp desc) {
+          return isDescriptorBaseAlignedToPacking(
+              desc, op.getIndices(), tensorType, 64 / elemBits, descRank - 2,
+              descRank - 1, axisInfo);
+        }))
+      alignedStores.insert(op);
+  });
+}
+
+bool PackedDescriptorStoreAlignmentAnalysis::isAligned(
+    triton::DescriptorStoreOp op) const {
+  return alignedStores.contains(op);
+}
+
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
                             unsigned elemSizeInBytes) {
   Type i32Ty = builder.getI32Type();
@@ -1099,6 +1123,8 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
     triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
+  // Loads choose block I/O in transforms before LLVM conversion, so their
+  // descriptor and alignment checks can be performed here directly.
   if (!isBlockIOEligible(op, tensorTy))
     return false;
 
@@ -1161,11 +1187,12 @@ bool isDescriptorLoadLowerableTo2DBlock(
   unsigned packedVals = sizeInfo.numElemPerPackedVal;
   // X is encoded in packed instruction elements, not bytes. Lowering divides
   // the logical column by packedVals, so an unaligned column loses its
-  // remainder and reads earlier elements. Use isDescriptorIndexAligned to
-  // require proven divisibility for runtime and loop-carried indices, not just
-  // constants.
-  if (!isDescriptorIndexAligned(axisInfoAnalysis, op.getIndices()[descRank - 1],
-                                packedVals)) {
+  // remainder and reads earlier elements. AxisInfo also handles runtime and
+  // loop-carried indices, including values with frontend alignment hints.
+  const AxisInfo *colInfo =
+      axisInfoAnalysis.getAxisInfo(op.getIndices()[descRank - 1]);
+  if (packedVals > 1 &&
+      (!colInfo || colInfo->getDivisibility(0) % packedVals)) {
     LDBG("Column not divisible by the packing for descriptor load: " << *op);
     return false;
   }

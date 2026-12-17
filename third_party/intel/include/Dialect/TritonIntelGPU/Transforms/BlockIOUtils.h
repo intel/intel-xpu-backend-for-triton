@@ -8,6 +8,7 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include <optional>
@@ -18,6 +19,19 @@ class ModuleStrideAnalysis;
 } // namespace mlir::triton::intel
 
 namespace mlir::triton::gpu::intel {
+
+/// Proves d64 descriptor-store base alignment before dialect conversion.
+// TODO: Move descriptor-store block I/O eligibility into a separate transform
+// pass, like descriptor loads, instead of selecting the path during lowering.
+class PackedDescriptorStoreAlignmentAnalysis {
+public:
+  PackedDescriptorStoreAlignmentAnalysis(
+      ModuleOp module, triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+  bool isAligned(triton::DescriptorStoreOp op) const;
+
+private:
+  llvm::DenseSet<Operation *> alignedStores;
+};
 
 /// Information about a 2D block I/O tile shape, computed from a LinearLayout.
 struct BlockIOTileSizeInfo {

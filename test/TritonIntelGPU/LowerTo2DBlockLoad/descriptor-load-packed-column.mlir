@@ -163,6 +163,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.2d_block_io_base_alignment = 64 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: tt.func @f32_d64_shifted_column
+  // CHECK: ttig.2d_block_load
+  tt.func @f32_d64_shifted_column(%src: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<32x8xf32, #blocked> {
+    %pid = tt.get_program_id x : i32
+    %shift = arith.constant 3 : i32
+    %col = arith.shli %pid, %shift : i32
+    %s1 = arith.constant 1 : i64
+    %s64 = arith.constant 64 : i64
+    %n64 = arith.constant 64 : i32
+    %n32 = arith.constant 32 : i32
+    %c0 = arith.constant 0 : i32
+    %d = tt.make_tensor_descriptor %src, [%n32, %n64], [%s64, %s1] : <f32>, <32x8xf32>
+    %v = tt.descriptor_load %d[%c0, %col] {ttig.desc_padding = 1 : i32, ttig.block_io = "row_major"} : !tt.tensordesc<32x8xf32> -> tensor<32x8xf32, #blocked>
+    tt.return %v : tensor<32x8xf32, #blocked>
+  }
+
   // CHECK-LABEL: tt.func @f32_d64_column_1
   // CHECK-NOT: ttig.2d_block_load
   // CHECK: tt.load

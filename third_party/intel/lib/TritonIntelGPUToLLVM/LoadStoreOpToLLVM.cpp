@@ -4189,10 +4189,12 @@ struct DescriptorStoreOpToBlockIOConversion
       LLVMTypeConverter &converter, const triton::intel::TargetInfo &targetInfo,
       const triton::intel::ModuleAxisInfoAnalysis &axisAnalysisPass,
       triton::intel::ModuleStrideAnalysis &strideAnalysis,
+      const PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
       PatternBenefit benefit)
       : ConvertTritonGPUOpToLLVMPattern<triton::DescriptorStoreOp>(converter,
                                                                    benefit),
-        BlockIOConversionBase(targetInfo, axisAnalysisPass, strideAnalysis) {}
+        BlockIOConversionBase(targetInfo, axisAnalysisPass, strideAnalysis),
+        packedAlignment(packedAlignment) {}
 
   LogicalResult
   matchAndRewrite(triton::DescriptorStoreOp op, OpAdaptor adaptor,
@@ -4275,12 +4277,7 @@ struct DescriptorStoreOpToBlockIOConversion
         (!colInfo || colInfo->getDivisibility(0) % numPackedVals))
       return failure();
     if (needs2DBlockIOAlignmentCompensation(op) && packedElemSizeInBits > 32) {
-      // Descriptor divisibility includes the base and every non-column stride,
-      // so it conservatively covers all batch offsets folded into the base.
-      AxisInfo *descInfo = axisInfo.getAxisInfo(op.getDesc());
-      unsigned col = op.getIndices().size() - 1;
-      if (!descInfo || col >= descInfo->getRank() ||
-          descInfo->getDivisibility(col) % (packedElemSizeInBits / 8))
+      if (packedElemSizeInBits != 64 || !packedAlignment.isAligned(op))
         return failure();
     }
 
@@ -4513,6 +4510,9 @@ struct DescriptorStoreOpToBlockIOConversion
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  const PackedDescriptorStoreAlignmentAnalysis &packedAlignment;
 };
 
 struct StoreOpToBlockIOConversion
@@ -6512,7 +6512,9 @@ void mlir::triton::intel::populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns,
     const intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
-    intel::ModuleStrideAnalysis &strideAnalysis, PatternBenefit benefit) {
+    intel::ModuleStrideAnalysis &strideAnalysis,
+    const PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
+    PatternBenefit benefit) {
 
   patterns.add<AtomicCASOpConversion, AtomicRMWOpConversion, LoadOpConversion,
                DescriptorLoadOpConversion, StoreOpConversion,
@@ -6523,10 +6525,13 @@ void mlir::triton::intel::populateLoadStoreOpToLLVMPatterns(
   patterns.add<LocalAtomicScatterRMWOpConversion>(typeConverter, targetInfo,
                                                   benefit);
   // Block IO store patterns (loads are handled via ttig.2d_block_load path).
-  patterns.add<StoreOpToBlockIOConversion, DescriptorStoreOpToBlockIOConversion,
-               DescriptorGatherOpConversion, DescriptorScatterOpConversion>(
+  patterns.add<StoreOpToBlockIOConversion, DescriptorGatherOpConversion,
+               DescriptorScatterOpConversion>(typeConverter, targetInfo,
+                                              axisInfoAnalysis, strideAnalysis,
+                                              benefit.getBenefit() + 2);
+  patterns.add<DescriptorStoreOpToBlockIOConversion>(
       typeConverter, targetInfo, axisInfoAnalysis, strideAnalysis,
-      benefit.getBenefit() + 2);
+      packedAlignment, benefit.getBenefit() + 2);
   // TTIG ops from LowerTo2DBlockLoad TTGIR pass.
   patterns.add<ExtractDescOpConversion>(typeConverter, benefit);
   patterns.add<Subgroup2DBlockLoadOpConversion,

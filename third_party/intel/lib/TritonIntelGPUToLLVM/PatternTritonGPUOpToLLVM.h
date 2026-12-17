@@ -8,7 +8,13 @@
 #include "intel/include/TritonIntelGPUToLLVM/TypeConverter.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 
+namespace mlir::triton::gpu::intel {
+class PackedDescriptorStoreAlignmentAnalysis;
+}
+
 namespace mlir::triton::intel {
+
+namespace ttgi = mlir::triton::gpu::intel;
 
 /* Specialized common patterns start */
 
@@ -76,7 +82,9 @@ void populateFp4ToFpToLLVMPatterns(LLVMTypeConverter &typeConverter,
 void populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns, const ModuleAxisInfoAnalysis &axisInfoAnalysis,
-    ModuleStrideAnalysis &strideAnalysis, PatternBenefit benefit);
+    ModuleStrideAnalysis &strideAnalysis,
+    const ttgi::PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
+    PatternBenefit benefit);
 
 void populateTensorDescOpsToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                          RewritePatternSet &patterns,

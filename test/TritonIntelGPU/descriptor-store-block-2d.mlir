@@ -1,6 +1,6 @@
-// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=0 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,DPAS-LAYOUT
-// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,ALL-LAYOUT
-// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=MATERIALIZED
+// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=0 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --convert-scf-to-cf --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,DPAS-LAYOUT
+// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --convert-scf-to-cf --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,ALL-LAYOUT
+// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer --tritonintelgpu-lower-to-2d-block-load --convert-scf-to-cf --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=MATERIALIZED
 
 // Test that tt.descriptor_store with DPAS encodings is lowered to
 // triton_gen.2Dblockstore when the module has "ttig.support_2d_block_io".
@@ -54,18 +54,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
     tt.return
   }
 
-  // COM: Descriptor AxisInfo conservatively includes the odd batch stride,
-  // COM: even when the particular batch index is aligned.
+  // COM: An even batch index keeps the base aligned despite the odd stride.
   // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_batch_aligned
-  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
-  // ALL-LAYOUT: triton_gen.predicated_store
-  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
-  // ALL-LAYOUT: llvm.return
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
   // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_batch_aligned
-  // MATERIALIZED-NOT: triton_gen.2Dblockstore
-  // MATERIALIZED: triton_gen.predicated_store
-  // MATERIALIZED-NOT: triton_gen.2Dblockstore
-  // MATERIALIZED: llvm.return
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
   tt.func public @packed_store_batch_aligned(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %batch_index: i32 {tt.divisibility = 2 : i32}) {
     %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
     %c0 = arith.constant 0 : i32
@@ -95,6 +88,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
     %batch = arith.constant 8192 : i64
     %d = tt.make_tensor_descriptor %base, [%c4, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
     tt.descriptor_store %d[%batch_index, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_runtime_pitch
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_runtime_pitch
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  tt.func public @packed_store_runtime_pitch(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %pitch: i64) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <f32>, <64x128xf32>
+    tt.descriptor_store %d[%c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf32>, tensor<64x128xf32, #packed>
     tt.return
   }
 
