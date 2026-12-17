@@ -4704,12 +4704,16 @@ struct StoreOpToBlockIOConversion
     assert(!useVNNIFormat && "2D block store does not support VNNI");
     unsigned packedElemSizeInBits = elemSizeInBits * numPackedVals;
 
-    AxisInfo *ptrInfo =
-        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
-            .getAxisInfo(op.getPtr());
-    if (packedElemSizeInBits > 32 &&
-        (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % 8))
-      return failure();
+    if (needs2DBlockIOAlignmentCompensation(op)) {
+      AxisInfo *ptrInfo =
+          const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
+              .getAxisInfo(op.getPtr());
+      // Compensation expresses the base remainder in packed-element units.
+      unsigned packedElemSizeInBytes = packedElemSizeInBits / 8;
+      if (!ptrInfo ||
+          ptrInfo->getDivisibility(contiguousDim) % packedElemSizeInBytes)
+        return failure();
+    }
 
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);

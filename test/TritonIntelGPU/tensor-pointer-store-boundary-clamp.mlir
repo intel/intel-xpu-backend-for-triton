@@ -8,6 +8,8 @@
 // RUN: sed 's/ttig.2d_block_io_pitch_alignment = 4 : i32/ttig.2d_block_io_pitch_alignment = 16 : i32/g' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --tritonintelgpu-materialize-block-pointer --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=LOWER16
 // RUN: sed 's/tt.store \(.*\) : tensor<64x128x!tt.ptr<f32>, #blocked>/tt.store \1 {ttig.block_io = "row_major"} : tensor<64x128x!tt.ptr<f32>, #blocked>/' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=LOWER4
 // RUN: sed -e 's/ttig.2d_block_io_pitch_alignment = 4 : i32/ttig.2d_block_io_pitch_alignment = 16 : i32/g' -e 's/tt.store \(.*\) : tensor<64x128x!tt.ptr<f32>, #blocked>/tt.store \1 {ttig.block_io = "row_major"} : tensor<64x128x!tt.ptr<f32>, #blocked>/' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=LOWER16
+// RUN: sed 's/ttig.support_2d_block_io, ttig.support_predicated_io}/ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 4 : i32}/' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=PACKED4
+// RUN: sed -e 's/ttig.support_2d_block_io, ttig.support_predicated_io}/ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 4 : i32}/' -e 's/dense<120>/dense<26>/g' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=PACKED4
 
 // COM: A column bound that alone rejects a block store tile clamps the surface; other masks stay generic.
 
@@ -186,6 +188,11 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32
   // CHECK-NOT: triton_gen.2Dblockstore
   // CHECK-COUNT-8: triton_gen.predicated_store
   // CHECK-NOT: triton_gen.2Dblockstore
+  // PACKED4-LABEL: llvm.func spir_kernelcc @no_clamp_packed_64bit(
+  // PACKED4-NOT: triton_gen.2Dblockstore
+  // PACKED4: triton_gen.predicated_store
+  // PACKED4-NOT: triton_gen.2Dblockstore
+  // PACKED4: llvm.return
   tt.func @no_clamp_packed_64bit(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %v: tensor<64x128xf16, #bq>) {
     %ld = arith.constant dense<504> : tensor<64x1xi32, #bq>
     %nb = arith.constant dense<120> : tensor<1x128xi32, #bq>
