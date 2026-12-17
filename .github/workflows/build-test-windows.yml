@@ -26,7 +26,6 @@ permissions: read-all
 env:
   PYTHONIOENCODING: utf-8
   PYTHON_VERSION: "3.11"
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}
   SKIPLIST: --skip-list scripts/skiplist/${{ inputs.skip_list }}
   TRITON_TEST_CMD: bash -x scripts/test-triton.sh --skip-pytorch-install --skip-pip-install --skip-list scripts/skiplist/${{ inputs.skip_list }} --reports-dir reports --run-all ${{ inputs.ignore_errors && '--ignore-errors' || '' }}
   # Unit tests run ctest and lit, which emit no junit XML, so `--reports-dir` is not needed. Passing it
@@ -43,6 +42,9 @@ jobs:
     outputs:
       wheel: ${{ steps.build-wheel.outputs.status }}
       artifact-label: ${{ steps.artifact-label.outputs.name }}
+    env:
+      # One directory per job: Build and Tests can run on the same runner one after the other
+      NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}-build
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -61,8 +63,10 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
           # /c/pytorch: the PyTorch tree of the flow before setup-pytorch, unused now
-          rm -rf /c/gh* /c/pytorch
+          rm -rf /c/gh* /c/pytorch || echo "::warning::Could not remove all old workspaces in C:\\gh* and C:\\pytorch, see the errors above"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -71,14 +75,15 @@ jobs:
 
       - name: Create venv
         run:
-          python -m venv .venv
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
       # We need ninja >= 1.12.0 to support long names on Windows. At the moment there is no required
       # version in pypi, so instead of installing ninja with pip we use a preinstalled 1.12.1 on the
       # runner.
       - name: Build Triton wheel
+        id: build-triton
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           pip install -r python\requirements.txt
@@ -111,9 +116,9 @@ jobs:
 
       # Unit tests require `build` directory.
       - name: Run unit tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.build-triton.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD_BUILD }} --unit
@@ -127,7 +132,7 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf rm -rf /tmp/triton-* /tmp/tmp*
+          rm -rf /tmp/triton-* /tmp/tmp*
 
   tests:
     name: Tests
@@ -138,6 +143,10 @@ jobs:
       - windows
       - ${{ inputs.runner_label }}
     timeout-minutes: 900
+    env:
+      # One directory per job: Build and Tests can run on the same runner one after the other
+      NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}-tests
+      NEW_WORKSPACE_BASH: /c/gh${{ github.run_id }}-${{ github.run_attempt }}-tests
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -150,8 +159,10 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
           # /c/pytorch: the PyTorch tree of the flow before setup-pytorch, unused now
-          rm -rf /c/gh* /c/pytorch
+          rm -rf /c/gh* /c/pytorch || echo "::warning::Could not remove all old workspaces in C:\\gh* and C:\\pytorch, see the errors above"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -160,12 +171,13 @@ jobs:
 
       - name: Create venv
         run:
-          python -m venv .venv
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Setup PyTorch
         uses: ./.github/actions/setup-pytorch
         with:
-          workspace: /c/gh${{ github.run_id }}
+          workspace: ${{ env.NEW_WORKSPACE_BASH }}
+          venv: ${{ env.NEW_WORKSPACE }}\.venv
 
       - name: Identify GPU
         timeout-minutes: 1
@@ -177,17 +189,17 @@ jobs:
       - name: Report environment details
         shell: bash
         run: |
-          cd /c/gh${{ github.run_id }}
+          cd ${{ env.NEW_WORKSPACE_BASH }}
           mkdir -p reports
 
-          cat <<EOF | tee /c/gh${{ github.run_id }}/reports/.env
+          cat <<EOF | tee ${{ env.NEW_WORKSPACE_BASH }}/reports/.env
           TIMESTAMP=$(date '+%Y%m%d%H%M%S')
           GITHUB_RUN_ID=$GITHUB_RUN_ID
           GITHUB_RUN_NUMBER=$GITHUB_RUN_NUMBER
           GITHUB_RUN_ATTEMPT=$GITHUB_RUN_ATTEMPT
           PYTHON_VERSION=$PYTHON_VERSION
           PYTORCH_REPO=pytorch/pytorch
-          PYTORCH_COMMIT_ID=$(<.github/pins/pytorch.txt)"
+          PYTORCH_COMMIT_ID=$PYTORCH_COMMIT_ID
           PYTORCH_VERSION=$PYTORCH_VERSION
           TRITON_REPO=$GITHUB_REPOSITORY
           TRITON_COMMIT_ID=$GITHUB_SHA
@@ -225,54 +237,57 @@ jobs:
 
       - name: Install Triton
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
           pip install (Get-Item ${{ env.NEW_WORKSPACE }}\dist\*.whl)
           python -c 'import triton; print(triton.__version__)'
 
+      # The last setup step. The test steps below run even if an earlier test step failed, but not
+      # when the setup failed, so that each of them doesn't fail with its own error.
       - name: Install test dependencies
+        id: test-deps
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           pip install -r scripts\requirements-test.txt
           pip uninstall pytest_forked -y
 
       - name: Run core tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --core
 
       - name: Run gluon tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --gluon
 
       - name: Run triton kernels tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --triton-kernels
 
       - name: Run interpreter tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --interpreter
 
       - name: Run tutorials
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           # Disable interactive plot window
           $env:MPLBACKEND = "Agg"
@@ -280,17 +295,17 @@ jobs:
           ${{ env.TRITON_TEST_CMD }} --tutorial
 
       - name: Run instrumentation tests
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
           ${{ env.TRITON_TEST_CMD }} --instrumentation
 
       - name: Pass rate
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.test-deps.outcome == 'success' }}
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           # oneAPI is required for sycl-ls, which is used by scripts/capture-hw-details.sh
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           cd ${{ env.NEW_WORKSPACE }}
@@ -330,4 +345,4 @@ jobs:
         if: ${{ always() }}
         shell: bash
         run: |
-          rm -rf rm -rf /tmp/triton-* /tmp/tmp*
+          rm -rf /tmp/triton-* /tmp/tmp*

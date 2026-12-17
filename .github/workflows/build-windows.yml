@@ -19,7 +19,7 @@ concurrency:
 permissions: read-all
 
 env:
-  NEW_WORKSPACE: C:\gh${{ github.run_id }}
+  NEW_WORKSPACE: C:\gh${{ github.run_id }}-${{ github.run_attempt }}
 
 jobs:
   build:
@@ -38,7 +38,9 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
-          rm -rf /c/gh*
+          # A process left behind by an earlier job can keep files of its workspace locked. That only
+          # affects the old directory, so don't fail this job.
+          rm -rf /c/gh* || echo "::warning::Could not remove all old workspaces in C:\\gh*, see the errors above"
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -47,14 +49,14 @@ jobs:
 
       - name: Create venv
         run:
-          python -m venv .venv
+          python -m venv ${{ env.NEW_WORKSPACE }}\.venv
 
       # We need ninja >= 1.12.0 to support long names on Windows. At the moment there is no required
       # version in pypi, so instead of installing ninja with pip we use a preinstalled 1.12.1 on the
       # runner.
       - name: Setup Triton
         run: |
-          .venv\Scripts\activate.ps1
+          ${{ env.NEW_WORKSPACE }}\.venv\Scripts\activate.ps1
           Invoke-BatchFile "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
           cd ${{ env.NEW_WORKSPACE }}
           pip install -U pybind11 cmake
