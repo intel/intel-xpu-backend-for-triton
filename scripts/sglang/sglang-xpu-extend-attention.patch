@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..83c2ac6 100644
+index 6a7bff0..9a91321 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
@@ -112,7 +112,7 @@ index 6a7bff0..83c2ac6 100644
      # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
      # so no tile under this floor holds an unmasked element -- tight for any
      # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-@@ -919,6 +967,38 @@ def _fwd_kernel(
+@@ -919,6 +967,39 @@ def _fwd_kernel(
  
              e_max = n_e_max
  
@@ -141,7 +141,8 @@ index 6a7bff0..83c2ac6 100644
 +            )
 +        # The diagonal block: causal mask. Keys past the end of the sequence
 +        # read as zeros and are masked, as they are later than every row kept.
-+        for start_n in range(block_start, cur_block_m_end, BLOCK_N):
++        # Descriptor offsets are 32-bit; the index pointers may be int64.
++        for start_n in range(block_start, cur_block_m_end.to(tl.int32), BLOCK_N):
 +            start_n = tl.multiple_of(start_n, BLOCK_N)
 +            acc, deno, e_max = _fwd_tensor_desc_block(
 +                q, k_desc, v_desc, start_n, offs_qm, offs_n, acc, deno, e_max,
@@ -151,7 +152,7 @@ index 6a7bff0..83c2ac6 100644
      if HAS_SINK:
          cur_sink = tl.load(sink_ptr + cur_head)
          if USE_EXP2:
-@@ -948,7 +1028,18 @@ def _fwd_kernel(
+@@ -948,7 +1029,18 @@ def _fwd_kernel(
          + offs_dv[None, :]
      )
      deno_safe = tl.where(no_kv, 1.0, deno)
@@ -171,7 +172,7 @@ index 6a7bff0..83c2ac6 100644
          tl.store(
              O_Extend + offs_o.T,
              (acc / deno_safe[:, None]).T,
-@@ -995,6 +1086,7 @@ def extend_attention_fwd(
+@@ -995,6 +1087,7 @@ def extend_attention_fwd(
      identity_kv_indices: bool = False,
      bf16_dot: bool = False,
      block_boundaries=None,
@@ -179,7 +180,7 @@ index 6a7bff0..83c2ac6 100644
  ):
      """
      q_extend, k_extend, v_extend, o_extend: contiguous tensors
-@@ -1014,6 +1106,9 @@ def extend_attention_fwd(
+@@ -1014,6 +1107,9 @@ def extend_attention_fwd(
      prefix or zero-prefix kernel). No effect on a BF16 cache.
      ``block_boundaries``: [num_seqs, 2] int32, absolute (state end, question end),
      (-1, -1) = causal; ignored with a custom mask or ``is_causal=False``.
@@ -189,7 +190,7 @@ index 6a7bff0..83c2ac6 100644
      """
      Lq, Lk, Lv = (
          q_extend.shape[-1],
-@@ -1192,6 +1287,64 @@ def extend_attention_fwd(
+@@ -1192,6 +1288,64 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -254,7 +255,7 @@ index 6a7bff0..83c2ac6 100644
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1352,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1353,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
@@ -263,7 +264,7 @@ index 6a7bff0..83c2ac6 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1443,378 @@ def extend_attention_fwd(
+@@ -1288,12 +1444,378 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -690,7 +691,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..b65d2c8 100644
+index e260c39..f7b92ec 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
@@ -740,7 +741,7 @@ index e260c39..b65d2c8 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +367,294 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +367,297 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -755,20 +756,23 @@ index e260c39..b65d2c8 100644
 +        ext_lens = [1, 15, 128, 129, 300, 1024]
 +        B = len(ext_lens)
 +        tokens = sum(ext_lens)
-+        qo_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
-+        qo_indptr[1:] = torch.cumsum(
++        qo_indptr_i32 = torch.zeros((B + 1,), dtype=torch.int32, device=device)
++        qo_indptr_i32[1:] = torch.cumsum(
 +            torch.tensor(ext_lens, dtype=torch.int32, device=device), dim=0
 +        )
-+        kv_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
 +        kv_indices = torch.empty((0,), dtype=torch.int64, device=device)
 +        orig_use_tensor_desc = ea._use_tensor_desc
-+        # (H_Q, H_KV, D, takes the descriptor path on XPU)
-+        for H_Q, H_KV, D, expect_desc in (
-+            (12, 2, 128, True),
-+            (16, 4, 256, True),
-+            (8, 8, 96, True),
-+            (8, 8, 64, False),
++        # (H_Q, H_KV, D, takes the descriptor path on XPU, index pointer dtype)
++        for H_Q, H_KV, D, expect_desc, index_dtype in (
++            (12, 2, 128, True, torch.int32),
++            # SGLang's attention backends pass int64 index pointers.
++            (12, 2, 128, True, torch.int64),
++            (16, 4, 256, True, torch.int32),
++            (8, 8, 96, True, torch.int32),
++            (8, 8, 64, False, torch.int32),
 +        ):
++            qo_indptr = qo_indptr_i32.to(index_dtype)
++            kv_indptr = torch.zeros_like(qo_indptr)
 +            q = torch.empty((tokens, H_Q, D), dtype=dtype, device=device)
 +            k = torch.empty((tokens, H_KV, D), dtype=dtype, device=device)
 +            v = torch.empty((tokens, H_KV, D), dtype=dtype, device=device)
