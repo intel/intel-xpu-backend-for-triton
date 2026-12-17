@@ -376,3 +376,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// COM: #9092: a bf16 descriptor load takes the width 16 of the fp8 store it feeds,
+// COM: though it reads 128 bits per lane. E2E: no convert is left in the chain.
+// CHECK-DAG: #[[$DESC16:blocked[0-9]*]] = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [2, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+// CHECK-DAG: #[[$DESC8:blocked[0-9]*]] = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+// E2E: #[[$E2E_DESC16:blocked[0-9]*]] = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [2, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: @widen_descriptor_load
+  // E2E-LABEL: @widen_descriptor_load
+  tt.func public @widen_descriptor_load(%arg0: !tt.tensordesc<32x128xbf16>, %arg1: !tt.tensordesc<32x128xf8E4M3FN>) {
+    %c0_i32 = arith.constant 0 : i32
+    // CHECK: %[[LOAD:.*]] = tt.descriptor_load {{.*}} -> tensor<32x128xbf16, #[[$DESC16]]>
+    // CHECK-NEXT: ttg.convert_layout %[[LOAD]] : tensor<32x128xbf16, #[[$DESC16]]> -> tensor<32x128xbf16, #[[$DESC8]]>
+    // E2E: tt.descriptor_load {{.*}} -> tensor<32x128xbf16, #[[$E2E_DESC16]]>
+    // E2E-NOT: ttg.convert_layout
+    %0 = tt.descriptor_load %arg0[%c0_i32, %c0_i32] : !tt.tensordesc<32x128xbf16> -> tensor<32x128xbf16, #blocked>
+    %1 = tt.fp_to_fp %0, rounding = rtne : tensor<32x128xbf16, #blocked> -> tensor<32x128xf8E4M3FN, #blocked>
+    // CHECK: tt.descriptor_store {{.*}}, tensor<32x128xf8E4M3FN, #[[$DESC16]]>
+    // E2E: tt.descriptor_store {{.*}}, tensor<32x128xf8E4M3FN, #[[$E2E_DESC16]]>
+    tt.descriptor_store %arg1[%c0_i32, %c0_i32], %1 : !tt.tensordesc<32x128xf8E4M3FN>, tensor<32x128xf8E4M3FN, #blocked>
+    tt.return
+  }
+}
