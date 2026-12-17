@@ -4910,9 +4910,6 @@ def get_test_small_dots_cases():
 def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dtype, out_dtype, kpack, mma_nonk_size,
              num_ctas, device):
     bf16_k8 = K == 8 and in_dtype == 'float32' and input_precision in ('bf16x3', 'bf16x6')
-    if is_xpu() and not is_interpreter() and in_dtype == 'float8e5' and (M, N, K) == (1, 2, 32) and not xpu_has_fp64():
-        # The kernel for this tiny dot is built with double operations, which devices without fp64 reject.
-        pytest.xfail("float64 not supported on current xpu hardware")
     if is_interpreter():
         if in_dtype == 'bfloat16':
             pytest.xfail("bfloat16 is not supported in the interpreter")
