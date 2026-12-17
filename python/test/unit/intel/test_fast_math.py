@@ -60,7 +60,7 @@ def libdevice_unary_kernel(x_ptr, y_ptr, op: tl.constexpr, SIZE: tl.constexpr):
     tl.store(y_ptr + off, op(x))
 
 
-OCL_BUILTIN_OPS = ["exp", "exp2", "expm1", "log1p", "log2", "tan"]
+OCL_BUILTIN_OPS = ["exp", "expm1", "log1p", "log2", "tan"]
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
@@ -114,8 +114,8 @@ def test_exp2_native_lowering(dtype_str, device):
     torch.testing.assert_close(ref, y, equal_nan=True)
 
     llir = h.asm["llir"]
-    ocl_symbol = {"float16": "__spirv_ocl_exp2Dh", "float32": "__spirv_ocl_exp2f"}[dtype_str]
-    assert ocl_symbol in llir
+    llvm_suffix = {"float16": "f16", "float32": "f32"}[dtype_str]
+    assert f"llvm.exp2.{llvm_suffix}" in llir
     assert "__imf_exp2" not in llir
 
 
