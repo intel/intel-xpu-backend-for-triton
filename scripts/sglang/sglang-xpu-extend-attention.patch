@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..0199a57 100644
+index 6a7bff0..e0fd768 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
@@ -264,7 +264,7 @@ index 6a7bff0..0199a57 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1444,370 @@ def extend_attention_fwd(
+@@ -1288,12 +1444,371 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -421,6 +421,7 @@ index 6a7bff0..0199a57 100644
 +    qo_indptr,
 +    kv_indptr,
 +    kv_indices,
++    extend_kv_indices,
 +    num_kv_slots,
 +    SM_SCALE: tl.constexpr,
 +    KV_GROUP: tl.constexpr,
@@ -439,8 +440,9 @@ index 6a7bff0..0199a57 100644
 +):
 +    """XPU: causal extend attention with every key, prefix and extend, read from
 +    the paged pool through tensor descriptors. kv_indptr / kv_indices list each
-+    sequence's prefix slots, then its extend slots. A BLOCK_N-aligned tile of
-+    positions is BLOCK_N consecutive slots (page_size % BLOCK_N == 0).
++    sequence's prefix slots, extend_kv_indices its new tokens' slots in qo_indptr's
++    order. A BLOCK_N-aligned tile of positions is BLOCK_N consecutive slots
++    (page_size % BLOCK_N == 0, and the new tokens continue the last prefix page).
 +
 +    Strides, GQA ratio and scale are constexpr: as runtime arguments they push
 +    IGC into a slower register allocator (#9306)."""
@@ -463,7 +465,7 @@ index 6a7bff0..0199a57 100644
 +    if block_start >= ext_len:
 +        return
 +    kv_start = tl.load(kv_indptr + cur_seq)
-+    prefix_len = (tl.load(kv_indptr + cur_seq + 1) - kv_start).to(tl.int32) - ext_len
++    prefix_len = (tl.load(kv_indptr + cur_seq + 1) - kv_start).to(tl.int32)
 +    seq_start = ext_start.to(tl.int64)
 +    head = cur_head.to(tl.int64)
 +    kv_head = cur_kv_head.to(tl.int64)
@@ -500,12 +502,15 @@ index 6a7bff0..0199a57 100644
 +    offs_qm = prefix_len + block_start + tl.arange(0, BLOCK_M)  # query positions
 +    offs_n = tl.arange(0, BLOCK_N)
 +    qk_scale = SM_SCALE * LOG2E
-+    idx = kv_indices + kv_start
++    # A tile's first slot: from the prefix's slots below prefix_len, else from the
++    # new tokens' (pre + p and ext + p are the slot of position p).
++    pre = kv_indices + kv_start
++    ext = extend_kv_indices + ext_start - prefix_len
 +    n_limit = prefix_len + ext_len
 +    # Full tiles before this block's first query: no mask.
 +    split = (prefix_len + block_start) // BLOCK_N * BLOCK_N
 +    for start_n in range(0, split, BLOCK_N):
-+        slot0 = tl.load(idx + start_n).to(tl.int32)
++        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
 +        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
 +            q0,
 +            q1,
@@ -536,7 +541,7 @@ index 6a7bff0..0199a57 100644
 +    for start_n in range(
 +        split, prefix_len + tl.minimum(ext_len, block_start + BLOCK_M), BLOCK_N
 +    ):
-+        slot0 = tl.load(idx + start_n).to(tl.int32)
++        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
 +        v_tile = tl.make_tensor_descriptor(
 +            V_Buffer + kv_head * SBV_H,
 +            shape=[slot0 + tl.minimum(n_limit - start_n, BLOCK_N).to(tl.int32), D],
@@ -592,17 +597,12 @@ index 6a7bff0..0199a57 100644
 +    sm_scale,
 +    config,
 +):
-+    """Launch _fwd_kernel_xpu_paged on each sequence's prefix + extend slots."""
++    """Launch _fwd_kernel_xpu_paged on each sequence's prefix and extend slots."""
 +    BLOCK_M, BLOCK_N, num_warps, C = config
++    if extend_kv_indices.dtype != kv_indices.dtype:
++        # The kernel picks each tile's slot list with one select.
++        extend_kv_indices = extend_kv_indices.to(kv_indices.dtype)
 +    bs, head_num = qo_indptr.shape[0] - 1, q_extend.shape[1]
-+    unified_kv_indptr, unified_kv_indices, _ = build_unified_kv_indices(
-+        kv_indptr,
-+        kv_indices,
-+        qo_indptr[:-1],
-+        qo_indptr[1:] - qo_indptr[:-1],
-+        extend_kv_indices,
-+        bs,
-+    )
 +    grid = (bs, head_num, triton.cdiv(max_len_extend, BLOCK_M))
 +    _fwd_kernel_xpu_paged[grid](
 +        q_extend,
@@ -610,8 +610,9 @@ index 6a7bff0..0199a57 100644
 +        k_buffer,
 +        v_buffer,
 +        qo_indptr,
-+        unified_kv_indptr,
-+        unified_kv_indices,
++        kv_indptr,
++        kv_indices,
++        extend_kv_indices,
 +        k_buffer.shape[0],
 +        SM_SCALE=sm_scale,
 +        KV_GROUP=head_num // k_buffer.shape[1],
