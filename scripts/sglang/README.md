@@ -14,9 +14,13 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
 - `sglang-xpu-extend-attention.patch` - applied after it: on XPU, SGLang's
   extend attention kernel (`_fwd_kernel`) loads Q, K and V of the current chunk
   and stores O through tensor descriptors (2D block IO), with an unmasked loop
-  off the diagonal and exp2, in the common causal case (#8803). Every other
+  off the diagonal and exp2, in the common causal case (#8803). When the caller
+  also passes the new tokens' KV slots and the page size is a multiple of 16,
+  a separate kernel (`_fwd_kernel_xpu_paged`) reads every key, prefix and
+  extend, from the paged KV pool through tensor descriptors. Every other
   feature keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`.
-  It adds `test_extend_attention_no_prefix`.
+  It adds `test_extend_attention_no_prefix`, `test_extend_attention_xpu_paged_pool`
+  and `test_extend_attention_xpu_paged_fallback`.
 - `install-sgl-kernel-xpu.sh` - builds `sgl-kernel-xpu` at
   `sgl-kernel-xpu-pin.txt` and installs the wheel, providing the `sgl_kernel`
   module. **BMG/Xe2 only**; see `sgl_kernel` below.
