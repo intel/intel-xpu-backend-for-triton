@@ -54,41 +54,6 @@ def test_fast_sin(N, device):
 
 
 @triton.jit
-def libdevice_unary_kernel(x_ptr, y_ptr, op: tl.constexpr, SIZE: tl.constexpr):
-    off = tl.arange(0, SIZE)
-    x = tl.load(x_ptr + off)
-    tl.store(y_ptr + off, op(x))
-
-
-OCL_BUILTIN_OPS = ["exp", "expm1", "log1p", "log2", "tan"]
-
-
-@pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
-@pytest.mark.parametrize("name", OCL_BUILTIN_OPS)
-def test_ocl_builtin_lowering(name, device):
-    SIZE = 128
-    dtype = torch.float32
-
-    x = torch.randn((SIZE, ), dtype=dtype, device=device)
-    y = torch.empty((SIZE, ), dtype=dtype, device=device)
-    # Reference via float64 for better precision. Cast on CPU: XPU devices without fp64
-    # hardware support (e.g. A770) would otherwise raise "Required aspect fp64 is not
-    # supported on the device".
-    ref = getattr(torch, name)(x.cpu().to(torch.float64)).to(dtype).to(device)
-
-    # The generic libdevice stubs are only resolved when called by name in a kernel, so pass the
-    # Intel implementation.
-    op = getattr(tl.extra.intel.libdevice, name)
-    h = libdevice_unary_kernel[(1, )](x, y, op, SIZE=SIZE, num_warps=4, num_ctas=1)
-
-    torch.testing.assert_close(ref, y, equal_nan=True)
-
-    llir = h.asm["llir"]
-    assert f"__spirv_ocl_{name}f" in llir
-    assert "__imf_" not in llir
-
-
-@triton.jit
 def exp2_kernel(x_ptr, y_ptr, SIZE: tl.constexpr):
     off = tl.arange(0, SIZE)
     x = tl.load(x_ptr + off)

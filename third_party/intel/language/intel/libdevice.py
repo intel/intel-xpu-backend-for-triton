@@ -1085,7 +1085,7 @@ def cospi(arg0, _semantic=None):
 def tan(arg0, _semantic=None):
     return core.extern_elementwise(
         "", "", [arg0], {
-            (core.dtype("fp32"), ): ("_Z15__spirv_ocl_tanf", core.dtype("fp32")),
+            (core.dtype("fp32"), ): ("__imf_tanf", core.dtype("fp32")),
             (core.dtype("fp64"), ): ("__imf_tan", core.dtype("fp64")),
         }, is_pure=True, _semantic=_semantic)
 
@@ -1095,7 +1095,7 @@ def log2(arg0, _semantic=None):
     return core.extern_elementwise(
         "", "", [arg0], {
             (core.dtype("fp16"), ): ("__imf_log2f16", core.dtype("fp16")),
-            (core.dtype("fp32"), ): ("_Z16__spirv_ocl_log2f", core.dtype("fp32")),
+            (core.dtype("fp32"), ): ("__imf_log2f", core.dtype("fp32")),
             (core.dtype("fp64"), ): ("__imf_log2", core.dtype("fp64")),
         }, is_pure=True, _semantic=_semantic)
 
@@ -1207,7 +1207,7 @@ def log10(arg0, _semantic=None):
 def log1p(arg0, _semantic=None):
     return core.extern_elementwise(
         "", "", [arg0], {
-            (core.dtype("fp32"), ): ("_Z17__spirv_ocl_log1pf", core.dtype("fp32")),
+            (core.dtype("fp32"), ): ("__imf_log1pf", core.dtype("fp32")),
             (core.dtype("fp64"), ): ("__imf_log1p", core.dtype("fp64")),
         }, is_pure=True, _semantic=_semantic)
 
@@ -1243,7 +1243,7 @@ def atanh(arg0, _semantic=None):
 def expm1(arg0, _semantic=None):
     return core.extern_elementwise(
         "", "", [arg0], {
-            (core.dtype("fp32"), ): ("_Z17__spirv_ocl_expm1f", core.dtype("fp32")),
+            (core.dtype("fp32"), ): ("__imf_expm1f", core.dtype("fp32")),
             (core.dtype("fp64"), ): ("__imf_expm1", core.dtype("fp64")),
         }, is_pure=True, _semantic=_semantic)
 
