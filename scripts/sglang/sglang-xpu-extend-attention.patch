@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..9a91321 100644
+index 6a7bff0..5058dd5 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
@@ -264,7 +264,7 @@ index 6a7bff0..9a91321 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1444,378 @@ def extend_attention_fwd(
+@@ -1288,12 +1444,368 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -371,7 +371,6 @@ index 6a7bff0..9a91321 100644
 +    start_n,
 +    offs_qm,
 +    offs_n,
-+    n_limit,
 +    a0,
 +    a1,
 +    a2,
@@ -382,12 +381,9 @@ index 6a7bff0..9a91321 100644
 +    C: tl.constexpr,
 +    NCH: tl.constexpr,
 +    CAUSAL: tl.constexpr,
-+    MASK_N: tl.constexpr,
 +):
 +    """One tile of keys at slots slot0.. on head-dim chunks of C: Q.K^T accumulated
-+    over the chunks, P.V into one accumulator per chunk. With MASK_N, keys at
-+    positions >= n_limit are masked and their V rows zeroed (the pool may hold
-+    NaN there)."""
++    over the chunks, P.V into one accumulator per chunk."""
 +    qk = tl.dot(q0, k_desc.load([slot0, 0]).T)
 +    qk = tl.dot(q1, k_desc.load([slot0, C]).T, qk)
 +    qk = tl.dot(q2, k_desc.load([slot0, 2 * C]).T, qk)
@@ -398,9 +394,6 @@ index 6a7bff0..9a91321 100644
 +        qk = tl.where(
 +            offs_qm[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf")
 +        )
-+    valid = (start_n + offs_n) < n_limit
-+    if MASK_N:
-+        qk = tl.where(valid[None, :], qk, float("-inf"))
 +    row_max = tl.max(qk, 1)
 +    n_e_max = tl.maximum(tl.where(row_max == float("-inf"), -1e20, row_max), e_max)
 +    re_scale = tl.exp2(e_max - n_e_max)
@@ -408,21 +401,13 @@ index 6a7bff0..9a91321 100644
 +    deno = deno * re_scale + tl.sum(p, 1)
 +    pb = p.to(q0.dtype)
 +    v = v_desc.load([slot0, 0])
-+    if MASK_N:
-+        v = tl.where(valid[:, None], v, 0.0).to(v.dtype)
 +    a0 = tl.dot(pb, v, a0 * re_scale[:, None])
 +    v = v_desc.load([slot0, C])
-+    if MASK_N:
-+        v = tl.where(valid[:, None], v, 0.0).to(v.dtype)
 +    a1 = tl.dot(pb, v, a1 * re_scale[:, None])
 +    v = v_desc.load([slot0, 2 * C])
-+    if MASK_N:
-+        v = tl.where(valid[:, None], v, 0.0).to(v.dtype)
 +    a2 = tl.dot(pb, v, a2 * re_scale[:, None])
 +    if NCH == 4:
 +        v = v_desc.load([slot0, 3 * C])
-+        if MASK_N:
-+            v = tl.where(valid[:, None], v, 0.0).to(v.dtype)
 +        a3 = tl.dot(pb, v, a3 * re_scale[:, None])
 +    return a0, a1, a2, a3, deno, n_e_max
 +
@@ -530,7 +515,6 @@ index 6a7bff0..9a91321 100644
 +            start_n,
 +            offs_qm,
 +            offs_n,
-+            n_limit,
 +            a0,
 +            a1,
 +            a2,
@@ -541,26 +525,33 @@ index 6a7bff0..9a91321 100644
 +            C,
 +            NCH,
 +            False,
-+            False,
 +        )
-+    # The tiles this block's queries reach: causal mask, and the last tile can
-+    # run past the sequence.
++    # The tiles this block's queries reach: causal mask. The last tile can run
++    # past the sequence; the mask drops those keys, as they are later than every
++    # query, but 0 * NaN is NaN, so their V rows must read as zeros: each tile's
++    # V descriptor ends at the sequence's last key, and the 2D block read
++    # zero-fills the rows past it.
 +    for start_n in range(
 +        split, prefix_len + tl.minimum(ext_len, block_start + BLOCK_M), BLOCK_N
 +    ):
 +        slot0 = tl.load(idx + start_n).to(tl.int32)
++        v_tile = tl.make_tensor_descriptor(
++            V_Buffer + kv_head * SBV_H,
++            shape=[slot0 + tl.minimum(n_limit - start_n, BLOCK_N).to(tl.int32), D],
++            strides=[SBV_BS, 1],
++            block_shape=[BLOCK_N, C],
++        )
 +        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
 +            q0,
 +            q1,
 +            q2,
 +            q3,
 +            k_desc,
-+            v_desc,
++            v_tile,
 +            slot0,
 +            start_n,
 +            offs_qm,
 +            offs_n,
-+            n_limit,
 +            a0,
 +            a1,
 +            a2,
@@ -570,7 +561,6 @@ index 6a7bff0..9a91321 100644
 +            qk_scale,
 +            C,
 +            NCH,
-+            True,
 +            True,
 +        )
 +    inv = 1.0 / deno[:, None]
