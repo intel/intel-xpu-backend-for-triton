@@ -1103,6 +1103,8 @@ def log2(arg0, _semantic=None):
 _LOG2E = 1.4426950408889634  # rounds to fp32 0x3FB8AA3B
 _LOG2E_LO = 1.925963033500011e-08  # log2(e) - fp32(log2(e))
 _LN2 = 0.6931471805599453
+_EXP_OVF_BITS = 0x42B17218  # 88.72283935546875: the first x with fl(x * log2e) >= 128, where exp2(t) = inf
+_EXP_ZERO_BITS = 0xC2D00000  # -104.0: exp(x) rounds to 0 for x <= -104 (the first nonzero is at -103.972)
 
 
 def _exp_f32(x, _semantic):
@@ -1116,30 +1118,47 @@ def _exp_f32(x, _semantic):
     Then exp(x) = exp2(t) * 2^e, and since e is tiny, 2^e = 1 + e * ln2 to well below fp32 precision.
 
     fma(x, log2e, -t) returns the dropped part exactly, but only if the multiply and add are fused into one
-    operation. On Intel, `math.fma` may be split into a separate multiply and add (which can give 0 here), so
-    this calls the OpenCL fma. Adding x * _LOG2E_LO accounts for log2(e) itself not being exact in fp32.
+    operation. Adding x * _LOG2E_LO accounts for log2(e) itself not being exact in fp32.
 
-    Special inputs need no extra code: exp2(t) already returns the right inf, 0 or NaN, but the correction
-    can turn it into NaN, so any NaN result is replaced by exp2(t).
+    The fmas and exp2 are OpenCL built-in calls, not `math` ops: the compiler cannot see into a call, so no
+    pass can change its precision. `math.fma` would be split into a separate multiply and add on Intel (which
+    can give 0 here), and fast math (TRITON_INTEL_FAST_MATH) would let LLVM rewrite the `math` ops.
+
+    Special inputs: for x >= 88.7228 (overflow, +inf, NaN) and x <= -104 (underflow, -inf), exp2(t) is the
+    right result (inf, 0 or NaN) but the correction can turn it into NaN, so those inputs return exp2(t). The
+    test is on the integer bits of x, because fast math assumes there are no NaNs and would delete a float
+    NaN check.
 
     Max error over all fp32 inputs is 2.21 ulp (PVC), almost all of it from the hardware exp2 itself.
     """
     b = _semantic.builder
     ty = x.type.to_ir(b)
+    ity = (core.block_type(core.int32, x.type.shape) if x.type.is_block() else core.int32).to_ir(b)
 
-    def const(v):
-        # fp32 constant, splat to the shape of x.
-        c = b.get_fp32(v)
-        return b.create_splat(ty, c) if x.type.is_block() else c
+    def splat(c, t):
+        # Splat a scalar constant to the shape of x.
+        return b.create_splat(t, c) if x.type.is_block() else c
 
-    log2e = const(_LOG2E)
+    def f32(v):
+        return splat(b.get_fp32(v), ty)
+
+    def i32(bits):
+        # get_int32 takes a signed value.
+        return splat(b.get_int32(bits - (1 << 32) if bits >= (1 << 31) else bits), ity)
+
+    def fma(p, q, r):
+        return b.create_extern_elementwise("", "", "_Z15__spirv_ocl_fmafff", [p, q, r], ty, True)
+
+    log2e = f32(_LOG2E)
     t = b.create_fmul(x.handle, log2e)
-    e = b.create_extern_elementwise("", "", "_Z15__spirv_ocl_fmafff", [x.handle, log2e, b.create_fneg(t)], ty, True)
-    e = b.create_fma(x.handle, const(_LOG2E_LO), e)
-    p = b.create_exp2(t)
-    y = b.create_fma(p, b.create_fmul(e, const(_LN2)), p)
-    y = b.create_select(b.create_fcmpUNE(y, y), p, y)  # NaN: exp2(t) is the result
-    return core.tensor(y, x.type)
+    e = fma(x.handle, log2e, b.create_fneg(t))
+    e = fma(x.handle, f32(_LOG2E_LO), e)
+    p = b.create_extern_elementwise("", "", "_Z16__spirv_ocl_exp2f", [t], ty, True)
+    y = fma(p, b.create_fmul(e, f32(_LN2)), p)
+
+    xi = b.create_bitcast(x.handle, ity)
+    special = b.create_or(b.create_icmpSGE(xi, i32(_EXP_OVF_BITS)), b.create_icmpUGE(xi, i32(_EXP_ZERO_BITS)))
+    return core.tensor(b.create_select(special, p, y), x.type)
 
 
 @core.extern
