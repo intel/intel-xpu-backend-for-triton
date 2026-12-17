@@ -1,4 +1,5 @@
 #include "PatternTritonGPUOpToLLVM.h"
+#include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -87,10 +88,31 @@ struct DotScaledOpConversion
         "Unsupported DotScaledOp found when converting TritonGPU to LLVM.");
   }
 };
+
+/// Lowers the FPSan byte dot to an int8 DPAS.
+struct FpSanDotI8OpConversion
+    : public ConvertTritonGPUOpToLLVMPattern<triton::instrument::DotI8Op> {
+  using ConvertTritonGPUOpToLLVMPattern<
+      triton::instrument::DotI8Op>::ConvertTritonGPUOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::instrument::DotI8Op op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto dTy = op.getD().getType();
+    if (!isa<DpasEncodingAttr>(dTy.getEncoding()) ||
+        !isPermutationMatrixLayout(
+            toLinearLayout(dTy.getShape(), dTy.getEncoding())))
+      return rewriter.notifyMatchFailure(
+          op, "integer dot requires a DPAS layout with a permutation-matrix "
+              "linear layout");
+    return fma_details::convertDPAS(op, adaptor, getTypeConverter(), rewriter);
+  }
+};
 } // namespace
 
 void mlir::triton::intel::populateDotOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     PatternBenefit benefit) {
-  patterns.add<DotOpConversion, DotScaledOpConversion>(typeConverter, benefit);
+  patterns.add<DotOpConversion, DotScaledOpConversion, FpSanDotI8OpConversion>(
+      typeConverter, benefit);
 }

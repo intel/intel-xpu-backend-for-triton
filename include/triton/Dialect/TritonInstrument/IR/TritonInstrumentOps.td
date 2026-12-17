@@ -531,10 +531,12 @@ def TTI_DotI8Op : TTI_Op<"dot_i8", [
   TypesMatchWith<"result's type matches accumulator's type",
                  "d", "c", "$_self">
 ]> {
-  let summary = "non-saturating NVIDIA MMAv2 i8 dot";
+  let summary = "non-saturating i8 dot on the matrix engine";
   let description = [{
     Performs a wrapping i8 matrix multiplication into an i32 accumulator using
-    NVIDIA MMAv2. The A and B operands have independent signedness.
+    NVIDIA MMAv2 or the matrix engine of a backend that implements
+    FpSanI8DotInterface (e.g. Intel DPAS). The A and B operands have
+    independent signedness.
   }];
   let arguments = (ins
     RankedTensorOf<[I8]>:$a,
