@@ -2196,6 +2196,8 @@ _TCGEN05_MMA_SCALED_CASES = [
 @pytest.mark.enable_warmup
 def test_dot_fma(device, type_a, type_b, acc_type, m, n, k, fresh_knobs):
     _require_backend(device)
+    if is_xpu() and "f64" in (type_a, type_b, acc_type) and not xpu_properties()["has_fp64"]:
+        pytest.xfail("float64 not supported on current xpu hardware")
     if is_cuda() and torch.cuda.get_device_capability()[0] < 9 and "e4m3" in (type_a, type_b):
         pytest.skip("E4M3 requires Hopper or newer")
 

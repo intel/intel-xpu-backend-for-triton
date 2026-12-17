@@ -2006,6 +2006,7 @@ def test_noinline_returns_tensor(device):
 @pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.enable_warmup
 def test_atomic_load_store(dtype, scalar, ordered, device):
+    check_type_supported(dtype, device)
 
     @triton.jit
     def kernel(src, dst, N: tl.constexpr, SCALAR: tl.constexpr, ORDERED: tl.constexpr):
