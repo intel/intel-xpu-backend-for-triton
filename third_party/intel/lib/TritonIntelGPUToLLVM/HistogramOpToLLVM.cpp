@@ -1,6 +1,6 @@
 // clang-format off
 // copied-from: lib/Conversion/TritonGPUToLLVM/HistogramOpToLLVM.cpp
-// copied-from-sha256: 4a69d98dc86be1ee185b9be2a63276900ea84ffa331d2c4914d3b18a2acd5a24
+// copied-from-sha256: 3ff2a8453dce308db8de3d20e252c1b158613b04584533e1155af1bb58606908
 // clang-format on
 #include "PatternTritonGPUOpToLLVM.h"
 
