@@ -558,19 +558,8 @@ private:
         return false;
       }
 
-      // Outer dimensions contribute to the surface base, not its pitch.
-      for (unsigned dim = 0; dim + 2 < rank; ++dim) {
-        int64_t stride = strideInfo ? strideInfo->getStride(dim) : -1;
-        if (stride >= 0) {
-          if ((stride % baseAlignment) * (elemSizeInBytes % baseAlignment) %
-                  baseAlignment !=
-              0)
-            return false;
-        } else if (axisInfo.getDivisibility(dim) % baseAlignment != 0) {
-          return false;
-        }
-      }
-
+      // Full fast-axis contiguity makes each row one group. Divisibility
+      // therefore covers every row start, including offsets from outer dims.
       if (axisInfo.getDivisibility(fastChangeDim) % baseAlignment != 0) {
         LDBG("Base is not " << baseAlignment << "-byte aligned: "
                             << axisInfo.getDivisibility(fastChangeDim));

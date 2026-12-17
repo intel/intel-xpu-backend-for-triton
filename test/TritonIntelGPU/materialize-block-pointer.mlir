@@ -254,6 +254,75 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 
+  // COM: The fast-axis divisibility includes every batch's row start.
+  // COM: An unknown or odd batch stride cannot prove 4-byte alignment.
+  // CHECK-LABEL: @legacy_pointer_runtime_batch_alignment
+  tt.func @legacy_pointer_runtime_batch_alignment(%base16: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %base8: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %aligned_stride: i32 {tt.divisibility = 16 : i32}, %unknown_stride: i32) {
+    %batches = tt.make_range {start = 0 : i32, end = 2 : i32} : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %rows = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %cols = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #ttg.slice<{dim = 0, parent = #batch_blocked}>}>>
+    %stride = tt.splat %aligned_stride : i32 -> tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %unknown = tt.splat %unknown_stride : i32 -> tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %odd = arith.constant dense<2049> : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %s64 = arith.constant dense<64> : tensor<32xi32, #ttg.slice<{dim = 0, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %bg = arith.muli %batches, %stride : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %bu = arith.muli %batches, %unknown : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %bo = arith.muli %batches, %odd : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %rowoff = arith.muli %rows, %s64 : tensor<32xi32, #ttg.slice<{dim = 0, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
+    %bga = tt.expand_dims %bg {axis = 1 : i32} : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>> -> tensor<2x1xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>>
+    %bua = tt.expand_dims %bu {axis = 1 : i32} : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>> -> tensor<2x1xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>>
+    %boa = tt.expand_dims %bo {axis = 1 : i32} : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>> -> tensor<2x1xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>>
+    %ra = tt.expand_dims %rowoff {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>> -> tensor<1x32xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>>
+    %bg3 = tt.expand_dims %bga {axis = 2 : i32} : tensor<2x1xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>> -> tensor<2x1x1xi32, #batch_blocked>
+    %bu3 = tt.expand_dims %bua {axis = 2 : i32} : tensor<2x1xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>> -> tensor<2x1x1xi32, #batch_blocked>
+    %bo3 = tt.expand_dims %boa {axis = 2 : i32} : tensor<2x1xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>> -> tensor<2x1x1xi32, #batch_blocked>
+    %r = tt.expand_dims %ra {axis = 2 : i32} : tensor<1x32xi32, #ttg.slice<{dim = 2, parent = #batch_blocked}>> -> tensor<1x32x1xi32, #batch_blocked>
+    %ca = tt.expand_dims %cols {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #ttg.slice<{dim = 0, parent = #batch_blocked}>}>> -> tensor<1x64xi32, #ttg.slice<{dim = 0, parent = #batch_blocked}>>
+    %c = tt.expand_dims %ca {axis = 0 : i32} : tensor<1x64xi32, #ttg.slice<{dim = 0, parent = #batch_blocked}>> -> tensor<1x1x64xi32, #batch_blocked>
+    %bgb = tt.broadcast %bg3 : tensor<2x1x1xi32, #batch_blocked> -> tensor<2x32x64xi32, #batch_blocked>
+    %bub = tt.broadcast %bu3 : tensor<2x1x1xi32, #batch_blocked> -> tensor<2x32x64xi32, #batch_blocked>
+    %bob = tt.broadcast %bo3 : tensor<2x1x1xi32, #batch_blocked> -> tensor<2x32x64xi32, #batch_blocked>
+    %rb = tt.broadcast %r : tensor<1x32x1xi32, #batch_blocked> -> tensor<2x32x64xi32, #batch_blocked>
+    %cb = tt.broadcast %c : tensor<1x1x64xi32, #batch_blocked> -> tensor<2x32x64xi32, #batch_blocked>
+    %rc = arith.addi %rb, %cb : tensor<2x32x64xi32, #batch_blocked>
+    %good = arith.addi %bgb, %rc : tensor<2x32x64xi32, #batch_blocked>
+    %uncertain = arith.addi %bub, %rc : tensor<2x32x64xi32, #batch_blocked>
+    %bad = arith.addi %bob, %rc : tensor<2x32x64xi32, #batch_blocked>
+    %p16 = tt.splat %base16 : !tt.ptr<f16> -> tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>
+    %p8 = tt.splat %base8 : !tt.ptr<i8> -> tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>
+    %g16 = tt.addptr %p16, %good : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>, tensor<2x32x64xi32, #batch_blocked>
+    %u16 = tt.addptr %p16, %uncertain : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>, tensor<2x32x64xi32, #batch_blocked>
+    %b16 = tt.addptr %p16, %bad : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>, tensor<2x32x64xi32, #batch_blocked>
+    %g8 = tt.addptr %p8, %good : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>, tensor<2x32x64xi32, #batch_blocked>
+    %u8 = tt.addptr %p8, %uncertain : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>, tensor<2x32x64xi32, #batch_blocked>
+    %b8 = tt.addptr %p8, %bad : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>, tensor<2x32x64xi32, #batch_blocked>
+    // CHECK: tt.load {{.*}} {ttig.block_io = "row_major"} : tensor<2x32x64x!tt.ptr<f16>
+    %vg16 = tt.load %g16 : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>
+    // CHECK: tt.store {{.*}} {ttig.block_io = "row_major"} : tensor<2x32x64x!tt.ptr<f16>
+    tt.store %g16, %vg16 : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>
+    // CHECK: tt.load {{[^{}]*}} : tensor<2x32x64x!tt.ptr<f16>
+    %vu16 = tt.load %u16 : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>
+    // CHECK: tt.store {{[^{}]*}} : tensor<2x32x64x!tt.ptr<f16>
+    tt.store %u16, %vu16 : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>
+    // CHECK: tt.load {{[^{}]*}} : tensor<2x32x64x!tt.ptr<f16>
+    %vb16 = tt.load %b16 : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>
+    // CHECK: tt.store {{[^{}]*}} : tensor<2x32x64x!tt.ptr<f16>
+    tt.store %b16, %vb16 : tensor<2x32x64x!tt.ptr<f16>, #batch_blocked>
+    // CHECK: tt.load {{.*}} {ttig.block_io = "row_major"} : tensor<2x32x64x!tt.ptr<i8>
+    %vg8 = tt.load %g8 : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>
+    // CHECK: tt.store {{.*}} {ttig.block_io = "row_major"} : tensor<2x32x64x!tt.ptr<i8>
+    tt.store %g8, %vg8 : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>
+    // CHECK: tt.load {{[^{}]*}} : tensor<2x32x64x!tt.ptr<i8>
+    %vu8 = tt.load %u8 : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>
+    // CHECK: tt.store {{[^{}]*}} : tensor<2x32x64x!tt.ptr<i8>
+    tt.store %u8, %vu8 : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>
+    // CHECK: tt.load {{[^{}]*}} : tensor<2x32x64x!tt.ptr<i8>
+    %vb8 = tt.load %b8 : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>
+    // CHECK: tt.store {{[^{}]*}} : tensor<2x32x64x!tt.ptr<i8>
+    tt.store %b8, %vb8 : tensor<2x32x64x!tt.ptr<i8>, #batch_blocked>
+    tt.return
+  }
+
   // CHECK-LABEL: @legacy_pointer_batch_stride
   tt.func @legacy_pointer_batch_stride(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     %batches = tt.make_range {start = 0 : i32, end = 2 : i32} : tensor<2xi32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 2, parent = #batch_blocked}>}>>
