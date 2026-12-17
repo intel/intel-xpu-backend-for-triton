@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..5058dd5 100644
+index 6a7bff0..0199a57 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
@@ -264,7 +264,7 @@ index 6a7bff0..5058dd5 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1444,368 @@ def extend_attention_fwd(
+@@ -1288,12 +1444,370 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -455,13 +455,15 @@ index 6a7bff0..5058dd5 100644
 +    cur_head = (pid // n_m) % n_head
 +    cur_seq = pid // (n_m * n_head)
 +    cur_kv_head = cur_head // KV_GROUP
++    # The index pointers may be int64; the lengths fit in int32, which keeps the
++    # positions, the loop counters and the causal mask of every tile 32-bit.
 +    ext_start = tl.load(qo_indptr + cur_seq)
-+    ext_len = tl.load(qo_indptr + cur_seq + 1) - ext_start
++    ext_len = (tl.load(qo_indptr + cur_seq + 1) - ext_start).to(tl.int32)
 +    block_start = cur_block_m * BLOCK_M
 +    if block_start >= ext_len:
 +        return
 +    kv_start = tl.load(kv_indptr + cur_seq)
-+    prefix_len = tl.load(kv_indptr + cur_seq + 1) - kv_start - ext_len
++    prefix_len = (tl.load(kv_indptr + cur_seq + 1) - kv_start).to(tl.int32) - ext_len
 +    seq_start = ext_start.to(tl.int64)
 +    head = cur_head.to(tl.int64)
 +    kv_head = cur_kv_head.to(tl.int64)
