@@ -657,6 +657,38 @@ index 0f6e98f..f154fd4 100644
      # Raise if Triton loads a kernel after the engine starts serving. This
      # verifies that startup warmup covers every kernel specialization used at
      # serving time.
+diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
+index 136e874..4617ffe 100644
+--- a/python/sglang/srt/layers/attention/triton_backend.py
++++ b/python/sglang/srt/layers/attention/triton_backend.py
+@@ -2198,6 +2198,19 @@ class TritonAttnBackend(AttentionBackend):
+             )
+             return (o, lse) if return_lse else o
+ 
++        # XPU: the new tokens' K/V were just saved at out_cache_loc, so extend
++        # attention can read every key from the paged pool. Window sub-pools
++        # store them at other slots.
++        extend_kv_kwargs = {}
++        if (
++            _is_xpu
++            and save_kv_cache
++            and layer.sliding_window_size in (None, -1)
++            and self.kv_layers.route(layer.layer_id).sub_pool
++            not in self.window_write_sub_pools
++        ):
++            extend_kv_kwargs["extend_kv_indices"] = forward_batch.out_cache_loc
++
+         self._forward_extend_kernel(
+             layer,
+             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+@@ -2227,6 +2240,7 @@ class TritonAttnBackend(AttentionBackend):
+             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+             bf16_dot=self.draft_bf16_dot,
+             **({"lse_extend": lse} if lse is not None else {}),
++            **extend_kv_kwargs,
+         )
+         return (o, lse) if return_lse else o
+ 
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
 index e260c39..b65d2c8 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
@@ -1003,3 +1035,97 @@ index e260c39..b65d2c8 100644
      def test_extend_attention_block_sizes(self):
          from sglang.kernels.ops.attention import extend_attention as ea
  
+diff --git a/test/registered/attention/unittests/dense/test_triton.py b/test/registered/attention/unittests/dense/test_triton.py
+index 3187472..3323bd3 100644
+--- a/test/registered/attention/unittests/dense/test_triton.py
++++ b/test/registered/attention/unittests/dense/test_triton.py
+@@ -1,16 +1,23 @@
+ import unittest
++import unittest.mock
+ 
+ import torch
+ 
++from sglang.kernels.ops.attention import extend_attention
++from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+-from sglang.srt.utils import get_device_module, is_hip
++from sglang.srt.utils import get_device_module, is_hip, is_xpu
+ from sglang.test.ci.ci_register import (
+     register_amd_ci,
+     register_cuda_ci,
+     register_xpu_ci,
+ )
+ from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
++    DENSE_ATOL,
++    DENSE_RTOL,
+     DenseAttentionCase,
++    build_dense_attention_fixture,
++    expected_dense_fixture_output,
+     make_dense_cases,
+     run_dense_attention_case,
+ )
+@@ -466,6 +473,64 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
+             with self.subTest(case=case.name, backend=case.backend):
+                 run_dense_frozen_kv_mtp_cuda_graph_runner_case(self, case)
+ 
++    # Head dim 128 at page size 16: on XPU, extend attention reads every key from
++    # the paged pool when the backend passes the new tokens' slots.
++    XPU_PAGED_POOL_CASE = DenseAttentionCase(
++        name="xpu_paged_pool",
++        backend="triton",
++        forward_mode=ForwardMode.EXTEND,
++        num_heads=8,
++        num_kv_heads=2,
++        page_size=16,
++        prefix_lens=(0, 15, 32),
++        extend_lens=(17, 2, 16),
++    )
++
++    def _spy_xpu_paged(self):
++        return unittest.mock.patch.object(
++            extend_attention,
++            "_extend_attention_fwd_xpu_paged",
++            wraps=extend_attention._extend_attention_fwd_xpu_paged,
++        )
++
++    @unittest.skipIf(not is_xpu(), "XPU only")
++    def test_xpu_extend_reads_the_paged_pool(self):
++        with self._spy_xpu_paged() as paged:
++            run_dense_attention_case(self, self.XPU_PAGED_POOL_CASE, head_dim=128)
++        self.assertGreaterEqual(paged.call_count, 1)
++
++    @unittest.skipIf(not is_xpu(), "XPU only")
++    def test_xpu_extend_without_saved_kv_keeps_today_path(self):
++        # save_kv_cache=False: the caller stored the new K/V itself, so the backend
++        # cannot promise they sit at out_cache_loc and keeps today's path.
++        fixture = build_dense_attention_fixture(
++            self, self.XPU_PAGED_POOL_CASE, head_dim=128
++        )
++        module, forward_batch = fixture.actual_module, fixture.forward_batch
++        q, k, v = module.project_qkv(fixture.input_hidden)
++        fixture.runner.token_to_kv_pool.set_kv_buffer(
++            module.attn,
++            forward_batch.out_cache_loc,
++            k.view(-1, module.num_kv_heads, module.head_dim),
++            v.view(-1, module.num_kv_heads, module.head_dim),
++        )
++        with (
++            torch.no_grad(),
++            forward_context(ForwardContext(attn_backend=fixture.backend)),
++            self._spy_xpu_paged() as paged,
++        ):
++            fixture.backend.init_forward_metadata(forward_batch)
++            out = module.o_proj(
++                module.attn(q, k, v, forward_batch, save_kv_cache=False)
++            )
++        self.assertEqual(paged.call_count, 0)
++        torch.testing.assert_close(
++            out,
++            expected_dense_fixture_output(fixture),
++            atol=DENSE_ATOL,
++            rtol=DENSE_RTOL,
++        )
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
