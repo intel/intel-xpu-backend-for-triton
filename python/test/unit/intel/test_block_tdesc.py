@@ -334,6 +334,49 @@ def _count_2d_calls(llir, kind):
     return sum(1 for line in llir.splitlines() if re.search(r"\bcall\b", line) and any(n in line for n in names))
 
 
+@pytest.mark.parametrize("pitch", [2540, 2544])
+@pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_tdesc_load_store_four_byte_pitch(pitch, device, tmp_path):
+    if xpu_properties()["block_io_pitch_alignment"] != 4:
+        pytest.skip("Target does not support 4-byte pitch alignment")
+    ir = f"""
+    #blocked = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}}>
+    module attributes {{ttg.target = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+                       "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io,
+                       ttig.2d_block_io_pitch_alignment = 4 : i32, ttig.2d_block_io_base_alignment = 4 : i32}} {{
+      tt.func public @pitched_copy(%src: !tt.ptr<f16> {{tt.divisibility = 16 : i32}},
+                                   %dst: !tt.ptr<f16> {{tt.divisibility = 16 : i32}}) {{
+        %pitch = arith.constant {pitch} : i64
+        %one = arith.constant 1 : i64
+        %rows = arith.constant 32 : i32
+        %cols = arith.constant {pitch} : i32
+        %zero = arith.constant 0 : i32
+        %a = tt.make_tensor_descriptor %src, [%rows, %cols], [%pitch, %one]
+             : !tt.ptr<f16>, !tt.tensordesc<32x64xf16, #blocked>
+        %b = tt.make_tensor_descriptor %dst, [%rows, %cols], [%pitch, %one]
+             : !tt.ptr<f16>, !tt.tensordesc<32x64xf16, #blocked>
+        %tile = tt.descriptor_load %a[%zero, %zero] {{ttig.block_io = "row_major", ttig.desc_padding = 1 : i32}}
+                : !tt.tensordesc<32x64xf16, #blocked> -> tensor<32x64xf16, #blocked>
+        tt.descriptor_store %b[%zero, %zero], %tile {{ttig.block_io = "row_major"}}
+                : !tt.tensordesc<32x64xf16, #blocked>, tensor<32x64xf16, #blocked>
+        tt.return
+      }}
+    }}
+    """
+    path = tmp_path / "pitched_copy.ttgir"
+    path.write_text(ir)
+    kernel = triton.compile(str(path))
+    src = torch.arange(32 * pitch, dtype=torch.int32, device=device).remainder(251).to(torch.float16).reshape(32, pitch)
+    dst = torch.full_like(src, -1)
+    kernel[(1, 1, 1)](src, dst)
+    expected = torch.full_like(src, -1)
+    expected[:, :64] = src[:, :64]
+    assert torch.equal(dst, expected)
+    assert _count_2d_calls(kernel.asm["llir"], "Load") > 0
+    assert _count_2d_calls(kernel.asm["llir"], "Store") > 0
+
+
 @triton.jit
 def _neg_col_kernel(c_ptr, x_ptr, LD, R0, OFF, OFFC: tl.constexpr, WHICH: tl.constexpr, TRANS: tl.constexpr,
                     PAD: tl.constexpr, RW: tl.constexpr, CL: tl.constexpr, ACC: tl.constexpr):

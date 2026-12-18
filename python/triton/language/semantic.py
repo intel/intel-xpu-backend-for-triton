@@ -2063,12 +2063,13 @@ class TritonSemantic(Generic[TensorTy]):
         return [self._convert_elem_to_ir_value(list_like, require_i64)]
 
     def _check_tensor_descriptor_alignment_static(self, strides: List[TensorTy], elem_size: int) -> None:
-        # Reject statically-known strides that aren't 16-byte aligned per TMA requirement.
+        # TMA requires 16 bytes; backends may advertise a different pitch alignment.
         # Shared by the `tl` and `gluon` `make_tensor_descriptor` builders.
+        alignment = self.builder.codegen_fns.get("tensor_descriptor_pitch_alignment", lambda: 16)()
         for stride in strides[:-1]:
             static_stride = tl._unwrap_if_constexpr(stride)
-            if isinstance(static_stride, int) and (static_stride * elem_size) % 16 != 0:
-                raise ValueError(f"Tensor descriptor strides must be 16-byte aligned, but got a stride of "
+            if isinstance(static_stride, int) and (static_stride * elem_size) % alignment != 0:
+                raise ValueError(f"Tensor descriptor strides must be {alignment}-byte aligned, but got a stride of "
                                  f"{static_stride} * {elem_size} = {static_stride * elem_size} bytes")
 
     def _iisan_check_tensor_descriptor_alignment(self, base: TensorTy, strides: List[TensorTy], elem_size: int,

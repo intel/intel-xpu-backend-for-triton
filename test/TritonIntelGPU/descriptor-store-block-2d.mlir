@@ -211,8 +211,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
 }
 
 // -----
-// COM: Without 64-byte base compensation, a 4-byte base and batch
-// COM: contribution do not need to be d64-aligned.
+// COM: Without compensation, neither a 4-byte base nor a 4-byte batch
+// COM: contribution needs to be d64-aligned.
 #packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 4], warpsPerCTA = [16, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 4 : i32} {
   // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation
@@ -220,6 +220,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
   // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation
   // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
   tt.func public @packed_store_no_compensation(%base: !tt.ptr<f32> {tt.divisibility = 4 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c2 = arith.constant 2 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %batch = arith.constant 8193 : i64
+    %d = tt.make_tensor_descriptor %base, [%c2, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
+    tt.descriptor_store %d[%c0, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation_batch
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation_batch
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  tt.func public @packed_store_no_compensation_batch(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
@@ -231,6 +249,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.th
     %batch = arith.constant 8193 : i64
     %d = tt.make_tensor_descriptor %base, [%c2, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
     tt.descriptor_store %d[%c1, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation_unaligned_x
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation_unaligned_x
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: llvm.return
+  tt.func public @packed_store_no_compensation_unaligned_x(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %x: i32) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <f32>, <64x128xf32>
+    tt.descriptor_store %d[%c0, %x], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf32>, tensor<64x128xf32, #packed>
     tt.return
   }
 }

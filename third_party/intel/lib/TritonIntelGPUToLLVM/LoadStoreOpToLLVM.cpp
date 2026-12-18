@@ -1006,8 +1006,8 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
   //
   // A runtime pitch cannot be range-checked at compile time and the verifier
   // only checks constant pitches, so we reuse the load path guards: the
-  // 16-byte alignment is proven by MaterializeBlockPointer, and the
-  // full_row >= 64 check below covers the minimum. Only prefetch uses this;
+  // target-specific pitch alignment is proven by MaterializeBlockPointer, and
+  // the full_row >= 64 check below covers the minimum. Only prefetch uses this;
   // the store path still needs a constant pitch.
   Value getRuntimePitch(ConversionPatternRewriter &rewriter, Value ptr,
                         unsigned elemSizeInBits, unsigned dim,
@@ -4312,8 +4312,7 @@ struct DescriptorStoreOpToBlockIOConversion
     // Each leading index selects a 2D plane: fold it into the base, as
     // LowerTo2DBlockLoad does for loads, and bounds-check it in the predicate.
     ValueRange leadingIndices = adaptor.getIndices().take_front(rankDelta);
-    // A sub-byte stride has no byte size to check, as in
-    // isLeadingRebaseAligned.
+    // Sub-byte elements cannot be checked using byte-sized strides.
     if (!leadingIndices.empty() && elemSizeInBits % 8 != 0)
       return failure();
     // A 2D block store needs the 4-byte-aligned base MaterializeBlockPointer
@@ -4559,8 +4558,9 @@ struct StoreOpToBlockIOConversion
     int64_t pitch = rowStride * elemSizeInBits / 8;
     std::optional<int64_t> pitchBytes;
     if (!op->hasAttr(TritonIntelGPUDialect::getBlockIOStrideAttrName()) &&
-        rowStride > 0 && pitch >= 64 && pitch <= kMax2DBlockField &&
-        pitch % 16 == 0)
+        rowStride > 0 &&
+        isBlockPitchSupported(pitch, /*hasRuntimeStride=*/false, 0,
+                              get2DBlockIOPitchAlignment(op)))
       pitchBytes = pitch;
     StoreBoundaryClamp clamp = matchStoreBoundaryClamp(
         op, contiguousDim, pitchBytes,
@@ -4704,12 +4704,16 @@ struct StoreOpToBlockIOConversion
     assert(!useVNNIFormat && "2D block store does not support VNNI");
     unsigned packedElemSizeInBits = elemSizeInBits * numPackedVals;
 
-    AxisInfo *ptrInfo =
-        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
-            .getAxisInfo(op.getPtr());
-    if (packedElemSizeInBits > 32 &&
-        (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % 8))
-      return failure();
+    if (needs2DBlockIOAlignmentCompensation(op)) {
+      AxisInfo *ptrInfo =
+          const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
+              .getAxisInfo(op.getPtr());
+      // Compensation expresses the base remainder in packed-element units.
+      unsigned packedElemSizeInBytes = packedElemSizeInBits / 8;
+      if (!ptrInfo ||
+          ptrInfo->getDivisibility(contiguousDim) % packedElemSizeInBytes)
+        return failure();
+    }
 
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
