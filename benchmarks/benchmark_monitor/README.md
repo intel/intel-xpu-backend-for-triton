@@ -63,5 +63,6 @@ database-backed source: implement the `Source` protocol in `benchmark_monitor.so
 ## Tests
 
 ```
+pip install -e "benchmarks/benchmark_monitor[test]"  # the test extra adds jsonschema for the schema/loader check
 python -m pytest benchmarks/benchmark_monitor/tests
 ```
