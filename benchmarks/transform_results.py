@@ -13,7 +13,7 @@ def is_intel_extension() -> bool:
     """Return True when running against the out-of-tree triton-intel extension."""
     try:
         from triton.backends.intel import native  # pylint: disable=import-outside-toplevel
-        return not native.in_libtriton and native.intel is not None
+        return not getattr(native, 'in_libtriton', True) and getattr(native, 'intel', None) is not None
     except ImportError:
         return False
 
@@ -21,6 +21,8 @@ def is_intel_extension() -> bool:
 def resolve_compiler(compiler: str) -> str:
     """Tag Triton compiler names with '-ext' when running on the out-of-tree extension."""
     if not is_intel_extension():
+        return compiler
+    if compiler == 'triton-ext' or compiler.startswith('triton-ext-') or compiler.endswith('-ext'):
         return compiler
     if compiler == 'triton':
         return 'triton-ext'

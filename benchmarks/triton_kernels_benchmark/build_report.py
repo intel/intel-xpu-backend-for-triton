@@ -12,11 +12,10 @@ from pathlib import Path
 
 import pandas as pd
 
-try:
-    from transform_results import extension_comment, resolve_compiler
-except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from transform_results import extension_comment, resolve_compiler
+_BENCHMARKS_DIR = Path(__file__).resolve().parents[1]
+if (_BENCHMARKS_DIR / "transform_results.py").is_file() and str(_BENCHMARKS_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCHMARKS_DIR))
+from transform_results import extension_comment, resolve_compiler  # noqa: E402  # pylint: disable=wrong-import-position
 
 
 @dataclass

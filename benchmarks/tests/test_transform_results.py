@@ -134,10 +134,21 @@ def test_resolve_compiler_in_tree_and_out_of_tree(monkeypatch):
     assert transform_results.resolve_compiler("triton") == "triton"
     assert transform_results.extension_comment() == ""
 
+    # Older in-tree Triton builds (before #9160) have no in_libtriton attribute on native.
+    legacy_native = types.ModuleType("triton.backends.intel.native")
+    legacy_native.intel = object()
+    monkeypatch.setitem(sys.modules, "triton.backends.intel.native", legacy_native)
+    sys.modules["triton.backends.intel"].native = legacy_native
+    assert not transform_results.is_intel_extension()
+    assert transform_results.resolve_compiler("triton") == "triton"
+
     _mock_triton_mode(monkeypatch, in_libtriton=False, core_commit="abcdef0123456789")
     assert transform_results.resolve_compiler("triton") == "triton-ext"
+    assert transform_results.resolve_compiler("triton-ext") == "triton-ext"
     assert transform_results.resolve_compiler("triton-td") == "triton-ext-td"
+    assert transform_results.resolve_compiler("triton-ext-td") == "triton-ext-td"
     assert transform_results.resolve_compiler("descriptor") == "descriptor-ext"
+    assert transform_results.resolve_compiler("descriptor-ext") == "descriptor-ext"
     assert transform_results.resolve_compiler("load") == "load-ext"
     assert transform_results.resolve_compiler("load_masked") == "load_masked-ext"
     assert transform_results.resolve_compiler("load_unmasked") == "load_unmasked-ext"
