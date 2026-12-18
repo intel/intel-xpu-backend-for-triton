@@ -1,5 +1,5 @@
 name: Triton benchmarks
-run-name: ${{ inputs.out_of_tree && format('[ext] {0}', inputs.run_name) || inputs.run_name }}
+run-name: ${{ true && format('[ext] {0}', inputs.run_name) || inputs.run_name }}
 
 on:
   workflow_dispatch:
@@ -81,7 +81,7 @@ env:
   VERIFY: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule' || inputs.verify) && '1' || '0' }}
   TAG: ${{ inputs.tag || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || (github.event_name == 'schedule' && 'ci') || 'test' }}
   N_RUNS: ${{ inputs.n_runs || '1' }}
-  PROVIDER_ARGS: ${{ inputs.out_of_tree && '--provider triton' || '' }}
+  PROVIDER_ARGS: ${{ true && '--provider triton' || '' }}
   EXT_CORE_CACHE_VERSION: "1"
   TRITON_AUTOTUNE_WARMUP_WORKERS: 8
   TRITON_PRINT_AUTOTUNING: '1'
@@ -164,11 +164,11 @@ jobs:
           lts: ${{ inputs.runner_label == 'lts' }}
 
       - name: Setup Triton
-        if: ${{ !inputs.out_of_tree }}
+        if: ${{ !true }}
         uses: ./.github/actions/setup-triton
 
       - name: Validate out-of-tree inputs
-        if: ${{ inputs.out_of_tree }}
+        if: ${{ true }}
         run: |
           if [ "$BENCHMARKING_METHOD" = "PROTON_PROFILER" ]; then
             echo "PROTON_PROFILER is not supported with out_of_tree=true" >&2
@@ -180,14 +180,14 @@ jobs:
           fi
 
       - name: Setup LLVM (out-of-tree extension)
-        if: ${{ inputs.out_of_tree }}
+        if: ${{ true }}
         uses: ./.github/actions/setup-llvm
         with:
           build_llvm: false
 
       - name: Resolve upstream core pin
         id: core-pin
-        if: ${{ inputs.out_of_tree }}
+        if: ${{ true }}
         run: |
           sha="$(python3 extension/scripts/sources.py pin)"
           test -n "$sha"
@@ -195,7 +195,7 @@ jobs:
 
       - name: Load core wheel cache
         id: core-cache
-        if: ${{ inputs.out_of_tree }}
+        if: ${{ true }}
         uses: ./.github/actions/load
         with:
           path: ${{ runner.temp }}/core-wheel
@@ -203,7 +203,7 @@ jobs:
           symlink: "false"
 
       - name: Build and install out-of-tree core + triton-intel
-        if: ${{ inputs.out_of_tree }}
+        if: ${{ true }}
         run: |
           if ! command -v clang++ >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
             sudo apt-get update
@@ -218,7 +218,7 @@ jobs:
           extension/scripts/linux/build-extension-wheel.sh --install
 
       - name: Save core wheel cache
-        if: ${{ inputs.out_of_tree && steps.core-cache.outputs.status == 'miss' }}
+        if: ${{ true && steps.core-cache.outputs.status == 'miss' }}
         uses: ./.github/actions/save
         with:
           path: ${{ steps.core-cache.outputs.path }}
@@ -237,7 +237,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Verify out-of-tree extension and reporting
-        if: ${{ inputs.out_of_tree }}
+        if: ${{ true }}
         run: |
           python3 - <<'PY'
           import transform_results
@@ -260,7 +260,7 @@ jobs:
           triton-benchmarks run softmax --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton Softmax kernel benchmark with Proton
-        if: ${{ !inputs.out_of_tree && steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'softmax')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'softmax') }}
+        if: ${{ !true && steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'softmax')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'softmax') }}
         run: |
           source ./scripts/capture-hw-details.sh
           BENCHMARKING_METHOD=PROTON_PROFILER triton-benchmarks run softmax
