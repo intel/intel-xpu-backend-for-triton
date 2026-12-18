@@ -115,3 +115,82 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// The barrier between the dot operand loads orders the write of %mb before
+// its read and the read of %ma before the next iteration's write. This lets
+// the next iteration store %ma before waiting for the read of %my.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
+#mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [2, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>
+#b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#linear = #ttg.shared_linear<{offset = [[2, 0], [4, 0], [8, 0], [0, 1], [0, 2], [0, 4], [1, 0], [0, 8], [0, 16], [16, 0]]}, alignment = 16>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.return
+  tt.func public @loop_dot(%p: tensor<32x32x!tt.ptr<f16>, #blocked>, %out: tensor<32x32x!tt.ptr<f32>, #mma>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32x32xf32, #mma>) : i32 {
+      %x = tt.load %p : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %ma = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %my = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      ttg.barrier local
+      %mb = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %a = ttg.local_load %ma : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #a>
+      %b = ttg.local_load %mb : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #b>
+      %dot = tt.dot %a, %b, %acc : tensor<32x32xf16, #a> * tensor<32x32xf16, #b> -> tensor<32x32xf32, #mma>
+      %y = ttg.local_load %my : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #blocked>
+      tt.store %p, %y : tensor<32x32x!tt.ptr<f16>, #blocked>
+      scf.yield %dot : tensor<32x32xf32, #mma>
+    }
+    tt.store %out, %r : tensor<32x32x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+
+  // With shared-linear staging, avoid keeping A live across the barrier.
+  // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot_linear
+  // CHECK-NOT: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.return
+  tt.func public @loop_dot_linear(%p: tensor<32x32x!tt.ptr<f16>, #blocked>, %out: tensor<32x32x!tt.ptr<f32>, #mma>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32x32xf32, #mma>) : i32 {
+      %x = tt.load %p : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %ma = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #linear, #smem>
+      %my = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      ttg.barrier local
+      %mb = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %a = ttg.local_load %ma : !ttg.memdesc<32x32xf16, #linear, #smem> -> tensor<32x32xf16, #a>
+      %b = ttg.local_load %mb : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #b>
+      %dot = tt.dot %a, %b, %acc : tensor<32x32xf16, #a> * tensor<32x32xf16, #b> -> tensor<32x32xf32, #mma>
+      %y = ttg.local_load %my : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #blocked>
+      tt.store %p, %y : tensor<32x32x!tt.ptr<f16>, #blocked>
+      scf.yield %dot : tensor<32x32xf32, #mma>
+    }
+    tt.store %out, %r : tensor<32x32x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+}
