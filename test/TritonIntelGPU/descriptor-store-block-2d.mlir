@@ -10,7 +10,7 @@
 // COM: Packed d64 stores need both a packed-aligned X and, when base
 // COM: compensation is required, a packed-aligned rebased descriptor base.
 #packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 4], warpsPerCTA = [16, 1], order = [1, 0]}>
-#narrow = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#narrow = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [16, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 64 : i32} {
   // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @d64_store_i8_unaligned_base
   // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
