@@ -2167,15 +2167,22 @@ static bool lowersTo2DBlockLoad(tt::DescriptorLoadOp load,
   auto loadTy = cast<RankedTensorType>(load.getType());
   if (auto it = layout.find(load.getResult()); it != layout.end())
     loadTy = loadTy.cloneWithEncoding(it->second);
-  if (load->hasOneUse())
-    if (auto trans = dyn_cast<tt::TransOp>(*load->getUsers().begin());
-        trans && ttgi::isInnerDimsTranspose(trans.getOrder()))
-      if (auto it = layout.find(trans.getResult()); it != layout.end()) {
-        auto transTy = trans.getType().cloneWithEncoding(it->second);
-        if (ttgi::isDescriptorLoadTileLowerable(load, transTy,
-                                                /*transposed=*/true))
-          return true;
-      }
+  // The clone only has the users that are in the slice, so those are the ones
+  // LowerTo2DBlockLoad sees: a user outside the slice stays on the original.
+  SmallVector<Operation *> sliceUsers;
+  for (Operation *user : load->getUsers())
+    if (llvm::any_of(user->getResults(),
+                     [&](Value r) { return layout.count(r); }))
+      sliceUsers.push_back(user);
+  if (sliceUsers.size() == 1)
+    if (auto trans = dyn_cast<tt::TransOp>(sliceUsers.front());
+        trans && ttgi::isInnerDimsTranspose(trans.getOrder())) {
+      auto it = layout.find(trans.getResult());
+      auto transTy = trans.getType().cloneWithEncoding(it->second);
+      if (ttgi::isDescriptorLoadTileLowerable(load, transTy,
+                                              /*transposed=*/true))
+        return true;
+    }
   return ttgi::isDescriptorLoadTileLowerable(load, loadTy);
 }
 
@@ -2215,13 +2222,15 @@ getRelabeledReduceCost(tt::ReduceOp reduce,
 /// its new layout is never worth cloning (issue #9092), whatever the cost.
 /// Then the function returns false, and sets \p vetoedGatherLoad (if given)
 /// to whether the cost model alone would have accepted: the only case in which
-/// the caller may move the slice instead.
+/// the caller may move the slice instead. \p ignoreGatherLoadVeto skips the
+/// veto, for a caller that knows the load is not duplicated in the end (see
+/// onlyConvertSourceLeavesViaStores).
 static bool isRematBeneficial(
     ttg::ConvertLayoutOp convertOp, const SetVector<Value> &slice,
     const DenseMap<Value, Attribute> &layout, int64_t newCvtCost,
     DenseMap<std::pair<Type, Attribute>, int64_t> &convertCostCache,
     const SetVector<Value> *movedBoundary = nullptr,
-    bool *vetoedGatherLoad = nullptr) {
+    bool *vetoedGatherLoad = nullptr, bool ignoreGatherLoadVeto = false) {
   auto nonSliceOnlyValues =
       getNonSliceOnlyValues(slice, convertOp, movedBoundary);
 
@@ -2279,7 +2288,8 @@ static bool isRematBeneficial(
     // priced as the old model priced it, so that the caller can tell whether
     // the veto is what stands in the way.
     if (auto descLoad = dyn_cast<tt::DescriptorLoadOp>(op);
-        descLoad && descLoad.getType().getRank() >= 2 &&
+        !ignoreGatherLoadVeto && descLoad &&
+        descLoad.getType().getRank() >= 2 &&
         op->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName()) &&
         !lowersTo2DBlockLoad(descLoad, layout)) {
       duplicatesGatherLoad = true;
@@ -2318,6 +2328,27 @@ static bool isRematBeneficial(
     return false;
   }
   return beneficial;
+}
+
+/// Whether the only value of \p slice with a user outside it (other than
+/// \p convertOp) is the source of \p convertOp, and those users are all
+/// descriptor stores. Forward propagation moves such a store onto the
+/// rematerialized value, which leaves the old slice dead, so cloning it does
+/// not keep a second copy of its loads alive.
+static bool onlyConvertSourceLeavesViaStores(const SetVector<Value> &slice,
+                                             ttg::ConvertLayoutOp convertOp) {
+  SetVector<Operation *> sliceOps;
+  for (Value v : slice)
+    if (Operation *op = v.getDefiningOp())
+      sliceOps.insert(op);
+  for (Value v : slice)
+    for (Operation *user : v.getUsers()) {
+      if (user == convertOp || sliceOps.contains(user))
+        continue;
+      if (v != convertOp.getSrc() || !isa<tt::DescriptorStoreOp>(user))
+        return false;
+    }
+  return true;
 }
 
 /// Check whether rematerializing \p slice with the target layouts in \p layout
@@ -2499,16 +2530,27 @@ void LayoutRematerialization::backwardRematerialization(
     // only small values leave it, convert those back to their old layout and
     // let the old slice die instead of keeping it next to the new one.
     int64_t boundaryCost = 0;
-    if (!vetoedGatherLoad ||
-        !getMovableBoundary(slice, layout, existingRemats, convertOp,
-                            convertCostCache, movedBoundary, boundaryCost) ||
-        !isRematBeneficial(convertOp, slice, layout, boundaryCost,
-                           convertCostCache, &movedBoundary)) {
+    bool cloneAnyway =
+        vetoedGatherLoad && onlyConvertSourceLeavesViaStores(slice, convertOp);
+    if (cloneAnyway &&
+        isRematBeneficial(convertOp, slice, layout, /*newCvtCost=*/0,
+                          convertCostCache, /*movedBoundary=*/nullptr,
+                          /*vetoedGatherLoad=*/nullptr,
+                          /*ignoreGatherLoadVeto=*/true)) {
+      LDBG("  rematerializing: the other users of the source are stores that "
+           "follow the slice");
+    } else if (!vetoedGatherLoad ||
+               !getMovableBoundary(slice, layout, existingRemats, convertOp,
+                                   convertCostCache, movedBoundary,
+                                   boundaryCost) ||
+               !isRematBeneficial(convertOp, slice, layout, boundaryCost,
+                                  convertCostCache, &movedBoundary)) {
       LDBG("  skipped rematerialization");
       return;
     }
-    LDBG("  moving the slice, converting " << movedBoundary.size()
-                                           << " boundary values back");
+    if (!movedBoundary.empty())
+      LDBG("  moving the slice, converting " << movedBoundary.size()
+                                             << " boundary values back");
   }
 
   LLVM_DEBUG({
