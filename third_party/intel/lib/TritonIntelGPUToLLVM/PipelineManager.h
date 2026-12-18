@@ -206,7 +206,8 @@ public:
   void populateConversionPatterns(
       RewritePatternSet &patterns, ModuleAxisInfoAnalysis &axisInfoAnalysis,
       ModuleStrideAnalysis &strideAnalysis,
-      const ttgi::PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
+      const mlir::triton::gpu::intel::PackedDescriptorStoreAlignmentAnalysis
+          &packedAlignment,
       TritonIntelGPUToLLVMTypeConverter &typeConverter, TargetInfo &targetInfo,
       int benefit) const {
     using namespace mlir;

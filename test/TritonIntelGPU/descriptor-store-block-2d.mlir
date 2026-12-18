@@ -10,7 +10,28 @@
 // COM: Packed d64 stores need both a packed-aligned X and, when base
 // COM: compensation is required, a packed-aligned rebased descriptor base.
 #packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 4], warpsPerCTA = [16, 1], order = [1, 0]}>
+#narrow = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 64 : i32} {
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @d64_store_i8_unaligned_base
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @d64_store_i8_unaligned_base
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: triton_gen.predicated_store
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: llvm.return
+  tt.func public @d64_store_i8_unaligned_base(%base: !tt.ptr<i8> {tt.divisibility = 4 : i32}) {
+    %v = arith.constant dense<1> : tensor<64x128xi8, #narrow>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <i8>, <64x128xi8>
+    tt.descriptor_store %d[%c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xi8>, tensor<64x128xi8, #narrow>
+    tt.return
+  }
+
   // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_unaligned_base
   // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
   // ALL-LAYOUT: llvm.return

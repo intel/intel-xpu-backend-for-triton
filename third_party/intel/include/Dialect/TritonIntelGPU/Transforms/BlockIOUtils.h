@@ -305,7 +305,9 @@ matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
 ///
 /// Both `ttig.block_io`-stamping in `MaterializeBlockPointer` and the rewrite
 /// in `LowerTo2DBlockLoad` must agree on this, or a load gets de-anchored
-/// without gaining a 2D block read.
+/// without gaining a 2D block read. Packed-load alignment additionally rejects
+/// a compensated d64 base or an offset X that is not representable in packed
+/// elements; those checks are in the lowering pass and in this utility.
 bool colLimitIsHWCompatible(const BoundaryMaskInfo &info,
                             triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                             unsigned elemSizeInBits);

@@ -836,8 +836,7 @@ private:
     // The column clamp shifts the surface origin by its width shortfall.
     // That shift becomes X and must be representable in packed elements.
     if (boundaryMask && boundaryMask->colBound && numPackedVals > 1 &&
-        (tensorTy.getDimSize(contiguousDim) % numPackedVals ||
-         !ttgi::isProvablyMultipleOf(boundaryMask->colBound, numPackedVals,
+        (!ttgi::isProvablyMultipleOf(boundaryMask->colBound, numPackedVals,
                                      axisInfoAnalysis) ||
          !ttgi::isProvablyMultipleOf(boundaryMask->colBase, numPackedVals,
                                      axisInfoAnalysis))) {

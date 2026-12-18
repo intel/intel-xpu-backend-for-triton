@@ -4277,7 +4277,9 @@ struct DescriptorStoreOpToBlockIOConversion
         (!colInfo || colInfo->getDivisibility(0) % numPackedVals))
       return failure();
     if (needs2DBlockIOAlignmentCompensation(op) && packedElemSizeInBits > 32) {
-      if (packedElemSizeInBits != 64 || !packedAlignment.isAligned(op))
+      assert(packedElemSizeInBits == 64 &&
+             "d64 is the only packed size wider than 32 bits");
+      if (!packedAlignment.isAligned(op))
         return failure();
     }
 

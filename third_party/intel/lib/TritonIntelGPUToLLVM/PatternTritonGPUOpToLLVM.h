@@ -14,8 +14,6 @@ class PackedDescriptorStoreAlignmentAnalysis;
 
 namespace mlir::triton::intel {
 
-namespace ttgi = mlir::triton::gpu::intel;
-
 /* Specialized common patterns start */
 
 void populateElementwiseOpToLLVMPatterns(
@@ -83,7 +81,8 @@ void populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns, const ModuleAxisInfoAnalysis &axisInfoAnalysis,
     ModuleStrideAnalysis &strideAnalysis,
-    const ttgi::PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
+    const mlir::triton::gpu::intel::PackedDescriptorStoreAlignmentAnalysis
+        &packedAlignment,
     PatternBenefit benefit);
 
 void populateTensorDescOpsToLLVMPatterns(LLVMTypeConverter &typeConverter,
