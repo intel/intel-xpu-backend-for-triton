@@ -819,11 +819,30 @@ private:
       pitchDim = isTranspose ? colDim : rowDim;
     }
 
+    // Compensation moves the surface base remainder into packed-element X.
     // Check the final tile, after any row-limit fallback.
     tt::AxisInfo *ptrInfo = axisInfoAnalysis.getAxisInfo(op.getPtr());
-    if (elemSizeInBits * numPackedVals > 32 &&
-        (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % 8))
+    if (ttgi::needs2DBlockIOAlignmentCompensation(op) &&
+        elemSizeInBits * numPackedVals > 32) {
+      unsigned packedBytes = elemSizeInBits * numPackedVals / 8;
+      // This covers every contiguous group base, including other rows/batches.
+      if (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % packedBytes) {
+        LDBG("Compensated pointer base is not aligned to packed elements: "
+             << *op);
+        return;
+      }
+    }
+
+    // The column clamp shifts the surface origin by its width shortfall.
+    // That shift becomes X and must be representable in packed elements.
+    if (boundaryMask && boundaryMask->colBound && numPackedVals > 1 &&
+        (!ttgi::isProvablyMultipleOf(boundaryMask->colBound, numPackedVals,
+                                     axisInfoAnalysis) ||
+         !ttgi::isProvablyMultipleOf(boundaryMask->colBase, numPackedVals,
+                                     axisInfoAnalysis))) {
+      LDBG("Column clamp is not aligned to packed elements: " << *op);
       return;
+    }
 
     // Compute pitch from stride analysis or the 1D->2D reshape attribute.
     // For the HW surface: width is along memory-contiguous direction, height

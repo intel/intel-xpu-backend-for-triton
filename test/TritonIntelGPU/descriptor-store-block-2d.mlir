@@ -1,11 +1,273 @@
-// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=0 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,DPAS-LAYOUT
-// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,ALL-LAYOUT
+// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=0 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --convert-scf-to-cf --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,DPAS-LAYOUT
+// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --convert-scf-to-cf --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --check-prefixes=CHECK,ALL-LAYOUT
+// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer --tritonintelgpu-lower-to-2d-block-load --convert-scf-to-cf --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=MATERIALIZED
 
 // Test that tt.descriptor_store with DPAS encodings is lowered to
 // triton_gen.2Dblockstore when the module has "ttig.support_2d_block_io".
 // This mirrors test/TritonIntelGPU/blockptr_store.mlir but uses tensor
 // descriptors (tt.make_tensor_descriptor / tt.descriptor_store).
 
+// COM: Packed d64 stores need both a packed-aligned X and, when base
+// COM: compensation is required, a packed-aligned rebased descriptor base.
+#packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 4], warpsPerCTA = [16, 1], order = [1, 0]}>
+#narrow = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [16, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 64 : i32} {
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @d64_store_i8_unaligned_base
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @d64_store_i8_unaligned_base
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: triton_gen.predicated_store
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: llvm.return
+  tt.func public @d64_store_i8_unaligned_base(%base: !tt.ptr<i8> {tt.divisibility = 4 : i32}) {
+    %v = arith.constant dense<1> : tensor<64x128xi8, #narrow>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <i8>, <64x128xi8>
+    tt.descriptor_store %d[%c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xi8>, tensor<64x128xi8, #narrow>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_unaligned_base
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_unaligned_base
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: triton_gen.predicated_store
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: llvm.return
+  tt.func public @packed_store_unaligned_base(%base: !tt.ptr<f32> {tt.divisibility = 4 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <f32>, <64x128xf32>
+    tt.descriptor_store %d[%c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_batch_unaligned
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_batch_unaligned
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: triton_gen.predicated_store
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: llvm.return
+  tt.func public @packed_store_batch_unaligned(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %batch = arith.constant 8193 : i64
+    %d = tt.make_tensor_descriptor %base, [%c2, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
+    tt.descriptor_store %d[%c1, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // COM: An even batch index keeps the base aligned despite the odd stride.
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_batch_aligned
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_batch_aligned
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  tt.func public @packed_store_batch_aligned(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %batch_index: i32 {tt.divisibility = 2 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c4 = arith.constant 4 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %batch = arith.constant 8193 : i64
+    %d = tt.make_tensor_descriptor %base, [%c4, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
+    tt.descriptor_store %d[%batch_index, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_batch_aligned_stride
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_batch_aligned_stride
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  tt.func public @packed_store_batch_aligned_stride(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %batch_index: i32) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c4 = arith.constant 4 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %batch = arith.constant 8192 : i64
+    %d = tt.make_tensor_descriptor %base, [%c4, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
+    tt.descriptor_store %d[%batch_index, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_runtime_pitch
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_runtime_pitch
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  tt.func public @packed_store_runtime_pitch(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %pitch: i64) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <f32>, <64x128xf32>
+    tt.descriptor_store %d[%c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_unknown_batch_stride
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_unknown_batch_stride
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: triton_gen.predicated_store
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: llvm.return
+  tt.func public @packed_store_unknown_batch_stride(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %batch: i64) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %d = tt.make_tensor_descriptor %base, [%c2, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
+    tt.descriptor_store %d[%c1, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_unaligned_x
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_unaligned_x
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: triton_gen.predicated_store
+  // MATERIALIZED-NOT: triton_gen.2Dblockstore
+  // MATERIALIZED: llvm.return
+  tt.func public @packed_store_unaligned_x(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %x: i32) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <f32>, <64x128xf32>
+    tt.descriptor_store %d[%c0, %x], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_aligned_x
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_aligned_x
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  tt.func public @packed_store_aligned_x(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %x: i32 {tt.divisibility = 16 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <f32>, <64x128xf32>
+    tt.descriptor_store %d[%c0, %x], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+
+  // COM: The loop-carried index is not aligned on every iteration.
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_loop_odd_step
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  tt.func public @packed_store_loop_odd_step(%base: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %lb = arith.constant 0 : index
+    %ub = arith.constant 4 : index
+    %step = arith.constant 1 : index
+    %one_i32 = arith.constant 1 : i32
+    %d = tt.make_tensor_descriptor %base, [%c64, %c128], [%pitch, %one] : <f32>, <64x128xf32>
+    %end = scf.for %i = %lb to %ub step %step iter_args(%x = %c0) -> (i32) {
+      tt.descriptor_store %d[%c0, %x], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x128xf32>, tensor<64x128xf32, #packed>
+      %next = arith.addi %x, %one_i32 : i32
+      scf.yield %next : i32
+    }
+    tt.return
+  }
+}
+
+// -----
+// COM: Without 64-byte base compensation, a 4-byte base and batch
+// COM: contribution do not need to be d64-aligned.
+#packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 4], warpsPerCTA = [16, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 4 : i32} {
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  // MATERIALIZED-LABEL: llvm.func spir_kernelcc @packed_store_no_compensation
+  // MATERIALIZED: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 64
+  tt.func public @packed_store_no_compensation(%base: !tt.ptr<f32> {tt.divisibility = 4 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x128xf32, #packed>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 128 : i64
+    %batch = arith.constant 8193 : i64
+    %d = tt.make_tensor_descriptor %base, [%c2, %c64, %c128], [%batch, %pitch, %one] : <f32>, <1x64x128xf32>
+    tt.descriptor_store %d[%c1, %c0, %c0], %v {ttig.block_io = "row_major"} : !tt.tensordesc<1x64x128xf32>, tensor<64x128xf32, #packed>
+    tt.return
+  }
+}
+
+// -----
+// COM: Even d32 packing needs the column index aligned to the packing.
+#packed = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 4 : i32} {
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_d32_unaligned_x
+  // ALL-LAYOUT-NOT: triton_gen.2Dblockstore
+  // ALL-LAYOUT: llvm.return
+  tt.func public @packed_d32_unaligned_x(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %x: i32) {
+    %v = arith.constant dense<1.0> : tensor<64x64xf16, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 64 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c64], [%pitch, %one] : <f16>, <64x64xf16>
+    tt.descriptor_store %d[%c0, %x], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xf16>, tensor<64x64xf16, #packed>
+    tt.return
+  }
+
+  // ALL-LAYOUT-LABEL: llvm.func spir_kernelcc @packed_d32_aligned_x
+  // ALL-LAYOUT: triton_gen.2Dblockstore {{.*}}elem_size_in_bits = 32
+  tt.func public @packed_d32_aligned_x(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %x: i32 {tt.divisibility = 2 : i32}) {
+    %v = arith.constant dense<1.0> : tensor<64x64xf16, #packed>
+    %c0 = arith.constant 0 : i32
+    %c64 = arith.constant 64 : i32
+    %one = arith.constant 1 : i64
+    %pitch = arith.constant 64 : i64
+    %d = tt.make_tensor_descriptor %base, [%c64, %c64], [%pitch, %one] : <f16>, <64x64xf16>
+    tt.descriptor_store %d[%c0, %x], %v {ttig.block_io = "row_major"} : !tt.tensordesc<64x64xf16>, tensor<64x64xf16, #packed>
+    tt.return
+  }
+}
+
+// -----
 // Test 1: f16 dpas layout store — descriptor store produces 2D block stores.
 // Mirrors blockptr_store.mlir "matmul_no_scf_with_advance_kernel" (f16).
 

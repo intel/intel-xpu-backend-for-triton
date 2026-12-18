@@ -638,6 +638,9 @@ private:
   /// a dim of constancy below 2 where its mask's bound lets
   /// StoreOpToBlockIOConversion clamp the surface instead
   /// (`ttgi::matchStoreBoundaryClamp`); the lowering may still refuse.
+  /// Packed-load alignment is also checked after tile selection: a
+  /// compensated d64 base or offset X must remain representable in packed
+  /// elements.
   template <typename OpType>
   bool maskPermitsBlockTile(OpType op,
                             tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,

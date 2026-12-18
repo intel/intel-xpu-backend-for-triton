@@ -4189,10 +4189,12 @@ struct DescriptorStoreOpToBlockIOConversion
       LLVMTypeConverter &converter, const triton::intel::TargetInfo &targetInfo,
       const triton::intel::ModuleAxisInfoAnalysis &axisAnalysisPass,
       triton::intel::ModuleStrideAnalysis &strideAnalysis,
+      const PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
       PatternBenefit benefit)
       : ConvertTritonGPUOpToLLVMPattern<triton::DescriptorStoreOp>(converter,
                                                                    benefit),
-        BlockIOConversionBase(targetInfo, axisAnalysisPass, strideAnalysis) {}
+        BlockIOConversionBase(targetInfo, axisAnalysisPass, strideAnalysis),
+        packedAlignment(packedAlignment) {}
 
   LogicalResult
   matchAndRewrite(triton::DescriptorStoreOp op, OpAdaptor adaptor,
@@ -4268,12 +4270,18 @@ struct DescriptorStoreOpToBlockIOConversion
     assert(!useVNNIFormat && "2D block store does not support VNNI");
     unsigned packedElemSizeInBits = elemSizeInBits * numPackedVals;
 
-    AxisInfo *colInfo =
-        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
-            .getAxisInfo(op.getIndices().back());
-    if (packedElemSizeInBits > 32 &&
+    auto &axisInfo =
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass);
+    AxisInfo *colInfo = axisInfo.getAxisInfo(op.getIndices().back());
+    if (numPackedVals > 1 &&
         (!colInfo || colInfo->getDivisibility(0) % numPackedVals))
       return failure();
+    if (needs2DBlockIOAlignmentCompensation(op) && packedElemSizeInBits > 32) {
+      assert(packedElemSizeInBits == 64 &&
+             "d64 is the only packed size wider than 32 bits");
+      if (!packedAlignment.isAligned(op))
+        return failure();
+    }
 
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -4504,6 +4512,9 @@ struct DescriptorStoreOpToBlockIOConversion
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  const PackedDescriptorStoreAlignmentAnalysis &packedAlignment;
 };
 
 struct StoreOpToBlockIOConversion
@@ -6259,8 +6270,8 @@ struct Subgroup2DBlockLoadFromPtrOpConversion
       // Widening it would admit columns past the bound, so move the surface
       // origin left by the shortfall instead: the right edge stays on the
       // bound and the columns gained lie left of the tile, where no message
-      // reads. The width is a whole number of 4-byte granules, so X stays
-      // aligned.
+      // reads. LowerTo2DBlockLoad checks that the column limit preserves
+      // alignment to the packed instruction element size.
       Value adjustedBaseWidth;
       if (isColLimitWidth) {
         Value shortfallBytes =
@@ -6503,7 +6514,9 @@ void mlir::triton::intel::populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns,
     const intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
-    intel::ModuleStrideAnalysis &strideAnalysis, PatternBenefit benefit) {
+    intel::ModuleStrideAnalysis &strideAnalysis,
+    const PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
+    PatternBenefit benefit) {
 
   patterns.add<AtomicCASOpConversion, AtomicRMWOpConversion, LoadOpConversion,
                DescriptorLoadOpConversion, StoreOpConversion,
@@ -6514,10 +6527,13 @@ void mlir::triton::intel::populateLoadStoreOpToLLVMPatterns(
   patterns.add<LocalAtomicScatterRMWOpConversion>(typeConverter, targetInfo,
                                                   benefit);
   // Block IO store patterns (loads are handled via ttig.2d_block_load path).
-  patterns.add<StoreOpToBlockIOConversion, DescriptorStoreOpToBlockIOConversion,
-               DescriptorGatherOpConversion, DescriptorScatterOpConversion>(
+  patterns.add<StoreOpToBlockIOConversion, DescriptorGatherOpConversion,
+               DescriptorScatterOpConversion>(typeConverter, targetInfo,
+                                              axisInfoAnalysis, strideAnalysis,
+                                              benefit.getBenefit() + 2);
+  patterns.add<DescriptorStoreOpToBlockIOConversion>(
       typeConverter, targetInfo, axisInfoAnalysis, strideAnalysis,
-      benefit.getBenefit() + 2);
+      packedAlignment, benefit.getBenefit() + 2);
   // TTIG ops from LowerTo2DBlockLoad TTGIR pass.
   patterns.add<ExtractDescOpConversion>(typeConverter, benefit);
   patterns.add<Subgroup2DBlockLoadOpConversion,

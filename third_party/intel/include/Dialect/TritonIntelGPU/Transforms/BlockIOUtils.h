@@ -8,6 +8,7 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include <optional>
@@ -18,6 +19,19 @@ class ModuleStrideAnalysis;
 } // namespace mlir::triton::intel
 
 namespace mlir::triton::gpu::intel {
+
+/// Proves d64 descriptor-store base alignment before dialect conversion.
+// TODO: Move descriptor-store block I/O eligibility into a separate transform
+// pass, like descriptor loads, instead of selecting the path during lowering.
+class PackedDescriptorStoreAlignmentAnalysis {
+public:
+  PackedDescriptorStoreAlignmentAnalysis(
+      ModuleOp module, triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+  bool isAligned(triton::DescriptorStoreOp op) const;
+
+private:
+  llvm::DenseSet<Operation *> alignedStores;
+};
 
 /// Information about a 2D block I/O tile shape, computed from a LinearLayout.
 struct BlockIOTileSizeInfo {
@@ -197,6 +211,10 @@ bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                               Value v, unsigned divisor);
 
+/// Whether a scalar or integer attribute is divisible, treating null as zero.
+bool isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
+                          triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+
 /// Build `stride * elemSizeInBytes` as an i32; null for non-integer stride.
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
                             unsigned elemSizeInBytes);
@@ -287,7 +305,9 @@ matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
 ///
 /// Both `ttig.block_io`-stamping in `MaterializeBlockPointer` and the rewrite
 /// in `LowerTo2DBlockLoad` must agree on this, or a load gets de-anchored
-/// without gaining a 2D block read.
+/// without gaining a 2D block read. Packed-load alignment additionally rejects
+/// a compensated d64 base or an offset X that is not representable in packed
+/// elements; those checks are in the lowering pass and in this utility.
 bool colLimitIsHWCompatible(const BoundaryMaskInfo &info,
                             triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                             unsigned elemSizeInBits);
