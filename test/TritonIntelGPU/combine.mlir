@@ -3344,8 +3344,8 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 // -----
 
 // Test for #7731: site-B (hoistConvertOnTopOfExtOrBroadcast) — sub-group shuffle
-// convert pricing, DISCRIMINATING case (hoist blocked by NEW shuffle rate, fires
-// under OLD SLM rate).
+// convert pricing (hoist blocked by the shuffle price; since #8277 the SLM price
+// blocks it too).
 //
 // Layout pair: same 16-lane 1D sliced shuffle pair as above but 64 elements
 // (sizePerThread=[4,16], threadsPerWarp=[16,1]).  cvtIsSubGroupShuffle returns
@@ -3362,16 +3362,17 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 // Cost gate under NEW code (SHUFFLE_RATE = 2):
 //   convertLayoutCost = SHUFFLE_RATE × 64×8B = 1024
 //   newCvtCost        = SHUFFLE_RATE × 64×4B =  512  (f32 pre-ext)
-//   dup (%add1,%add2,%ext, transitively) = 3 × 1 × 64×8B = 1536
-//   rematerialisationCost = 512 + 1536 = 2048
-//   1024 >= 2048 → FALSE → hoist BLOCKED; convert_layout survives.
+//   dup: #scol64 puts all 64 elements on every lane, 16× #srow64 (#8272):
+//   %ext, %add1, %add2 cost 16 × 64×8B = 8192 each, slice-only %add3 15 × 512
+//   rematerialisationCost = 512 + 3 × 8192 + 7680 = 32768
+//   1024 >= 32768 → FALSE → hoist BLOCKED; convert_layout survives.
 //
-// Cost gate under OLD code (SLM rate 32×3 = 96×):
-//   convertLayoutCost = 96 × max(64×8B, 32×4B) = 96 × 512 = 49152
-//   newCvtCost        = 96 × max(64×4B, 32×4B) = 96 × 256 = 24576
-//   dup (same three ops, no-floor for arith): 3 × 64×8B = 1536
-//   rematerialisationCost = 24576 + 1536 = 26112
-//   49152 >= 26112 → TRUE → hoist FIRES; convert_layout eliminated.
+// Cost gate if the convert were priced as an SLM round trip (1 warp):
+//   convertLayoutCost = (17128125 + 111793 × 512) / 10000 = 7436
+//   newCvtCost        = (17128125 + 111793 × 256) / 10000 = 4574
+//   dup (same four ops): 3 × 8192 + 7680 = 32256
+//   rematerialisationCost = 4574 + 32256 = 36830
+//   7436 >= 36830 → FALSE → hoist BLOCKED as well.
 //
 // The new SHUFFLE_RATE=2 correctly identifies that the sub-group-shuffle convert
 // is cheap relative to duplicating the producer chain; it is therefore cheaper
@@ -3380,7 +3381,7 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 // CHECK-LABEL: @shuffle_hoist_extf_blocked
 // COM: Under NEW cost: hoist blocked (shuffle rate makes convert cheap vs.
 // COM: duplicating producers). extf appears before convert_layout in the output.
-// COM: Under OLD cost: hoist would fire (SLM rate inflates convertLayoutCost).
+// COM: Priced as an SLM convert, the hoist is blocked too.
 // CHECK-NOT: ttg.convert_layout
 // CHECK: arith.extf
 // CHECK: arith.addf
@@ -3395,7 +3396,7 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // COM: Three arith ops (extf + two addf) with two addf results used externally.
   // COM: The hoist is blocked because the shuffle-priced convertLayoutCost (1024)
-  // COM: is less than the rematerialisationCost (2048) under SHUFFLE_RATE=2.
+  // COM: is less than the rematerialisationCost (32768) under SHUFFLE_RATE=2.
   tt.func @shuffle_hoist_extf_blocked(%arg0: tensor<64xf32, #sliced_row_d>)
       -> (tensor<64xf64, #sliced_col_d>, tensor<64xf64, #sliced_row_d>, tensor<64xf64, #sliced_row_d>) {
     %ext  = arith.extf %arg0 : tensor<64xf32, #sliced_row_d> to tensor<64xf64, #sliced_row_d>

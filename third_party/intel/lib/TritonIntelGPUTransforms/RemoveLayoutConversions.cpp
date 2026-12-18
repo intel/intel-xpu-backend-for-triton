@@ -2024,7 +2024,7 @@ static int64_t getByteCount(Value result, int64_t minElementCount = 0,
   return (elementCount * dtypeBitWidth) >> 3;
 }
 
-// Trip count assumed for a loop whose trip count is not static.
+// Trip count assumed for a loop whose trip count is not static (not measured).
 static constexpr int64_t UNKNOWN_TRIP_COUNT = 16;
 
 // The product of two non-negative costs, saturated at the largest int64_t.
@@ -2043,8 +2043,8 @@ static int64_t addCost(int64_t a, int64_t b) {
   return sum;
 }
 
-/// Estimated number of times \p op runs per kernel launch: the product of the
-/// trip counts of the scf.for and scf.while ops around it.
+/// Estimated number of times \p op runs per program: the product of the trip
+/// counts of the scf.for and scf.while ops around it.
 static int64_t getExecutionCount(Operation *op) {
   int64_t count = 1;
   for (Operation *parent = op->getParentOp();
@@ -2120,8 +2120,9 @@ static int64_t getConvertCost(
                              /*minBitWidth=*/32);
   } else {
     // An SLM round trip costs 1,712.8 per warp, as every warp runs its two
-    // barriers, plus 11.1793 per byte (arith ops cost 1 per byte). At 8 warps
-    // this is the B580 fit of 13,702.5, with bytes counted with these floors.
+    // barriers, plus 11.1793 per byte (arith ops cost 1 per byte). Fit on B580
+    // only, at 8 warps (13,702.5), by timing 4-16 KB round trips and an
+    // elementwise chain in the #9082 MoE kernel; the per-warp split is assumed.
     int64_t convertLayoutBytes =
         getByteCount(convertSrc, /*minElementCount=*/32, /*minBitWidth=*/32);
     assert(0 <= convertLayoutBytes && convertLayoutBytes < (int64_t{1} << 40) &&

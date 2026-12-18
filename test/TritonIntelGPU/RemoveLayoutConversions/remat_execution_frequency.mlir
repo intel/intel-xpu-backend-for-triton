@@ -5,6 +5,10 @@
 
 #src = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
 #dst = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
+#red = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 8], warpsPerCTA = [1, 4], order = [0, 1]}>
+#bcast = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [0, 1]}>
+#lanes = #ttg.slice<{dim = 1, parent = #red}>
+#regs = #ttg.slice<{dim = 1, parent = #bcast}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // COM: C = 9713, S = 28672 at 32 bits per element (7168 at 8 bits); both run twice.
   // CHECK-LABEL: @subword_arith_in_loop_keeps_convert
@@ -65,20 +69,21 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     tt.return
   }
 
-  // COM: C = 9713, S = 43008; nested trip counts of 2 and 3 run the convert 6 times.
+  // COM: C = 9713, S = 71680 for five exps; nested loops of 3 run the convert 9 times.
   // CHECK-LABEL: @nested_loops_multiply
   // CHECK-NOT: ttg.convert_layout
   tt.func public @nested_loops_multiply(%s: f32, %p: !tt.ptr<f32>) {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
-    %c2 = arith.constant 2 : i32
     %c3 = arith.constant 3 : i32
     %x = tt.splat %s : f32 -> tensor<64xf32, #src>
     %a = math.exp %x : tensor<64xf32, #src>
     %b = math.exp %a : tensor<64xf32, #src>
-    %e = math.exp %b : tensor<64xf32, #src>
+    %d = math.exp %b : tensor<64xf32, #src>
+    %f = math.exp %d : tensor<64xf32, #src>
+    %e = math.exp %f : tensor<64xf32, #src>
     %pp = tt.splat %p : !tt.ptr<f32> -> tensor<64x!tt.ptr<f32>, #dst>
-    scf.for %j = %c0 to %c2 step %c1 : i32 {
+    scf.for %j = %c0 to %c3 step %c1 : i32 {
       scf.for %i = %c0 to %c3 step %c1 : i32 {
         %c = ttg.convert_layout %e : tensor<64xf32, #src> -> tensor<64xf32, #dst>
         tt.store %pp, %c : tensor<64x!tt.ptr<f32>, #dst>
@@ -151,6 +156,24 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
     tt.return
   }
 
+  // COM: C = 8282, S = 8064 run 16 times; the duplicated load adds 1024 once, not 16384.
+  // CHECK-LABEL: @duplicated_load_outside_loop_runs_once
+  // CHECK-NOT: ttg.convert_layout
+  tt.func public @duplicated_load_outside_loop_runs_once(%in: !tt.ptr<f32>, %q: !tt.ptr<f32>, %p: !tt.ptr<f32>, %lb: i32, %ub: i32, %st: i32) {
+    %sp = tt.splat %in : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #src>
+    %qq = tt.splat %q : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #src>
+    %pp = tt.splat %p : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>, #dst>
+    %x = tt.load %sp : tensor<32x!tt.ptr<f32>, #src>
+    tt.store %qq, %x : tensor<32x!tt.ptr<f32>, #src>
+    scf.for %i = %lb to %ub step %st : i32 {
+      %a = math.exp %x : tensor<32xf32, #src>
+      %b = arith.negf %a : tensor<32xf32, #src>
+      %c = ttg.convert_layout %b : tensor<32xf32, #src> -> tensor<32xf32, #dst>
+      tt.store %pp, %c : tensor<32x!tt.ptr<f32>, #dst>
+    }
+    tt.return
+  }
+
   // COM: C = 98432, S = 2 * 52641 for the converts the ext hoist adds; both run twice.
   // CHECK-LABEL: @ext_hoist_new_converts_are_weighted
   // CHECK: arith.addi
@@ -166,6 +189,41 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
       %s = arith.addi %a, %b : tensor<1024xi64, #src>
       %c = ttg.convert_layout %s : tensor<1024xi64, #src> -> tensor<1024xi64, #dst>
       tt.store %pp, %c : tensor<1024x!tt.ptr<i64>, #dst>
+    }
+    tt.return
+  }
+
+  // COM: C = 98432 runs 16 times, S = 2 * 52641 once: the new converts sit at the exts.
+  // CHECK-LABEL: @ext_hoist_converts_outside_loop_run_once
+  // CHECK-COUNT-2: ttg.convert_layout {{.*}} : tensor<1024xi16
+  tt.func public @ext_hoist_converts_outside_loop_run_once(%x: tensor<1024xi16, #src>, %y: tensor<1024xi16, #src>, %p: !tt.ptr<i64>, %lb: i32, %ub: i32, %st: i32) {
+    %pp = tt.splat %p : !tt.ptr<i64> -> tensor<1024x!tt.ptr<i64>, #dst>
+    %a = arith.extsi %x : tensor<1024xi16, #src> to tensor<1024xi64, #src>
+    %b = arith.extui %y : tensor<1024xi16, #src> to tensor<1024xi64, #src>
+    scf.for %i = %lb to %ub step %st : i32 {
+      %s = arith.addi %a, %b : tensor<1024xi64, #src>
+      %c = ttg.convert_layout %s : tensor<1024xi64, #src> -> tensor<1024xi64, #dst>
+      tt.store %pp, %c : tensor<1024x!tt.ptr<i64>, #dst>
+    }
+    tt.return
+  }
+
+  // COM: C = 16 for a shuffle, S = 8 + 8 * 4 for the stored reduce; both run 16 times.
+  // CHECK-LABEL: @reduce_in_loop_is_weighted
+  // CHECK: ttg.convert_layout
+  tt.func public @reduce_in_loop_is_weighted(%s: f32, %p: !tt.ptr<f32>, %lb: i32, %ub: i32, %st: i32) {
+    %x = tt.splat %s : f32 -> tensor<2x32xf32, #red>
+    %pl = tt.splat %p : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>, #lanes>
+    %pr = tt.splat %p : !tt.ptr<f32> -> tensor<2x!tt.ptr<f32>, #regs>
+    scf.for %i = %lb to %ub step %st : i32 {
+      %m = "tt.reduce"(%x) <{axis = 1 : i32}> ({
+      ^bb0(%u: f32, %v: f32):
+        %w = arith.maxnumf %u, %v : f32
+        tt.reduce.return %w : f32
+      }) : (tensor<2x32xf32, #red>) -> tensor<2xf32, #lanes>
+      tt.store %pl, %m : tensor<2x!tt.ptr<f32>, #lanes>
+      %c = ttg.convert_layout %m : tensor<2xf32, #lanes> -> tensor<2xf32, #regs>
+      tt.store %pr, %c : tensor<2x!tt.ptr<f32>, #regs>
     }
     tt.return
   }
