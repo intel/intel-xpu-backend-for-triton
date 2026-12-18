@@ -426,6 +426,23 @@ class ProcessResult:
     driver_stderr_output: str
 
 
+class ChildProcessExitError(RuntimeError):
+    """The child of `run_in_process` exited without returning a result, for example because a device assert aborted
+    it. `driver_stderr_output` is what the child wrote to stderr, as in `ProcessResult`."""
+
+    def __init__(self, exitcode: int, driver_stderr_output: str):
+        super().__init__(f"child process exited with code {exitcode} without returning a result")
+        self.exitcode = exitcode
+        self.driver_stderr_output = driver_stderr_output
+
+
+def _child_exit_error(process, stderr_file):
+    with open(stderr_file, "r") as f:
+        stderr = f.read()
+    print(stderr, file=sys.stderr)
+    return ChildProcessExitError(process.exitcode, stderr)
+
+
 def _start_method():
     # Windows has no forkserver; fall back to spawn there.
     return "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
@@ -541,11 +558,10 @@ class ReplenishingProcessPool:
                 exc = task_pipe.recv()
             except EOFError:
                 process.join()
-                with open(stderr_file, "r") as f:
-                    stderr = f.read()
-                print(stderr, file=sys.stderr)
-                raise RuntimeError(
-                    f"child process exited with code {process.exitcode} without returning a result") from None
+                task_pipe.close()
+                self.worker = self.spare
+                self.spare = self._start_process()
+                raise _child_exit_error(process, stderr_file) from None
             with open(stderr_file, "r") as f:
                 stderr = f.read()
         if exc is not None:
@@ -599,11 +615,7 @@ def run_in_process(client_fn, args=(), kwargs=None, env=None):
             exc = result_pipe.recv()
         except EOFError:
             process.join()
-            with open(stderr_file, "r") as f:
-                stderr = f.read()
-            print(stderr, file=sys.stderr)
-            raise RuntimeError(
-                f"child process exited with code {process.exitcode} without returning a result") from None
+            raise _child_exit_error(process, stderr_file) from None
         finally:
             result_pipe.close()
         process.join(timeout)
