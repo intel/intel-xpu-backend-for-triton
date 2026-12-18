@@ -166,8 +166,8 @@ void TargetInfo::barrier(Location loc, RewriterBase &rewriter,
   // "All" fences every supported Intel memory domain. Dedicated tensor
   // memory domains have no Intel equivalent.
   if (targets != AddrSpace::All &&
-      (bitEnumContainsAll(targets, AddrSpace::TensorRead) ||
-       bitEnumContainsAll(targets, AddrSpace::TensorWrite)))
+      bitEnumContainsAny(targets,
+                         AddrSpace::TensorRead | AddrSpace::TensorWrite))
     llvm::report_fatal_error(
         "Tensor memory barriers are not supported on Intel GPU");
   TritonGEN::MemFence fence =
