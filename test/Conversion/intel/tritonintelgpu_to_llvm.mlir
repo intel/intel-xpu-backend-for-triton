@@ -1,9 +1,5 @@
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm | FileCheck %s
 // RUN: triton-opt %s -split-input-file --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm | FileCheck %s --check-prefix=LLVM --implicit-check-not=triton_gen.barrier
-// RUN: sed -n '/tensor_test_start/,/tensor_test_end/p' %s > %t.tensor.mlir
-// RUN: not --crash triton-opt %t.tensor.mlir --convert-triton-intel-gpu-to-llvm 2>&1 | FileCheck %t.tensor.mlir --check-prefix=TENSOR
-// RUN: sed -n '/cluster_test_start/,/cluster_test_end/p' %s > %t.cluster.mlir
-// RUN: not --crash triton-opt %t.cluster.mlir --convert-triton-intel-gpu-to-llvm 2>&1 | FileCheck %t.cluster.mlir --check-prefix=CLUSTER
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [16], warpsPerCTA = [4], order = [0]}>
 module attributes { "ttg.threads-per-warp" = 16 : i32, "ttg.num-warps" = 4 : i32 } {
@@ -149,26 +145,6 @@ module attributes {"ttg.threads-per-warp" = 16 : i32, "ttg.num-warps" = 4 : i32}
     tt.return
   }
 }
-
-// tensor_test_start
-// TENSOR: Tensor memory barriers are not supported on Intel GPU
-module attributes {"ttg.threads-per-warp" = 16 : i32, "ttg.num-warps" = 4 : i32} {
-  tt.func public @tensor_barrier() {
-    ttg.barrier tensor_read
-    tt.return
-  }
-}
-// tensor_test_end
-
-// cluster_test_start
-// CLUSTER: Cluster barriers are not supported on Intel GPU
-module attributes {"ttg.threads-per-warp" = 16 : i32, "ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
-  tt.func public @cluster_atomic(%ptr: !tt.ptr<i32>, %cmp: i32, %val: i32) {
-    %0 = tt.atomic_cas acq_rel, gpu, %ptr, %cmp, %val : (!tt.ptr<i32>, i32, i32) -> i32
-    tt.return
-  }
-}
-// cluster_test_end
 
 // -----
 

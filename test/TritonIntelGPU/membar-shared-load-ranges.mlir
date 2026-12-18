@@ -15,12 +15,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: llvm.func spir_kernelcc @decode_like
   tt.func public @decode_like(%pq: tensor<64x32x!tt.ptr<f32>, #blocked>, %pk: tensor<64x32x!tt.ptr<f32>, #blocked>, %pv: tensor<64x32x!tt.ptr<f32>, #blocked>, %n: i32) {
     // COM: A barrier before the store of %k.
-    // CHECK: llvm.call spir_funccc @_Z7barrierj
+    // CHECK: triton_gen.barrier {mem_fence = Local}
     // CHECK: llvm.store {{.*}} !llvm.ptr<3>
     // COM: The other one before the local loads, and none after it.
     // CHECK-NOT: llvm.load {{.*}} : !llvm.ptr<3>
-    // CHECK: llvm.call spir_funccc @_Z7barrierj
-    // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+    // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NOT: triton_gen.barrier
     // CHECK: llvm.return
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
@@ -63,9 +63,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: llvm.fneg
     // COM: The barrier right before the load of %1.
     // CHECK-NOT: llvm.load {{.*}} : !llvm.ptr<3>
-    // CHECK: llvm.call spir_funccc @_Z7barrierj
+    // CHECK: triton_gen.barrier {mem_fence = Local}
     // COM: None between that load and the conversion.
-    // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+    // CHECK-NOT: triton_gen.barrier
     // CHECK: llvm.store {{.*}} !llvm.ptr<3>
     %a = tt.load %pa : tensor<64x32x!tt.ptr<f32>, #blocked>
     %0 = ttg.local_alloc %a : (tensor<64x32xf32, #blocked>) -> !ttg.memdesc<64x32xf32, #shared, #smem>
@@ -98,7 +98,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   tt.func public @range_costs_more(%pa: tensor<64x32x!tt.ptr<f32>, #blocked>, %pb: tensor<64x32x!tt.ptr<f32>, #blocked>, %c: tensor<32x32xf32, #blocked>, %pc: tensor<32x32x!tt.ptr<f32>, #blocked1>) {
     // COM: The barrier is still between the local loads.
     // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
-    // CHECK: llvm.call spir_funccc @_Z7barrierj
+    // CHECK: triton_gen.barrier {mem_fence = Local}
     // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
     // CHECK: llvm.fadd
     %a = tt.load %pa : tensor<64x32x!tt.ptr<f32>, #blocked>

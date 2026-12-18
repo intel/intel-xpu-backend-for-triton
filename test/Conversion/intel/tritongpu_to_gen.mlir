@@ -700,7 +700,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.store
     // CHECK-SAME: vector<1xi32>, !llvm.ptr<3>
     // CHECK: llvm.store
-    // CHECK-SAME: vector<1xf32>, !llvm.ptr<3>
+    // CHECK-SAME: vector<1xi32>, !llvm.ptr<3>
     // CHECK: [[EXEC:%.*]] = llvm.mlir.constant(2 : i32) : i32
     // CHECK-NEXT: [[MEM:%.*]] = llvm.mlir.constant(2 : i32) : i32
     // CHECK-NEXT: [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -737,7 +737,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.store
     // CHECK-SAME: vector<4xi32>, !llvm.ptr<3>
     // CHECK: llvm.store
-    // CHECK-SAME: vector<4xf32>, !llvm.ptr<3>
+    // CHECK-SAME: vector<4xi32>, !llvm.ptr<3>
     // CHECK: [[EXEC:%.*]] = llvm.mlir.constant(2 : i32) : i32
     // CHECK-NEXT: [[MEM:%.*]] = llvm.mlir.constant(2 : i32) : i32
     // CHECK-NEXT: [[SEM:%.*]] = llvm.mlir.constant(264 : i32) : i32
@@ -811,7 +811,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: llvm.store
     // CHECK-SAME: vector<2xi32>, !llvm.ptr<3>
     // CHECK: llvm.store
-    // CHECK-SAME: vector<2xf32>, !llvm.ptr<3>
+    // CHECK-SAME: vector<2xi32>, !llvm.ptr<3>
     // CHECK: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii({{.*}}) {{.*}} : (i32, i32, i32) -> ()
     // CHECK: llvm.load
     // CHECK-SAME: !llvm.ptr<3> -> vector<2xi32>
@@ -835,7 +835,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: llvm.store
     // CHECK-SAME: vector<4xi32>, !llvm.ptr<3>
     // CHECK: llvm.store
-    // CHECK-SAME: vector<4xf32>, !llvm.ptr<3>
+    // CHECK-SAME: vector<4xi32>, !llvm.ptr<3>
     // CHECK: llvm.call spir_funccc @_Z22__spirv_ControlBarrieriii({{.*}}) {{.*}} : (i32, i32, i32) -> ()
     // CHECK: llvm.load
     // CHECK-SAME: !llvm.ptr<3> -> vector<4xi32>
