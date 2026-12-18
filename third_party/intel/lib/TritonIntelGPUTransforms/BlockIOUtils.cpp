@@ -34,12 +34,14 @@ Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
 }
 
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
-                           bool hasRuntimeStride, int64_t fullRowBytes) {
+                           bool hasRuntimeStride, int64_t fullRowBytes,
+                           unsigned pitchAlignment) {
   constexpr int64_t minPitch = 64;
   // The pitch field is 24 bits (see the `triton_gen.2Dblockload` verifier).
   constexpr int64_t maxPitch = int64_t(1) << 24;
   if (constPitchBytes)
-    return *constPitchBytes >= minPitch && *constPitchBytes % 16 == 0 &&
+    return *constPitchBytes >= minPitch &&
+           *constPitchBytes % pitchAlignment == 0 &&
            *constPitchBytes <= maxPitch;
   return hasRuntimeStride && fullRowBytes >= minPitch;
 }
@@ -55,8 +57,8 @@ bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
 // getFinalValue now stops at such an argument, and the dataflow analysis -
 // which trusts tt.divisibility hints - must still agree; being a conjunction it
 // can only refuse more. isDivisible is kept rather than replaced because
-// it also refuses a nested-loop induction variable that the analysis would
-// admit, so dropping it would widen the gate; it is not kept for soundness.
+// it also refuses forms the analysis would admit (an arith.shli, for one), so
+// dropping it would widen the gate; it is not kept for soundness.
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                               Value v, unsigned divisor) {
   // Note for future callers: an unknown divisibility is reported as 1, so
@@ -69,6 +71,70 @@ bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
     return false;
   }
   return isDivisible(triton::intel::getFinalValue(v), divisor);
+}
+
+/// Check the descriptor base and non-surface index/stride contributions.
+/// Retained dimensions can also contribute layout offsets; leading descriptor
+/// dimensions absent from resultTy still contribute through their indices.
+/// Column X and row pitch are checked separately.
+static bool isDescriptorBaseAlignedToPacking(
+    triton::MakeTensorDescOp desc, ValueRange indices,
+    RankedTensorType resultTy, unsigned packedVals, unsigned rowDim,
+    unsigned colDim, triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+  unsigned descRank = desc.getStrides().size();
+  unsigned rank = resultTy.getRank();
+  unsigned elemBits = resultTy.getElementTypeBitWidth();
+  if (!packedVals || elemBits < 8 || elemBits % 8 || descRank < 2 || rank < 2 ||
+      rank > descRank || indices.size() != descRank || rowDim >= descRank ||
+      colDim >= descRank || rowDim == colDim)
+    return false;
+
+  unsigned packedBytes = elemBits / 8 * packedVals;
+  const AxisInfo *baseInfo = axisInfo.getAxisInfo(desc.getBase());
+  // Pointer divisibility is in bytes; this checks the original base.
+  if (!baseInfo || baseInfo->getDivisibility(0) % packedBytes)
+    return false;
+  for (unsigned dim = 0; dim < descRank; ++dim) {
+    if (dim == rowDim || dim == colDim)
+      continue;
+    // Batch indices are folded into the base before compensation.
+    // isDescriptorIndexAligned checks these integer strides/indices,
+    // not the pointer itself: proving either factor a packedVals
+    // multiple makes index * stride * elementBytes packed-aligned.
+    bool strideAligned =
+        isDescriptorIndexAligned(axisInfo, desc.getStrides()[dim], packedVals);
+    // Retained dimensions may also move the base by a layout offset.
+    bool retained = dim >= descRank - rank;
+    if (!strideAligned &&
+        ((retained && resultTy.getDimSize(dim - (descRank - rank)) > 1) ||
+         !isDescriptorIndexAligned(axisInfo, indices[dim], packedVals)))
+      return false;
+  }
+  return true;
+}
+
+PackedDescriptorStoreAlignmentAnalysis::PackedDescriptorStoreAlignmentAnalysis(
+    ModuleOp module, triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+  module.walk([&](triton::DescriptorStoreOp op) {
+    auto tensorType = cast<RankedTensorType>(op.getSrc().getType());
+    unsigned elemBits = tensorType.getElementTypeBitWidth();
+    unsigned descRank = op.getIndices().size();
+    if (tensorType.getRank() != 2 || descRank < 2 || elemBits < 8 ||
+        elemBits > 64 || 64 % elemBits)
+      return;
+    auto defs = triton::intel::findDescriptorDefinitions(op.getDesc());
+    if (defs.allSatisfy([&](triton::MakeTensorDescOp desc) {
+          return isDescriptorBaseAlignedToPacking(
+              desc, op.getIndices(), tensorType, 64 / elemBits, descRank - 2,
+              descRank - 1, axisInfo);
+        }))
+      alignedStores.insert(op);
+  });
+}
+
+bool PackedDescriptorStoreAlignmentAnalysis::isAligned(
+    triton::DescriptorStoreOp op) const {
+  return alignedStores.contains(op);
 }
 
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
@@ -1116,9 +1182,9 @@ bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
     triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
-  std::optional<BlockIOTileSizeInfo> sizeInfo =
+  std::optional<BlockIOTileSizeInfo> tile =
       getLowerableDescriptorLoadTile(op, tensorTy, transposed);
-  if (!sizeInfo)
+  if (!tile)
     return false;
 
   unsigned rank = tensorTy.getRank();
@@ -1142,14 +1208,40 @@ bool isDescriptorLoadLowerableTo2DBlock(
   unsigned descRank = descType.getBlockType().getRank();
   assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
-  AxisInfo *colInfo =
+  const BlockIOTileSizeInfo &sizeInfo = *tile;
+  unsigned packedVals = sizeInfo.numElemPerPackedVal;
+  // X is encoded in packed instruction elements, not bytes. Lowering divides
+  // the logical column by packedVals, so an unaligned column loses its
+  // remainder and reads earlier elements. AxisInfo also handles runtime and
+  // loop-carried indices, including values with frontend alignment hints.
+  const AxisInfo *colInfo =
       axisInfoAnalysis.getAxisInfo(op.getIndices()[descRank - 1]);
-  if (elemSizeInBits * sizeInfo->numElemPerPackedVal > 32 &&
-      (!colInfo ||
-       colInfo->getDivisibility(0) % sizeInfo->numElemPerPackedVal)) {
-    LDBG(
-        "Column not divisible by the d64 packing for descriptor load: " << *op);
+  if (packedVals > 1 &&
+      (!colInfo || colInfo->getDivisibility(0) % packedVals)) {
+    LDBG("Column not divisible by the packing for descriptor load: " << *op);
     return false;
+  }
+
+  unsigned packedBits = elemSizeInBits * packedVals;
+  // Base-alignment compensation adds the base's byte remainder to X. For d64,
+  // the logical 4-byte base alignment is insufficient: the base and every
+  // batch contribution must preserve 8-byte alignment to keep packed X exact.
+  // Checking the descriptor column alone is therefore insufficient, even when
+  // it is zero: a 4-byte base remainder cannot be represented in d64 X units.
+  if (needs2DBlockIOAlignmentCompensation(op) && packedBits > 32) {
+    if (!defs.allSatisfy([&](triton::MakeTensorDescOp d) {
+          // Tile dimensions index the result layout. Rank reduction drops
+          // leading descriptor dimensions, so shift to descriptor coordinates
+          // before excluding the surface dims from the batch-stride checks.
+          return isDescriptorBaseAlignedToPacking(
+              d, op.getIndices(), tensorTy, packedVals,
+              sizeInfo.rowDim + (descRank - rank),
+              sizeInfo.colDim + (descRank - rank), axisInfoAnalysis);
+        })) {
+      LDBG("Compensated descriptor base is not aligned to packed elements: "
+           << *op);
+      return false;
+    }
   }
 
   // The 2D block message encodes base_width (bytes), base_height (rows) and
@@ -1164,10 +1256,11 @@ bool isDescriptorLoadLowerableTo2DBlock(
   //
   // Not checked here:
   //  - Non-foldable (runtime) values are trusted to be in range.
-  //  - Alignment (base 4B, width multiple of 4B):
+  //  - General alignment (base 4B, width multiple of 4B), beyond the
+  //    compensated packed-base check above:
   //    in the normal pipeline MaterializeBlockPointer checks it before it
   //    tags the load (runtime values rely on the tt.make_tensor_descriptor
-  //    16-byte contract); hand-tagged IR is not re-checked here.
+  //    target alignment contract); hand-tagged IR is not re-checked here.
   //  - The HW 64-byte minimum for width/pitch is deliberately not enforced;
   //    it would move narrow descriptors off 2D block I/O.
   //  - pitch >= width (a TritonGEN verifier rule) is not a range check and
@@ -1596,12 +1689,11 @@ std::optional<RowLimitMaskInfo> matchRowLimitMask(Value mask, Value other,
 
 /// Whether \p v is a multiple of \p divisor: a constant by its value, a null
 /// one being a bare `arange`'s zero base. A scalar needs both checks, as in
-/// `isDescriptorIndexAligned`: the dataflow analysis trusts `tt.divisibility`
-/// hints, and `isDivisible` refuses some induction variables the analysis
-/// admits, so the conjunction only refuses more than either alone.
-static bool
-isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
-                     triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+/// `isDescriptorIndexAligned`: `isDivisible` refuses some forms the analysis
+/// admits (an `arith.shli`, for one), so the conjunction only refuses more
+/// than either alone.
+bool isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
+                          triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
   if (!v)
     return true;
   if (auto attr = dyn_cast<Attribute>(v))

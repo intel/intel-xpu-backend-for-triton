@@ -80,9 +80,7 @@ _TRANSPOSE_DTYPES = {
 def test_sub_group_transpose_through_slm(ty, num_warps, warp_size, device, tmp_path):
     """Each lane's row of a `warp_size`-wide tile comes back as a column, for every element size.
 
-    The copy through local memory must be exact; before the fix the 1- and 2-byte rows were not
-    dword-aligned and lane `l` got its rows shifted by `l % 4` (zero-filled) or `l % 2`. At SIMD32 on 32-byte GRF
-    targets IGC rejects the block writes, so each lane stores its element and the sub-group synchronizes.
+    At SIMD32 on 32-byte GRF targets IGC rejects the block writes, so each lane stores its element.
     """
     if warp_size not in triton.runtime.driver.active.get_current_target().arch["sub_group_sizes"]:
         pytest.skip(f"sub-group size {warp_size} is not supported by the device")

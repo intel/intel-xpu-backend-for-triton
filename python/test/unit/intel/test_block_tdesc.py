@@ -213,6 +213,31 @@ def _count_2d_block_loads(llir):
     return llir.count('spirv_Subgroup2DBlockLoad') + llir.count('GenISA.LSC2DBlockRead')
 
 
+@triton.jit(do_not_specialize_on_alignment=["batch_stride"])
+def _batch_stride_packed_load_kernel(x_ptr, out_ptr, batch_stride, BATCH: tl.constexpr):
+    desc = tl.make_tensor_descriptor(x_ptr, shape=[2, 32, 64], strides=[batch_stride, 64, 1], block_shape=[1, 32, 8])
+    tile = tl.reshape(desc.load([BATCH, 0, 2]), (32, 8))
+    rows = tl.arange(0, 32)
+    cols = tl.arange(0, 8)
+    tl.store(out_ptr + rows[:, None] * 8 + cols[None, :], tile)
+
+
+@pytest.mark.parametrize("batch_stride", [2048, 2049])
+@pytest.mark.parametrize("batch", [0, 1])
+@pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_tdesc_packed_load_runtime_batch_stride(batch_stride, batch, device, with_allocator):
+    # A 2049-element batch stride moves the second f32 batch by 4 bytes modulo
+    # 8; rounding a compensated d64 X down would return the preceding element.
+    x = torch.arange(batch_stride + 32 * 64, dtype=torch.float32, device=device)
+    out = torch.empty((32, 8), dtype=torch.float32, device=device)
+    kernel = _batch_stride_packed_load_kernel[(1, )](x, out, batch_stride, batch, num_warps=4)
+    expected = x[batch * batch_stride:batch * batch_stride + 32 * 64].reshape(32, 64)[:, 2:10]
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    if batch == 0:
+        assert _count_2d_block_loads(kernel.asm["llir"]) > 0
+
+
 @triton.jit
 def _loop_carried_index_kernel(a_ptr, b_ptr, c_ptr, M, N, KA, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                                BLOCK_K: tl.constexpr, NITER: tl.constexpr, STEP: tl.constexpr):
@@ -307,6 +332,49 @@ def _count_2d_calls(llir, kind):
     """Call sites (not declarations) of a SPIR-V or GenISA 2D block message; kind is "Load" or "Store"."""
     names = (f"Subgroup2DBlock{kind}", "GenISA.LSC2DBlockRead" if kind == "Load" else "GenISA.LSC2DBlockWrite")
     return sum(1 for line in llir.splitlines() if re.search(r"\bcall\b", line) and any(n in line for n in names))
+
+
+@pytest.mark.parametrize("pitch", [2540, 2544])
+@pytest.mark.skipif(not is_xpu(), reason="Tensor descriptor block I/O is specific to the XPU backend")
+@pytest.mark.xfail(not _has_2d_block_io(), reason="2D block I/O not supported", run=False)
+def test_tdesc_load_store_four_byte_pitch(pitch, device, tmp_path):
+    if xpu_properties()["block_io_pitch_alignment"] != 4:
+        pytest.skip("Target does not support 4-byte pitch alignment")
+    ir = f"""
+    #blocked = #ttg.blocked<{{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}}>
+    module attributes {{ttg.target = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+                       "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io,
+                       ttig.2d_block_io_pitch_alignment = 4 : i32, ttig.2d_block_io_base_alignment = 4 : i32}} {{
+      tt.func public @pitched_copy(%src: !tt.ptr<f16> {{tt.divisibility = 16 : i32}},
+                                   %dst: !tt.ptr<f16> {{tt.divisibility = 16 : i32}}) {{
+        %pitch = arith.constant {pitch} : i64
+        %one = arith.constant 1 : i64
+        %rows = arith.constant 32 : i32
+        %cols = arith.constant {pitch} : i32
+        %zero = arith.constant 0 : i32
+        %a = tt.make_tensor_descriptor %src, [%rows, %cols], [%pitch, %one]
+             : !tt.ptr<f16>, !tt.tensordesc<32x64xf16, #blocked>
+        %b = tt.make_tensor_descriptor %dst, [%rows, %cols], [%pitch, %one]
+             : !tt.ptr<f16>, !tt.tensordesc<32x64xf16, #blocked>
+        %tile = tt.descriptor_load %a[%zero, %zero] {{ttig.block_io = "row_major", ttig.desc_padding = 1 : i32}}
+                : !tt.tensordesc<32x64xf16, #blocked> -> tensor<32x64xf16, #blocked>
+        tt.descriptor_store %b[%zero, %zero], %tile {{ttig.block_io = "row_major"}}
+                : !tt.tensordesc<32x64xf16, #blocked>, tensor<32x64xf16, #blocked>
+        tt.return
+      }}
+    }}
+    """
+    path = tmp_path / "pitched_copy.ttgir"
+    path.write_text(ir)
+    kernel = triton.compile(str(path))
+    src = torch.arange(32 * pitch, dtype=torch.int32, device=device).remainder(251).to(torch.float16).reshape(32, pitch)
+    dst = torch.full_like(src, -1)
+    kernel[(1, 1, 1)](src, dst)
+    expected = torch.full_like(src, -1)
+    expected[:, :64] = src[:, :64]
+    assert torch.equal(dst, expected)
+    assert _count_2d_calls(kernel.asm["llir"], "Load") > 0
+    assert _count_2d_calls(kernel.asm["llir"], "Store") > 0
 
 
 @triton.jit

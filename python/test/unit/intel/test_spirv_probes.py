@@ -127,14 +127,24 @@ def test_target_probe_rules(monkeypatch, key, driver_version, reported, expected
 
 @pytest.mark.parametrize("reported", [False, True])
 def test_unprobed_keys_follow_only_the_target(monkeypatch, reported):
-    # Not probed: even with every probe passing, these stay off unless the target reports them. The 256-bit loads and
-    # stores follow a reported 256B prefetch, never a probed one.
+    # Not probed: even with every probe passing, these stay off unless the target reports them (FP4 has a CRI default,
+    # see the next test). The 256-bit loads and stores follow a reported 256B prefetch, never a probed one.
     _stub_probes(monkeypatch)
     keys = ("has_sigmoid", "has_subgroup_scaled_matrix_multiply_accumulate_fp4")
     extra = dict.fromkeys((*keys, "has_256b_prefetch"), True) if reported else {}
     props = compiler.XPUBackend(_make_target(SHAPE_CHECKED, **extra)).properties
     assert props["has_256b_prefetch"] is True
     assert all(props[key] is reported for key in (*keys, "has_256b_load_store"))
+
+
+@pytest.mark.parametrize("device_arch, reported, expected", [("cri", None, True), ("cri", False, False),
+                                                             ("bmg", None, False)])
+def test_fp4_scaled_dpas_is_on_by_default_only_on_cri(monkeypatch, device_arch, reported, expected):
+    _stub_probes(monkeypatch)
+    monkeypatch.setenv("TRITON_INTEL_DEVICE_ARCH", device_arch)
+    key = "has_subgroup_scaled_matrix_multiply_accumulate_fp4"
+    extra = {} if reported is None else {key: reported}
+    assert compiler.XPUBackend(_make_target(SHAPE_CHECKED, **extra)).properties[key] is expected
 
 
 def test_lts_probes_only_long_vector(monkeypatch):

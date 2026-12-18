@@ -11,6 +11,9 @@ on:
       - .github/workflows/build-benchmarks-wheel*.yml
       - .github/actions/install-benchmarks/**
       - benchmarks/**
+      - scripts/skiplist/benchmarks/all.txt
+      - scripts/skiplist/benchmarks/b580.txt
+      - scripts/triton_utils/src/triton_utils/benchmark_skiplist.py
       - '!benchmarks/triton_kernels_benchmark/vllm/**'
       - '!benchmarks/triton_kernels_benchmark/sglang/**'
       - .github/pins/pytorch.txt

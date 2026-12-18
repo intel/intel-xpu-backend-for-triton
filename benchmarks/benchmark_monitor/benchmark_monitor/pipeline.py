@@ -1,0 +1,113 @@
+"""observations -> aggregate -> per-night gate -> suppression -> Report."""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import astuple, replace
+from datetime import date, datetime, timedelta
+
+from benchmark_monitor.aggregate import aggregate
+from benchmark_monitor.catalog import Catalog
+from benchmark_monitor.gate import evaluate
+from benchmark_monitor.model import Observation, Series, SeriesKey, Thresholds, Verdict
+from benchmark_monitor.report import Report
+from benchmark_monitor.source import Source, gated_observations
+from benchmark_monitor.suppress import SuppressConfig, apply, identity
+
+
+def history_start(as_of: date, history_days: int | None, max_window: int) -> date:
+    """First night to read. The gate's window counts points, not days, so a series with gaps needs a wider
+    calendar span than ``max_window``: default 3x, 0 = unbounded. The gate trims to its last ``window`` points."""
+    if history_days is None:
+        history_days = max_window * 3
+    if history_days <= 0:
+        return date.min
+    try:
+        return as_of - timedelta(days=history_days)
+    except OverflowError:  # reaches before year 1: everything
+        return date.min
+
+
+Gate = Callable[[Series, Thresholds, date], Verdict]
+
+ARTIFACT_KINDS = frozenset({"micro", "third_party"})  # the file kinds a scope with source "artifact" reads
+
+
+def _series_sources(scope_source: str) -> frozenset[str]:
+    """``SeriesKey.source`` values a scope can produce: the scope's source, or both file kinds for ``artifact``."""
+    return ARTIFACT_KINDS if scope_source == "artifact" else frozenset({scope_source})
+
+
+def sparse_sources(catalog: Catalog, scope_names: Iterable[str]) -> frozenset[str]:
+    """Series sources reached only through scopes with ``expected_nightly: false``: their data gaps are not a bad run.
+
+    Suppression works per ``SeriesKey.source``, so one nightly scope that can produce a source keeps the data-gap
+    check for all of it. An ``artifact`` scope produces both ``micro`` and ``third_party`` series.
+    """
+    scopes = [catalog.scopes[name] for name in scope_names]
+    nightly = frozenset().union(*(_series_sources(s.source) for s in scopes if s.expected_nightly))
+    every = frozenset().union(*(_series_sources(s.source) for s in scopes))
+    return every - nightly
+
+
+def warmup_nights(cfg: SuppressConfig) -> int:
+    """Hidden nights gated before the first requested night, so that replaying suppression over them gives the
+    first requested night its full look-back: flip-flop window (or the partial-run baseline, if longer), a data
+    gap, and the confirmation streak."""
+    return max(cfg.flip_days, cfg.coverage_history) + cfg.max_gap_days + cfg.confirm_nights
+
+
+def run(catalog: Catalog, source: Source, scope_names: Iterable[str], as_of: date, nights: int,
+        suppress_cfg: SuppressConfig | None = None, gate: Gate | None = None,
+        history_days: int | None = None) -> Report:
+    """Gate and suppress the last *nights* nights up to *as_of* (inclusive); the report covers those nights.
+
+    ``warmup_nights(cfg)`` hidden nights before the first requested night are gated too and replayed through
+    suppression, so the first requested night has its full look-back (a standing regression is not "new" or
+    "confirmed" again just because the window starts there). The source is read from ``history_days`` calendar
+    days before the first gated night (default 3 x ``catalog.max_window()``, see ``history_start``), so that
+    night has a baseline even when some nights have no run; the gate takes the last ``window`` points.
+    Observations selected by several scopes are merged: a row returned by more than one scope counts once
+    (rows are compared by series key, run id, time and value, as a multiset, so the scope order does not matter).
+    ``gate`` defaults to ``benchmark_monitor.gate.evaluate``; tests may inject a fake.
+    """
+    if nights < 1:
+        raise ValueError(f"nights must be at least 1, got {nights}")
+    gate = gate or evaluate
+    names = list(dict.fromkeys(scope_names))  # a repeated scope is read once
+    cfg = suppress_cfg or SuppressConfig()
+    cfg = replace(cfg, sparse_sources=cfg.sparse_sources | sparse_sources(catalog, names))
+    warm = warmup_nights(cfg)
+    if as_of.toordinal() - (nights - 1 + warm) < date.min.toordinal():
+        raise ValueError(f"nights={nights} reaches before year 1 from {as_of}")
+    days = [as_of - timedelta(days=i) for i in range(nights - 1 + warm, -1, -1)]
+    start = history_start(days[0], history_days, catalog.max_window())
+    grouped: dict[SeriesKey, list[Observation]] = defaultdict(list)
+    warnings: dict[str, None] = {}  # ordered set
+    taken: Counter[tuple[SeriesKey, str, datetime, float]] = Counter()
+    for name in names:
+        raw = list(source.observations(catalog.scopes[name], start, as_of))
+        if not raw:
+            warnings[f"scope {name}: no observations in {start}..{as_of}"] = None
+        kept, skipped = gated_observations(catalog, raw)
+        warnings.update(dict.fromkeys(skipped))
+        local: Counter[tuple[SeriesKey, str, datetime, float]] = Counter()
+        for obs in kept:
+            row = (obs.key, obs.run_id, obs.observed_at, obs.value)
+            local[row] += 1
+            if local[row] > taken[
+                    row]:  # a row another scope already returned counts once; repeats in one scope all count
+                taken[row] += 1
+                grouped[obs.key].append(obs)
+    history: dict[date, list[Verdict]] = {d: [] for d in days}
+    for key, obs in sorted(grouped.items(), key=lambda kv: astuple(kv[0])):
+        series, thresholds = aggregate(obs), catalog.resolve(key)
+        for d in days:
+            history[d].append(gate(series, thresholds, d))
+    if cfg.family_of is identity:  # a custom family_of wins over the catalog's
+        cfg = replace(cfg, family_of=catalog.family_of)
+    result = apply(history, cfg, as_of)
+    read = tuple(dict.fromkeys(getattr(source, "warnings", ())))  # e.g. skipped files, from the source layer
+    return Report(as_of=as_of, verdicts=tuple(history[as_of]), suppression=result,
+                  warnings=read + tuple(w for w in warnings if w not in read) + result.warnings)

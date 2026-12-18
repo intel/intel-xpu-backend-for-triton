@@ -164,7 +164,7 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
 #dot_a = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 2}>
 module attributes {ttig.support_2d_block_io, "ttig.store_l1_write_back", "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: @pointer_store_i8_narrow_rows
-  tt.func public @pointer_store_i8_narrow_rows(%arg0: !tt.ptr<i8>) {
+  tt.func public @pointer_store_i8_narrow_rows(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
     %0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_a}>>
     %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_a}>> -> tensor<256x1xi32, #dot_a>
     %2 = arith.constant dense<64> : tensor<256x1xi32, #dot_a>

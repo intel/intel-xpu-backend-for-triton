@@ -68,7 +68,7 @@ BF16, FP16, F8E5M2 (bf8), F8E4M3FN (hf8), F4E2M1 (e2m1). Does **not** support TF
 | `ptr` | — | Base address of the matrix |
 | `base_width` | **bytes** | Matrix stride-one dimension size |
 | `base_height` | elements | Matrix height |
-| `base_pitch` | **bytes** | Row stride (≥ base_width, multiple of 16) |
+| `base_pitch` | **bytes** | Row stride (≥ base_width, aligned to the target pitch requirement) |
 | `x` | **elements** | Tile X offset |
 | `y` | elements | Tile Y offset |
 | `tile_width` | elements | Tile width |
@@ -78,7 +78,7 @@ BF16, FP16, F8E5M2 (bf8), F8E4M3FN (hf8), F4E2M1 (e2m1). Does **not** support TF
 
 ### Address Payload Constraints (Verifier)
 - `base_width` ≥ 64 bytes, ≤ 2²⁴
-- `base_pitch` ≥ 64 bytes, ≤ 2²⁴, multiple of **16 bytes**, ≥ `base_width`
+- `base_pitch` ≥ 64 bytes, ≤ 2²⁴, ≥ `base_width`, aligned to the target pitch requirement (4 bytes on CRI, 16 bytes by default)
 - `base_height` ≤ 2²⁴
 - `base_width` alignment: must be aligned to `max(4, elem_size)` bytes
 - X offset alignment: multiple of 4 for 8-bit elements, multiple of 2 for 16-bit elements

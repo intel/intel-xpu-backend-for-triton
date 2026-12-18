@@ -1,6 +1,6 @@
 // clang-format off
 // copied-from: lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp
-// copied-from-sha256: 634dbc73b14b06f40af681b7e3893442e0dfbe162510b97e3e05b5a78d6c360b
+// copied-from-sha256: d0cde776ac0d9789c0552df9ca2d0b7dbd149e7178c03c9b4c97917b27a78b20
 // clang-format on
 #include "intel/include/Utils/GetEnv.h"
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -272,12 +272,11 @@ public:
   bool hoistConvertIntoConditionals();
   void hoistConvertIntoConditionals(ttg::ConvertLayoutOp convertOp);
   void foldDotOperandConvertsIntoLoads();
-  // `yieldOverrides` maps a yield operand to its new value ahead of `mapping`.
   void rewriteSlice(
       SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
       const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
       ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
-      const DenseMap<OpOperand *, Value> *yieldOverrides = nullptr);
+      const DenseMap<OpOperand *, Attribute> &yieldConversions = {});
   void rewriteSlice(
       SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
       const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
@@ -1366,7 +1365,7 @@ void LayoutRematerialization::rewriteSlice(
     SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
     ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
-    const DenseMap<OpOperand *, Value> *yieldOverrides) {
+    const DenseMap<OpOperand *, Attribute> &yieldConversions) {
   bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
@@ -1507,11 +1506,19 @@ void LayoutRematerialization::rewriteSlice(
       // results/arguments.
       std::sort(operandsToRewrite.begin(), operandsToRewrite.end());
       for (int operandIdx : operandsToRewrite) {
-        OpOperand &operand = yieldOp->getOpOperand(operandIdx);
-        Value newOperand =
-            yieldOverrides ? yieldOverrides->lookup(&operand) : Value();
-        yieldOperands.push_back(newOperand ? newOperand
-                                           : mapping.lookup(operand.get()));
+        OpOperand &edge = op->getOpOperand(operandIdx);
+        Value value = mapping.lookupOrDefault(edge.get());
+        if (Attribute encoding = yieldConversions.lookup(&edge)) {
+          // If %x is rematerialized as %x_new before the if, %x_new
+          // dominates both yields and can feed the else conversion. If
+          // %x_new is defined inside then, convert the original %x in else.
+          if (!domInfo.dominates(value, op))
+            value = edge.get();
+          auto type = cast<RankedTensorType>(value.getType());
+          value = ttg::ConvertLayoutOp::create(
+              builder, op->getLoc(), type.cloneWithEncoding(encoding), value);
+        }
+        yieldOperands.push_back(value);
       }
       scf::YieldOp::create(builder, op->getLoc(), yieldOperands);
       op->erase();
@@ -3040,10 +3047,8 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
                                       layout, existingRemats, isIfOp)))
     return;
 
-  // These are the conditional edges above which conversions should be hoisted.
-  // The value represents the `scf.if` op result and the operand represents the
-  // edge into one of the branches.
-  SmallVector<std::pair<Value, OpOperand *>> hoistAbove;
+  // Only the new yield operand on a failed edge needs an explicit conversion.
+  DenseMap<OpOperand *, Attribute> yieldConversions;
 
   // The list of `scf.if` op results in the slice that are not rematerializable.
   // Hoisting is terminated at these values.
@@ -3108,69 +3113,31 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     // The layout conversion can be rematerialized along one edge but not the
     // other. We can hoist the conversion into the other branch. Push this
     // into the subslice list for analysis.
-    if (succeeded(thenResult)) {
-      hoistAbove.emplace_back(v, &elseRes);
-    } else {
-      hoistAbove.emplace_back(v, &thenRes);
-    }
+    yieldConversions[succeeded(thenResult) ? &elseRes : &thenRes] = rootLayout;
   }
 
   // Exit early if there is nothing to do.
-  if (hoistAbove.empty())
+  if (yieldConversions.empty())
     return;
 
   // Rematerialize failed hoists right before the condtional, and hoist those
   // that succeeded into the branch and then rewrite the slice.
   IRMapping mapping;
   SmallVector<Operation *> newConverts;
-  auto createConvert = [&](OpBuilder &b, Value v, Attribute encoding) {
+  auto hoistRemat = [&](OpBuilder &b, Value v, Attribute encoding) {
     auto tensorType = cast<RankedTensorType>(v.getType());
     auto newType = tensorType.cloneWithEncoding(encoding);
     Value newCvt =
         ttg::ConvertLayoutOp::create(b, convertOp.getLoc(), newType, v);
 
     newConverts.push_back(newCvt.getDefiningOp());
-    return newCvt;
-  };
-  auto hoistRemat = [&](OpBuilder &b, Value v, Attribute encoding) {
-    mapping.map(v, createConvert(b, v, encoding));
+    mapping.map(v, newCvt);
     slice.remove(v);
   };
   for (Value v : terminals) {
     OpBuilder b(v.getContext());
     b.setInsertionPointAfter(v.getDefiningOp());
     hoistRemat(b, v, layout.at(v));
-  }
-  // A branch convert dominates only its yield, so it overrides that operand and
-  // the yielded value stays in the rewritten slice for its other users.
-  SetVector<Value> sliceToRewrite = slice;
-  DenseMap<std::tuple<Operation *, Value, Attribute>, Value> lastConvert;
-  for (auto [result, edge] : hoistAbove) {
-    OpBuilder b(edge->getOwner());
-    Value v = edge->get();
-    Attribute encoding = layout.at(result);
-    lastConvert[{edge->getOwner(), v, encoding}] =
-        createConvert(b, v, encoding);
-    slice.remove(v);
-  }
-  // Edges sharing a yield, value and encoding take the group's last convert:
-  // the one a value-keyed `mapping.map` kept, so the output is unchanged.
-  DenseMap<OpOperand *, Value> yieldOverrides;
-  for (auto [result, edge] : hoistAbove)
-    yieldOverrides[edge] =
-        lastConvert.at({edge->getOwner(), edge->get(), layout.at(result)});
-
-  // A hoisted value kept for its other users must reuse an existing convert;
-  // cloning its def would bypass the checks below, which do not see it.
-  if (llvm::any_of(hoistAbove, [&](const auto &entry) {
-        Value v = entry.second->get();
-        return sliceToRewrite.contains(v) &&
-               !existingRemats.lookup({v, layout.at(v)});
-      })) {
-    LDBG("  skip hoist: a kept hoisted value has no existing convert");
-    for (auto it = newConverts.rbegin(); it != newConverts.rend(); ++it)
-      (*it)->erase();
-    return;
   }
 
   // Do not hoist a convert into conditionals if doing so would degrade a load
@@ -3189,14 +3156,14 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
   // branches where the convert would be eliminated.
   if (!isRematBeneficial(convertOp, slice, layout, /*newCvtCost=*/0,
                          convertCostCache)) {
-    // Clean up orphaned convert ops created by createConvert before returning.
+    // Clean up orphaned convert ops created by hoistRemat before returning.
     for (auto it = newConverts.rbegin(); it != newConverts.rend(); ++it)
       (*it)->erase();
     return;
   }
 
-  rewriteSlice(sliceToRewrite, layout, existingRemats, convertOp, mapping,
-               &yieldOverrides);
+  rewriteSlice(slice, layout, existingRemats, convertOp, mapping,
+               yieldConversions);
 }
 
 bool backwardRematerialization(

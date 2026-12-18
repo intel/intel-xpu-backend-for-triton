@@ -1,6 +1,6 @@
 // clang-format off
 // copied-from: third_party/amd/lib/TritonAMDGPUTransforms/CanonicalizePointers.cpp
-// copied-from-sha256: 775f613e29759d472c435476aae50c791b5023c22a7751eccace3a981c8c4155
+// copied-from-sha256: bb101f9b42e21c1b40bd8485efd0a86c555c460c519e39dc8a51256d7df351ea
 // clang-format on
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Passes.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
