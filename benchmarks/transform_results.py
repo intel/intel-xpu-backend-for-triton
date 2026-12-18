@@ -6,6 +6,48 @@ from datetime import datetime
 
 import pandas as pd
 
+_DESCRIPTOR_COMPILERS = frozenset({'load', 'load_masked', 'load_unmasked', 'descriptor'})
+
+
+def is_intel_extension() -> bool:
+    """Return True when running against the out-of-tree triton-intel extension."""
+    try:
+        from triton.backends.intel import native  # pylint: disable=import-outside-toplevel
+        return not native.in_libtriton and native.intel is not None
+    except ImportError:
+        return False
+
+
+def resolve_compiler(compiler: str) -> str:
+    """Tag Triton compiler names with '-ext' when running on the out-of-tree extension."""
+    if not is_intel_extension():
+        return compiler
+    if compiler == 'triton':
+        return 'triton-ext'
+    if compiler.startswith('triton-'):
+        suffix = compiler.removeprefix('triton-')
+        return f'triton-ext-{suffix}'
+    if compiler in _DESCRIPTOR_COMPILERS:
+        return f'{compiler}-ext'
+    return compiler
+
+
+def extension_comment() -> str:
+    """Return upstream core commit metadata for DB `comment` on out-of-tree runs."""
+    if not is_intel_extension():
+        return ''
+    try:
+        from triton_intel import _core_pin  # pylint: disable=import-outside-toplevel
+    except ImportError:
+        return ''
+    core_commit = getattr(_core_pin, 'CORE_COMMIT', '')
+    if core_commit:
+        return f'upstream={core_commit[:12]}'
+    core_version = getattr(_core_pin, 'CORE_VERSION', '')
+    if core_version:
+        return f'upstream={core_version}'[:200]
+    return ''
+
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Parse MoE benchmark CSV')
@@ -66,7 +108,7 @@ def parse_csv(csv_file_path, tag, bench_group, benchmark, param_cols, extra_para
                 valid_rows['ts'] = current_datetime
                 valid_rows['benchmark_group'] = bench_group
                 valid_rows['benchmark'] = benchmark
-                valid_rows['compiler'] = compiler_name
+                valid_rows['compiler'] = resolve_compiler(compiler_name)
                 # GB/s -> gbps
                 valid_rows['value_name'] = value_name.lower().replace('/', 'p')
                 valid_rows['value'] = valid_rows[col].astype(float)
@@ -97,6 +139,9 @@ def parse_csv(csv_file_path, tag, bench_group, benchmark, param_cols, extra_para
 
     for name, val in host_info.items():
         df_results[name] = val
+    comment = extension_comment()
+    if comment:
+        df_results['comment'] = comment
 
     print(f'DataFrame shape: {df_results.shape}')
 

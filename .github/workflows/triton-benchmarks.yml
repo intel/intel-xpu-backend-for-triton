@@ -1,5 +1,5 @@
 name: Triton benchmarks
-run-name: ${{ inputs.run_name }}
+run-name: ${{ inputs.out_of_tree && format('[ext] {0}', inputs.run_name) || inputs.run_name }}
 
 on:
   workflow_dispatch:
@@ -44,6 +44,10 @@ on:
         description: Comma-separated KEY=VALUE pairs to export for benchmark steps
         type: string
         default: ""
+      out_of_tree:
+        description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
 
   # This workflow is also called from workflows triton-benchmarks-*.yml.
   workflow_call:
@@ -59,6 +63,10 @@ on:
         description: Comma-separated KEY=VALUE pairs to export for benchmark steps
         type: string
         default: ""
+      out_of_tree:
+        description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
 
 # Cancels in-progress PR runs when the PR is updated. Manual runs are never cancelled.
 concurrency:
@@ -73,6 +81,8 @@ env:
   VERIFY: ${{ (github.event_name == 'pull_request' || github.event_name == 'schedule' || inputs.verify) && '1' || '0' }}
   TAG: ${{ inputs.tag || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || (github.event_name == 'schedule' && 'ci') || 'test' }}
   N_RUNS: ${{ inputs.n_runs || '1' }}
+  PROVIDER_ARGS: ${{ inputs.out_of_tree && '--provider triton' || '' }}
+  EXT_CORE_CACHE_VERSION: "1"
   TRITON_AUTOTUNE_WARMUP_WORKERS: 8
   TRITON_PRINT_AUTOTUNING: '1'
   TRITON_XPU_GEN_NATIVE_CODE: '1'
@@ -154,7 +164,65 @@ jobs:
           lts: ${{ inputs.runner_label == 'lts' }}
 
       - name: Setup Triton
+        if: ${{ !inputs.out_of_tree }}
         uses: ./.github/actions/setup-triton
+
+      - name: Validate out-of-tree inputs
+        if: ${{ inputs.out_of_tree }}
+        run: |
+          if [ "$BENCHMARKING_METHOD" = "PROTON_PROFILER" ]; then
+            echo "PROTON_PROFILER is not supported with out_of_tree=true" >&2
+            exit 1
+          fi
+          if [ ! -f extension/scripts/sources.py ]; then
+            echo "out_of_tree=true requires the extension/ directory on the checked-out ref" >&2
+            exit 1
+          fi
+
+      - name: Setup LLVM (out-of-tree extension)
+        if: ${{ inputs.out_of_tree }}
+        uses: ./.github/actions/setup-llvm
+        with:
+          build_llvm: false
+
+      - name: Resolve upstream core pin
+        id: core-pin
+        if: ${{ inputs.out_of_tree }}
+        run: |
+          sha="$(python3 extension/scripts/sources.py pin)"
+          test -n "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Load core wheel cache
+        id: core-cache
+        if: ${{ inputs.out_of_tree }}
+        uses: ./.github/actions/load
+        with:
+          path: ${{ runner.temp }}/core-wheel
+          key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ env.PYTHON_VERSION }}-${{ env.EXT_CORE_CACHE_VERSION }}
+          symlink: "false"
+
+      - name: Build and install out-of-tree core + triton-intel
+        if: ${{ inputs.out_of_tree }}
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          export MAX_JOBS="${MAX_JOBS:-$(nproc)}"
+          if compgen -G "${{ runner.temp }}/core-wheel/triton-*.whl" >/dev/null; then
+            python3 -m pip install --no-deps --force-reinstall "${{ runner.temp }}"/core-wheel/triton-*.whl
+          else
+            extension/scripts/linux/build-core-wheel.sh --install --out "${{ runner.temp }}/core-wheel"
+          fi
+          extension/scripts/linux/build-extension-wheel.sh --install
+
+      - name: Save core wheel cache
+        if: ${{ inputs.out_of_tree && steps.core-cache.outputs.status == 'miss' }}
+        uses: ./.github/actions/save
+        with:
+          path: ${{ steps.core-cache.outputs.path }}
+          dest: ${{ steps.core-cache.outputs.dest }}
 
       - name: Create reports dir
         run: |
@@ -168,14 +236,31 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
           github-token: ${{ github.token }}
 
+      - name: Verify out-of-tree extension and reporting
+        if: ${{ inputs.out_of_tree }}
+        run: |
+          python3 - <<'PY'
+          import transform_results
+          from triton.backends.intel import native
+          assert not native.in_libtriton and native.intel is not None, (
+              f"Expected out-of-tree Intel extension, got in_libtriton={native.in_libtriton}, intel={native.intel}"
+          )
+          assert transform_results.resolve_compiler("triton") == "triton-ext", (
+              "Installed benchmark wheel does not tag out-of-tree results as triton-ext"
+          )
+          comment = transform_results.extension_comment()
+          assert comment.startswith("upstream="), f"Missing upstream commit metadata in comment: {comment!r}"
+          print("Verified OOT reporting:", transform_results.resolve_compiler("triton"), comment)
+          PY
+
       - name: Run Triton Softmax kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'softmax')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'softmax') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run softmax --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run softmax --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton Softmax kernel benchmark with Proton
-        if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'softmax')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'softmax') }}
+        if: ${{ !inputs.out_of_tree && steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'softmax')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'softmax') }}
         run: |
           source ./scripts/capture-hw-details.sh
           BENCHMARKING_METHOD=PROTON_PROFILER triton-benchmarks run softmax
@@ -184,133 +269,133 @@ jobs:
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM kernel benchmark - with tensor of pointer
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-tensor-of-ptr')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-tensor-of-ptr') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm-tensor-of-ptr --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm-tensor-of-ptr --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM (A@B^t) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm_bt')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm_bt') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm_bt --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm_bt --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM (A^t@B) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm_at')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm_at') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm_at --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm_at --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM (stream-k) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-streamk')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-streamk') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm-streamk --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm-streamk --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM (split-k) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-splitk')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-splitk') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm-splitk --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm-splitk --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM + PreOp (exp) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-preop-exp')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-preop-exp') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm-preop-exp --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm-preop-exp --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM + PostOp (Gelu) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-postop-gelu')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-postop-gelu') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm-postop-gelu --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm-postop-gelu --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM + PostOp (add matrix) kernel benchmark bfloat16
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-postop-addmatrix')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-postop-addmatrix') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm-postop-addmatrix --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm-postop-addmatrix --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton GEMM + PostOp (add matrix) kernel benchmark int8
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-postop-addmatrix-int8')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-postop-addmatrix-int8') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run gemm-postop-addmatrix-int8 --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run gemm-postop-addmatrix-int8 --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton Fused GEMM SwiGLU kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'fused-gemm')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'fused-gemm') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run fused-gemm --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run fused-gemm --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Torch Inductor grouped GEMM (2Dx3D) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-grouped')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-grouped') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          GROUPED_MM_TRITON_ONLY=1 TRITON_RELAX_PROFILING_CHECK=1 triton-benchmarks run gemm-grouped --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          GROUPED_MM_TRITON_ONLY=1 TRITON_RELAX_PROFILING_CHECK=1 triton-benchmarks run gemm-grouped --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Torch Inductor grouped GEMM (3Dx3D) kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'gemm-grouped-batched')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'gemm-grouped-batched') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          GROUPED_MM_TRITON_ONLY=1 TRITON_RELAX_PROFILING_CHECK=1 triton-benchmarks run gemm-grouped-batched --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          GROUPED_MM_TRITON_ONLY=1 TRITON_RELAX_PROFILING_CHECK=1 triton-benchmarks run gemm-grouped-batched --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton FA fwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'flash_attention')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'flash_attention') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run flash_attention --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run flash_attention --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton FA FP8 fwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'flash_attention_fp8')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'flash_attention_fp8') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run flash_attention_fp8 --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run flash_attention_fp8 --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton FA bwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'flash_attention_bwd')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'flash_attention_bwd') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run flash_attention_bwd --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run flash_attention_bwd --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton batched variable-length FA fwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'batched-flash-attention')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'batched-flash-attention') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run batched-flash-attention --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run batched-flash-attention --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton FlexAttention Causal Mask fwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'flex-attention-causal')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'flex-attention-causal') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run flex-attention-causal --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run flex-attention-causal --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton FlexAttention (batch_size=4) Causal Mask fwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'flex-attention-causal-batch4')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'flex-attention-causal-batch4') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run flex-attention-causal-batch4 --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run flex-attention-causal-batch4 --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton FlexAttention Causal Mask bwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'flex-attention-causal-bwd')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'flex-attention-causal-bwd') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run flex-attention-causal-bwd --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run flex-attention-causal-bwd --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Triton FlexAttention Custom Masks fwd kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'flex-attention-custom-masks')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'flex-attention-custom-masks') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run flex-attention-custom-masks --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run flex-attention-custom-masks --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run Prefix Sums kernel benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'prefix-sums')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'prefix-sums') }}
         run: |
           source ./scripts/capture-hw-details.sh
-          triton-benchmarks run prefix-sums --reports $REPORTS --n_runs $N_RUNS --tag $TAG
+          triton-benchmarks run prefix-sums --reports $REPORTS --n_runs $N_RUNS --tag $TAG $PROVIDER_ARGS
 
       - name: Run micro benchmark
         if: ${{ steps.install.outcome == 'success' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'micro_benchmarks')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'micro_benchmarks') }}
