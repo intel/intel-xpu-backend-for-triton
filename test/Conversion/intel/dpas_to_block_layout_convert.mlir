@@ -62,8 +62,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, ttg.sha
 
     // COM: Because the values per thread of DPAS layout is contiguous. The values are stored in the SLM in vectorized way.
     // COM: Total 32 stores are generated to save the tensor of the DPAS layout to the SLM. 128*256/(4*8*16*2) = 32
-    // CHECK:           llvm.store %[[VAL_67]], %[[VAL_65]] : vector<2xf16>, !llvm.ptr<3>
-    // CHECK-COUNT-31:  llvm.store {{.*}}, {{.*}} : vector<2xf16>, !llvm.ptr<3>
+    // CHECK:           llvm.store %[[VAL_67]], %[[VAL_65]] : vector<2xi16>, !llvm.ptr<3>
+    // CHECK-COUNT-31: llvm.store {{.*}}, {{.*}} : vector<2xi16>, !llvm.ptr<3>
     // CHECK:           triton_gen.barrier {mem_fence = Local}
 
     // COM: Because the values per thread of blocked layout is contiguous. The values are loaded from the SLM in a vectorized way.
@@ -144,8 +144,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 32 : i32, ttg.sha
 
     // COM: Because the values per thread of DPAS layout is contiguous. The values are stored in the SLM in vectorized way.
     // COM: Total 32 stores are generated to save the tensor of the DPAS layout to the SLM. 128*256/(4*8*16*2) = 32
-    // CHECK:           llvm.store %[[VAL_67]], %[[VAL_65]] : vector<2xf16>, !llvm.ptr<3>
-    // CHECK-COUNT-31:  llvm.store {{.*}}, {{.*}} : vector<2xf16>, !llvm.ptr<3>
+    // CHECK:           llvm.store %[[VAL_67]], %[[VAL_65]] : vector<2xi16>, !llvm.ptr<3>
+    // CHECK-COUNT-31: llvm.store {{.*}}, {{.*}} : vector<2xi16>, !llvm.ptr<3>
     // CHECK:           triton_gen.barrier {mem_fence = Local}
 
     // COM: Because the values per thread of blocked layout is contiguous. The values are loaded from the SLM in a vectorized way.
