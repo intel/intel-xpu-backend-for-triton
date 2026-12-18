@@ -4,9 +4,12 @@ import torch
 
 import triton_kernels_benchmark as benchmark_suite
 from triton_kernels_benchmark.sglang.attention_utils import repeat_kv_heads
+from triton_kernels_benchmark.sglang.sycl_tla import import_sycl_tla
 
 from sglang.kernels.ops.attention.extend_attention import (
     extend_attention_fwd, )
+
+sycl_tla_attention = import_sycl_tla('sgl_kernel.flash_attn.flash_attn_varlen_func')
 
 VALIDATION_ATOL = 3e-2
 VALIDATION_RTOL = 3e-2
@@ -96,6 +99,40 @@ def _extended_attention_torch_ref(q_extend, k_extend, v_extend, k_buffer, v_buff
     return output
 
 
+def _extended_attention_triton_fn(params, max_len_total):  # pylint: disable=unused-argument
+    q_extend, k_extend, v_extend, o_extend = params[0]
+    k_buffer, v_buffer = params[1]
+    qo_indptr, kv_indptr, kv_indices, max_len_extend = params[2]
+    custom_mask = None
+    mask_indptr = None
+
+    def fn():
+        # The kernel writes into o_extend in place and returns None; return the output for comparison.
+        extend_attention_fwd(q_extend, k_extend, v_extend, o_extend, k_buffer, v_buffer, qo_indptr, kv_indptr,
+                             kv_indices, custom_mask, True, mask_indptr, max_len_extend, k_scale=1.0, v_scale=1.0)
+        return o_extend
+
+    return fn
+
+
+def _extended_attention_sycl_tla_fn(params, max_len_total):
+    q_extend, _, _, _ = params[0]
+    k_buffer, v_buffer = params[1]
+    qo_indptr, kv_indptr, _, max_len_extend = params[2]
+    # k_buffer holds, per sequence, the prefix keys followed by the extend keys (k_extend is a copy of the latter),
+    # so it already is the ragged KV layout of the varlen kernel. The causal mask is aligned to the bottom right,
+    # which lets every extend query see the whole prefix.
+    cu_seqlens_k = qo_indptr + kv_indptr
+    return lambda: sycl_tla_attention(q_extend, k_buffer, v_buffer, qo_indptr, cu_seqlens_k, max_len_extend,
+                                      max_len_total, causal=True)
+
+
+PROVIDER_FN_FACTORIES = {
+    'triton': _extended_attention_triton_fn,
+    'sycl-tla': _extended_attention_sycl_tla_fn,
+}
+
+
 def get_dtype(dtype_str: str):
     if dtype_str == 'bfloat16':
         return torch.bfloat16
@@ -120,6 +157,8 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
     supported_providers = {
         'triton': 'triton',
     }
+    if sycl_tla_attention is not None:
+        supported_providers['sycl-tla'] = 'sycl-tla'
     providers = benchmark_suite.filter_providers(supported_providers, providers_filter)
 
     # pylint: disable=unused-argument
@@ -143,38 +182,26 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
         dtype = get_dtype(DTYPE)
 
         params = gen_args(B, EXTEND_LEN, PREFIX_LEN, H_Q, H_KV, D, dtype, 'xpu')
-        q_extend, k_extend, v_extend, o_extend = params[0]
-        k_buffer, v_buffer = params[1]
-        qo_indptr, kv_indptr, kv_indices, max_len_extend = params[2]
-        custom_mask = None
-        mask_indptr = None
 
         quantiles = [0.5, 0.0, 1.0]
-        if provider == 'triton' and MODE == 'fwd':
-            triton_fn = lambda: extend_attention_fwd(q_extend, k_extend, v_extend, o_extend, k_buffer, v_buffer,
-                                                     qo_indptr, kv_indptr, kv_indices, custom_mask, True, mask_indptr,
-                                                     max_len_extend, k_scale=1.0, v_scale=1.0)
+        if provider in PROVIDER_FN_FACTORIES and MODE == 'fwd':
+            make_fn = PROVIDER_FN_FACTORIES[provider]
+            bench_fn = make_fn(params, PREFIX_LEN + EXTEND_LEN)
             B_val = min(B, VALIDATION_MAX_B)
             EXTEND_LEN_val = min(EXTEND_LEN, VALIDATION_MAX_EXTEND_LEN)
             PREFIX_LEN_val = min(PREFIX_LEN, VALIDATION_MAX_PREFIX_LEN)
             params_ref = gen_args(B_val, EXTEND_LEN_val, PREFIX_LEN_val, H_Q, H_KV, D, dtype, 'xpu')
-            q_extend_ref, k_extend_ref, v_extend_ref, o_extend_ref = params_ref[0]
+            q_extend_ref, k_extend_ref, v_extend_ref, _ = params_ref[0]
             k_buffer_ref, v_buffer_ref = params_ref[1]
-            qo_indptr_ref, kv_indptr_ref, kv_indices_ref, max_len_extend_ref = params_ref[2]
+            qo_indptr_ref, kv_indptr_ref, kv_indices_ref, _ = params_ref[2]
 
-            def triton_ref_fn():
-                # The kernel writes into o_extend_ref in place and returns None; return the output for comparison.
-                extend_attention_fwd(q_extend_ref, k_extend_ref, v_extend_ref, o_extend_ref, k_buffer_ref, v_buffer_ref,
-                                     qo_indptr_ref, kv_indptr_ref, kv_indices_ref, custom_mask, True, mask_indptr,
-                                     max_len_extend_ref, k_scale=1.0, v_scale=1.0)
-                return o_extend_ref
-
+            provider_ref_fn = make_fn(params_ref, PREFIX_LEN_val + EXTEND_LEN_val)
             torch_ref_fn = lambda: _extended_attention_torch_ref(q_extend_ref, k_extend_ref, v_extend_ref, k_buffer_ref,
                                                                  v_buffer_ref, qo_indptr_ref, kv_indptr_ref,
                                                                  kv_indices_ref)
-            benchmark_suite.assert_close(triton_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
-                                         err_msg='extended_attention')
-            _, min_ms, max_ms, mean, cv = benchmark_suite.do_bench(triton_fn, n_warmup=10, n_repeat=10,
+            benchmark_suite.assert_close(provider_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
+                                         err_msg=f'extended_attention {provider}')
+            _, min_ms, max_ms, mean, cv = benchmark_suite.do_bench(bench_fn, n_warmup=10, n_repeat=10,
                                                                    quantiles=quantiles)
 
         else:
