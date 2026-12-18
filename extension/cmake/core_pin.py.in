@@ -1,0 +1,4 @@
+# Generated at build time: the core this package was built against.
+CORE_COMMIT = "@TRITON_INTEL_CORE_COMMIT@"
+CORE_VERSION = "@TRITON_CORE_VERSION@"
+CORE_LIBTRITON_IDENTITY = "@TRITON_CORE_IDENTITY@"
