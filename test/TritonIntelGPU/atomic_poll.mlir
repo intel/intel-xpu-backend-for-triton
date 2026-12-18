@@ -188,6 +188,7 @@ module attributes {ttig.core_clock_rate_khz = 1000000 : i32, "ttg.num-ctas" = 1 
   tt.func @poll_single_warp_acquire(%ptr: !tt.ptr<i32>, %expected: i32) {
     // CHECK: llvm.fence syncscope("device") acquire
     // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NOT: llvm.fence syncscope("workgroup") acquire
     // CHECK-NOT: triton_gen.barrier
     // CHECK: llvm.return
     %0 = tt.atomic_poll acquire, gpu, %ptr, %expected : !tt.ptr<i32>, i32 -> i1
@@ -199,6 +200,7 @@ module attributes {ttig.core_clock_rate_khz = 1000000 : i32, "ttg.num-ctas" = 1 
     // CHECK: llvm.fence syncscope("device") acquire
     // CHECK: llvm.store %{{.*}}, %{{.*}} : i1, !llvm.ptr<3>
     // CHECK: triton_gen.barrier {mem_fence = Local}
+    // CHECK-NOT: llvm.fence syncscope("workgroup") acquire
     // CHECK-NOT: triton_gen.barrier
     // CHECK: llvm.load %{{.*}} : !llvm.ptr<3> -> i1
     // CHECK-NOT: triton_gen.barrier
