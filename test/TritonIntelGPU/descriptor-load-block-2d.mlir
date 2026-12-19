@@ -1,6 +1,28 @@
 // RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=0 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefixes=CHECK,DPAS-LAYOUT
 // RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefixes=CHECK,ALL-LAYOUT
 
+// COM: Interleaved column/row lane bits do not match 2D block IO's delivery order.
+#interleaved = #ttg.linear<{register = [[0, 8], [2, 0], [4, 0]], lane = [[0, 1], [1, 0], [0, 2], [0, 4]], warp = [], block = []}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @descriptor_load_interleaved_lanes
+  // CHECK-NOT: triton_gen.2Dblockload
+  // CHECK: triton_gen.predicated_load
+  // CHECK-NOT: triton_gen.2Dblockload
+  // CHECK: llvm.return
+  tt.func public @descriptor_load_interleaved_lanes(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<8x16xf16, #interleaved> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i32
+    %c64_i64 = arith.constant 64 : i64
+    %c1_i64 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c64], [%c64_i64, %c1_i64] : <f16>, <8x16xf16>
+    %result = tt.descriptor_load %desc[%c0, %c0] {ttig.block_io = "row_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<8x16xf16> -> tensor<8x16xf16, #interleaved>
+    tt.return %result : tensor<8x16xf16, #interleaved>
+  }
+}
+
+// -----
+
 // Test: MakeTensorDescOp lowers to LLVM struct packing and
 // DescriptorLoadOp with dot_op A encoding generates 2D block loads.
 
@@ -314,7 +336,7 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
 #linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[16, 0], [0, 0], [0, 0]], block = []}>
 module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
   // CHECK-LABEL: @descriptor_load_column_major
-  tt.func public @descriptor_load_column_major(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i64, %arg4: i32, %arg5: i32) {
+  tt.func public @descriptor_load_column_major(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i64, %arg4: i32, %arg5: i32 {tt.divisibility = 2 : i32}) {
     %c1_i64 = arith.constant 1 : i64
     // Row-major descriptor: shape [N, K], strides [K_stride, 1], block <64x32>.
     // The load produces a transposed result tensor<32x64, dot1>.
@@ -323,7 +345,7 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
     // With opsPerChan = 2, two f16 elements are packed into i32 for the transposed
     // block load, hence elem_size_in_bits = 32.
     // CHECK-COUNT-2: triton_gen.2Dblockload {{.*}} {elem_size_in_bits = 32, {{.*}}transpose = true, vnni_transform = false, cache_control = Default}
-    %bt2 = tt.descriptor_load %desc[%arg4, %arg5] {ttig.block_io = "row_major"} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #linear_t0>
+    %bt2 = tt.descriptor_load %desc[%arg4, %arg5] {ttig.block_io = "row_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #linear_t0>
     %load = tt.trans %bt2 {order = array<i32: 1, 0>} : tensor<64x32xf16, #linear_t0> -> tensor<32x64xf16, #dot1>
     tt.return
   }
@@ -366,12 +388,12 @@ module attributes {"ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32
 #linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 0], [0, 0], [0, 0]], block = []}>
 module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
   // CHECK-LABEL: @descriptor_load_column_major_one_matrix_per_load
-  tt.func public @descriptor_load_column_major_one_matrix_per_load(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i64, %arg4: i32, %arg5: i32) {
+  tt.func public @descriptor_load_column_major_one_matrix_per_load(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i64, %arg4: i32, %arg5: i32 {tt.divisibility = 2 : i32}) {
     %c1_i64 = arith.constant 1 : i64
     %desc = tt.make_tensor_descriptor %arg0, [%arg1, %arg2], [%arg3, %c1_i64] : <f16>, <32x64xf16>
     // With one_matrix_per_load, tile_height should be 16 (not doubled to 32).
     // CHECK-COUNT-8: triton_gen.2Dblockload {{.*}} {elem_size_in_bits = 32, tile_width = 8, tile_height = 16, v_blocks = 1, transpose = true, vnni_transform = false, cache_control = Default}
-    %bt4 = tt.descriptor_load %desc[%arg4, %arg5] {ttig.block_io = "row_major", ttig.one_matrix_per_load} : !tt.tensordesc<32x64xf16> -> tensor<32x64xf16, #linear_t0>
+    %bt4 = tt.descriptor_load %desc[%arg4, %arg5] {ttig.block_io = "row_major", ttig.desc_padding = 1 : i32, ttig.one_matrix_per_load} : !tt.tensordesc<32x64xf16> -> tensor<32x64xf16, #linear_t0>
     %load = tt.trans %bt4 {order = array<i32: 1, 0>} : tensor<32x64xf16, #linear_t0> -> tensor<64x32xf16, #dot1>
     tt.return
   }

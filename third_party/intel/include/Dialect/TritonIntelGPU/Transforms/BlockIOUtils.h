@@ -8,6 +8,7 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include <optional>
@@ -18,6 +19,19 @@ class ModuleStrideAnalysis;
 } // namespace mlir::triton::intel
 
 namespace mlir::triton::gpu::intel {
+
+/// Proves d64 descriptor-store base alignment before dialect conversion.
+// TODO: Move descriptor-store block I/O eligibility into a separate transform
+// pass, like descriptor loads, instead of selecting the path during lowering.
+class PackedDescriptorStoreAlignmentAnalysis {
+public:
+  PackedDescriptorStoreAlignmentAnalysis(
+      ModuleOp module, triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+  bool isAligned(triton::DescriptorStoreOp op) const;
+
+private:
+  llvm::DenseSet<Operation *> alignedStores;
+};
 
 /// Information about a 2D block I/O tile shape, computed from a LinearLayout.
 struct BlockIOTileSizeInfo {
@@ -158,7 +172,7 @@ bool isBlockIOEligible(OpTy loadOp, RankedTensorType tensorTy) {
 
 /// Return true if LowerTo2DBlockLoad would rewrite \p op to ttig.2d_block_load
 /// with result type \p tensorTy, which may differ from op.getType(). Emits no
-/// diagnostics and skips the 16-byte pitch check, which the pass reports as an
+/// diagnostics and skips the target pitch check, which the pass reports as an
 /// error, so true means "eligible", not "safe to emit" for hand-tagged IR.
 /// \p transposed: \p tensorTy is the load transposed by a tt.trans of its inner
 /// two dims.
@@ -188,14 +202,20 @@ Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
 
 /// Whether a 2D block surface supports this row pitch. Shared by
 /// MaterializeBlockPointer and LowerTo2DBlockLoad so they cannot drift.
-/// A constant pitch must be >= 64 bytes, a multiple of 16 and fit in 24 bits.
+/// A constant pitch must be >= 64 bytes, meet the target alignment and fit in
+/// 24 bits.
 /// A runtime pitch needs a stride value and a full row of >= 64 bytes.
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
-                           bool hasRuntimeStride, int64_t fullRowBytes);
+                           bool hasRuntimeStride, int64_t fullRowBytes,
+                           unsigned pitchAlignment);
 
 /// Whether the stride-one index `v` is provably a multiple of `divisor`.
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                               Value v, unsigned divisor);
+
+/// Whether a scalar or integer attribute is divisible, treating null as zero.
+bool isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
+                          triton::intel::ModuleAxisInfoAnalysis &axisInfo);
 
 /// Build `stride * elemSizeInBytes` as an i32; null for non-integer stride.
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
@@ -287,7 +307,9 @@ matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
 ///
 /// Both `ttig.block_io`-stamping in `MaterializeBlockPointer` and the rewrite
 /// in `LowerTo2DBlockLoad` must agree on this, or a load gets de-anchored
-/// without gaining a 2D block read.
+/// without gaining a 2D block read. Packed-load alignment additionally rejects
+/// a compensated d64 base or an offset X that is not representable in packed
+/// elements; those checks are in the lowering pass and in this utility.
 bool colLimitIsHWCompatible(const BoundaryMaskInfo &info,
                             triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                             unsigned elemSizeInBits);

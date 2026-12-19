@@ -1733,6 +1733,8 @@ class TritonSemantic(Generic[TensorTy]):
                                       self._str_to_fp_type(rhs_format), rhs_k_pack)
 
     def verify_scaled_shape(self, M, N, K, lhs_scale, rhs_scale, scale_factor):
+        if any(scale is not None and scale.dtype == tl.uint8 for scale in (lhs_scale, rhs_scale)):
+            assert K >= 32, f"dot_scaled with E8M0 scales requires K >= 32, got K={K}"
         if lhs_scale is not None:
             lhs_scale_shape = lhs_scale.type.shape
             assert lhs_scale_shape[-2:] == [
@@ -1771,7 +1773,6 @@ class TritonSemantic(Generic[TensorTy]):
         PACKED_A_DIM = PACKED_A * K_LHS if lhs_k_pack else K_LHS
         PACKED_B_DIM = PACKED_B * K_RHS if rhs_k_pack else K_RHS
         assert PACKED_B_DIM == PACKED_A_DIM, f"Reduction dimension should pack the same number of elements; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
-        #assert K * PACKED_B >= 64, f"scaled_dot NYI for K < 64. Got {K=}"
         B = lhs.type.shape[0] if lhs_rank == 3 else None
         K = K_LHS
         if not lhs_k_pack:
@@ -2062,12 +2063,13 @@ class TritonSemantic(Generic[TensorTy]):
         return [self._convert_elem_to_ir_value(list_like, require_i64)]
 
     def _check_tensor_descriptor_alignment_static(self, strides: List[TensorTy], elem_size: int) -> None:
-        # Reject statically-known strides that aren't 16-byte aligned per TMA requirement.
+        # TMA requires 16 bytes; backends may advertise a different pitch alignment.
         # Shared by the `tl` and `gluon` `make_tensor_descriptor` builders.
+        alignment = self.builder.codegen_fns.get("tensor_descriptor_pitch_alignment", lambda: 16)()
         for stride in strides[:-1]:
             static_stride = tl._unwrap_if_constexpr(stride)
-            if isinstance(static_stride, int) and (static_stride * elem_size) % 16 != 0:
-                raise ValueError(f"Tensor descriptor strides must be 16-byte aligned, but got a stride of "
+            if isinstance(static_stride, int) and (static_stride * elem_size) % alignment != 0:
+                raise ValueError(f"Tensor descriptor strides must be {alignment}-byte aligned, but got a stride of "
                                  f"{static_stride} * {elem_size} = {static_stride * elem_size} bytes")
 
     def _iisan_check_tensor_descriptor_alignment(self, base: TensorTy, strides: List[TensorTy], elem_size: int,

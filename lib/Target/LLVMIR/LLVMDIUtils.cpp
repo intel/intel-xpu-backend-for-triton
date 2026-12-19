@@ -29,6 +29,12 @@ LLVM::DITypeAttr LLVMDIUtils::convertType(MLIRContext *context,
                                       mlir::StringAttr::get(context, "half"),
                                       type.getIntOrFloatBitWidth(),
                                       llvm::dwarf::DW_ATE_float);
+  } else if (type.isBF16()) {
+    // Debuggers tell bfloat16 from IEEE half by this name (clang emits it too).
+    return LLVM::DIBasicTypeAttr::get(context, llvm::dwarf::DW_TAG_base_type,
+                                      mlir::StringAttr::get(context, "__bf16"),
+                                      type.getIntOrFloatBitWidth(),
+                                      llvm::dwarf::DW_ATE_float);
   } else if (type.isF32()) {
     return LLVM::DIBasicTypeAttr::get(context, llvm::dwarf::DW_TAG_base_type,
                                       mlir::StringAttr::get(context, "float"),

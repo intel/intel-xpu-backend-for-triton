@@ -232,6 +232,13 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.chained_dot_kind";
     }
 
+    /// Get the name of the attribute AccelerateMatmul uses to mark the
+    /// tt.dot_scaled ops it lowers as emulated bf16/fp16 x mxfp4 dots, so that
+    /// whether to transpose them and whether to emulate them is decided once.
+    static constexpr llvm::StringRef getEmulatedMixedFp4AttrName() {
+      return "ttig.emulated_mixed_fp4";
+    }
+
     /// Get the name of the attribute used to propagate the padding option
     /// from MakeTensorDescOp to descriptor load/store operations.
     static constexpr llvm::StringRef getDescPaddingAttrName() {
@@ -262,6 +269,15 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.grf_register_size";
     }
 
+    /// Get the name of the attribute holding the GRF count the register
+    /// pressure budget of a "default" or "auto" kernel assumes: the largest
+    /// count with as many hardware threads per EU as 128 GRF (192 on CRI, 128
+    /// elsewhere). Absent when unknown (e.g. a hand-written test module), in which case
+    /// 128 applies.
+    static constexpr llvm::StringRef getDefaultGRFCountAttrName() {
+      return "ttig.default_grf_count";
+    }
+
     /// Get the name of the attribute conveying the HW base-address alignment
     /// requirement (in bytes) for 2D block IO operations. MaterializeBlockPointer
     /// guarantees a 4-byte aligned base, so when this value is <= 4 the base
@@ -270,6 +286,11 @@ def TritonIntelGPU_Dialect : Dialect {
     /// on BMG) the base address is compensated.
     static constexpr llvm::StringRef get2DBlockIOBaseAlignmentAttrName() {
       return "ttig.2d_block_io_base_alignment";
+    }
+
+    /// Surface-pitch alignment in bytes: 4 on Xe3p, 16 on older targets.
+    static constexpr llvm::StringRef get2DBlockIOPitchAlignmentAttrName() {
+      return "ttig.2d_block_io_pitch_alignment";
     }
   }];
 

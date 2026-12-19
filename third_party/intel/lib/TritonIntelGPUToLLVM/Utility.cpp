@@ -276,7 +276,8 @@ namespace mlir::triton::intel {
 Value convertWithFunctionCall(TritonLLVMIRRewriter &rewriter, Value value,
                               StringRef baseName, Type inType, Type outType,
                               StringRef hasAttrName) {
-  auto op = value.getDefiningOp();
+  // `value` may be a block argument, which has no defining op.
+  Operation *op = rewriter.getInsertionBlock()->getParentOp();
   if (!gpu::intel::hasSpirvTargetArch(op))
     return {};
   if (!hasAttrName.empty() &&

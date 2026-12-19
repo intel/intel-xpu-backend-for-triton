@@ -1796,17 +1796,18 @@ TEST_F(MatchStoreBoundaryClampTest, KillSwitchRefused) {
 // The runtime cases are not reachable from lit: a runtime row stride does not
 // pass MaterializeBlockPointer's alignment check there.
 TEST(IsBlockPitchSupportedTest, ConstantPitch) {
-  EXPECT_TRUE(isBlockPitchSupported(64, false, 0));
-  EXPECT_TRUE(isBlockPitchSupported(int64_t(1) << 24, false, 0));
-  EXPECT_FALSE(isBlockPitchSupported(32, false, 1024)); // < 64
-  EXPECT_FALSE(isBlockPitchSupported(72, false, 1024)); // not 16-aligned
-  EXPECT_FALSE(isBlockPitchSupported((int64_t(1) << 24) + 16, false, 1024));
+  EXPECT_TRUE(isBlockPitchSupported(64, false, 0, 16));
+  EXPECT_TRUE(isBlockPitchSupported(int64_t(1) << 24, false, 0, 16));
+  EXPECT_FALSE(isBlockPitchSupported(32, false, 1024, 16)); // < 64
+  EXPECT_FALSE(isBlockPitchSupported(72, false, 1024, 16)); // not 16-aligned
+  EXPECT_FALSE(isBlockPitchSupported((int64_t(1) << 24) + 16, false, 1024, 16));
 }
 
 TEST(IsBlockPitchSupportedTest, RuntimePitch) {
-  EXPECT_TRUE(isBlockPitchSupported(std::nullopt, true, 64));
-  EXPECT_FALSE(isBlockPitchSupported(std::nullopt, true, 32));   // narrow row
-  EXPECT_FALSE(isBlockPitchSupported(std::nullopt, false, 128)); // no stride
+  EXPECT_TRUE(isBlockPitchSupported(std::nullopt, true, 64, 16));
+  EXPECT_FALSE(isBlockPitchSupported(std::nullopt, true, 32, 16)); // narrow row
+  EXPECT_FALSE(
+      isBlockPitchSupported(std::nullopt, false, 128, 16)); // no stride
 }
 
 // The v_blocks limit shared by getBlockIOLoadTileSize and the
@@ -1823,6 +1824,15 @@ TEST(Max2DBlockLoadVBlocksTest, Limits) {
   // At most 2 blocks of 32-bit and 1 block of 64-bit elements.
   EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(32, 4), 2u);
   EXPECT_EQ(TritonGEN::getMax2DBlockLoadVBlocks(64, 4), 1u);
+}
+
+TEST(IsBlockPitchSupportedTest, Xe3pPitch) {
+  EXPECT_TRUE(isBlockPitchSupported(72, false, 0, 4));
+  EXPECT_TRUE(isBlockPitchSupported(5080, false, 0, 4));
+  EXPECT_FALSE(isBlockPitchSupported(5080, false, 0, 16));
+  EXPECT_FALSE(isBlockPitchSupported(70, false, 0, 4));
+  EXPECT_FALSE(isBlockPitchSupported(60, false, 0, 4));
+  EXPECT_FALSE(isBlockPitchSupported((int64_t(1) << 24) + 4, false, 0, 4));
 }
 
 } // namespace
