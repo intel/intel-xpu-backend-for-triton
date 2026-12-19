@@ -102,16 +102,17 @@ bool isAccepted(Operation *op) {
          llvm::all_of(op->getResultTypes(), isCompatible);
 }
 
-// The encoding giving `load` the width `maxWidth`, capped as Coalesce caps a
-// load, or null if it is not wider.
-ttg::BlockedEncodingAttr getWidenedEncoding(tt::LoadOp load, unsigned maxWidth,
+// The encoding giving the load `op` of type `type` the width `maxWidth`, capped
+// as Coalesce caps a pointer load, or null if it is not wider.
+ttg::BlockedEncodingAttr getWidenedEncoding(Operation *op,
+                                            RankedTensorType type,
+                                            unsigned maxWidth,
                                             int threadsPerWarp) {
-  auto type = cast<RankedTensorType>(load.getType());
   unsigned width = getVectorWidth(type);
   auto enc = cast<ttg::BlockedEncodingAttr>(type.getEncoding());
   ArrayRef<unsigned> order = enc.getOrder();
   SmallVector<int64_t> shapePerCTA = ttg::getShapePerCTA(type);
-  int numWarps = ttg::lookupNumWarps(load);
+  int numWarps = ttg::lookupNumWarps(op);
   int numElems = product<int64_t>(shapePerCTA);
   int numThreads = numWarps * threadsPerWarp;
   unsigned perThread = std::min<int64_t>(maxWidth, shapePerCTA[order[0]]);
@@ -119,10 +120,10 @@ ttg::BlockedEncodingAttr getWidenedEncoding(tt::LoadOp load, unsigned maxWidth,
   if (perThread <= width)
     return nullptr;
 
-  LDBG("widening " << load << ": " << width << " -> " << perThread);
+  LDBG("widening " << *op << ": " << width << " -> " << perThread);
   SmallVector<unsigned> sizePerThread(type.getRank(), 1);
   sizePerThread[order[0]] = perThread;
-  return ttg::BlockedEncodingAttr::get(load.getContext(), type.getShape(),
+  return ttg::BlockedEncodingAttr::get(op->getContext(), type.getShape(),
                                        sizePerThread, order, numWarps,
                                        threadsPerWarp, enc.getCGALayout());
 }
@@ -160,7 +161,7 @@ void collectRewrites(
     return;
 
   // Each candidate, indexed by origin, with the widest width related to it.
-  SmallVector<std::pair<tt::LoadOp, unsigned>> candidates;
+  SmallVector<std::pair<Operation *, unsigned>> candidates;
   DenseMap<Value, Provenance> provenance;
   auto relate = [&](ArrayRef<unsigned> origins, unsigned width) {
     for (unsigned origin : origins)
@@ -183,8 +184,16 @@ void collectRewrites(
       prov.origins.push_back(candidates.size());
       candidates.emplace_back(load, 0);
     } else if (isa<tt::DescriptorLoadOp>(op)) {
-      if (RankedTensorType type = getContributorType(op))
+      if (RankedTensorType type = getContributorType(op)) {
         prov.width = getVectorWidth(type);
+        // Coalesce gives each descriptor op its own width, so a bf16 load and
+        // the wider fp8 store it feeds get different layouts. Unlike a pointer
+        // load it has no 128-bit limit, since Coalesce gives it up to 128 bits.
+        if (maxWidths.lookup(getKey(type)) > prov.width) {
+          prov.origins.push_back(candidates.size());
+          candidates.emplace_back(op, 0);
+        }
+      }
     } else if (isAccepted(op)) {
       for (Value operand : op->getOperands())
         if (auto it = provenance.find(operand); it != provenance.end())
@@ -204,9 +213,12 @@ void collectRewrites(
   if (walk.wasInterrupted())
     return;
 
-  for (auto [load, maxWidth] : candidates)
-    if (Attribute newEnc = getWidenedEncoding(load, maxWidth, threadsPerWarp))
+  for (auto [load, maxWidth] : candidates) {
+    auto type = cast<RankedTensorType>(load->getResult(0).getType());
+    if (Attribute newEnc =
+            getWidenedEncoding(load, type, maxWidth, threadsPerWarp))
       rewrites.emplace_back(load, newEnc);
+  }
 }
 
 struct TritonIntelGPUShareDescriptorVectorWidthPass
