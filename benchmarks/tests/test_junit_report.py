@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import weakref
 import xml.etree.ElementTree as ET
 from typing import List
 
@@ -17,17 +18,20 @@ class FakeConfig:
 
     describe_metadata_only = False
     long_report_group = None
+    run_time = 0.5
 
-    def __init__(self, key: str, fail: bool = False, message: str = FAILURE_MESSAGE):
+    def __init__(self, key: str, fail: bool = False, message: str = FAILURE_MESSAGE, broken: str = ""):
         self.key = key
         self.fail = fail
         self.message = message
-        self.run_time = 0.5
+        self.broken = broken
         self.run_summary_df_list = [pd.DataFrame({"value": [1.0]})]
         self.run_summary_detailed_df_list = self.run_summary_df_list
         self.reports_built = False
 
     def __str__(self) -> str:
+        if self.broken == "str":
+            raise ImportError(f"optional dependency of {self.key} is missing")
         return f"Config: {self.key}"
 
     def run(self, _args) -> FakeConfig:
@@ -36,6 +40,8 @@ class FakeConfig:
         return self
 
     def build_report(self, *_args, **_kwargs) -> None:
+        if self.broken == "build_report":
+            raise KeyError(f"no hardware details for {self.key}")
         self.reports_built = True
 
 
@@ -65,7 +71,7 @@ def test_junit_report_records_one_failing_config(tmp_path):
     suite, cases = _read_junit(tmp_path)
     assert (suite.get("tests"), suite.get("failures")) == ("2", "1")
     assert cases["softmax"].find("failure") is None
-    assert cases["gemm"].find("failure").get("message") == f"{FAILURE_MESSAGE} in gemm"
+    assert cases["gemm"].find("failure").get("message") == f"RuntimeError: {FAILURE_MESSAGE} in gemm"
     assert passing.reports_built
     assert not failing.reports_built
 
@@ -84,9 +90,81 @@ def test_junit_report_stays_well_formed_with_control_characters(tmp_path):
         _run([FakeConfig("gemm", fail=True, message="\x1b[31mred\x00 text")], tmp_path)
 
     _, cases = _read_junit(tmp_path)
-    assert cases["gemm"].find("failure").get("message") == "?[31mred? text in gemm"
+    assert cases["gemm"].find("failure").get("message") == "RuntimeError: ?[31mred? text in gemm"
 
 
 def test_failing_config_raises_without_junit_report():
     with pytest.raises(RuntimeError, match="gemm"):
         BenchmarkConfigs(configs=[FakeConfig("gemm", fail=True), FakeConfig("softmax")], junit_report=False).run()
+
+
+def test_junit_report_escapes_config_keys(tmp_path):
+    with pytest.raises(RuntimeError):
+        _run([FakeConfig("matmul&bias"), FakeConfig('gemm<"x">', fail=True)], tmp_path)
+
+    _, cases = _read_junit(tmp_path)
+    assert set(cases) == {"matmul&bias", 'gemm<"x">'}
+
+
+def test_junit_report_records_a_report_building_error(tmp_path):
+    configs = [FakeConfig("report", broken="build_report"), FakeConfig("ok")]
+
+    with pytest.raises(RuntimeError, match="report"):
+        _run(configs, tmp_path)
+
+    suite, cases = _read_junit(tmp_path)
+    assert (suite.get("tests"), suite.get("failures")) == ("2", "1")
+    assert cases["report"].find("failure").get("message") == "KeyError: 'no hardware details for report'"
+    assert cases["ok"].find("failure") is None
+
+
+def test_unresolvable_config_still_aborts_the_run(tmp_path):
+    with pytest.raises(ImportError, match="describe"):
+        _run([FakeConfig("describe", broken="str"), FakeConfig("ok")], tmp_path)
+
+
+def test_junit_report_creates_missing_reports_dir(tmp_path):
+    reports_dir = tmp_path / "not" / "created" / "yet"
+
+    with pytest.raises(RuntimeError, match="gemm"):
+        _run([FakeConfig("gemm", fail=True)], reports_dir)
+
+    assert _read_junit(reports_dir)[0].get("failures") == "1"
+
+
+def test_failed_config_does_not_keep_its_locals_alive(tmp_path):
+    held = []
+
+    class Holder:
+        pass
+
+    class FailingConfig(FakeConfig):
+
+        def run(self, _args):
+            local_tensor = Holder()
+            held.append(weakref.ref(local_tensor))
+            raise RuntimeError("out of memory")
+
+    class NextConfig(FakeConfig):
+        local_was_alive = None
+
+        def run(self, _args):
+            NextConfig.local_was_alive = held[0]() is not None
+            return self
+
+    with pytest.raises(RuntimeError):
+        _run([FailingConfig("first"), NextConfig("second")], tmp_path)
+
+    assert NextConfig.local_was_alive is False
+
+
+def test_every_failure_is_printed_with_its_traceback(tmp_path, capsys):
+    configs = [FakeConfig("first", fail=True, message="boom one"), FakeConfig("second", fail=True, message="boom two")]
+
+    with pytest.raises(RuntimeError):
+        BenchmarkConfigs(configs=configs, reports=str(tmp_path), junit_report=True, json_output=True).run()
+
+    err = capsys.readouterr().err
+    assert "boom one in first" in err
+    assert "boom two in second" in err
+    assert "Traceback" in err
