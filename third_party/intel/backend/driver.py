@@ -1141,7 +1141,7 @@ class XPUDriver(DriverBase):
         grf_mode = self._benchmark_state.flush_grf_mode
         # Both zero fills below (`zero_()` and the Triton zero-fill kernel) can make some kernels time up to about twice
         # as fast as with a rotating buffer pool. On Arc B580 and B70 this was measured after `zero_()`; the Triton zero
-        # fill gave the same ratios on the B70 (see issue 8967).
+        # fill gave the same ratios on the B70 (see issue #8967).
         if grf_mode == "default" or _has_launch_hooks():
             # A launch hook (for example the profiler) would treat the flush kernel as a kernel of the user.
             cache.zero_()
