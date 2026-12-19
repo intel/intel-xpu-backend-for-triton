@@ -1,4 +1,5 @@
 import contextlib
+from pathlib import Path
 import types
 
 import pytest
@@ -28,11 +29,13 @@ def test_failing_kernel_does_not_leave_the_proton_session_open(monkeypatch):
     assert [event[0] for event in events] == ["start", "finalize"]
 
 
-def _install_fake_proton(monkeypatch, finalize_error=None):
+def _install_fake_proton(monkeypatch, finalize_error=None, writes_profile=False):
     events = []
 
     def finalize():
         events.append(("finalize", None))
+        if writes_profile:
+            Path(f"{events[0][1]}.hatchet").write_text("[]", encoding="utf-8")
         if finalize_error is not None:
             raise finalize_error
 
@@ -73,3 +76,27 @@ def test_each_call_uses_its_own_proton_session_name(monkeypatch):
 
     names = [name for kind, name in events if kind == "start"]
     assert len(set(names)) == 2
+
+
+@pytest.mark.parametrize("finalize_error", [None, OSError("dump failed")])
+def test_failing_kernel_leaves_no_profile_file_behind(monkeypatch, tmp_path, finalize_error):
+    monkeypatch.chdir(tmp_path)
+    _install_fake_proton(monkeypatch, finalize_error=finalize_error, writes_profile=True)
+
+    with pytest.raises(RuntimeError, match="kernel failed"):
+        benchmark_testing.do_bench_proton(_failing_kernel(), n_warmup=0, n_repeat=3, device="cpu")
+
+    assert not list(tmp_path.glob("*.hatchet"))
+
+
+def test_profile_cleanup_error_does_not_replace_the_kernel_error(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _install_fake_proton(monkeypatch, writes_profile=True)
+
+    def failing_remove(_path):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(benchmark_testing.os, "remove", failing_remove)
+
+    with pytest.raises(RuntimeError, match="kernel failed"):
+        benchmark_testing.do_bench_proton(_failing_kernel(), n_warmup=0, n_repeat=3, device="cpu")

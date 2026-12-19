@@ -14,6 +14,7 @@ import functools
 import json
 
 import argparse
+import contextlib
 import datetime
 import os
 import time
@@ -329,6 +330,7 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
     # The counter keeps a session left behind by a failed finalize from being reactivated by the next call.
     profile_name = f"proton-{os.getpid()}-{next(_PROTON_SESSION_COUNTER)}"
     proton.start(profile_name)
+    hatchet_path = f"./{profile_name}.hatchet"
     try:
         # Benchmark
         for idx in range(n_repeat):
@@ -353,9 +355,10 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
             proton.finalize()
         except Exception:  # pylint: disable=broad-exception-caught
             traceback.print_exc()
+        with contextlib.suppress(OSError):
+            os.remove(hatchet_path)
         raise
     proton.finalize()
-    hatchet_path = f"./{profile_name}.hatchet"
     with open(hatchet_path, encoding="utf-8") as f:
         data = json.load(f)
     os.remove(hatchet_path)
