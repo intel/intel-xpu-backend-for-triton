@@ -112,7 +112,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // SCAN-ON-NEXT: [[INCLUSIVE:%.*]] = llvm.mlir.constant(1 : i32) : i32
     // SCAN-ON-NEXT: [[WARPTOTAL:%.*]] = llvm.call spir_funccc @_Z27__spirv_GroupNonUniformIAddiij([[SUBGROUP]], [[INCLUSIVE]], %{{.*}}) {{.*}} : (i32, i32, i32) -> i32
     // SCAN-ON:      llvm.store [[WARPTOTAL]], %{{.*}} : i32, !llvm.ptr<3>
-    // SCAN-ON:      llvm.call spir_funccc @_Z7barrierj
+    // SCAN-ON:      triton_gen.barrier {mem_fence = Local}
     // SCAN-ON:      llvm.load %{{.*}} : !llvm.ptr<3> -> i32
     %g = "tt.scan" (%f) ({
     ^bb0(%a: i32, %b: i32):
@@ -446,10 +446,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK:     llvm.call spir_funccc @_Z20sub_group_shuffle_upfj
     // CHECK-NOT: sub_group_shuffle_xor
     // CHECK-NOT: @_Z17sub_group_shufflefj
-    // CHECK:     llvm.call spir_funccc @_Z7barrierj
+    // CHECK:     triton_gen.barrier {mem_fence = Local}
     // CHECK-NOT: sub_group_shuffle_xor
     // CHECK-NOT: @_Z17sub_group_shufflefj
-    // CHECK-NOT: @_Z7barrierj
+    // CHECK-NOT: triton_gen.barrier
     %g = "tt.scan" (%f) ({
     ^bb0(%a: f32, %b: f32):
       %r = arith.addf %a, %b : f32
