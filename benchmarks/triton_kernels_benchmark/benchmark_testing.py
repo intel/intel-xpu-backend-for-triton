@@ -324,24 +324,27 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
     # don't clobber each other's ./proton.hatchet output.
     profile_name = f"proton-{os.getpid()}"
     proton.start(profile_name)
-    # Benchmark
-    for idx in range(n_repeat):
-        # we don't want `fn` to accumulate gradient values
-        # if it contains a backward pass. So we clear the
-        # provided gradients
-        if grad_to_none is not None:
-            for x in grad_to_none:
-                x.grad = None
-        # we clear the L2 cache before each run
-        cache.zero_()
-        if sync_submitting:
-            synchronize()
-        # record time of `fn`
-        with proton.scope(f"__profile_kernel_of_func{idx}"):
-            fn()
-    # Record clocks
-    synchronize()
-    proton.finalize()
+    try:
+        # Benchmark
+        for idx in range(n_repeat):
+            # we don't want `fn` to accumulate gradient values
+            # if it contains a backward pass. So we clear the
+            # provided gradients
+            if grad_to_none is not None:
+                for x in grad_to_none:
+                    x.grad = None
+            # we clear the L2 cache before each run
+            cache.zero_()
+            if sync_submitting:
+                synchronize()
+            # record time of `fn`
+            with proton.scope(f"__profile_kernel_of_func{idx}"):
+                fn()
+        # Record clocks
+        synchronize()
+    finally:
+        # A failing `fn` must not leave the session open for the next benchmark that reuses the same name
+        proton.finalize()
     hatchet_path = f"./{profile_name}.hatchet"
     with open(hatchet_path, encoding="utf-8") as f:
         data = json.load(f)
