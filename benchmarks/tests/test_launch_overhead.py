@@ -3,6 +3,7 @@ import json
 
 import pandas as pd
 
+import transform_results
 from benchmark_helpers import make_cfg, template_for
 from triton_kernels_benchmark import launch_overhead_benchmark
 from triton_kernels_benchmark.benchmark_shapes_parser import ShapePatternParser
@@ -34,7 +35,7 @@ def _run_with_results(key: str, csv: str, tmp_path, monkeypatch) -> pd.DataFrame
     configs.run()
     report = pd.read_csv(tmp_path / f"{template_for(key).report_name}-report.csv")
     assert set(report["benchmark_group"]) == {"overhead"}
-    assert set(report["compiler"]) == {"triton"}
+    assert set(report["compiler"]) == {transform_results.resolve_compiler("triton")}
     return report
 
 
