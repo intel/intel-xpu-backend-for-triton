@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 import weakref
 import xml.etree.ElementTree as ET
@@ -168,3 +169,89 @@ def test_every_failure_is_printed_with_its_traceback(tmp_path, capsys):
     assert "boom one in first" in err
     assert "boom two in second" in err
     assert "Traceback" in err
+
+
+def test_junit_message_includes_the_exception_chain(tmp_path):
+
+    class NestedFailureConfig(FakeConfig):
+
+        def run(self, _args):
+            try:
+                raise ValueError("unsupported operation in the inner kernel")
+            except ValueError as inner:
+                raise RuntimeError("compilation failed at the call site") from inner
+
+    with pytest.raises(RuntimeError):
+        _run([NestedFailureConfig("gemm")], tmp_path)
+
+    message = _read_junit(tmp_path)[1]["gemm"].find("failure").get("message")
+    assert message.startswith("RuntimeError: compilation failed at the call site")
+    assert "ValueError: unsupported operation in the inner kernel" in message
+
+
+def test_chained_exception_frames_are_released_without_garbage_collection(tmp_path):
+
+    class Holder:
+        pass
+
+    held = []
+
+    def inner_kernel():
+        local_tensor = Holder()
+        held.append(weakref.ref(local_tensor))
+        try:
+            raise ValueError("inner")
+        except ValueError as error:
+            # keeps a reference cycle: frame -> error -> traceback -> frame
+            local_error = error
+            raise ValueError("inner again") from local_error
+
+    class ChainedFailureConfig(FakeConfig):
+
+        def run(self, _args):
+            try:
+                inner_kernel()
+            except ValueError as inner:
+                raise RuntimeError("outer") from inner
+
+    class NextConfig(FakeConfig):
+        local_was_alive = None
+
+        def run(self, _args):
+            NextConfig.local_was_alive = held[0]() is not None
+            return self
+
+    gc.disable()
+    try:
+        with pytest.raises(RuntimeError):
+            _run([ChainedFailureConfig("first"), NextConfig("second")], tmp_path)
+    finally:
+        gc.enable()
+
+    assert NextConfig.local_was_alive is False
+
+
+def test_junit_message_follows_the_implicit_context_unless_suppressed(tmp_path):
+
+    class ImplicitContextConfig(FakeConfig):
+
+        def run(self, _args):
+            try:
+                raise ValueError("first error")
+            except ValueError:
+                raise RuntimeError("raised while handling")  # pylint: disable=raise-missing-from
+
+    class SuppressedContextConfig(FakeConfig):
+
+        def run(self, _args):
+            try:
+                raise ValueError("hidden error")
+            except ValueError:
+                raise RuntimeError("context suppressed") from None
+
+    with pytest.raises(RuntimeError):
+        _run([ImplicitContextConfig("implicit"), SuppressedContextConfig("suppressed")], tmp_path)
+
+    testcases = _read_junit(tmp_path)[1]
+    assert "ValueError: first error" in testcases["implicit"].find("failure").get("message")
+    assert "hidden error" not in testcases["suppressed"].find("failure").get("message")

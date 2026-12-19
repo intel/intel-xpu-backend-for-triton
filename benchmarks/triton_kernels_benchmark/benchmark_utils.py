@@ -31,6 +31,34 @@ from triton_benchmarks_validate import validate_cpp_extensions
 _XML_INVALID_CHARS = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
 
 
+def _describe_exception(error: BaseException) -> str:
+    """`Type: message` for the error and each exception it was raised from or during (a nested @triton.jit
+    failure reports only the call site in the outer error)."""
+    lines = []
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        lines.append(f"{type(error).__name__}: {error}")
+        if error.__cause__ is not None:
+            error = error.__cause__
+        else:
+            error = None if error.__suppress_context__ else error.__context__
+    return "\ncaused by ".join(lines)
+
+
+def _clear_frames(error: BaseException) -> None:
+    """Drop the locals (e.g. GPU tensors) of every frame kept alive by the error and its chain."""
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        pending.extend((current.__cause__, current.__context__))
+
+
 def _xml_attribute(value: object) -> str:
     return quoteattr(_XML_INVALID_CHARS.sub("?", str(value)))
 
@@ -128,10 +156,9 @@ class BenchmarkConfigs(MarkArgs):
             except Exception as error:  # pylint: disable=broad-exception-caught
                 traceback.print_exc()
                 # Drop the frames' locals (e.g. GPU tensors) so the next config does not run out of memory
-                traceback.clear_frames(error.__traceback__)
-                failures.append(
-                    _ConfigFailure(config.key,
-                                   time.perf_counter() - config_start_t, f"{type(error).__name__}: {error}"))
+                description = _describe_exception(error)
+                _clear_frames(error)
+                failures.append(_ConfigFailure(config.key, time.perf_counter() - config_start_t, description))
                 continue
             run_results.append(run_result)
         if self.collect_only:
