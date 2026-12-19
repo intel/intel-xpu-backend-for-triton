@@ -1141,6 +1141,8 @@ class XPUDriver(DriverBase):
         grf_mode = self._benchmark_state.flush_grf_mode
         if grf_mode == "default" or _has_launch_hooks():
             # A launch hook (for example the profiler) would treat the flush kernel as a kernel of the user.
+            # On Arc B580 and B70, some kernels timed after zero_() ran up to about twice as fast as with a rotating
+            # buffer pool (see issue 8967).
             cache.zero_()
         else:
             block = 1024
