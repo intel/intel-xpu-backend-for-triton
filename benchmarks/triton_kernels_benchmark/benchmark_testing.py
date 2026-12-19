@@ -17,6 +17,7 @@ import argparse
 import datetime
 import os
 import time
+import traceback
 from pathlib import Path
 import warnings
 
@@ -272,6 +273,9 @@ def do_bench_upstream_pytorch_profiler(fn, n_warmup=25, n_repeat=100, grad_to_no
     return _summarize_statistics(times, quantiles, return_mode)
 
 
+_PROTON_SESSION_COUNTER = itertools.count()
+
+
 def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=None, return_mode="mean", device=DEVICE,
                     sync_submitting=True, time_warmup=True, benchmark_label=None, max_iters=1500):
     """
@@ -322,7 +326,8 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
 
     # Use a pid-suffixed profile name so parallel workers (e.g. pytest-xdist)
     # don't clobber each other's ./proton.hatchet output.
-    profile_name = f"proton-{os.getpid()}"
+    # The counter keeps a session left behind by a failed finalize from being reactivated by the next call.
+    profile_name = f"proton-{os.getpid()}-{next(_PROTON_SESSION_COUNTER)}"
     proton.start(profile_name)
     try:
         # Benchmark
@@ -342,9 +347,14 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
                 fn()
         # Record clocks
         synchronize()
-    finally:
-        # A failing `fn` must not leave the session open for the next benchmark that reuses the same name
-        proton.finalize()
+    except BaseException:
+        # Close the session, but let a failing finalize not hide the error of `fn`
+        try:
+            proton.finalize()
+        except Exception:  # pylint: disable=broad-exception-caught
+            traceback.print_exc()
+        raise
+    proton.finalize()
     hatchet_path = f"./{profile_name}.hatchet"
     with open(hatchet_path, encoding="utf-8") as f:
         data = json.load(f)
