@@ -1296,3 +1296,23 @@ def test_issue8970(device):
     o = torch.empty(128, 1, 3, 3, dtype=torch.float32, device=device)
     conv2d_bwd_weight_kernel[(1, 1, 128)](xd, dyd, o, num_warps=8, num_stages=1)
     torch.testing.assert_close(o.cpu(), ref, rtol=1e-3, atol=3e-4)
+
+
+def test_issue9238(device):
+    # A loop-carried value reshaped around a tl.dot + tl.max used to be carried in two layouts, and the lowering to
+    # LLVM failed with `builtin.unrealized_conversion_cast` left in the module.
+    @triton.jit
+    def kernel(out_ptr):
+        q = tl.full([16, 16], 1.0, dtype=tl.float32)
+        k = tl.full([16, 16], 1.0, dtype=tl.float32)
+        m_i = tl.full([1, 16], float("-inf"), dtype=tl.float32)
+        for _ in tl.range(0, 2):
+            qk = tl.reshape(tl.dot(q, k), [1, 16, 16])
+            m_ij_keepdim = tl.maximum(m_i[:, :, None], tl.reshape(tl.max(qk, 2), [1, 16, 1]))
+            m_i = tl.reshape(m_ij_keepdim, [1, 16])
+        tl.store(out_ptr + tl.arange(0, 16), tl.reshape(m_i, [16]))
+
+    out = torch.empty((16, ), dtype=torch.float32, device=device)
+    kernel[(1, )](out)
+
+    torch.testing.assert_close(out.cpu(), torch.full((16, ), 16.0))
