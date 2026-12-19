@@ -9,7 +9,9 @@ import time
 import datetime
 
 import os
+import re
 import socket
+from xml.sax.saxutils import quoteattr
 
 import pandas as pd
 
@@ -23,6 +25,16 @@ from triton_kernels_benchmark.benchmark_testing import (
 from triton_kernels_benchmark.benchmark_shapes_parser import ShapePatternParser
 from triton_kernels_benchmark.configs.benchmark_config_templates import CONFIGS
 from triton_benchmarks_validate import validate_cpp_extensions
+
+# Characters outside the XML 1.0 character set (e.g. the ESC of a colored traceback) make the report unparsable.
+_XML_INVALID_CHARS = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+@dataclass
+class _ConfigFailure:
+    key: str
+    run_time: float
+    error: Exception
 
 
 @dataclass
@@ -41,17 +53,22 @@ class BenchmarkConfigs(MarkArgs):
 
     def run(self):
 
-        def _junit_report(run_results: List[BenchmarkConfigRunResult]) -> str:
+        def _junit_report(run_results: List[BenchmarkConfigRunResult], failures: List[_ConfigFailure]) -> str:
             report_header = (
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                 "<testsuites>\n"
-                f"  <testsuite name=\"triton-benchmarks\" errors=\"0\" failures=\"0\" skipped=\"0\" tests=\"{len(run_results)}\" "
+                f"  <testsuite name=\"triton-benchmarks\" errors=\"0\" failures=\"{len(failures)}\" skipped=\"0\" "
+                f"tests=\"{len(run_results) + len(failures)}\" "
                 f"time=\"1\" timestamp=\"{datetime.datetime.now().astimezone().isoformat()}\" hostname=\"{socket.gethostname()}\">\n"
             )
             test_items = []
             for run_result in run_results:
                 test_items.append(
                     f"<testcase classname=\"\" name=\"{run_result.key}\" time=\"{run_result.run_time}\" />\n")
+            for failure in failures:
+                message = quoteattr(_XML_INVALID_CHARS.sub("?", str(failure.error)))
+                test_items.append(f"<testcase classname=\"\" name=\"{failure.key}\" time=\"{failure.run_time}\">"
+                                  f"<failure message={message} /></testcase>\n")
             report_footer = ("  </testsuite>\n"
                              "</testsuites>\n")
             return report_header + "".join(test_items) + report_footer
@@ -68,8 +85,8 @@ class BenchmarkConfigs(MarkArgs):
                 print(obj)
 
         run_results = []
+        failures: List[_ConfigFailure] = []
         start_t = time.perf_counter()
-        run_results = []
         for config in self.configs:
             if self.collect_only and config.describe_metadata_only:
                 # Fall back to metadata only when the optional dependency (e.g. vLLM,
@@ -88,7 +105,13 @@ class BenchmarkConfigs(MarkArgs):
             if self.collect_only:
                 continue
             _json_print(f"Running {config.key}")
-            run_result = config.run(self)
+            config_start_t = time.perf_counter()
+            try:
+                run_result = config.run(self)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                _json_print(f"Failed {config.key}: {error}")
+                failures.append(_ConfigFailure(config.key, time.perf_counter() - config_start_t, error))
+                continue
             # Pretty print run results table
             pd.set_option("display.float_format", "{:.2f}".format)  # pylint: disable=consider-using-f-string
             run_summaries_df_list = (run_result.run_summary_detailed_df_list
@@ -105,9 +128,12 @@ class BenchmarkConfigs(MarkArgs):
             return
         if self.junit_report and self.reports:
             with open(os.path.join(self.reports, "triton-benchmarks.xml"), "w", encoding="utf-8") as junit_rep_file:
-                junit_rep_file.write(_junit_report(run_results))
+                junit_rep_file.write(_junit_report(run_results, failures))
         end_t = time.perf_counter()
         _json_print(f"Total run time including overhead: {round(end_t-start_t, 3)} seconds.")
+        if failures:
+            failed_keys = ", ".join(failure.key for failure in failures)
+            raise RuntimeError(f"Benchmark configs failed: {failed_keys}") from failures[0].error
 
     @classmethod
     def _get_all_configs(cls) -> Dict[str, BenchmarkConfig]:
