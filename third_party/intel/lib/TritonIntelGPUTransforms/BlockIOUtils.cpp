@@ -1126,12 +1126,65 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
   return true;
 }
 
+/// isDescriptorLoadTileLowerable, returning the tile size it validated.
+static std::optional<BlockIOTileSizeInfo>
+getLowerableDescriptorLoadTile(triton::DescriptorLoadOp op,
+                               RankedTensorType tensorTy, bool transposed) {
+  if (!isBlockIOEligible(op, tensorTy))
+    return std::nullopt;
+
+  unsigned rank = tensorTy.getRank();
+  unsigned elemSizeInBits = tensorTy.getElementTypeBitWidth();
+
+  // Validate that tile computation will succeed during LLVM lowering.
+  bool oneMatrixPerLoadForBT =
+      op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
+
+  unsigned contiguousDim = transposed ? rank - 2 : rank - 1;
+  auto encoding = dyn_cast_if_present<triton::gpu::DistributedEncodingTrait>(
+      tensorTy.getEncoding());
+  if (!encoding) {
+    LDBG("Not a distributed encoding: " << tensorTy);
+    return std::nullopt;
+  }
+  LinearLayout llEncoding = encoding.toLinearLayout(tensorTy.getShape());
+  if (!validate2DBlockLoadTile(llEncoding, contiguousDim, elemSizeInBits,
+                               tensorTy, oneMatrixPerLoadForBT,
+                               /*maskAxisInfo=*/nullptr,
+                               /*innerRowDimOnly=*/true)) {
+    LDBG("Tile validation failed for descriptor load: " << *op);
+    return std::nullopt;
+  }
+
+  BlockIOTileSizeInfo sizeInfo =
+      getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
+                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
+                             /*innerRowDimOnly=*/true);
+
+  // For descriptor loads, the 2D block I/O tile must use only the inner 2
+  // dims. Reject if rowDim or colDim falls in a batch dimension.
+  if (rank > 2) {
+    int innerDimStart = static_cast<int>(rank - 2);
+    if (sizeInfo.rowDim < innerDimStart || sizeInfo.colDim < innerDimStart) {
+      LDBG("Batch dim in tile for descriptor load: " << *op);
+      return std::nullopt;
+    }
+  }
+
+  return sizeInfo;
+}
+
+bool isDescriptorLoadTileLowerable(triton::DescriptorLoadOp op,
+                                   RankedTensorType tensorTy, bool transposed) {
+  return getLowerableDescriptorLoadTile(op, tensorTy, transposed).has_value();
+}
+
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
     triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
-  // Loads choose block I/O in transforms before LLVM conversion, so their
-  // descriptor and alignment checks can be performed here directly.
-  if (!isBlockIOEligible(op, tensorTy))
+  std::optional<BlockIOTileSizeInfo> tile =
+      getLowerableDescriptorLoadTile(op, tensorTy, transposed);
+  if (!tile)
     return false;
 
   unsigned rank = tensorTy.getRank();
@@ -1155,41 +1208,7 @@ bool isDescriptorLoadLowerableTo2DBlock(
   unsigned descRank = descType.getBlockType().getRank();
   assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
-  // Validate that tile computation will succeed during LLVM lowering.
-  bool oneMatrixPerLoadForBT =
-      op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
-
-  unsigned contiguousDim = transposed ? rank - 2 : rank - 1;
-  auto encoding = dyn_cast_if_present<triton::gpu::DistributedEncodingTrait>(
-      tensorTy.getEncoding());
-  if (!encoding) {
-    LDBG("Not a distributed encoding: " << tensorTy);
-    return false;
-  }
-  LinearLayout llEncoding = encoding.toLinearLayout(tensorTy.getShape());
-  if (!validate2DBlockLoadTile(llEncoding, contiguousDim, elemSizeInBits,
-                               tensorTy, oneMatrixPerLoadForBT,
-                               /*maskAxisInfo=*/nullptr,
-                               /*innerRowDimOnly=*/true)) {
-    LDBG("Tile validation failed for descriptor load: " << *op);
-    return false;
-  }
-
-  BlockIOTileSizeInfo sizeInfo =
-      getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
-                             /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
-                             /*innerRowDimOnly=*/true);
-
-  // For descriptor loads, the 2D block I/O tile must use only the inner 2
-  // dims. Reject if rowDim or colDim falls in a batch dimension.
-  if (rank > 2) {
-    int innerDimStart = static_cast<int>(rank - 2);
-    if (sizeInfo.rowDim < innerDimStart || sizeInfo.colDim < innerDimStart) {
-      LDBG("Batch dim in tile for descriptor load: " << *op);
-      return false;
-    }
-  }
-
+  const BlockIOTileSizeInfo &sizeInfo = *tile;
   unsigned packedVals = sizeInfo.numElemPerPackedVal;
   // X is encoded in packed instruction elements, not bytes. Lowering divides
   // the logical column by packedVals, so an unaligned column loses its
