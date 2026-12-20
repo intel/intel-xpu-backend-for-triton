@@ -690,7 +690,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..e4f0634 100644
+index e260c39..390f5b8 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
@@ -703,7 +703,7 @@ index e260c39..e4f0634 100644
  
  def extend_attention_fwd_torch(
      q: torch.Tensor,  # [extend_tokens, H_Q, D]
-@@ -165,6 +168,36 @@ def decode_attention_fwd_torch(
+@@ -165,6 +168,39 @@ def decode_attention_fwd_torch(
      return o_ref
  
  
@@ -714,33 +714,36 @@ index e260c39..e4f0634 100644
 +
 +    Returns (kv_indptr, kv_indices, extend_kv_indices, num_slots); two spare pages
 +    stay unused. ``ordered`` takes the pages in order instead."""
-+    pages = [-(-(p + e) // page_size) for p, e in zip(prefix_lens, ext_lens)]
-+    order = torch.randperm(sum(pages) + 2, generator=generator)
-+    if ordered:
-+        order = torch.arange(sum(pages) + 2)
-+    prefix_slots, ext_slots = [], []
-+    first = 0
-+    for p, e, n in zip(prefix_lens, ext_lens, pages):
-+        table = order[first : first + n]
-+        first += n
-+        pos = torch.arange(p + e)
-+        slots = table[pos // page_size] * page_size + pos % page_size
-+        prefix_slots.append(slots[:p])
-+        ext_slots.append(slots[p:])
-+    kv_indptr = torch.zeros(len(prefix_lens) + 1, dtype=torch.int32)
-+    kv_indptr[1:] = torch.cumsum(torch.tensor(prefix_lens, dtype=torch.int32), 0)
-+    return (
-+        kv_indptr,
-+        torch.cat(prefix_slots),
-+        torch.cat(ext_slots),
-+        (sum(pages) + 2) * page_size,
-+    )
++    # Built on the CPU, where the generator is, whatever the default device: in CI,
++    # test_create_kvindices.py sets one for the rest of the process.
++    with torch.device("cpu"):
++        pages = [-(-(p + e) // page_size) for p, e in zip(prefix_lens, ext_lens)]
++        order = torch.randperm(sum(pages) + 2, generator=generator)
++        if ordered:
++            order = torch.arange(sum(pages) + 2)
++        prefix_slots, ext_slots = [], []
++        first = 0
++        for p, e, n in zip(prefix_lens, ext_lens, pages):
++            table = order[first : first + n]
++            first += n
++            pos = torch.arange(p + e)
++            slots = table[pos // page_size] * page_size + pos % page_size
++            prefix_slots.append(slots[:p])
++            ext_slots.append(slots[p:])
++        kv_indptr = torch.zeros(len(prefix_lens) + 1, dtype=torch.int32)
++        kv_indptr[1:] = torch.cumsum(torch.tensor(prefix_lens, dtype=torch.int32), 0)
++        return (
++            kv_indptr,
++            torch.cat(prefix_slots),
++            torch.cat(ext_slots),
++            (sum(pages) + 2) * page_size,
++        )
 +
 +
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +367,309 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +370,309 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
