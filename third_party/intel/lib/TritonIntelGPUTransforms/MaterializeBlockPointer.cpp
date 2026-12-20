@@ -1,5 +1,6 @@
 #include "intel/include/Analysis/Allocation.h"
 #include "intel/include/Analysis/AxisInfoExt.h"
+#include "intel/include/Analysis/Range.h"
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Analysis/SymbolicBounds.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
@@ -12,16 +13,24 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/Visitors.h"
 #include "mlir/Interfaces/CastInterfaces.h"
+#include "mlir/Interfaces/LoopLikeInterface.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/Debug.h"
+#include <functional>
 #include <optional>
+#include <tuple>
 
 #define DEBUG_TYPE "tritonintelgpu-materialize-block-pointer"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -38,6 +47,8 @@ namespace mlir::triton::gpu::intel {
 } // namespace mlir::triton::gpu::intel
 
 namespace {
+
+constexpr unsigned baseAlignment = 4;
 
 /// True if `TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS` is explicitly set to a
 /// falsy value. When that env var is "0" (e.g. on the CRI simulator to avoid
@@ -186,19 +197,21 @@ programIdStepsAllowRelayout(tt::DescriptorLoadOp op,
 
 // Check a descriptor base pointer or pitch against an alignment requirement.
 // A constant must be provably divisible. For a runtime value, divisibility 1
-// means the alignment is unknown; we trust the 16-byte make_tensor_descriptor
+// means the alignment is unknown; we trust the target's make_tensor_descriptor
 // contract rather than reject the 2D block IO path. This silently miscompiles
 // if a caller breaks that contract, so the LDBG traces when we rely on it.
 // For values the contract says nothing about - the load/store index - use
 // isDescriptorIndexAligned instead, which refuses an unknown divisibility.
 static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
                                 Value v, unsigned divisor) {
+  if (divisor == 1)
+    return true;
   if (matchPattern(v, m_Constant()))
     return ttgi::isDivisible(v, divisor);
   const tt::AxisInfo *info = axisInfo.getAxisInfo(v);
   int64_t div = info ? info->getDivisibility(0) : 1;
   if (div == 1) {
-    LDBG("Divisibility unknown; trusting the 16-byte make_tensor_descriptor "
+    LDBG("Divisibility unknown; trusting the target make_tensor_descriptor "
          "alignment contract for runtime value (divisor="
          << divisor << "): " << v);
     return true;
@@ -206,25 +219,27 @@ static bool isDescriptorAligned(tt::intel::ModuleAxisInfoAnalysis &axisInfo,
   return div % divisor == 0;
 }
 
-// Folding a leading index into the base keeps it 4-byte aligned, as every 2D
-// block access needs (see satisfies2DBlockReadAlignment), only if each
-// candidate's stride is a 4-byte multiple (an unknown runtime stride is trusted
-// as the pitch is) or the index is constant 0. Leading strides are indexed by
-// block rank, so the shape count must match.
-static bool isLeadingRebaseAligned(
-    tt::DescriptorStoreOp op, const tt::intel::DescriptorDefinitions &defs,
-    unsigned shapeRank, tt::intel::ModuleAxisInfoAnalysis &axisInfo) {
-  RankedTensorType srcType = op.getSrc().getType();
-  unsigned srcRank = srcType.getRank();
+// Batch dimensions contribute to the base both through descriptor indices and
+// through layout offsets for dimensions retained in the result.
+template <typename OpType>
+static bool areDescriptorBatchStridesAligned(
+    OpType op, RankedTensorType tensorType,
+    const tt::intel::DescriptorDefinitions &defs, unsigned shapeRank,
+    tt::intel::ModuleAxisInfoAnalysis &axisInfo, unsigned alignment) {
+  unsigned tensorRank = tensorType.getRank();
   unsigned descRank = op.getDesc().getType().getBlockType().getRank();
-  if (srcRank >= descRank)
-    return true;
-  unsigned elementWidth = getIntOrFloatOrPtrBitWidth(srcType.getElementType());
-  if (elementWidth % 8 != 0 || shapeRank != descRank)
+  unsigned elementWidth =
+      getIntOrFloatOrPtrBitWidth(tensorType.getElementType());
+  if (shapeRank != descRank || tensorRank > descRank)
     return false;
-  unsigned strideDivisor = std::max(1u, 4 / (elementWidth / 8));
-  for (unsigned d = 0, e = descRank - srcRank; d < e; ++d) {
-    if (tt::intel::isConstant(op.getIndices()[d], 0))
+  if (descRank <= 2)
+    return true;
+  if (elementWidth % 8 != 0)
+    return false;
+  unsigned strideDivisor = llvm::divideCeil(alignment * 8, elementWidth);
+  for (unsigned d = 0; d + 2 < descRank; ++d) {
+    if (d < descRank - tensorRank &&
+        tt::intel::isConstant(op.getIndices()[d], 0))
       continue;
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp m) {
           return isDescriptorAligned(axisInfo, m.getStrides()[d],
@@ -243,6 +258,21 @@ public:
   using triton::gpu::intel::impl::TritonIntelGPUMaterializeBlockPointerBase<
       TritonIntelGPUMaterializeBlockPointerPass>::
       TritonIntelGPUMaterializeBlockPointerBase;
+
+  /// A dot operand load whose pitch is the runtime stride `stride`, checked
+  /// when the kernel runs (see versionOnRuntimePitch).
+  struct RuntimePitchLoad {
+    Operation *load;
+    Value stride;
+    unsigned elemBytes;
+    /// Bytes of a full tile row, which the pitch must cover.
+    int64_t rowBytes;
+    unsigned pitchDim;
+    ttgi::BlockIOMode mode;
+    /// The `tt.flatten` loop to keep from being fused if the load is stamped.
+    Operation *flattenLoop;
+  };
+  using RuntimePitchLoads = SmallVector<RuntimePitchLoad>;
 
   void runOnOperation() override {
     ModuleOp mod = getOperation();
@@ -264,13 +294,35 @@ public:
 
     tt::intel::ModuleAxisInfoAnalysis axisInfoAnalysis(mod);
     tt::intel::ModuleStrideAnalysis strideAnalysis(mod, axisInfoAnalysis);
+    // Integer ranges (`tl.assume` included), only computed if a runtime pitch
+    // needs them.
+    std::unique_ptr<DataFlowSolver> rangeSolver;
+    bool rangeSolverFailed = false;
+    auto getRangeSolver = [&]() -> const DataFlowSolver * {
+      if (!rangeSolver && !rangeSolverFailed) {
+        rangeSolver = createDataFlowSolver();
+        rangeSolver->load<tt::intel::IntegerRangeAnalysis>(
+            mod, getAnalysis<DominanceInfo>());
+        if (failed(rangeSolver->initializeAndRun(mod))) {
+          rangeSolver.reset();
+          rangeSolverFailed = true;
+        }
+      }
+      return rangeSolver.get();
+    };
+    // Last, once the analyses above are no longer needed.
+    RuntimePitchLoads runtimePitchLoads;
+    auto versionNests =
+        llvm::scope_exit([&] { versionOnRuntimePitch(runtimePitchLoads); });
     mod.walk([&](tt::LoadOp op) {
-      visit(op, axisInfoAnalysis, strideAnalysis, context);
+      visit(op, axisInfoAnalysis, strideAnalysis, runtimePitchLoads,
+            getRangeSolver, context);
     });
     SmallVector<tt::StoreOp> storeOps;
     mod.walk([&](tt::StoreOp op) { storeOps.push_back(op); });
     for (auto op : storeOps)
-      visit(op, axisInfoAnalysis, strideAnalysis, context);
+      visit(op, axisInfoAnalysis, strideAnalysis, runtimePitchLoads,
+            getRangeSolver, context);
     mod.walk(
         [&](tt::DescriptorLoadOp op) { visit(op, axisInfoAnalysis, context); });
     mod.walk([&](tt::DescriptorStoreOp op) {
@@ -372,6 +424,7 @@ private:
                        tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                        MLIRContext *context) const {
     LDBG("Considering descriptor op: " << *op);
+    op->removeAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
 
     Value desc = op.getDesc();
     // Find all MakeTensorDescOps that could define this descriptor.
@@ -406,11 +459,12 @@ private:
     if (rank < 2)
       return;
 
-    if constexpr (std::is_same_v<OpType, tt::DescriptorStoreOp>) {
-      if (!isLeadingRebaseAligned(op, defs, rank, axisInfoAnalysis)) {
-        LDBG("Leading index rebase not provably 4-byte aligned: " << *op);
-        return;
-      }
+    // Batch offsets are folded into the surface base. Require the contributing
+    // strides to preserve its 4-byte alignment independently of row pitch.
+    if (!areDescriptorBatchStridesAligned(op, tensorType, defs, rank,
+                                          axisInfoAnalysis, baseAlignment)) {
+      LDBG("Batch stride is not " << baseAlignment << "-byte aligned: " << *op);
+      return;
     }
 
     if (!satisfies2DBlockReadAlignment(op, axisInfoAnalysis)) {
@@ -432,9 +486,10 @@ private:
       return;
     }
 
-    // Across Intel platforms, the strictest pitch restriction is to be a
-    // multiple of OWord(128 bits). All candidates must satisfy this.
-    unsigned pitchDivisor = llvm::divideCeil(128, elementWidth);
+    // For a row-major descriptor, the penultimate stride is the row pitch.
+    // Its byte alignment is target-specific and independent of the base.
+    unsigned pitchDivisor = llvm::divideCeil(
+        ttgi::get2DBlockIOPitchAlignment(op) * 8, elementWidth);
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp d) {
           return isDescriptorAligned(axisInfoAnalysis, d.getStrides()[rank - 2],
                                      pitchDivisor);
@@ -450,6 +505,8 @@ private:
                                  OpType, tt::LoadOp, tt::StoreOp>::value>>
   void visit(OpType op, tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
              tt::intel::ModuleStrideAnalysis &strideAnalysis,
+             RuntimePitchLoads &runtimePitchLoads,
+             llvm::function_ref<const DataFlowSolver *()> getSolver,
              MLIRContext *context) const {
     LDBG("Considering op: " << *op);
 
@@ -464,13 +521,13 @@ private:
     // to 2D for block IO lowering.
     if constexpr (std::is_same_v<OpType, tt::LoadOp>) {
       if (rank == 1) {
-        reshape1DStridedLoad(op, tensorTy, context);
+        reshape1DStridedLoad(op, tensorTy, axisInfoAnalysis, context);
         return;
       }
     }
     if constexpr (std::is_same_v<OpType, tt::StoreOp>) {
       if (rank == 1) {
-        reshape1DStridedStore(op, tensorTy, context);
+        reshape1DStridedStore(op, tensorTy, axisInfoAnalysis, context);
         return;
       }
     }
@@ -513,9 +570,19 @@ private:
 
     // Determine if LoadOp is row-major or column-major.
     tt::intel::StrideInfo *strideInfo = strideAnalysis.getStrideInfo(ptr);
-    auto isMajor = [rank, &strideInfo](RankedTensorType tensorTy,
-                                       unsigned fastChangeDim,
-                                       const tt::AxisInfo &axisInfo) {
+    // A runtime stride is only taken for a dot operand: elsewhere block IO
+    // gains nothing over a coalesced load, while the versioning the runtime
+    // pitch needs still duplicates the loop nest.
+    // A volatile or .cv load never becomes a 2D block load.
+    bool isDotOperand = feedsDotOperand(op.getOperation());
+    if constexpr (std::is_same_v<OpType, tt::LoadOp>)
+      isDotOperand &= !ttgi::isVolatileOrCVLoad(op);
+    // On success, `runtimeStride` is set to the stride whose pitch is only
+    // checked when the kernel runs (see versionOnRuntimePitch).
+    unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(op);
+    auto isMajor = [rank, &strideInfo, isDotOperand, ptr, pitchAlignment](
+                       RankedTensorType tensorTy, unsigned fastChangeDim,
+                       const tt::AxisInfo &axisInfo, Value &runtimeStride) {
       assert((fastChangeDim == rank - 1 || fastChangeDim == rank - 2) &&
              "fastChangeDim is expected to be rank - 1 or rank - 2");
       const unsigned otherDim =
@@ -528,39 +595,63 @@ private:
         return false;
       }
 
-      // Runtime stride (-1) is OK if AxisInfo proves 16-byte alignment.
+      // A constant stride must give a pitch with the target's alignment. A
+      // runtime one
+      // (-1) is taken for a dot operand only, and its pitch is checked when
+      // the kernel runs.
       int64_t otherDimStride =
           strideInfo ? strideInfo->getStride(otherDim) : -1;
       Type elemTy =
           cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
       unsigned elemSizeInBytes = getIntOrFloatOrPtrBitWidth(elemTy) / 8;
+      Value checkedStride;
       if (otherDimStride >= 0) {
-        if ((otherDimStride * elemSizeInBytes) % 16 != 0) {
-          LDBG("Non 16-byte aligned stride: " << otherDimStride);
+        if ((otherDimStride * elemSizeInBytes) % pitchAlignment != 0) {
+          LDBG("Stride fails " << pitchAlignment
+                               << "-byte pitch alignment: " << otherDimStride);
           return false;
         }
-      } else if (axisInfo.getDivisibility(otherDim) % 16 != 0) {
-        LDBG("Runtime stride: divisibility "
-             << axisInfo.getDivisibility(otherDim) << " < 16 bytes");
+      } else if (!isDotOperand) {
+        LDBG("Runtime stride for a load that feeds no dot: no block IO");
+        return false;
+      } else if (hasContiguityHint(ptr)) {
+        // A `tl.max_contiguous` hint may cover offsets that wrap (`offs % M`):
+        // the per-element pointers stay in the buffer, while the rows of a
+        // block tile, derived from its first pointer, would run past it.
+        LDBG("Runtime stride with hinted contiguity: no block IO");
+        return false;
+      } else if (isRuntimeStridePitchSupported(
+                     strideInfo, otherDim, elemSizeInBytes,
+                     tensorTy.getDimSize(fastChangeDim), pitchAlignment)) {
+        // Checked when the kernel runs, alignment included, unless
+        // isPitchProvenValid proves it from the pointer's divisibility (a
+        // `tl.multiple_of` hint) and the stride's range (`tl.assume`).
+        LDBG("Runtime stride along dim " << otherDim << " checked at run time");
+        checkedStride = strideInfo->getStrideValue(otherDim);
+      } else {
+        LDBG("Runtime stride along dim " << otherDim << " not supported");
         return false;
       }
 
-      // Base pointer can be compensate by the offset and base width, where they
-      // each has restriction that it has to be 4 bytes aligned.
-      if (axisInfo.getDivisibility(fastChangeDim) % 4 != 0) {
-        LDBG("Found Non 4 bytes aligned base: " << axisInfo.getDivisibility(1));
+      // Full fast-axis contiguity makes each row one group. Divisibility
+      // therefore covers every row start, including offsets from outer dims.
+      if (axisInfo.getDivisibility(fastChangeDim) % baseAlignment != 0) {
+        LDBG("Base is not " << baseAlignment << "-byte aligned: "
+                            << axisInfo.getDivisibility(fastChangeDim));
         return false;
       }
 
+      runtimeStride = checkedStride;
       return true;
     };
 
     // Needed before the mask gate: maskPermitsBlockTile's row-limit bypass
     // checks the mask is bounded along the complementary (pitch) dim.
-    const bool isRowMajor =
-        isMajor(tensorTy, rank - 1 /*fastChangeDim*/, *axisInfo);
-    const bool isColMajor =
-        isMajor(tensorTy, rank - 2 /*fastChangeDim*/, *axisInfo);
+    Value rowMajorStride, colMajorStride;
+    const bool isRowMajor = isMajor(tensorTy, rank - 1 /*fastChangeDim*/,
+                                    *axisInfo, rowMajorStride);
+    const bool isColMajor = isMajor(tensorTy, rank - 2 /*fastChangeDim*/,
+                                    *axisInfo, colMajorStride);
     std::optional<unsigned> contiguousDim;
     if (isRowMajor)
       contiguousDim = rank - 1;
@@ -571,23 +662,11 @@ private:
                               contiguousDim))
       return;
 
-    const StringRef blockIOAttrName =
-        ttgi::TritonIntelGPUDialect::getBlockIOAttrName();
-    if (isRowMajor)
-      op->setAttr(blockIOAttrName,
-                  StringAttr::get(
-                      op.getContext(),
-                      ttgi::stringifyBlockIOMode(ttgi::BlockIOMode::RowMajor)));
-    if (isColMajor)
-      op->setAttr(blockIOAttrName,
-                  StringAttr::get(op.getContext(),
-                                  ttgi::stringifyBlockIOMode(
-                                      ttgi::BlockIOMode::ColumnMajor)));
-
     // Drop tt.flatten on the loop defining a runtime pitch for a nested load,
     // or fusion moves the stride into an scf.if and loses the pitch (#8687).
     // A volatile or .cv load never becomes a 2D block load, and a row too
     // narrow for a runtime pitch can't take one, so neither load drops it.
+    Operation *flattenLoop = nullptr;
     if constexpr (std::is_same_v<OpType, tt::LoadOp>)
       if (contiguousDim && strideInfo && !ttgi::isVolatileOrCVLoad(op))
         if (Value pitch = strideInfo->getStrideValue(
@@ -601,9 +680,549 @@ private:
           // Same check as LowerTo2DBlockLoad for a runtime pitch.
           if (outer && inner && outer->isProperAncestor(inner) &&
               ttgi::isBlockPitchSupported(std::nullopt,
-                                          /*hasRuntimeStride=*/true, rowBytes))
-            outer->removeAttr("tt.flatten");
+                                          /*hasRuntimeStride=*/true, rowBytes,
+                                          ttgi::get2DBlockIOPitchAlignment(op)))
+            flattenLoop = outer;
         }
+
+    // A pitch proven valid at compile time needs no check, and so no
+    // fallback copy of a loop nest. Otherwise a load in a loop is stamped by
+    // versionOnRuntimePitch, and only if its pitch can be checked before the
+    // loop nest; outside any loop, LowerTo2DBlockLoad guards the load.
+    Value runtimeStride = isColMajor ? colMajorStride : rowMajorStride;
+    if (runtimeStride) {
+      Type elemTy =
+          cast<tt::PointerType>(tensorTy.getElementType()).getPointeeType();
+      unsigned elemBytes = getIntOrFloatOrPtrBitWidth(elemTy) / 8;
+      int64_t rowBytes = tensorTy.getDimSize(*contiguousDim) * elemBytes;
+      unsigned pitchDim = isColMajor ? rank - 1 : rank - 2;
+      ttgi::BlockIOMode mode = isColMajor ? ttgi::BlockIOMode::ColumnMajor
+                                          : ttgi::BlockIOMode::RowMajor;
+      if (isPitchProvenValid(getSolver, *axisInfo, runtimeStride, elemBytes,
+                             rowBytes, pitchDim,
+                             ttgi::get2DBlockIOPitchAlignment(op))) {
+        LDBG("Runtime pitch proven valid at compile time: " << *op);
+        op->setAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName(),
+                    StringAttr::get(context, ttgi::stringifyBlockIOMode(mode)));
+        op->setAttr(
+            ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName(),
+            IntegerAttr::get(IntegerType::get(context, 32), pitchDim));
+        if (flattenLoop)
+          flattenLoop->removeAttr("tt.flatten");
+        return;
+      }
+      if (op->template getParentOfType<LoopLikeOpInterface>()) {
+        // The versioning compiles the loop nest twice. The knob trades the
+        // block IO of these loads for that compile time.
+        if (mlir::triton::intel_env::getBoolEnv(
+                "TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING")) {
+          LDBG("Runtime pitch versioning disabled: " << *op);
+          return;
+        }
+        runtimePitchLoads.push_back({op, runtimeStride, elemBytes, rowBytes,
+                                     pitchDim, mode, flattenLoop});
+        return;
+      }
+    }
+
+    const StringRef blockIOAttrName =
+        ttgi::TritonIntelGPUDialect::getBlockIOAttrName();
+    if (isRowMajor)
+      op->setAttr(blockIOAttrName,
+                  StringAttr::get(
+                      op.getContext(),
+                      ttgi::stringifyBlockIOMode(ttgi::BlockIOMode::RowMajor)));
+    if (isColMajor)
+      op->setAttr(blockIOAttrName,
+                  StringAttr::get(op.getContext(),
+                                  ttgi::stringifyBlockIOMode(
+                                      ttgi::BlockIOMode::ColumnMajor)));
+    if (flattenLoop)
+      flattenLoop->removeAttr("tt.flatten");
+  }
+
+  /// Divisibility cannot rule out a runtime stride of 0 (e.g. from `expand`),
+  /// a negative one, one past the 24-bit pitch field or one narrower than the
+  /// tile row. So the pitches of the loads in \p loads are checked when the
+  /// kernel runs, once, before the loop nest the loads are in: one flag says
+  /// whether every pitch the nest uses is valid, and the outermost loop is
+  /// versioned on it:
+  /// `scf.if (flag) { nest } else { copy of the nest without ttig.block_io on
+  /// those loads }`. There is one copy per nest and no check inside a loop.
+  /// The copy is a separate nest, so its loads keep the layout they would
+  /// have without the attribute.
+  ///
+  /// A stride defined before the nest takes one scalar check. For a stride
+  /// defined in the nest, a loop built before the nest computes its values
+  /// ahead of time and checks each one (buildPitchInspector). When it can't
+  /// (the nest stores, so the stride's values may change while it runs, or
+  /// the stride is defined under an `scf.if`), the load's nest is the
+  /// outermost loop inside the loop that defines the stride, as for an
+  /// `scf.while` below. A load whose pitch can't be checked before a loop is
+  /// left without `ttig.block_io`.
+  ///
+  /// The values of a stride defined in an `scf.while` can't be computed
+  /// ahead of time, so the nest of such a load is the outermost loop inside
+  /// that `scf.while` (a grouped GEMM reads each problem's strides in a
+  /// `while` over its tiles, around the K loop): the check and the `scf.if`
+  /// then sit in the `scf.while` body, before the `scf.for` nest.
+  static void versionOnRuntimePitch(ArrayRef<RuntimePitchLoad> loads) {
+    // Group the loads by the outermost loop around them, not going past a
+    // loop other than an `scf.for` that the stride is defined in.
+    llvm::MapVector<Operation *, SmallVector<const RuntimePitchLoad *>> nests;
+    for (const RuntimePitchLoad &load : loads) {
+      Operation *root = nullptr;
+      for (Operation *p = load.load->getParentOp(); p; p = p->getParentOp()) {
+        if (!isa<LoopLikeOpInterface>(p))
+          continue;
+        if (!isa<scf::ForOp>(p) && !isDefinedOutside(p, load.stride))
+          break;
+        root = p;
+      }
+      if (!root) {
+        LDBG("Runtime pitch can't be checked before a loop: " << *load.load);
+        continue;
+      }
+      nests[root].push_back(&load);
+    }
+    // Outer nests first: a nest inside a versioned one is left alone, as the
+    // copy of the outer nest would hold its stamped loads with no check.
+    SmallVector<Operation *> roots;
+    for (auto &entry : nests)
+      roots.push_back(entry.first);
+    auto depth = [](Operation *op) {
+      unsigned d = 0;
+      for (Operation *p = op->getParentOp(); p; p = p->getParentOp())
+        ++d;
+      return d;
+    };
+    llvm::stable_sort(roots, [&](Operation *lhs, Operation *rhs) {
+      return depth(lhs) < depth(rhs);
+    });
+
+    struct VersionedNest {
+      Operation *root;
+      Value flag;
+      SmallVector<Operation *> loads;
+      /// `tt.flatten` loops to drop from the nest (not from its copy).
+      SmallVector<Operation *> flattenLoops;
+    };
+    // Build every flag before versioning any nest: a stride may be the result
+    // of another versioned nest, and replacing that nest's uses then updates
+    // the check, where a saved stride value would not be.
+    SmallVector<VersionedNest> versioned;
+    // Loads whose stride is defined in their nest but whose values the
+    // inspector can't compute ahead of it, by the outermost loop around the
+    // load that the stride is defined outside of.
+    llvm::MapVector<Operation *, SmallVector<const RuntimePitchLoad *>>
+        fallbacks;
+    auto versionNest = [&](Operation *root,
+                           ArrayRef<const RuntimePitchLoad *> nestLoads,
+                           bool isFallback) {
+      // A nest inside a versioned one is left alone, as the copy of the outer
+      // nest would hold its stamped loads with no check. A fallback root can
+      // also hold a nest versioned before it: that nest's copy would keep the
+      // root's stamped loads, and the root's copy would then run them with
+      // both checks failed.
+      if (llvm::any_of(versioned, [&](const VersionedNest &other) {
+            return other.root->isProperAncestor(root) ||
+                   root->isProperAncestor(other.root);
+          })) {
+        LDBG(
+            "Nest inside or around a versioned nest, not versioned: " << *root);
+        return;
+      }
+      OpBuilder builder(root);
+      Location loc = root->getLoc();
+      VersionedNest nest{root, Value(), {}, {}};
+      std::optional<bool> nestWrites;
+      // The check of each distinct pitch, null if it can't be built.
+      llvm::MapVector<std::tuple<Value, unsigned, int64_t>, Value> checks;
+      for (const RuntimePitchLoad *load : nestLoads) {
+        auto [it, inserted] = checks.try_emplace(
+            std::make_tuple(load->stride, load->elemBytes, load->rowBytes));
+        if (inserted) {
+          Value check;
+          if (isDefinedOutside(root, load->stride)) {
+            check = ttgi::materializeRuntimePitchCheck(
+                builder, loc, load->stride, load->elemBytes, load->rowBytes,
+                ttgi::get2DBlockIOPitchAlignment(root));
+          } else {
+            if (!nestWrites)
+              nestWrites = writesMemory(root);
+            check = buildPitchInspector(builder, root, load->stride,
+                                        load->elemBytes, load->rowBytes,
+                                        *nestWrites);
+          }
+          it->second = check;
+          if (check)
+            nest.flag = nest.flag ? arith::AndIOp::create(builder, loc,
+                                                          nest.flag, check)
+                                  : check;
+        }
+        if (!it->second) {
+          Operation *inner = isFallback ? nullptr : innerNest(*load);
+          if (inner) {
+            LDBG("Runtime pitch checked in the loop that defines it: "
+                 << *load->load);
+            fallbacks[inner].push_back(load);
+          } else {
+            LDBG("Runtime pitch can't be checked before the loop nest: "
+                 << *load->load);
+          }
+          continue;
+        }
+        MLIRContext *ctx = load->load->getContext();
+        load->load->setAttr(
+            ttgi::TritonIntelGPUDialect::getBlockIOAttrName(),
+            StringAttr::get(ctx, ttgi::stringifyBlockIOMode(load->mode)));
+        load->load->setAttr(
+            ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName(),
+            IntegerAttr::get(IntegerType::get(ctx, 32), load->pitchDim));
+        if (load->flattenLoop)
+          nest.flattenLoops.push_back(load->flattenLoop);
+        nest.loads.push_back(load->load);
+      }
+      if (nest.flag)
+        versioned.push_back(std::move(nest));
+    };
+    for (Operation *root : roots)
+      versionNest(root, nests[root], /*isFallback=*/false);
+    // A load the inspector couldn't cover takes, as for a stride defined in
+    // an `scf.while`, the outermost loop inside the loop that defines the
+    // stride: one scalar check per iteration of that loop, in its body.
+    SmallVector<Operation *> fallbackRoots;
+    for (auto &entry : fallbacks)
+      fallbackRoots.push_back(entry.first);
+    llvm::stable_sort(fallbackRoots, [&](Operation *lhs, Operation *rhs) {
+      return depth(lhs) < depth(rhs);
+    });
+    for (Operation *root : fallbackRoots)
+      versionNest(root, fallbacks[root], /*isFallback=*/true);
+
+    for (VersionedNest &nest : versioned) {
+      Operation *root = nest.root;
+      Location loc = root->getLoc();
+      OpBuilder builder(root);
+      auto ifOp =
+          scf::IfOp::create(builder, loc, root->getResultTypes(), nest.flag,
+                            /*withElseRegion=*/true);
+      if (root->getNumResults())
+        builder.setInsertionPointToStart(ifOp.elseBlock());
+      else
+        builder.setInsertionPoint(ifOp.elseBlock()->getTerminator());
+      IRMapping mapping;
+      Operation *copy = builder.clone(*root, mapping);
+      if (root->getNumResults())
+        scf::YieldOp::create(builder, loc, copy->getResults());
+      for (Operation *load : nest.loads) {
+        Operation *copyLoad = mapping.lookup(load);
+        copyLoad->removeAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
+        copyLoad->removeAttr(
+            ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName());
+      }
+      // The copy has no stamped load, so it keeps `tt.flatten` and is fused
+      // as on main.
+      for (Operation *loop : nest.flattenLoops)
+        loop->removeAttr("tt.flatten");
+      root->replaceAllUsesWith(ifOp.getResults());
+      if (root->getNumResults()) {
+        root->moveBefore(ifOp.thenBlock(), ifOp.thenBlock()->end());
+        builder.setInsertionPointToEnd(ifOp.thenBlock());
+        scf::YieldOp::create(builder, loc, root->getResults());
+      } else {
+        root->moveBefore(ifOp.thenBlock()->getTerminator());
+      }
+      LDBG("Versioned on runtime pitch: " << ifOp);
+    }
+  }
+
+  /// The outermost loop around \p load that its stride is defined outside
+  /// of, or null: where the pitch of a stride defined in the load's nest can
+  /// be checked when the inspector can't run.
+  static Operation *innerNest(const RuntimePitchLoad &load) {
+    Operation *inner = nullptr;
+    for (Operation *p = load.load->getParentOp(); p; p = p->getParentOp()) {
+      if (!isa<LoopLikeOpInterface>(p))
+        continue;
+      if (!isDefinedOutside(p, load.stride))
+        break;
+      inner = p;
+    }
+    return inner;
+  }
+
+  /// Whether \p value is defined outside \p root.
+  static bool isDefinedOutside(Operation *root, Value value) {
+    Operation *def = value.getDefiningOp();
+    Block *block =
+        def ? def->getBlock() : cast<BlockArgument>(value).getOwner();
+    return !root->isAncestor(block->getParentOp());
+  }
+
+  /// Whether an op in \p root may write memory: any op with a memory effect
+  /// other than a load.
+  static bool writesMemory(Operation *root) {
+    return root
+        ->walk([](Operation *op) {
+          return op->getNumRegions() != 0 ||
+                         isa<tt::LoadOp, tt::DescriptorLoadOp>(op) ||
+                         isMemoryEffectFree(op)
+                     ? WalkResult::advance()
+                     : WalkResult::interrupt();
+        })
+        .wasInterrupted();
+  }
+
+  /// The inspector for a pitch whose \p stride is defined inside the loop nest
+  /// \p root: build, at \p builder (before the nest), a copy of the `scf.for`
+  /// loops around the stride's definition that holds only the ops the stride
+  /// is computed from, and return an i1 that is true if the pitch is valid
+  /// (see ttgi::materializeRuntimePitchCheck) in every iteration.
+  ///
+  /// Returns null, building nothing, if the values can't be computed ahead of
+  /// time: the stride or a loop bound depends on a value carried from one
+  /// iteration to the next, on an op with a region, on an op under anything
+  /// but `scf.for` loops (an `scf.if`, an `scf.while`), on an op with a side
+  /// effect, or on a load if the nest may write memory (\p nestWrites).
+  static Value buildPitchInspector(OpBuilder &builder, Operation *root,
+                                   Value stride, unsigned elemBytes,
+                                   int64_t rowBytes, bool nestWrites) {
+    unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(root);
+    SmallPtrSet<Operation *, 16> slice;
+    SmallPtrSet<Operation *, 4> loops;
+    SmallVector<Value> worklist{stride};
+    DenseSet<Value> seen;
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      if (isDefinedOutside(root, value) || !seen.insert(value).second)
+        continue;
+      if (seen.size() > 64)
+        return {};
+      Operation *def = value.getDefiningOp();
+      Operation *parent =
+          def ? def->getParentOp()
+              : cast<BlockArgument>(value).getOwner()->getParentOp();
+      // The loops from the definition up to the nest are copied, so their
+      // bounds are needed too.
+      for (Operation *p = parent;; p = p->getParentOp()) {
+        auto forOp = dyn_cast<scf::ForOp>(p);
+        if (!forOp)
+          return {};
+        if (loops.insert(p).second)
+          worklist.append(
+              {forOp.getLowerBound(), forOp.getUpperBound(), forOp.getStep()});
+        if (p == root)
+          break;
+      }
+      if (!def) {
+        if (value != cast<scf::ForOp>(parent).getInductionVar())
+          return {};
+        continue;
+      }
+      if (def->getNumRegions() != 0)
+        return {};
+      auto load = dyn_cast<tt::LoadOp>(def);
+      bool isScalarLoad = load && !load.getIsVolatile() &&
+                          !isa<RankedTensorType>(load.getType()) && !nestWrites;
+      if (!isScalarLoad && !isMemoryEffectFree(def))
+        return {};
+      slice.insert(def);
+      llvm::append_range(worklist, def->getOperands());
+    }
+
+    // Every op of the slice dominates the stride, so the loops are the ones
+    // around its definition, here outermost first.
+    SmallVector<scf::ForOp> chain;
+    for (Operation *p =
+             stride.getDefiningOp()
+                 ? stride.getDefiningOp()->getParentOp()
+                 : cast<BlockArgument>(stride).getOwner()->getParentOp();
+         ; p = p->getParentOp()) {
+      chain.push_back(cast<scf::ForOp>(p));
+      if (p == root)
+        break;
+    }
+    std::reverse(chain.begin(), chain.end());
+
+    Location loc = root->getLoc();
+    IRMapping mapping;
+    std::function<Value(OpBuilder &, unsigned, Value)> buildLoop =
+        [&](OpBuilder &b, unsigned level, Value flag) -> Value {
+      scf::ForOp orig = chain[level];
+      return scf::ForOp::create(
+                 b, loc, mapping.lookupOrDefault(orig.getLowerBound()),
+                 mapping.lookupOrDefault(orig.getUpperBound()),
+                 mapping.lookupOrDefault(orig.getStep()), ValueRange{flag},
+                 [&](OpBuilder &body, Location, Value iv, ValueRange args) {
+                   mapping.map(orig.getInductionVar(), iv);
+                   for (Operation &op : *orig.getBody())
+                     if (slice.contains(&op))
+                       body.clone(op, mapping);
+                   Value valid;
+                   if (level + 1 < chain.size()) {
+                     valid = buildLoop(body, level + 1, args[0]);
+                   } else {
+                     Value check = ttgi::materializeRuntimePitchCheck(
+                         body, loc, mapping.lookupOrDefault(stride), elemBytes,
+                         rowBytes, pitchAlignment);
+                     valid = arith::AndIOp::create(body, loc, args[0], check);
+                   }
+                   scf::YieldOp::create(body, loc, valid);
+                 },
+                 orig.getUnsignedCmp())
+          .getResult(0);
+    };
+    Value allValid =
+        arith::ConstantOp::create(builder, loc, builder.getBoolAttr(true));
+    return buildLoop(builder, 0, allValid);
+  }
+
+  /// Whether the result of \p op has a dot operand layout, or reaches an A or
+  /// B operand of a `tt.dot` or `tt.dot_scaled` through layout converts,
+  /// `tt.fp_to_fp`, `ttg.fp4_to_fp` (AccelerateMatmul puts one between an fp4
+  /// operand load and the dot when it upcasts the operand), `tt.trans` and
+  /// elementwise ops.
+  static bool feedsDotOperand(Operation *op) {
+    // Already in a dot operand layout.
+    if (llvm::any_of(op->getResultTypes(), [](Type type) {
+          auto tensorTy = dyn_cast<RankedTensorType>(type);
+          return tensorTy &&
+                 isa<ttg::DotOperandEncodingAttr>(tensorTy.getEncoding());
+        }))
+      return true;
+    SmallVector<Value> worklist(op->getResults());
+    SmallPtrSet<Operation *, 8> visited;
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      for (OpOperand &use : value.getUses()) {
+        Operation *user = use.getOwner();
+        if (isa<tt::DotOp, tt::DotScaledOp>(user)) {
+          if (use.getOperandNumber() < 2)
+            return true;
+          continue;
+        }
+        if (!isa<ttg::ConvertLayoutOp, tt::FpToFpOp, ttg::Fp4ToFpOp,
+                 tt::TransOp>(user) &&
+            !user->hasTrait<OpTrait::Elementwise>())
+          continue;
+        if (visited.insert(user).second)
+          llvm::append_range(worklist, user->getResults());
+      }
+    }
+    return false;
+  }
+
+  /// Whether everything materializeRuntimePitchCheck checks at run time holds
+  /// for every value of \p stride: its alignment (the target's,
+  /// `pitchAlignment`), from the pointer's divisibility along \p pitchDim
+  /// (`tl.multiple_of`, as main accepts it), and its range, from the integer
+  /// range analysis (`tl.assume`): at least the tile row (and 64 bytes), at
+  /// most the 24-bit pitch field.
+  ///
+  /// The range analysis runs on the whole module, so \p getSolver is only
+  /// called once the alignment is proven.
+  static bool
+  isPitchProvenValid(llvm::function_ref<const DataFlowSolver *()> getSolver,
+                     const tt::AxisInfo &axisInfo, Value stride,
+                     unsigned elemBytes, int64_t rowBytes, unsigned pitchDim,
+                     unsigned pitchAlignment) {
+    if (axisInfo.getDivisibility(pitchDim) % pitchAlignment != 0)
+      return false;
+    const DataFlowSolver *solver = getSolver();
+    if (!solver)
+      return false;
+    std::optional<ConstantIntRanges> range =
+        tt::intel::collectRange(*solver, stride);
+    if (!range)
+      return false;
+    int64_t minPitch = std::max(ttgi::kMinBlockPitchBytes, rowBytes);
+    int64_t minStride = llvm::divideCeil(minPitch, elemBytes);
+    int64_t maxStride = ttgi::kMaxBlockPitchBytes / elemBytes;
+    return range->smin().getSExtValue() >= minStride &&
+           range->smax().getSExtValue() <= maxStride;
+  }
+
+  /// Whether the offsets of \p ptr may be computed through an op that carries
+  /// a `tt.contiguity` hint (`tl.max_contiguous`). The analysis takes such a
+  /// hint as is, while the hinted offsets may not be contiguous (triton_kernels
+  /// hints `offs % M`, which wraps in the last block).
+  ///
+  /// The walk follows `scf.for` iteration arguments and results, and `scf.if`
+  /// results, to the values that reach them. Any other block argument or
+  /// region result (an `scf.while` one, say) counts as hinted.
+  static bool hasContiguityHint(Value ptr) {
+    SmallVector<Value> worklist{ptr};
+    SmallPtrSet<Value, 16> visited;
+    while (!worklist.empty()) {
+      Value value = worklist.pop_back_val();
+      if (!isa<RankedTensorType>(value.getType()) ||
+          !visited.insert(value).second)
+        continue;
+      if (auto arg = dyn_cast<BlockArgument>(value)) {
+        Operation *parent = arg.getOwner()->getParentOp();
+        if (isa<FunctionOpInterface>(parent))
+          continue;
+        auto forOp = dyn_cast<scf::ForOp>(parent);
+        if (!forOp)
+          return true;
+        if (arg.getArgNumber() < forOp.getNumInductionVars())
+          continue;
+        unsigned idx = arg.getArgNumber() - forOp.getNumInductionVars();
+        worklist.push_back(forOp.getInitArgs()[idx]);
+        worklist.push_back(forOp.getYieldedValues()[idx]);
+        continue;
+      }
+      Operation *def = value.getDefiningOp();
+      if (def->getDiscardableAttr("tt.contiguity"))
+        return true;
+      if (def->getNumRegions() != 0) {
+        unsigned idx = cast<OpResult>(value).getResultNumber();
+        if (auto forOp = dyn_cast<scf::ForOp>(def)) {
+          worklist.push_back(forOp.getInitArgs()[idx]);
+          worklist.push_back(forOp.getYieldedValues()[idx]);
+        } else if (auto ifOp = dyn_cast<scf::IfOp>(def)) {
+          worklist.push_back(ifOp.thenYield().getOperand(idx));
+          worklist.push_back(ifOp.elseYield().getOperand(idx));
+        } else {
+          return true;
+        }
+        continue;
+      }
+      llvm::append_range(worklist, def->getOperands());
+    }
+    return false;
+  }
+
+  /// Whether the runtime stride along \p dim, as `StrideInfo` names it, can
+  /// give a pitch LowerTo2DBlockLoad accepts, i.e. whether a tile row is wide
+  /// enough for a runtime pitch.
+  ///
+  /// The pitch itself (its alignment, and that it is not zero, e.g.
+  /// from `expand`, negative, too large or narrower than the tile row) is
+  /// proven at compile time (isPitchProvenValid) or checked when the kernel
+  /// runs: before the loop nest the load is in (versionOnRuntimePitch), or by
+  /// LowerTo2DBlockLoad for a load outside any loop. The prefetch lowering
+  /// checks it too, and with an invalid pitch issues each prefetch with a
+  /// dummy pitch, out of bounds.
+  ///
+  /// Only reached for dot operand loads: a store (whose 2D block lowering
+  /// needs a constant pitch) has no result to feed a dot.
+  static bool isRuntimeStridePitchSupported(tt::intel::StrideInfo *strideInfo,
+                                            unsigned dim,
+                                            unsigned elemSizeInBytes,
+                                            int64_t rowElems,
+                                            unsigned pitchAlignment) {
+    Value stride = strideInfo ? strideInfo->getStrideValue(dim) : Value();
+    if (!stride)
+      return false;
+    // What materializeRuntimePitchCheck can check.
+    auto intTy = dyn_cast<IntegerType>(stride.getType());
+    if (!stride.getType().isIndex() && (!intTy || intTy.getWidth() > 64))
+      return false;
+    return ttgi::isBlockPitchSupported(std::nullopt, /*hasRuntimeStride=*/true,
+                                       rowElems * elemSizeInBytes,
+                                       pitchAlignment);
   }
 
   /// A 2D block message carries a single predicate for the whole tile, so
@@ -638,6 +1257,9 @@ private:
   /// a dim of constancy below 2 where its mask's bound lets
   /// StoreOpToBlockIOConversion clamp the surface instead
   /// (`ttgi::matchStoreBoundaryClamp`); the lowering may still refuse.
+  /// Packed-load alignment is also checked after tile selection: a
+  /// compensated d64 base or offset X must remain representable in packed
+  /// elements.
   template <typename OpType>
   bool maskPermitsBlockTile(OpType op,
                             tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
@@ -668,7 +1290,8 @@ private:
               stride >= 0 ? std::optional<int64_t>(stride * elemBits / 8)
                           : std::nullopt,
               strideInfo && strideInfo->getStrideValue(pitchDim),
-              maskTy.getDimSize(*contiguousDim) * elemBits / 8);
+              maskTy.getDimSize(*contiguousDim) * elemBits / 8,
+              ttgi::get2DBlockIOPitchAlignment(op));
           bool colOk = ttgi::colLimitIsHWCompatible(*boundary, axisInfoAnalysis,
                                                     elemBits);
           if (pitchOk && colOk) {
@@ -731,7 +1354,8 @@ private:
     std::optional<int64_t> pitchBytes;
     if (stride > 0)
       pitchBytes = stride * elemBits / 8;
-    if (!ttgi::isBlockPitchSupported(pitchBytes, /*hasRuntimeStride=*/false, 0))
+    if (!ttgi::isBlockPitchSupported(pitchBytes, /*hasRuntimeStride=*/false, 0,
+                                     ttgi::get2DBlockIOPitchAlignment(op)))
       return false;
     ttgi::StoreBoundaryClamp clamp = ttgi::matchStoreBoundaryClamp(
         op, contiguousDim, pitchBytes, axisInfoAnalysis);
@@ -849,14 +1473,20 @@ private:
   ///
   /// \p maxPerWarpHeight is the maximum per-warp tile height allowed
   /// by the HW (8 for stores, 32 for loads).
-  std::optional<StridedPatternInfo>
-  matchStridedPattern(Operation *op, RankedTensorType ptrTensorTy,
-                      unsigned maxPerWarpHeight) const {
+  std::optional<StridedPatternInfo> matchStridedPattern(
+      Operation *op, RankedTensorType ptrTensorTy, unsigned maxPerWarpHeight,
+      tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) const {
     // Trace pointer through tt.addptr to find the offset tensor.
     Value ptr = op->getOperand(0); // ptr is always operand 0 for Load/Store
     auto addPtrOp = ptr.getDefiningOp<tt::AddPtrOp>();
     if (!addPtrOp) {
       LDBG("Pointer not defined by tt.addptr, skip 1D reshape");
+      return std::nullopt;
+    }
+    const tt::AxisInfo *baseInfo =
+        axisInfoAnalysis.getAxisInfo(addPtrOp.getPtr());
+    if (!baseInfo || baseInfo->getDivisibility(0) % baseAlignment != 0) {
+      LDBG("Base is not provably " << baseAlignment << "-byte aligned");
       return std::nullopt;
     }
     Value offset = addPtrOp.getOffset();
@@ -962,10 +1592,10 @@ private:
       return std::nullopt;
     }
 
-    // Pitch must be 16-byte aligned (surface pitch HW requirement).
-    if ((S * elemBytes) % 16 != 0) {
-      LDBG("Pitch " << S * elemBytes
-                    << " bytes not 16-byte aligned, skip 1D reshape");
+    unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(op);
+    if ((S * elemBytes) % pitchAlignment != 0) {
+      LDBG("Pitch " << S * elemBytes << " bytes not " << pitchAlignment
+                    << "-byte aligned, skip 1D reshape");
       return std::nullopt;
     }
 
@@ -1101,8 +1731,10 @@ private:
   /// recovers W, H, and S from the arithmetic, reshapes the store from
   /// [12] to [3, 4], and annotates it so that StoreOpToBlockIOConversion
   /// emits a single LSC2DBlockWrite(base, width=4, height=3, pitch=6).
-  void reshape1DStridedStore(tt::StoreOp op, RankedTensorType ptrTensorTy,
-                             MLIRContext *ctx) const {
+  void
+  reshape1DStridedStore(tt::StoreOp op, RankedTensorType ptrTensorTy,
+                        tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                        MLIRContext *ctx) const {
     LDBG("Attempting 1D strided store reshape for: " << *op);
 
     if (isBlockIOForAllLayoutsExplicitlyDisabled()) {
@@ -1120,8 +1752,8 @@ private:
     }
 
     // MAX_TILE_HEIGHT_STORE = 8
-    std::optional<StridedPatternInfo> info =
-        matchStridedPattern(op, ptrTensorTy, /*maxPerWarpHeight=*/8);
+    std::optional<StridedPatternInfo> info = matchStridedPattern(
+        op, ptrTensorTy, /*maxPerWarpHeight=*/8, axisInfoAnalysis);
     if (!info)
       return;
 
@@ -1196,6 +1828,7 @@ private:
   /// delivery, perform the load, then insert a ConvertLayoutOp to the
   /// natural "consumer encoding" that the rest of the pipeline expects.
   void reshape1DStridedLoad(tt::LoadOp op, RankedTensorType ptrTensorTy,
+                            tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
                             MLIRContext *ctx) const {
     LDBG("Attempting 1D strided load reshape for: " << *op);
 
@@ -1209,8 +1842,8 @@ private:
     // However, the strided pattern matcher needs the ptr, not mask.
 
     // MAX_TILE_HEIGHT_LOAD = 32
-    std::optional<StridedPatternInfo> info =
-        matchStridedPattern(op, ptrTensorTy, /*maxPerWarpHeight=*/32);
+    std::optional<StridedPatternInfo> info = matchStridedPattern(
+        op, ptrTensorTy, /*maxPerWarpHeight=*/32, axisInfoAnalysis);
     if (!info)
       return;
 
@@ -1371,13 +2004,13 @@ private:
         getIntOrFloatOrPtrBitWidth(tensorType.getElementType());
     LDBG("strideOneDim: " << strideOneDimVal);
 
-    // Ensure the base ptr is 4-byte aligned.
-    // Note: the HW requires the address to be 64-byte aligned, however we will
-    // compensate by imposing restrictions on the offsetX and baseWidth.
+    // CRI accepts a 4-byte base. On targets requiring 64 bytes, lowering
+    // rounds the base down and adjusts the surface width and X coordinate.
     if (!defs.allSatisfy([&](tt::MakeTensorDescOp d) {
-          return isDescriptorAligned(axisInfoAnalysis, d.getBase(), 4);
+          return isDescriptorAligned(axisInfoAnalysis, d.getBase(),
+                                     baseAlignment);
         })) {
-      LDBG("Found non 4 bytes aligned base");
+      LDBG("Base is not " << baseAlignment << "-byte aligned");
       return false;
     }
 

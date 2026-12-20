@@ -7,6 +7,7 @@
 #include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
@@ -247,13 +248,14 @@ private:
     // A misaligned pitch is an error whatever the layout, so this check is not
     // part of isDescriptorLoadLowerableTo2DBlock.
     int64_t elemBytesConst = elemSizeInBits / 8;
+    unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(op);
     for (tt::MakeTensorDescOp d : defs) {
       std::optional<int64_t> stride = tt::intel::getFoldedConstantValue(
           d->getOperand(/*pitch stride*/ 1 + descRank + (descRank - 2)));
-      if (stride && (*stride * elemBytesConst) % 16 != 0) {
+      if (stride && (*stride * elemBytesConst) % pitchAlignment != 0) {
         op->emitOpError("descriptor pitch of ")
-            << *stride * elemBytesConst
-            << " bytes is not a multiple of 16 bytes";
+            << *stride * elemBytesConst << " bytes is not a multiple of "
+            << pitchAlignment << " bytes";
         hasFailed = true;
         return true;
       }
@@ -819,11 +821,30 @@ private:
       pitchDim = isTranspose ? colDim : rowDim;
     }
 
+    // Compensation moves the surface base remainder into packed-element X.
     // Check the final tile, after any row-limit fallback.
     tt::AxisInfo *ptrInfo = axisInfoAnalysis.getAxisInfo(op.getPtr());
-    if (elemSizeInBits * numPackedVals > 32 &&
-        (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % 8))
+    if (ttgi::needs2DBlockIOAlignmentCompensation(op) &&
+        elemSizeInBits * numPackedVals > 32) {
+      unsigned packedBytes = elemSizeInBits * numPackedVals / 8;
+      // This covers every contiguous group base, including other rows/batches.
+      if (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % packedBytes) {
+        LDBG("Compensated pointer base is not aligned to packed elements: "
+             << *op);
+        return;
+      }
+    }
+
+    // The column clamp shifts the surface origin by its width shortfall.
+    // That shift becomes X and must be representable in packed elements.
+    if (boundaryMask && boundaryMask->colBound && numPackedVals > 1 &&
+        (!ttgi::isProvablyMultipleOf(boundaryMask->colBound, numPackedVals,
+                                     axisInfoAnalysis) ||
+         !ttgi::isProvablyMultipleOf(boundaryMask->colBase, numPackedVals,
+                                     axisInfoAnalysis))) {
+      LDBG("Column clamp is not aligned to packed elements: " << *op);
       return;
+    }
 
     // Compute pitch from stride analysis or the 1D->2D reshape attribute.
     // For the HW surface: width is along memory-contiguous direction, height
@@ -832,14 +853,12 @@ private:
     // width/height.
     unsigned surfaceWidthDim = isTranspose ? rowDim : colDim;
     unsigned surfaceHeightDim = isTranspose ? colDim : rowDim;
-    // Dummy pitch for broadcast loads below; see isBlockPitchSupported for
-    // the validity check.
-    constexpr int64_t MIN_PITCH = 64;
-
-    // Pitch is either a compile-time constant or a runtime SSA value,
-    // never both.
+    // Pitch is either a compile-time constant or a runtime stride, never
+    // both.
     int64_t pitch = -1;
-    Value pitchValue;
+    Value runtimeStride;
+    // Whether MaterializeBlockPointer checked the runtime pitch already.
+    bool pitchChecked = false;
     bool isBroadcast = false;
     if (has1DReshapeStride) {
       auto strideAttr = op->getAttrOfType<IntegerAttr>(
@@ -870,42 +889,60 @@ private:
         // constraint is never violated at runtime.
         int64_t fullRowBytes =
             tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8;
-        constexpr int64_t MAX_ALIGN_OVERHEAD = 63;
-        int64_t maxAdjustedWidth = fullRowBytes + MAX_ALIGN_OVERHEAD;
-        // Pitch must be a multiple of 16 bytes.
-        pitch =
-            llvm::alignTo(std::max(MIN_PITCH, maxAdjustedWidth), int64_t(16));
+        int64_t maxAdjustedWidth = fullRowBytes + ttgi::kMaxBlockBaseAlignBytes;
+        // A multiple of 16 bytes meets every target's pitch alignment.
+        pitch = llvm::alignTo(
+            std::max(ttgi::kMinBlockPitchBytes, maxAdjustedWidth), int64_t(16));
       } else {
         int64_t pitchStride = getStride(strideAnalysis, op.getPtr(), pitchDim);
         if (pitchStride < 0) {
           // No constant stride: use the runtime stride that StrideAnalysis
-          // recovered. MaterializeBlockPointer already checked its 16-byte
-          // alignment.
+          // recovered. Divisibility cannot rule out a stride of 0 (from
+          // `expand`), a negative one, one past 24 bits or one narrower than
+          // the tile row, so the pitch is checked when the kernel runs. For a
+          // load in a loop, MaterializeBlockPointer checks it before the loop
+          // nest, versions the nest on it, and records the dim it checked. A
+          // load in a loop without that record, or whose tile takes its pitch
+          // from another dim (a rank > 2 tile with its rows on a batch dim),
+          // is left as it is: a check here would put the fallback load inside
+          // the loop. A load outside any loop is checked here.
           Value lda = ttgi::getRuntimeStrideValue(strideAnalysis, op.getPtr(),
                                                   pitchDim);
           if (!lda) {
             LDBG("No runtime stride source for load: " << *op);
             return;
           }
-          OpBuilder bld(op);
-          pitchValue = ttgi::materializePitchBytes(bld, op.getLoc(), lda,
-                                                   elemSizeInBits / 8);
-          if (!pitchValue) {
+          auto checkedDim = op->getAttrOfType<IntegerAttr>(
+              ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName());
+          pitchChecked = checkedDim && checkedDim.getInt() == pitchDim;
+          if (!pitchChecked &&
+              (checkedDim || op->getParentOfType<LoopLikeOpInterface>())) {
+            LDBG("Runtime pitch along dim "
+                 << pitchDim
+                 << " was not checked before the loop nest: " << *op);
+            return;
+          }
+          // What materializePitchBytes and materializeRuntimePitchCheck take.
+          auto intTy = dyn_cast<IntegerType>(lda.getType());
+          if (!lda.getType().isIndex() && (!intTy || intTy.getWidth() > 64)) {
             LDBG("Unsupported lda type: " << lda.getType());
             return;
           }
+          runtimeStride = lda;
         } else {
           pitch = pitchStride * elemSizeInBits / 8;
         }
       }
     }
 
-    // A runtime pitch can't be range-checked here; MaterializeBlockPointer
-    // proved it 16-byte aligned and the row-width check covers the minimum.
+    // A runtime pitch can't be range-checked here: it is checked when the
+    // kernel runs, through `pitchOk` below or before the loop nest by
+    // MaterializeBlockPointer (or proven valid there).
     if (!ttgi::isBlockPitchSupported(
-            pitchValue ? std::nullopt : std::optional<int64_t>(pitch),
-            /*hasRuntimeStride=*/pitchValue != nullptr,
-            tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8)) {
+            runtimeStride ? std::nullopt : std::optional<int64_t>(pitch),
+            /*hasRuntimeStride=*/runtimeStride != nullptr,
+            tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8,
+            ttgi::get2DBlockIOPitchAlignment(op))) {
       LDBG("Unsupported pitch for load: " << *op);
       return;
     }
@@ -928,6 +965,20 @@ private:
 
     OpBuilder builder(op);
     Location loc = op.getLoc();
+
+    // For a runtime pitch: its value, and, unless MaterializeBlockPointer
+    // checked it before the loop nest, whether it meets the hardware rules
+    // when the kernel runs.
+    Value pitchValue, pitchOk;
+    if (runtimeStride) {
+      pitchValue = ttgi::materializePitchBytes(builder, loc, runtimeStride,
+                                               elemSizeInBits / 8);
+      if (!pitchChecked)
+        pitchOk = ttgi::materializeRuntimePitchCheck(
+            builder, loc, runtimeStride, elemSizeInBits / 8,
+            tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8,
+            ttgi::get2DBlockIOPitchAlignment(op));
+    }
 
     // Compute constant surface parameters.
     // For broadcast loads, height is always 1.
@@ -999,6 +1050,20 @@ private:
           builder, loc,
           builder.getI32IntegerAttr(static_cast<int32_t>(baseWidthBytes)));
 
+    // With a runtime pitch not checked before a loop nest (a load outside any
+    // loop), take the 2D block load only when the pitch is valid and keep the
+    // original load, without `ttig.block_io`, otherwise.
+    scf::IfOp pitchIf;
+    if (pitchOk) {
+      pitchIf = scf::IfOp::create(builder, loc, TypeRange{op.getType()},
+                                  pitchOk, /*withElseRegion=*/true);
+      builder.setInsertionPointToStart(pitchIf.elseBlock());
+      Operation *fallback = builder.clone(*op);
+      fallback->removeAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
+      scf::YieldOp::create(builder, loc, fallback->getResult(0));
+      builder.setInsertionPointToStart(pitchIf.thenBlock());
+    }
+
     auto blockPtrLoadOp = ttgi::Subgroup2DBlockLoadFromPtrOp::create(
         builder, loc, op.getType(), op.getPtr(), pitchOperand, heightOperand,
         widthOperand, mask, other,
@@ -1022,7 +1087,12 @@ private:
           ttgi::TritonIntelGPUDialect::getBlockIORuntimeColLimitAttrName(),
           builder.getUnitAttr());
 
-    op.replaceAllUsesWith(blockPtrLoadOp.getResult());
+    Value result = blockPtrLoadOp.getResult();
+    if (pitchIf) {
+      scf::YieldOp::create(builder, loc, result);
+      result = pitchIf.getResult(0);
+    }
+    op.replaceAllUsesWith(result);
     op.erase();
     LDBG("Converted load to ttig.2d_block_load_from_ptr: " << *blockPtrLoadOp);
   }

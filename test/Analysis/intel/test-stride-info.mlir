@@ -307,6 +307,83 @@ tt.func @passthrough_ext_trunc() {
 
 // -----
 
+// COM: Below 32 bits, offsets wrap at values a real tensor reaches, so a
+// COM: narrow integer has no stride, whether it comes from a trunci or from
+// COM: arithmetic in the narrow type, and neither does its extension.
+// CHECK-LABEL: @narrow_int_no_stride
+tt.func @narrow_int_no_stride() {
+  // CHECK: tt.make_range {{.*}} => stride = [1]
+  %0 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+  // CHECK: arith.trunci {{.*}} => stride = [-1]
+  %1 = arith.trunci %0 : tensor<128xi32> to tensor<128xi16>
+  // CHECK: arith.extsi {{.*}} => stride = [-1]
+  %2 = arith.extsi %1 : tensor<128xi16> to tensor<128xi32>
+  %c = arith.constant dense<4> : tensor<128xi16>
+  // CHECK: arith.muli {{.*}} => stride = [-1]
+  %3 = arith.muli %1, %c : tensor<128xi16>
+  tt.return
+}
+
+// -----
+
+// COM: `index * splat(s)` names `s` as the stride only when the splat side
+// COM: keeps stride 0: through a `trunci` to i16 and an `extsi` back, the rows
+// COM: are `sext(trunc(s))` elements apart, not `s`.
+// CHECK-LABEL: @mul_splat_stride_value_through_casts
+tt.func @mul_splat_stride_value_through_casts(%s: i32, %l: i32) {
+  %row = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %sv = tt.splat %s : i32 -> tensor<64xi32>
+  %t = arith.trunci %sv : tensor<64xi32> to tensor<64xi16>
+  %e = arith.extsi %t : tensor<64xi16> to tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off = arith.muli %row, %e : tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off2 = arith.muli %e, %row : tensor<64xi32>
+  // COM: A widening cast keeps the value: `s` is named.
+  %lv = tt.splat %l : i32 -> tensor<64xi32>
+  %row64 = arith.extsi %row : tensor<64xi32> to tensor<64xi64>
+  %lw = arith.extsi %lv : tensor<64xi32> to tensor<64xi64>
+  // CHECK: arith.muli {{.*}} : tensor<64xi64> => stride = [-1], stride_values = {0: <block argument> of type 'i32' at index: 1}
+  %off3 = arith.muli %row64, %lw : tensor<64xi64>
+  // COM: Through a `trunci` to i1 the rows are `s & 1` elements apart: `s`
+  // COM: is not named either.
+  %b = arith.trunci %sv : tensor<64xi32> to tensor<64xi1>
+  %bz = arith.extui %b : tensor<64xi1> to tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off4 = arith.muli %row, %bz : tensor<64xi32>
+  tt.return
+}
+
+// -----
+
+// COM: An `index_cast` may narrow too: through `index` to i1 on the splat
+// COM: side the rows are `s & 1` elements apart, so `s` is not named, while
+// COM: a widening `index_cast` still names it. A narrowing cast of named
+// COM: offsets drops the stride value: `trunc(row * s)` to i1 is not `s`
+// COM: apart, though i1 keeps its integer strides (masks).
+// CHECK-LABEL: @stride_value_through_narrowing_casts
+tt.func @stride_value_through_narrowing_casts(%s: i32) {
+  %row = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %sv = tt.splat %s : i32 -> tensor<64xi32>
+  %ix = arith.index_cast %sv : tensor<64xi32> to tensor<64xindex>
+  %b = arith.index_cast %ix : tensor<64xindex> to tensor<64xi1>
+  %bz = arith.extui %b : tensor<64xi1> to tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off = arith.muli %row, %bz : tensor<64xi32>
+  %rowi = arith.index_cast %row : tensor<64xi32> to tensor<64xindex>
+  // CHECK: arith.muli {{.*}} : tensor<64xindex> => stride = [-1], stride_values = {0: <block argument> of type 'i32' at index: 0}
+  %offi = arith.muli %rowi, %ix : tensor<64xindex>
+  // CHECK: arith.muli {{.*}} : tensor<64xi32> => stride = [-1], stride_values = {0: <block argument> of type 'i32' at index: 0}
+  %ro = arith.muli %row, %sv : tensor<64xi32>
+  // CHECK: arith.trunci {{.*}} => stride = [-1]{{$}}
+  %t = arith.trunci %ro : tensor<64xi32> to tensor<64xi1>
+  // CHECK: arith.extui {{.*}} => stride = [-1]{{$}}
+  %e = arith.extui %t : tensor<64xi1> to tensor<64xi32>
+  tt.return
+}
+
+// -----
+
 // CHECK-LABEL: @passthrough_bitcast
 tt.func @passthrough_bitcast() {
   // CHECK: tt.make_range {{.*}} => stride = [1]
