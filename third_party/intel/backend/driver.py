@@ -675,6 +675,35 @@ def kernel_cache_dir(kernel_hash: str) -> str:
 
 
 _MISSING = object()
+
+
+def _compile_variant(src, metadata, attrs, marker, what):
+    """Compile `src` again with the argument attributes `attrs` and the options of the kernel that `metadata`
+    describes. None if the variant fails to compile or load: the caller's kernel runs instead."""
+    from triton.compiler import compile as triton_compile
+    from .compiler import XPUOptions
+    variant_src = type(src)(src.fn, src.signature, src.constants, attrs)
+    for name in ("_intel_desc_variant", "_intel_pitch_variant"):
+        if getattr(src, name, False):
+            setattr(variant_src, name, True)
+    setattr(variant_src, marker, True)
+    # Reconstruct compile options from metadata (JSON turned tuples into lists;
+    # warp_size/num_warps reflect the post-annotation values recorded by the compiler).
+    options = {
+        k: tuple(v) if isinstance(v, list) else v
+        for k, v in metadata._asdict().items()
+        if k in XPUOptions.__dataclass_fields__
+    }
+    try:
+        variant = triton_compile(variant_src, target=metadata.target, options=options)
+        variant.run  # noqa: B018 - loads the binary now, so that a load failure falls back here too
+    except Exception as e:  # noqa: BLE001 - whatever fails, the caller's kernel is already loaded and runs instead
+        warnings.warn(f"triton_intel: {metadata.name}: no {what} ({type(e).__name__}: {e}), "
+                      "running the generic kernel")
+        return None
+    return variant
+
+
 _MAX_FACTS_CACHE = 4096  # bounds `by_facts`, which raw descriptor shapes would otherwise grow without limit
 
 
@@ -767,35 +796,102 @@ class _HostDescriptorVariants:
         return variant
 
     def _compile(self, key):
-        from triton.compiler import compile as triton_compile
-        from .compiler import XPUOptions
         attrs = dict(self.src.attrs or {})
         for (_, attr_path), k in zip(self.paths, key):
             attrs[attr_path] = self._backend.parse_attr(k)
-        src = type(self.src)(self.src.fn, self.src.signature, self.src.constants, attrs)
-        src._intel_desc_variant = True
-        # Reconstruct compile options from metadata (JSON turned tuples into lists;
-        # warp_size/num_warps reflect the post-annotation values recorded by the compiler).
-        options = {
-            k: tuple(v) if isinstance(v, list) else v
-            for k, v in self.metadata._asdict().items()
-            if k in XPUOptions.__dataclass_fields__
-        }
-        try:
-            variant = triton_compile(src, target=self.metadata.target, options=options)
-            variant.run  # noqa: B018 - loads the binary now, so that a load failure falls back here too
-        except Exception as e:  # noqa: BLE001 - whatever fails, core's kernel is already loaded and runs instead
-            warnings.warn(f"triton_intel: {self.metadata.name}: no host descriptor variant for {key} "
-                          f"({type(e).__name__}: {e}), running the generic kernel")
-            return None
+        return _compile_variant(self.src, self.metadata, attrs, "_intel_desc_variant",
+                                f"host descriptor variant for {key}")
+
+
+class _PitchVariant:
+    """Integer arguments used as the row pitch of a 2D block load (issue #9324).
+
+    The compiler cannot tell whether such a stride gives a pitch the hardware accepts, so the kernel checks it when
+    it runs and carries a copy of the loop nest without block IO for a stride that fails the check
+    (MaterializeBlockPointer). That copy costs speed even when it never runs. The compiler records what each such
+    argument must satisfy in `metadata.runtime_pitch_args`. On the first launch whose arguments all satisfy it, this
+    compiles a variant that states these facts on the arguments (`ttig.launch_min`, `ttig.launch_max`,
+    `ttig.launch_multiple_of`), so that its loads need no check and no copy; later launches run the variant when
+    their arguments satisfy the facts and the checked kernel otherwise. As for `_HostDescriptorVariants`, a variant
+    that fails to compile or load is not retried, `warmup()` does not precompile it, consumers that load the
+    kernel's binary themselves get the checked kernel, and the variant's compile bypasses
+    `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`. TRITON_INTEL_PITCH_VARIANT=0 disables it.
+    """
+
+    def __init__(self, src, metadata, checks):
+        self.src, self.metadata, self.checks = src, metadata, checks
+        self.variant = _MISSING
+        self.lock = threading.Lock()
+        self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
+
+    @staticmethod
+    def find(src, metadata):
+        """`(arg_path, attr_path, min, max, multiple)` per recorded argument; [] if there is none, for
+        non-Triton/variant sources, under TRITON_KERNEL_OVERRIDE, or with TRITON_INTEL_PITCH_VARIANT=0."""
+        recorded = getattr(metadata, "runtime_pitch_args", None)
+        fn = getattr(src, "fn", None)
+        if not recorded or fn is None or getattr(src, "ext", None) != "ttir":
+            return []
+        if getattr(src, "_intel_pitch_variant", False) or knobs.compilation.override:
+            return []
+        if not getenv_bool("TRITON_INTEL_PITCH_VARIANT", True):
+            return []
+        name_to_fn_idx = {n: idx for idx, n in enumerate(getattr(fn, "arg_names", ()))}
+        constants = {(name_to_fn_idx.get(p, p), ) if isinstance(p, str) else tuple(p) for p in src.constants}
+        # The kernel's IR arguments, in order: every non-constant leaf of the signature.
+        ir_args = []
+
+        def visit(ty, arg_path, attr_path):
+            if isinstance(ty, tuple):
+                for j, t in enumerate(ty):
+                    visit(t, arg_path + (j, ), attr_path + (j, ))
+            elif ty != "constexpr" and attr_path not in constants:
+                ir_args.append((arg_path, attr_path, ty))
+
+        for sig_idx, (name, ty) in enumerate(src.signature.items()):
+            visit(ty, (sig_idx, ), (name_to_fn_idx.get(name, sig_idx), ))
+        checks = []
+        for arg_no, lo, hi, multiple in recorded:
+            if arg_no >= len(ir_args) or not re.fullmatch(r"[iu]\d+", str(ir_args[arg_no][2])):
+                return []  # not the argument layout this expects: keep the checked kernel
+            checks.append((*ir_args[arg_no][:2], lo, hi, multiple))
+        return checks
+
+    def select(self, args):
+        for arg_path, _, lo, hi, multiple in self.checks:
+            value = args[arg_path[0]]
+            for j in arg_path[1:]:
+                value = value[j]
+            if not isinstance(value, int) or not lo <= value <= hi or value % multiple:
+                self._last.variant = None
+                return None
+        variant = self.variant
+        if variant is _MISSING:
+            with self.lock:
+                if self.variant is _MISSING:
+                    self.variant = self._compile()
+                variant = self.variant
+        self._last.variant = variant
         return variant
+
+    def _compile(self):
+        attrs = dict(self.src.attrs or {})
+        for _, attr_path, lo, hi, multiple in self.checks:
+            attrs[attr_path] = list(attrs.get(attr_path) or ()) + [["ttig.launch_min", lo], ["ttig.launch_max", hi],
+                                                                   ["ttig.launch_multiple_of", multiple]]
+        return _compile_variant(self.src, self.metadata, attrs, "_intel_pitch_variant", "valid pitch variant")
 
 
 def launched_kernel(kernel):
-    """The kernel the last launch of `kernel` ran on this thread: its host descriptor variant if any, else `kernel`."""
-    variants = getattr(getattr(kernel, "_run", None), "host_desc_variants", None)
-    last = getattr(variants._last, "variant", None) if variants is not None else None
-    return kernel if last is None else last
+    """The kernel the last launch of `kernel` ran on this thread: its host descriptor or valid pitch variant if
+    any, else `kernel`."""
+    run = getattr(kernel, "_run", None)
+    for name in ("host_desc_variants", "pitch_variant"):
+        variants = getattr(run, name, None)
+        last = getattr(variants._last, "variant", None) if variants is not None else None
+        if last is not None:
+            return launched_kernel(last)
+    return kernel
 
 
 class XPULauncher(object):
@@ -830,6 +926,8 @@ class XPULauncher(object):
         self._benchmark_state = triton.runtime.driver.active._benchmark_state
         paths = _HostDescriptorVariants.find(src)
         self.host_desc_variants = _HostDescriptorVariants(src, metadata, paths) if paths else None
+        checks = _PitchVariant.find(src, metadata)
+        self.pitch_variant = _PitchVariant(src, metadata, checks) if checks else None
         # Last, so that a launcher whose construction fails leaves no record.
         _launcher_metadata.pending[metadata.name] = metadata
 
@@ -883,6 +981,13 @@ class XPULauncher(object):
                  launch_exit_hook, *args):
         if self.host_desc_variants is not None:
             variant = self.host_desc_variants.select(args)
+            if variant is not None:
+                if launch_metadata is not None:
+                    launch_metadata = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)
+                return variant.run(gridX, gridY, gridZ, stream, variant.function, variant.packed_metadata,
+                                   launch_metadata, launch_enter_hook, launch_exit_hook, *args)
+        if self.pitch_variant is not None:
+            variant = self.pitch_variant.select(args)
             if variant is not None:
                 if launch_metadata is not None:
                     launch_metadata = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)

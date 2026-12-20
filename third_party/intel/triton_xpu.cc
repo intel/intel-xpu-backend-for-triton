@@ -499,6 +499,21 @@ void init_triton_intel(py::module_ &m) {
     return py::int_(ret);
   });
 
+  // The kernel arguments used as a runtime block IO pitch, as
+  // MaterializeBlockPointer recorded them: (argument, min, max, multiple).
+  m.def("get_runtime_pitch_args", [](mlir::ModuleOp &mod) -> py::list {
+    py::list ret;
+    auto attr = mod->getAttrOfType<mlir::DenseI64ArrayAttr>(
+        gpu::intel::TritonIntelGPUDialect::getRuntimePitchArgsAttrName());
+    if (!attr)
+      return ret;
+    llvm::ArrayRef<int64_t> entries = attr.asArrayRef();
+    for (size_t i = 0; i + 3 < entries.size(); i += 4)
+      ret.append(py::make_tuple(entries[i], entries[i + 1], entries[i + 2],
+                                entries[i + 3]));
+    return ret;
+  });
+
   m.def("has_precise_divide_sqrt", [](mlir::ModuleOp &mod) -> bool {
     using namespace mlir;
     WalkResult result = mod.walk([&](Operation *op) {

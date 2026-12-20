@@ -766,6 +766,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
         pm.run(mod, 'make_ttgir')
+        # Integer arguments used as a runtime block IO pitch, for the launcher's valid pitch variant.
+        metadata["runtime_pitch_args"] = intel.get_runtime_pitch_args(mod)
         return mod
 
     def gluon_to_ttgir(self, src, metadata, options):
