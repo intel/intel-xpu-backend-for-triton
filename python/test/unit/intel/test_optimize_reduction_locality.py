@@ -76,8 +76,7 @@ def test_optimize_reduction_locality_precedence(env, option, expected, monkeypat
     opts = {} if option is None else {"optimize_reduction_locality": option}
     assert backend.parse_options(opts).optimize_reduction_locality is expected
 
-    # Compile fresh: the env var is not in the cache key, so a cached kernel would hide a gate that read it
-    # instead of the option.
+    # Compile fresh, so the TTGIR checked below comes from this compile and not from the cache.
     src = ASTSource(
         fn=_dot_row_reduce, signature={
             "A": "*fp16", "B": "*fp16", "Out": "*fp32", "M": "constexpr", "N": "constexpr", "K": "constexpr", "USE_MAX":

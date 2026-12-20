@@ -8,7 +8,8 @@ compiled binary is served from the on-disk cache. That is worst for the
 `disable_*` debugging switches, which exist precisely to A/B a suspected bug.
 
 There are three ways a knob can legitimately reach the key, and
-`test_every_intel_knob_is_cache_classified` requires every knob to use one:
+`test_every_intel_knob_is_cache_classified` requires every knob to use at
+least one:
 
 1. Its env var is in the backend's `CACHE_INVALIDATING_ENV_VARS`
    (`intel/include/Utils/GetEnv.h`), whose values `XPUBackend.hash()` folds in.
@@ -56,6 +57,11 @@ INVALIDATING_KNOBS = {
     "disable_store_l1_write_back",
     "dump_shader_info",
     "fast_math",
+    # Also reflected into an `XPUOptions` field (below). The env var stays in the
+    # set for the caches that do not hash resolved options: the autotune disk
+    # cache keys on `XPUBackend.hash()` and `str(config)`, and the warm-up pool
+    # hands its workers only the set's env vars.
+    "opt_reduction_locality",
 }
 
 # Same, for cache-affecting env vars the backend reads directly rather than
@@ -215,6 +221,32 @@ def test_knob_changes_the_compile_cache_key(monkeypatch):
     before = _cache_key()
     monkeypatch.setenv("TRITON_INTEL_DISABLE_IGC_OPT", "1")
     assert _cache_key() != before
+
+
+@pytest.mark.skipif(not is_xpu(), reason="needs an XPU target for the backend hash")
+def test_flipping_reduction_locality_env_var_retunes(monkeypatch, tmp_path):
+    """A config that leaves `optimize_reduction_locality` unset takes it from
+    TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY, and the autotune disk cache does not
+    hash resolved options: without the env var in the backend hash, timings
+    measured with the pass off would pick the config once it is on.
+    """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", raising=False)
+    configs = [triton.Config({}, num_warps=4), triton.Config({}, num_warps=8)]
+
+    def served_from_disk():
+        # A new Autotuner has an empty in-memory cache, as in a fresh process.
+        tuner = triton.autotune(configs=configs, key=[])(_kernel)
+
+        def bench():
+            tuner.configs_timings = {config: [1.0] for config in configs}
+
+        return tuner.check_disk_cache(("tuning key", ), configs, bench)
+
+    assert not served_from_disk()
+    assert served_from_disk()
+    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    assert not served_from_disk()
 
 
 def test_backend_env_vars_preserve_raw_value_and_empty(monkeypatch):
