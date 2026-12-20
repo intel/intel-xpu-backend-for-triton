@@ -2380,6 +2380,6 @@ def test_regression_9270_device_assert_fires_two_elements_per_thread(dtype, bad,
     """
     _skip_without_sub_group_size_32()
     result = run_in_process(_run_bounds_check_9270, (dtype, bad, device), allow_abort=True)
-    assert getattr(result.exc, "exitcode", None) in _XPU_ASSERT_EXIT_CODES, result.exc
     stderr = result.driver_stderr_output
+    assert getattr(result.exc, "exitcode", None) in _XPU_ASSERT_EXIT_CODES, (result.exc, stderr)
     assert "Assertion `index out of bounds` failed" in stderr, stderr
