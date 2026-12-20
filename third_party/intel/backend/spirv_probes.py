@@ -4,8 +4,9 @@ whichever side actually consumes the compiled module: the installed driver's
 own JIT (via Level Zero) for a regular compile, or `ocloc` for an AOT
 (`generate_native_code`) one. `probe_target_capabilities` (target properties)
 and `accepts_long_vector`/`accepts_maximum_registers`/
-`accepts_subgroup_bitcast_shuffle` (compile options) below are the only entry
-points callers need; everything else is how each probe is actually run.
+`accepts_subgroup_bitcast_shuffle`/`accepts_ra_block_local_scan` (compile
+options) below are the only entry points callers need; everything else is how
+each probe is actually run.
 """
 
 from concurrent.futures import ThreadPoolExecutor
@@ -33,7 +34,7 @@ PROBE_RESULT_MARKER = 'SPIRV_PROBE_RESULT:'
 _WORKER_SCRIPT = os.path.join(os.path.dirname(os.path.realpath(__file__)), '_spirv_probe_worker.py')
 
 _probe_library_lock = threading.Lock()
-_JIT_MEMO: dict[tuple[int | None, str | None, bytes], bool] = {}
+_JIT_MEMO: dict[tuple[int | None, str | None, bytes, str], bool] = {}
 
 
 @functools.lru_cache(maxsize=None)
@@ -75,10 +76,12 @@ def _parse_worker_output(stdout: bytes | None) -> tuple[bool, dict[int, tuple[bo
     return True, parsed
 
 
-def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> list[tuple[bool | None, bool]]:
+def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...],
+                            build_flags: tuple[str, ...] | None = None) -> list[tuple[bool | None, bool]]:
     """Run JIT probes one by one in a helper subprocess, isolating crashes.
 
-    Returns a list of `(result, definitive)` matching `probes_spv`. A verdict is definitive. A probe that ends the
+    Each module builds with the matching `build_flags` entry (none if `build_flags` is None). Returns a list of
+    `(result, definitive)` matching `probes_spv`. A verdict is definitive. A probe that ends the
     helper (an abort, or an exit as IGC does for a disabled SPIR-V extension) runs once more in a fresh helper; ending
     that one too is a definitive "unsupported", and a new helper resumes at the next probe. A probe on which a fresh
     helper times out before reporting anything counts as unsupported, not definitively. A helper that times out after
@@ -86,6 +89,8 @@ def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> li
     `PROBE_READY_MARKER` leaves the rest inconclusive. Callers persist only definitive results.
     """
     n = len(probes_spv)
+    flags = tuple(build_flags) if build_flags is not None else ('', ) * n
+    assert len(flags) == n
     results: list[tuple[bool | None, bool]] = [(None, False)] * n
     try:
         library_path = _probe_library_path()
@@ -94,7 +99,9 @@ def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> li
         return results  # Like a worker setup failure: inconclusive, and the caller falls back.
     start, rerun = 0, -1  # `rerun`: the probe that ended the last helper, running once more in a fresh one
     while start < n:
-        payload = b''.join(struct.pack('<I', len(spv)) + spv for spv in probes_spv[start:])
+        payload = b''.join(
+            struct.pack('<I', len(spv)) + spv + struct.pack('<I', len(f.encode())) + f.encode()
+            for spv, f in zip(probes_spv[start:], flags[start:]))
         try:
             proc = subprocess.run([sys.executable, '-I', _WORKER_SCRIPT, library_path,
                                    str(device_id), *dll_dirs], input=payload, capture_output=True,
@@ -125,9 +132,9 @@ def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...]) -> li
     return results
 
 
-def _run_probe_worker(device_id: int, probe_spirv: bytes) -> tuple[bool | None, bool]:
+def _run_probe_worker(device_id: int, probe_spirv: bytes, build_flags: str = '') -> tuple[bool | None, bool]:
     """Runs one JIT probe in the helper subprocess."""
-    return _run_probe_worker_batch(device_id, (probe_spirv, ))[0]
+    return _run_probe_worker_batch(device_id, (probe_spirv, ), (build_flags, ))[0]
 
 
 def _spirv_words(*words):
@@ -194,6 +201,28 @@ _SUBGROUP_BITCAST_SHUFFLE_PROBE_SPV = (
     + _spirv_op(253)  # OpReturn
     + _spirv_op(56)  # OpFunctionEnd
 )
+
+# Same shape with no extension, for probes of a build flag: every kernel goes through IGC's vISA finalizer, which
+# rejects an option it does not know.
+_EMPTY_KERNEL_PROBE_SPV = (
+    _spirv_words(0x07230203, 0x00010400, 0, 5, 0)  # magic, v1.4, generator, bound, schema
+    + _spirv_op(17, 6)  # OpCapability Kernel
+    + _spirv_op(17, 4)  # OpCapability Addresses
+    + _spirv_op(14, 2, 2)  # OpMemoryModel Physical64 OpenCL
+    + _spirv_op(15, 6, 3, *struct.unpack('<2I', b'main\0\0\0\0'))  # OpEntryPoint Kernel %3 "main"
+    + _spirv_op(19, 1)  # %1 = OpTypeVoid
+    + _spirv_op(33, 2, 1)  # %2 = OpTypeFunction %1
+    + _spirv_op(54, 1, 3, 0, 2)  # %3 = OpFunction %1 None %2
+    + _spirv_op(248, 4)  # %4 = OpLabel
+    + _spirv_op(253)  # OpReturn
+    + _spirv_op(56)  # OpFunctionEnd
+)
+
+# vISA option that makes IGC's register allocator place the values used near a send (such as a 2D block load) on
+# registers that do not hold a result still in flight, so code after the send does not stall to overwrite it
+# (#8803). Only recent IGC has it (2.43 and later do, 2.41 does not), and an IGC without it crashes on any build that
+# passes it (IGC 2.30: "-raBlockLocalScan: unrecognized option", then SIGSEGV), so it is probed in the helper.
+RA_BLOCK_LOCAL_SCAN_FLAG = '-Xfinalizer -raBlockLocalScan'
 
 
 def _capability_probe(capability: int, extension: str) -> bytes:
@@ -302,16 +331,18 @@ define spir_kernel void @probe(ptr addrspace(1) %p, i32 %bw, i32 %bh, i32 %pitch
 """
 
 
-def _ocloc_builds(device_arch: str, spirv: bytes) -> bool:
-    """Whether the `ocloc` on PATH builds `spirv` for `device_arch`. Fails closed if `ocloc` cannot run."""
+def _ocloc_builds(device_arch: str, spirv: bytes, build_flags: str = '') -> bool:
+    """Whether the `ocloc` on PATH builds `spirv` with `build_flags` for `device_arch`. Fails closed if `ocloc`
+    cannot run."""
     with tempfile.TemporaryDirectory() as temp_dir:
         spv = os.path.join(temp_dir, 'probe.spv')
         with open(spv, 'wb') as f:
             f.write(spirv)
+        options = ['-options', build_flags] if build_flags else []
         try:
             proc = subprocess.run([
                 'ocloc', 'compile', '-file', spv, '-o',
-                os.path.join(temp_dir, 'probe.o'), '-spirv_input', '-device', device_arch
+                os.path.join(temp_dir, 'probe.o'), '-spirv_input', '-device', device_arch, *options
             ], capture_output=True, text=True, timeout=_PROBE_TIMEOUT_SECONDS)
         except (OSError, subprocess.TimeoutExpired):
             return False  # Opt-in feature probes fail closed when `ocloc` is unavailable or times out.
@@ -321,16 +352,21 @@ def _ocloc_builds(device_arch: str, spirv: bytes) -> bool:
 _ocloc_builds_cached = functools.lru_cache(maxsize=None)(_ocloc_builds)
 
 
-def _disk_cache_path(driver_version: str | None, device_id: int | None, probe: bytes) -> str | None:
+def _disk_cache_path(driver_version: str | None, device_id: int | None, probe: bytes,
+                     build_flags: str = '') -> str | None:
     if not driver_version or device_id is None:
         return None
     from triton import knobs  # deferred: keeps this module importable standalone
-    key = hashlib.sha256(b'\0'.join([str(driver_version).encode(), str(device_id).encode(), probe])).hexdigest()
+    parts = [str(driver_version).encode(), str(device_id).encode(), probe]
+    if build_flags:  # Only when given, so the keys of the probes without flags stay as they were.
+        parts.append(build_flags.encode())
+    key = hashlib.sha256(b'\0'.join(parts)).hexdigest()
     return os.path.join(knobs.cache.dir, 'spirv_probes', key)
 
 
-def _disk_cache_read(driver_version: str | None, device_id: int | None, probe: bytes) -> bool | None:
-    path = _disk_cache_path(driver_version, device_id, probe)
+def _disk_cache_read(driver_version: str | None, device_id: int | None, probe: bytes,
+                     build_flags: str = '') -> bool | None:
+    path = _disk_cache_path(driver_version, device_id, probe, build_flags)
     if path is None:
         return None
     try:
@@ -343,8 +379,9 @@ def _disk_cache_read(driver_version: str | None, device_id: int | None, probe: b
     return None
 
 
-def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: bytes, result: bool) -> None:
-    path = _disk_cache_path(driver_version, device_id, probe)
+def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: bytes, result: bool,
+                      build_flags: str = '') -> None:
+    path = _disk_cache_path(driver_version, device_id, probe, build_flags)
     if path is None:
         return
     try:
@@ -357,30 +394,33 @@ def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: 
         pass
 
 
-def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes, compute) -> bool:
+def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes, compute,
+                 build_flags: str = '') -> bool:
     """Memoize a JIT probe result on disk, so a warm process doesn't re-spawn the probe subprocesses.
 
-    The result depends only on the driver build, the device and the probe module, which form the key. Without a
+    The result depends only on the driver build, the device, the probe module and its build flags, which form the
+    key. Without a
     `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
     `(result, definitive)`; only definitive results (a verdict, or a probe that ended two helpers in a row) are
     persisted, so a one-off failure can't permanently disable a feature.
     """
-    cached = _disk_cache_read(driver_version, device_id, probe)
+    cached = _disk_cache_read(driver_version, device_id, probe, build_flags)
     if cached is not None:
         return cached
     result, definitive = compute()
     if definitive:
-        _disk_cache_write(driver_version, device_id, probe, result)
+        _disk_cache_write(driver_version, device_id, probe, result, build_flags)
     return result
 
 
-def _jit_accepts(device_id: int | None, driver_version: str | None, probe_spv: bytes) -> bool:
+def _jit_accepts(device_id: int | None, driver_version: str | None, probe_spv: bytes, build_flags: str = '') -> bool:
     if device_id is None:
         return False
-    key = (device_id, driver_version, probe_spv)
+    key = (device_id, driver_version, probe_spv, build_flags)
     if key not in _JIT_MEMO:
         _JIT_MEMO[key] = bool(
-            _disk_cached(driver_version, device_id, probe_spv, lambda: _run_probe_worker(device_id, probe_spv)))
+            _disk_cached(driver_version, device_id, probe_spv,
+                         lambda: _run_probe_worker(device_id, probe_spv, build_flags), build_flags))
     return _JIT_MEMO[key]
 
 
@@ -394,10 +434,11 @@ _TARGET_JIT_PROBES: dict[str, bytes | str] = {
     'has_256b_prefetch': _PREFETCH_256B_IR,
 }
 # Baseline `parse_options` JIT probes warmed alongside target probes so a cold process spawns one worker total.
-_OPTION_JIT_PROBES: tuple[bytes, ...] = (
-    _LONG_VECTOR_PROBE_SPV,
-    _MAX_REGISTERS_PROBE_SPV,
-    _SUBGROUP_BITCAST_SHUFFLE_PROBE_SPV,
+_OPTION_JIT_PROBES: tuple[tuple[bytes, str], ...] = (
+    (_LONG_VECTOR_PROBE_SPV, ''),
+    (_MAX_REGISTERS_PROBE_SPV, ''),
+    (_SUBGROUP_BITCAST_SHUFFLE_PROBE_SPV, ''),
+    (_EMPTY_KERNEL_PROBE_SPV, RA_BLOCK_LOCAL_SCAN_FLAG),
 )
 
 
@@ -405,21 +446,23 @@ def warm_jit_probes(device_id: int | None, driver_version: str | None, target_na
     """Resolve all uncached JIT probes (target probes plus the baseline option probes) in a single worker."""
     if device_id is None:
         return
-    probes = [_TARGET_JIT_PROBES[n] for n in target_names if n in _TARGET_JIT_PROBES] + list(_OPTION_JIT_PROBES)
+    target_probes = [_TARGET_JIT_PROBES[n] for n in target_names if n in _TARGET_JIT_PROBES]
+    probes = [(_llvm_ir_to_spirv(p) if isinstance(p, str) else p, '') for p in target_probes] + list(_OPTION_JIT_PROBES)
     uncached = []
-    for spv in dict.fromkeys(_llvm_ir_to_spirv(p) if isinstance(p, str) else p for p in probes):
-        key = (device_id, driver_version, spv)
+    for spv, flags in dict.fromkeys(probes):
+        key = (device_id, driver_version, spv, flags)
         if key not in _JIT_MEMO:
-            cached = _disk_cache_read(driver_version, device_id, spv)
+            cached = _disk_cache_read(driver_version, device_id, spv, flags)
             if cached is None:
-                uncached.append(spv)
+                uncached.append((spv, flags))
             else:
                 _JIT_MEMO[key] = cached
     if uncached:
-        for spv, (result, definitive) in zip(uncached, _run_probe_worker_batch(device_id, tuple(uncached))):
+        spvs, flags = zip(*uncached)
+        for (spv, f), (result, definitive) in zip(uncached, _run_probe_worker_batch(device_id, spvs, flags)):
             if definitive:
-                _disk_cache_write(driver_version, device_id, spv, result)
-            _JIT_MEMO[(device_id, driver_version, spv)] = bool(result)
+                _disk_cache_write(driver_version, device_id, spv, result, f)
+            _JIT_MEMO[(device_id, driver_version, spv, f)] = bool(result)
 
 
 def _builds(native: bool, device_arch: str, device_id: int | None, probe: bytes | str,
@@ -499,6 +542,18 @@ def accepts_subgroup_bitcast_shuffle(native: bool, device_arch: str, device_id: 
     if native:
         return ocloc_accepts_subgroup_bitcast_shuffle(device_arch)
     return _jit_accepts(device_id, driver_version, _SUBGROUP_BITCAST_SHUFFLE_PROBE_SPV)
+
+
+def accepts_ra_block_local_scan(native: bool, device_arch: str, device_id: int | None,
+                                driver_version: str | None = None) -> bool:
+    """Whether IGC builds a kernel with `RA_BLOCK_LOCAL_SCAN_FLAG`: `ocloc` if `native`, else the driver's JIT.
+
+    Fails closed, unlike the `ocloc` extension probes above: an IGC that does not know the option crashes on every
+    build that passes it.
+    """
+    if native:
+        return _ocloc_builds_cached(device_arch, _EMPTY_KERNEL_PROBE_SPV, RA_BLOCK_LOCAL_SCAN_FLAG)
+    return _jit_accepts(device_id, driver_version, _EMPTY_KERNEL_PROBE_SPV, RA_BLOCK_LOCAL_SCAN_FLAG)
 
 
 def accepts_16bit_atomics(native: bool, device_arch: str, device_id: int | None,

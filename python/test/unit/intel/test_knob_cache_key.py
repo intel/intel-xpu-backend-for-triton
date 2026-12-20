@@ -62,6 +62,7 @@ INVALIDATING_KNOBS = {
     # cache keys on `XPUBackend.hash()` and `str(config)`, and the warm-up pool
     # hands its workers only the set's env vars.
     "opt_reduction_locality",
+    "ra_block_local_scan",
 }
 
 # Same, for cache-affecting env vars the backend reads directly rather than
@@ -98,6 +99,7 @@ KNOBS_REFLECTED_IN_OPTIONS = {
     "libdevice_path": "extern_libs",
     "opt_reduction_locality": "optimize_reduction_locality",
     "pipeline_tile_barrier": "tile_barrier",
+    "ra_block_local_scan": "ra_block_local_scan",
 }
 
 # Knobs reflected into `XPUBackend.properties` (`parse_target` folds the
