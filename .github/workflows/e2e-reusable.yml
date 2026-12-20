@@ -155,6 +155,16 @@ jobs:
           pip install -r .ci/docker/ci_commit_pins/huggingface-requirements.txt
           pip install accelerate
 
+      - name: Make removed TorchScript decorators optional in transformers
+        # Newer PyTorch drops torch.jit.script, so importing e.g.
+        # transformers.models.deberta_v2 fails with AttributeError. Fall back to a
+        # no-op decorator; PyTorch builds that still have torch.jit.script keep using it.
+        if: ${{ inputs.suite == 'huggingface' || inputs.suite == 'torchbench' }}
+        run: |
+          site="$(cd /tmp && python -c 'import os, transformers; print(os.path.dirname(transformers.__file__))')"
+          grep -rlE '^@torch\.jit\.script\s*$' "$site/models" | xargs -r sed -i -E \
+            's/^@torch\.jit\.script\s*$/@getattr(torch.jit, "script", lambda f: f)/'
+
       - name: Install torchvision package
         if: ${{ inputs.suite == 'timm_models' || inputs.suite == 'torchbench' }}
         uses: ./.github/actions/install-dependency
@@ -195,6 +205,9 @@ jobs:
         if: ${{ inputs.suite == 'torchbench' }}
         run: |
           cd benchmark
+          # Newer PyTorch drops torch.jit.interface (BERT_pytorch); fall back to a no-op decorator.
+          grep -rlE '^\s*@torch\.jit\.interface\s*$' torchbenchmark | xargs -r sed -i -E \
+            's/^(\s*)@torch\.jit\.interface\s*$/\1@getattr(torch.jit, "interface", lambda c: c)/'
           # torchbench pins its own transformers/timm; drop them so they don't
           # clobber the pytorch-pinned versions installed above.
           sed -i -E '/^[[:space:]]*(pynvml|transformers|timm)([[:space:]]*[<>=!~;[].*)?[[:space:]]*$/d' requirements.txt
@@ -212,6 +225,15 @@ jobs:
             # install all models
             python install.py --continue_on_fail
           fi
+          # maml_omniglot / functorch_maml_omniglot load batch.pt with weights_only=True, which
+          # PyTorch rejects for the legacy (non-zip) file torchbench's bucket serves. Re-save it
+          # once in the zip format; the file comes from torchbench's own data bucket.
+          python - <<'PY'
+          import os, torch
+          p = "torchbenchmark/models/maml_omniglot/batch.pt"
+          if os.path.exists(p):
+              torch.save(torch.load(p, weights_only=False), p)
+          PY
           pip install -e .
 
       - name: Sync model list from torch-xpu-ops
@@ -272,7 +294,9 @@ jobs:
           cd pytorch
 
           # Some models are still not compatible with numpy>2.0
-          pip install 'numpy==1.26.4'
+          # Resolve ml_dtypes together with numpy: a numpy>=2 build of ml_dtypes (e.g. 0.7.0)
+          # fails to import under numpy 1.26 (dlrm imports it through onnx).
+          pip install --upgrade 'numpy==1.26.4' ml_dtypes
 
           export WORKSPACE=$GITHUB_WORKSPACE
 
