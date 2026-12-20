@@ -24,8 +24,9 @@ bool membarFilter(const triton::membar::SMemAccess &source,
 /// Place shared memory barriers with the upstream Membar cut solver, like
 /// membar::placeBarriers in Shared mode with `membarFilter`. Three things
 /// differ on Intel: `membarFilter` also sees implicit scratch, only workgroup
-/// barriers are placed, and when it costs nothing extra, no barrier goes
-/// between a shared memory read and the last use of what it read.
+/// barriers are placed, and equal-cost cuts prefer to keep barriers out
+/// of shared load live ranges. A barrier between adjacent DPAS operand
+/// loads can also protect the first buffer from reuse in the next iteration.
 LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
                             triton::BufferRegionAnalysis &regions);
 } // namespace intel

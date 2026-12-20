@@ -2,7 +2,8 @@
 
 // IGC doesn't move a shared memory load across a barrier, so a barrier between
 // a local_load and the last use of what it loaded is expensive. These tests
-// check that Membar keeps barriers out of there when it costs nothing extra.
+// check that Membar prefers to avoid these ranges at equal cost, with an
+// exception for adjacent DPAS operand loads that also protect buffer reuse.
 
 // Like decode attention: Q times K, then exp, then times V. Upstream puts a
 // barrier right before the load of %lv, where %p, computed from %lq and %lk,
@@ -128,6 +129,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #linear = #ttg.shared_linear<{offset = [[2, 0], [4, 0], [8, 0], [0, 1], [0, 2], [0, 4], [1, 0], [0, 8], [0, 16], [16, 0]]}, alignment = 16>
+#fa = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
+#fb = #ttg.dot_op<{opIdx = 1, parent = #blocked}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot
@@ -191,6 +194,145 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
       scf.yield %dot : tensor<32x32xf32, #mma>
     }
     tt.store %out, %r : tensor<32x32x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+
+  // The two operand buffers suffice. Stage A before fetching B.
+  // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot_pair(
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.return
+  tt.func public @loop_dot_pair(%p: tensor<32x32x!tt.ptr<f16>, #blocked>, %q: tensor<32x32x!tt.ptr<f16>, #blocked>, %out: tensor<32x32x!tt.ptr<f32>, #mma>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32x32xf32, #mma>) : i32 {
+      %x = tt.load %p : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %ma = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %z = tt.load %q : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %mb = ttg.local_alloc %z : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %a = ttg.local_load %ma : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #a>
+      %b = ttg.local_load %mb : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #b>
+      %dot = tt.dot %a, %b, %acc : tensor<32x32xf16, #a> * tensor<32x32xf16, #b> -> tensor<32x32xf32, #mma>
+      scf.yield %dot : tensor<32x32xf32, #mma>
+    }
+    tt.store %out, %r : tensor<32x32x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+
+  // A second use of A keeps the penalty for its whole live range.
+  // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot_reuse_a(
+  // CHECK-NOT: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.return
+  tt.func public @loop_dot_reuse_a(%p: tensor<32x32x!tt.ptr<f16>, #blocked>, %q: tensor<32x32x!tt.ptr<f16>, #blocked>, %out: tensor<32x32x!tt.ptr<f32>, #mma>, %rhs: tensor<32x32xf16, #b>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32x32xf32, #mma>) : i32 {
+      %x = tt.load %p : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %ma = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %z = tt.load %q : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %mb = ttg.local_alloc %z : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %a = ttg.local_load %ma : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #a>
+      %b = ttg.local_load %mb : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #b>
+      %dot = tt.dot %a, %b, %acc : tensor<32x32xf16, #a> * tensor<32x32xf16, #b> -> tensor<32x32xf32, #mma>
+      %extra = tt.dot %a, %rhs, %dot : tensor<32x32xf16, #a> * tensor<32x32xf16, #b> -> tensor<32x32xf32, #mma>
+      scf.yield %extra : tensor<32x32xf32, #mma>
+    }
+    tt.store %out, %r : tensor<32x32x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+
+  // The dot must immediately follow the load of B.
+  // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot_gap(
+  // CHECK-NOT: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.return
+  tt.func public @loop_dot_gap(%p: tensor<32x32x!tt.ptr<f16>, #blocked>, %q: tensor<32x32x!tt.ptr<f16>, #blocked>, %out: tensor<32x32x!tt.ptr<f32>, #mma>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32x32xf32, #mma>) : i32 {
+      %x = tt.load %p : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %ma = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %z = tt.load %q : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %mb = ttg.local_alloc %z : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %a = ttg.local_load %ma : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #a>
+      %b = ttg.local_load %mb : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #b>
+      %neg = arith.negf %acc : tensor<32x32xf32, #mma>
+      %dot = tt.dot %a, %b, %neg : tensor<32x32xf16, #a> * tensor<32x32xf16, #b> -> tensor<32x32xf32, #mma>
+      scf.yield %dot : tensor<32x32xf32, #mma>
+    }
+    tt.store %out, %r : tensor<32x32x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+
+  // Loading B first must not exempt its live range.
+  // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot_reversed(
+  // CHECK-NOT: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.return
+  tt.func public @loop_dot_reversed(%p: tensor<32x32x!tt.ptr<f16>, #blocked>, %q: tensor<32x32x!tt.ptr<f16>, #blocked>, %out: tensor<32x32x!tt.ptr<f32>, #mma>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #mma>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32x32xf32, #mma>) : i32 {
+      %x = tt.load %p : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %ma = ttg.local_alloc %x : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %z = tt.load %q : tensor<32x32x!tt.ptr<f16>, #blocked>
+      %mb = ttg.local_alloc %z : (tensor<32x32xf16, #blocked>) -> !ttg.memdesc<32x32xf16, #shared, #smem>
+      %b = ttg.local_load %ma : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #b>
+      %a = ttg.local_load %mb : !ttg.memdesc<32x32xf16, #shared, #smem> -> tensor<32x32xf16, #a>
+      %dot = tt.dot %a, %b, %acc : tensor<32x32xf16, #a> * tensor<32x32xf16, #b> -> tensor<32x32xf32, #mma>
+      scf.yield %dot : tensor<32x32xf32, #mma>
+    }
+    tt.store %out, %r : tensor<32x32x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+
+  // Even swizzled A can spill across the barrier in an FP64 FMA loop.
+  // CHECK-LABEL: llvm.func spir_kernelcc @loop_dot_fma(
+  // CHECK-NOT: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
+  // CHECK: llvm.return
+  tt.func public @loop_dot_fma(%p: tensor<32x32x!tt.ptr<f64>, #blocked>, %q: tensor<32x32x!tt.ptr<f64>, #blocked>, %out: tensor<32x32x!tt.ptr<f64>, #blocked>, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<32x32xf64, #blocked>
+    %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<32x32xf64, #blocked>) : i32 {
+      %x = tt.load %p : tensor<32x32x!tt.ptr<f64>, #blocked>
+      %ma = ttg.local_alloc %x : (tensor<32x32xf64, #blocked>) -> !ttg.memdesc<32x32xf64, #shared, #smem>
+      %z = tt.load %q : tensor<32x32x!tt.ptr<f64>, #blocked>
+      %mb = ttg.local_alloc %z : (tensor<32x32xf64, #blocked>) -> !ttg.memdesc<32x32xf64, #shared, #smem>
+      %a = ttg.local_load %ma : !ttg.memdesc<32x32xf64, #shared, #smem> -> tensor<32x32xf64, #fa>
+      %b = ttg.local_load %mb : !ttg.memdesc<32x32xf64, #shared, #smem> -> tensor<32x32xf64, #fb>
+      %dot = tt.dot %a, %b, %acc : tensor<32x32xf64, #fa> * tensor<32x32xf64, #fb> -> tensor<32x32xf64, #blocked>
+      scf.yield %dot : tensor<32x32xf64, #blocked>
+    }
+    tt.store %out, %r : tensor<32x32x!tt.ptr<f64>, #blocked>
     tt.return
   }
 }

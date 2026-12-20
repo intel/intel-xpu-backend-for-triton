@@ -1,5 +1,6 @@
 #include "intel/include/Analysis/Membar.h"
 #include "intel/include/Analysis/Utility.h"
+#include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "triton/Analysis/BufferRegion.h"
 #include "triton/Analysis/Membar/CFGBuilder.h"
 #include "triton/Analysis/Membar/Dependencies.h"
@@ -99,22 +100,22 @@ SharedLoadRanges findSharedLoadRanges(const MembarCFG &cfg,
   // range can force a second barrier ahead of the first store (#9342).
   llvm::BitVector pairedLoads(cfg.nodes.size());
   for (const auto &d : demands) {
-    if (d.path != mb::Path::LoopCarried)
-      continue;
     auto load = dyn_cast<ttg::LocalLoadOp>(cfg.nodes[d.source].op);
     if (!load || !load->hasOneUse() ||
         load.getSrc().getDefiningOp() != cfg.nodes[d.sink].op)
       continue;
-    // Keep the penalty for shared-linear staging. Holding A live across
-    // the barrier can introduce spills there (B580, 16x128x128, 8 warps).
+    // On B580, keeping A live across the barrier increased spills for
+    // shared-linear DPAS and even for FMA with swizzled staging. Restrict
+    // this heuristic to swizzled DPAS. The layout alone cannot bound spills.
     if (!isa<ttg::SwizzledSharedEncodingAttr>(
             load.getSrc().getType().getEncoding()))
       continue;
-    auto dot = dyn_cast<triton::DotOp>(*load->getUsers().begin());
-    Operation *next = load->getNextNode();
-    if (dot && isa_and_nonnull<ttg::LocalLoadOp>(next) &&
-        next->getNextNode() == dot && dot.getA() == load.getResult() &&
-        dot.getB().getDefiningOp() == next)
+    auto b = dyn_cast<ttg::LocalLoadOp>(load->getNextNode());
+    if (!b)
+      continue;
+    auto dot = dyn_cast<triton::DotOp>(b->getNextNode());
+    if (dot && isa<ttg::intel::DpasEncodingAttr>(dot.getType().getEncoding()) &&
+        dot.getA() == load.getResult() && dot.getB() == b.getResult())
       pairedLoads.set(d.source);
   }
   SharedLoadRanges ranges{llvm::BitVector(cfg.nodes.size()),
