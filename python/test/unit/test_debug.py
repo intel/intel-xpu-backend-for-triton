@@ -6,7 +6,7 @@ import triton
 import sys
 import subprocess
 import os
-from triton._internal_testing import ChildProcessExitError, is_interpreter, run_in_process
+from triton._internal_testing import is_interpreter, run_in_process
 from triton.runtime.errors import InterpreterError
 
 pytestmark = pytest.mark.usefixtures("process_pool")
@@ -20,10 +20,9 @@ XPU_DEVICE_ASSERT_EXIT_CODES = XPU_ASSERT_EXIT_CODES + ((0x80000003, ) if sys.pl
 
 def _assert_xpu_assert_aborts(fn, args, message, env=None):
     # XPU device-side asserts abort the child, so it dies without returning a result (issue #2755).
-    with pytest.raises(ChildProcessExitError) as exc_info:
-        run_in_process(fn, args, env=env)
-    assert exc_info.value.exitcode in XPU_ASSERT_EXIT_CODES, exc_info.value
-    stderr = exc_info.value.driver_stderr_output
+    result = run_in_process(fn, args, env=env, allow_abort=True)
+    assert getattr(result.exc, "exitcode", None) in XPU_ASSERT_EXIT_CODES, result.exc
+    stderr = result.driver_stderr_output
     assert f"Assertion `{message}` failed" in stderr, stderr
 
 

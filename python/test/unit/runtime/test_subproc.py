@@ -7,7 +7,7 @@ import pytest
 import triton
 import triton.language as tl
 from triton.compiler import ASTSource
-from triton._internal_testing import ChildProcessExitError, run_in_process, use_process_pool
+from triton._internal_testing import run_in_process, use_process_pool
 
 target = triton.runtime.driver.active.get_current_target()
 start_method = 'fork' if 'fork' in multiprocessing.get_all_start_methods() else 'spawn'
@@ -45,15 +45,25 @@ def write_to_stderr_and_exit(message):
 
 
 @pytest.mark.parametrize("pool", [False, True])
-def test_run_in_process_reports_the_stderr_of_a_child_that_exits(pool, monkeypatch):
+def test_run_in_process_allow_abort_reports_the_stderr_of_a_child_that_exits(pool, monkeypatch):
     monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "30")
     with use_process_pool(__name__) if pool else contextlib.nullcontext():
-        with pytest.raises(ChildProcessExitError, match="exited with code 3 without returning a result") as exc_info:
-            run_in_process(write_to_stderr_and_exit, args=("message from the child", ))
-        # The next task runs, in the pool's spare process when there is a pool.
+        result = run_in_process(write_to_stderr_and_exit, args=("message from the child", ), allow_abort=True)
+    assert isinstance(result.exc, RuntimeError)
+    assert result.exc.exitcode == 3
+    assert result.driver_stderr_output == "message from the child"
+
+
+@pytest.mark.parametrize("allow_abort", [False, True])
+def test_replenishing_process_pool_replaces_a_worker_that_exits(allow_abort):
+    with use_process_pool(__name__):
+        if allow_abort:
+            run_in_process(write_to_stderr_and_exit, args=("message from the child", ), allow_abort=True)
+        else:
+            with pytest.raises(RuntimeError, match="exited with code 3 without returning a result"):
+                run_in_process(write_to_stderr_and_exit, args=("message from the child", ))
+        # Runs in the spare process.
         after = run_in_process(write_process_id_to_stderr)
-    assert exc_info.value.exitcode == 3
-    assert exc_info.value.driver_stderr_output == "message from the child"
     assert after.exc is None
 
 

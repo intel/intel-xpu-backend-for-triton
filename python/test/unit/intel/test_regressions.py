@@ -7,7 +7,7 @@ import pytest
 import torch
 import triton
 import triton.language as tl
-from triton._internal_testing import ChildProcessExitError, run_in_process
+from triton._internal_testing import run_in_process
 from triton.language.extra import libdevice
 from triton.runtime.errors import OutOfResources
 
@@ -2379,8 +2379,7 @@ def test_regression_9270_device_assert_fires_two_elements_per_thread(dtype, bad,
     elements must still fire the assert, which aborts the process.
     """
     _skip_without_sub_group_size_32()
-    with pytest.raises(ChildProcessExitError) as exc_info:
-        run_in_process(_run_bounds_check_9270, (dtype, bad, device))
-    assert exc_info.value.exitcode in _XPU_ASSERT_EXIT_CODES, exc_info.value
-    stderr = exc_info.value.driver_stderr_output
+    result = run_in_process(_run_bounds_check_9270, (dtype, bad, device), allow_abort=True)
+    assert getattr(result.exc, "exitcode", None) in _XPU_ASSERT_EXIT_CODES, result.exc
+    stderr = result.driver_stderr_output
     assert "Assertion `index out of bounds` failed" in stderr, stderr
