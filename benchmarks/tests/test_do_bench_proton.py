@@ -8,14 +8,7 @@ from triton_kernels_benchmark import benchmark_testing
 
 
 def test_failing_kernel_does_not_leave_the_proton_session_open(monkeypatch):
-    events = []
-    fake_proton = types.SimpleNamespace(
-        start=lambda name: events.append(("start", name)),
-        finalize=lambda: events.append(("finalize", None)),
-        scope=lambda _name: contextlib.nullcontext(),
-    )
-    monkeypatch.setattr(benchmark_testing, "proton", fake_proton)
-    monkeypatch.setattr(benchmark_testing, "synchronize", lambda: None)
+    events = _install_fake_proton(monkeypatch)
     calls = []
 
     def kernel():
@@ -29,18 +22,29 @@ def test_failing_kernel_does_not_leave_the_proton_session_open(monkeypatch):
     assert [event[0] for event in events] == ["start", "finalize"]
 
 
+_PROFILE = ('[{"children": [{"frame": {"name": "__profile_kernel_of_func0"},'
+            ' "children": [{"metrics": {"time (ns)": 2000000}}]}]}]')
+
+
 def _install_fake_proton(monkeypatch, finalize_error=None, writes_profile=False):
     events = []
+    session_names = {}
 
-    def finalize():
-        events.append(("finalize", None))
+    def start(name):
+        session_id = len(session_names) + 1
+        session_names[session_id] = name
+        events.append(("start", name))
+        return session_id
+
+    def finalize(session=None):
+        events.append(("finalize", session))
         if writes_profile:
-            Path(f"{events[0][1]}.hatchet").write_text("[]", encoding="utf-8")
+            Path(f"{session_names[session]}.hatchet").write_text(_PROFILE, encoding="utf-8")
         if finalize_error is not None:
             raise finalize_error
 
     fake_proton = types.SimpleNamespace(
-        start=lambda name: events.append(("start", name)),
+        start=start,
         finalize=finalize,
         scope=lambda _name: contextlib.nullcontext(),
     )
@@ -60,11 +64,13 @@ def _failing_kernel():
     return kernel
 
 
-def test_kernel_error_is_not_replaced_by_a_failing_finalize(monkeypatch):
+def test_kernel_error_is_not_replaced_by_a_failing_finalize(monkeypatch, capsys):
     _install_fake_proton(monkeypatch, finalize_error=OSError("flush failed"))
 
     with pytest.raises(RuntimeError, match="kernel failed"):
         benchmark_testing.do_bench_proton(_failing_kernel(), n_warmup=0, n_repeat=3, device="cpu")
+
+    assert "flush failed" in capsys.readouterr().err
 
 
 def test_each_call_uses_its_own_proton_session_name(monkeypatch):
@@ -100,3 +106,24 @@ def test_profile_cleanup_error_does_not_replace_the_kernel_error(monkeypatch, tm
 
     with pytest.raises(RuntimeError, match="kernel failed"):
         benchmark_testing.do_bench_proton(_failing_kernel(), n_warmup=0, n_repeat=3, device="cpu")
+
+
+def test_finalize_targets_only_the_session_of_this_call(monkeypatch):
+    events = _install_fake_proton(monkeypatch, finalize_error=OSError("flush failed"))
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="kernel failed"):
+            benchmark_testing.do_bench_proton(_failing_kernel(), n_warmup=0, n_repeat=3, device="cpu")
+
+    assert [session for kind, session in events if kind == "finalize"] == [1, 2]
+
+
+def test_passing_kernel_finalizes_its_own_session_and_removes_the_profile(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    events = _install_fake_proton(monkeypatch, writes_profile=True)
+
+    result = benchmark_testing.do_bench_proton(lambda: None, n_warmup=0, n_repeat=1, device="cpu")
+
+    assert result == pytest.approx(2.0)
+    assert events[-1] == ("finalize", 1)
+    assert not list(tmp_path.glob("*.hatchet"))

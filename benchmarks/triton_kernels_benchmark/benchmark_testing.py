@@ -329,7 +329,8 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
     # don't clobber each other's ./proton.hatchet output.
     # The counter keeps a session left behind by a failed finalize from being reactivated by the next call.
     profile_name = f"proton-{os.getpid()}-{next(_PROTON_SESSION_COUNTER)}"
-    proton.start(profile_name)
+    # Finalizing by id keeps a leftover session of an earlier failed call from being finalized again here.
+    session = proton.start(profile_name)
     hatchet_path = f"./{profile_name}.hatchet"
     try:
         # Benchmark
@@ -352,13 +353,13 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
     except BaseException:
         # Close the session, but let a failing finalize not hide the error of `fn`
         try:
-            proton.finalize()
+            proton.finalize(session)
         except Exception:  # pylint: disable=broad-exception-caught
             traceback.print_exc()
         with contextlib.suppress(OSError):
             os.remove(hatchet_path)
         raise
-    proton.finalize()
+    proton.finalize(session)
     with open(hatchet_path, encoding="utf-8") as f:
         data = json.load(f)
     os.remove(hatchet_path)
