@@ -43,6 +43,9 @@ inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
     "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS",
     "TRITON_INTEL_ENABLE_IGC_SHADER_DUMP",
     "TRITON_INTEL_FAST_MATH",
+    // The default of the `optimize_reduction_locality` option. Listed for the
+    // autotune disk cache and the warm-up pool, which see only these env vars,
+    // not resolved options.
     "TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY",
     "TRITON_INTEL_PREDICATED_LOAD",
     "TRITON_INTEL_PREDICATED_STORE",
