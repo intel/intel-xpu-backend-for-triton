@@ -266,7 +266,7 @@ def TritonIntelGPUHoistLayoutConversions
 
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
-           "GRF mode ('default', 'auto', '128', '256' or '512')">,
+           "GRF mode ('default', 'auto', '128', '160', '192', '256' or '512')">,
     Option<"inLoopSink", "in-loop-sink", "bool", /*default*/"true",
            "Whether ReduceVariableLiveness will sink in-loop dot operand "
            "loads; when false, the count charges every load from its "
@@ -297,6 +297,10 @@ def TritonIntelGPUPipeline : Pass<"tritonintelgpu-pipeline", "mlir::ModuleOp"> {
     prefetch of one dot operand is dropped when the model predicts that demand-loading
     it is faster. The XPU backend passes those facts only when the `prefetch_cost_model`
     option (default `TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL`, off) is set.
+    A load whose address needs a load the loop may clobber, or an op with side effects,
+    gets no prefetch. A load after an op that may clobber it keeps its place and its
+    prefetch; a loop whose schedule would move a load ahead of such an op, or would
+    move another op with side effects, is not pipelined.
     With `tile-barrier`, a pipelined loop nested in a work-group-uniform `scf.for` puts a
     `ttg.barrier none` at the top of that loop's body, so the warps of a persistent kernel
     re-align at every tile instead of drifting apart.
@@ -399,6 +403,18 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
   let description = [{
     This pass annotates load operations using a block pointer with information required to exploit 2D
     block HW instructions during lowering (e.g. whether the memory access pattern is row or column major).
+
+    A pointer load whose pitch stride is only known at run time is annotated only when it feeds a dot
+    operand. Its pitch is then checked when the kernel runs, once, before the loop nest the load is in:
+    one flag says whether every runtime pitch the nest uses is valid, and the outermost loop is versioned
+    on it, `scf.if (flag) { nest } else { copy of the nest without the annotation }`. A stride defined
+    in the nest is checked by a loop, built before the nest, that computes its values ahead of time. The
+    load is marked `ttig.block_io_checked_pitch_dim` with the dim that was checked. A load whose pitch
+    can't be checked before the nest is not annotated, nor is one whose offsets carry a contiguity hint
+    (`tl.max_contiguous`), since those may wrap. A pitch whose alignment the pointer divisibility proves
+    and whose range the stride's integer range (`tl.assume`) proves needs no check: the load is marked
+    with no versioning. `TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING=1` annotates none of these loads.
+    A load outside any loop is annotated as it is, and LowerTo2DBlockLoad guards it.
 
     With `enable-descriptor-relayout`, the pass may also re-encode a rank-2, row-major descriptor load
     whose blocked layout does not lower to 2D block reads, in a function without `tt.dot` or
@@ -633,7 +649,7 @@ def TritonIntelGPUReduceVariableLiveness
 
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
-           "GRF mode ('default', 'auto', '128', '256' or '512')">,
+           "GRF mode ('default', 'auto', '128', '160', '192', '256' or '512')">,
     Option<"disableInLoopSink", "disable-in-loop-sink", "bool",
            /*default*/"false",
            "Leave dot operand loads already inside a loop in place">,
@@ -717,6 +733,12 @@ def TritonIntelGPUAnnotateCacheControl
          load is skipped even if its own pointer is read-only. This is a
          defensive filter that may be redundant.
 
+    A load is also skipped when a peer from
+    `AliasAnalysis::getCacheHintPeersAssumingDistinctArgs` writes memory. A
+    `tt.call` counts as a write through its pointer-like operands, so it is a
+    peer of the ops sharing a root with them. A volatile `tt.load` is skipped:
+    its lowering ignores the cache hint.
+
     Stores are intentionally left untouched: unlike loads, annotating stores
     with `.cg` on cross-kernel producer/consumer buffers (e.g. layer-norm
     backward partial-sum scratch) introduces data races — a true coherence
@@ -742,10 +764,18 @@ def TritonIntelGPULowerTo2DBlockLoad
     After this pass every load is a 2D block load or a `tt.load`.
     `TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD=1` leaves those descriptor
     loads unchanged for the LLVM lowering instead.
+
+    A runtime pitch is checked when the kernel runs. For a load in a loop,
+    MaterializeBlockPointer checks it before the loop nest and marks the load
+    `ttig.block_io_checked_pitch_dim`; a load in a loop without that mark, or
+    whose tile takes its pitch from another dim, stays a `tt.load`. A load
+    outside any loop is guarded here:
+    `scf.if (pitch valid) { 2D block load } else { tt.load }`.
   }];
 
   let dependentDialects = [
     "mlir::arith::ArithDialect",
+    "mlir::scf::SCFDialect",
     "mlir::triton::TritonDialect",
     "mlir::triton::gpu::intel::TritonIntelGPUDialect"
   ];

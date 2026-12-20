@@ -1,10 +1,10 @@
-// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,SINK4,SINK5,SINK6
-// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=128 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,SINK4,SINK5,SINK6
-// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=256 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,KEEP3,KEEP4,SINK5,KEEP6
-// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=auto -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,SINK4,SINK5,SINK6
-// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=512 -cse | FileCheck %s --check-prefixes=CHECK,KEEP2,KEEP3,KEEP4,KEEP5,KEEP6
-// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=160 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,KEEP4,SINK5,SINK6
-// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=192 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,KEEP4,SINK5,KEEP6
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,SINK4,SINK5,SINK6,KEEP7,KEEP8
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=128 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,SINK4,SINK5,SINK6,SINK7,SINK8
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=256 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,KEEP3,KEEP4,SINK5,KEEP6,KEEP7,KEEP8
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=auto -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,SINK4,SINK5,SINK6,KEEP7,KEEP8
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=512 -cse | FileCheck %s --check-prefixes=CHECK,KEEP2,KEEP3,KEEP4,KEEP5,KEEP6,KEEP7,KEEP8
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=160 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,KEEP4,SINK5,SINK6,SINK7,KEEP8
+// RUN: triton-opt %s -split-input-file -tritonintelgpu-reduce-variable-liveness=grf-mode=192 -cse | FileCheck %s --check-prefixes=CHECK,SINK2,SINK3,KEEP4,SINK5,KEEP6,KEEP7,KEEP8
 
 // COM: A loop-invariant 2D load is sunk into the loop when the loop body's *peak*
 // COM: register pressure is at or above the per-lane GRF budget of the selected GRF
@@ -19,10 +19,9 @@
 // COM:   256    -> 8192 B/thread / 16 = 512 B/lane
 // COM:   512    -> 16384 B/thread / 16 = 1024 B/lane
 // COM:
-// COM: "default" and "auto" get the 128 budget: on BMG, PVC and DG2 such a
-// COM: compile starts at 128 registers and only moves to a larger mode if that
-// COM: build spills, so sinking against a larger budget would leave the pressure
-// COM: that pushes it there.
+// COM: "default" and "auto" get the budget of `ttig.default_grf_count`, the
+// COM: largest GRF count with 128 GRF's threads per EU, or 128 when the attribute
+// COM: is absent (modules 1-6). Modules 7 and 8 set it to 192, CRI's value.
 // COM:
 // COM: The first four modules have peaks of 2564, 644, 388 and 256 B/lane. 388 and
 // COM: 256 share a bucket at 128, default, auto, 256 and 512, which is why SINK3/SINK4
@@ -94,6 +93,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
     // COM: this directive is the first KEEP2 one in the block, so its search range
     // COM: starts at the CHECK-LABEL rather than part-way down the function.
     // KEEP2-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK2-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK2:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK2-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // KEEP2:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
@@ -134,6 +134,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 32 : i32, "ttg.th
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x128xf16>
     // KEEP3-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<64x64xf16>
+    // SINK3-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<64x64xf16>
     // SINK3:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<64x64xf16>
     // SINK3-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<64x64xf16>
     // KEEP3:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<64x64xf16>
@@ -180,6 +181,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 4 : i32, "ttg.thr
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <8x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x16xf16>
     // KEEP4-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<8x64xf16>
+    // SINK4-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
     // SINK4:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>
     // SINK4-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
     // KEEP4:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>
@@ -221,6 +223,7 @@ module attributes {ttig.support_2d_block_io, ttig.max_grf_mode = "512", "ttg.num
     // COM: this directive is the first KEEP5 one in the block, so its search range
     // COM: starts at the CHECK-LABEL rather than part-way down the function.
     // KEEP5-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK5-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK5:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK5-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // KEEP5:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
@@ -260,6 +263,7 @@ module attributes {ttig.support_2d_block_io, ttig.max_grf_mode = "256", ttig.grf
     %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <128x64xf16>
     %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x128xf16>
     // KEEP6-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK6-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK6:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
     // SINK6-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
     // KEEP6:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
@@ -310,6 +314,83 @@ module attributes {ttig.support_2d_block_io, ttig.grf_register_size = 64 : i32, 
       %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_6>
       %9 = tt.dot %2, %8, %arg4, inputPrecision = tf32 : tensor<64x64xf16, #dot0_6> * tensor<64x128xf16, #dot1_6> -> tensor<64x128xf32, #dpas6>
       scf.yield %9, %7 : tensor<64x128xf32, #dpas6>, i32
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// COM: Peak 644 B/lane, the shape of @grf_register_size_attr_gate (64-byte
+// COM: registers), with `ttig.default_grf_count = 192`: "default" and "auto"
+// COM: now get 192's 768 B/lane, so the A load stays put there, as in "192",
+// COM: while "128" (512) and "160" (640) still sink it.
+#dpas7 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 8], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0_7 = #ttg.dot_op<{opIdx = 0, parent = #dpas7, kWidth=1}>
+#dot1_7 = #ttg.dot_op<{opIdx = 1, parent = #dpas7, kWidth=2}>
+module attributes {ttig.support_2d_block_io, ttig.default_grf_count = 192 : i32, ttig.grf_register_size = 64 : i32, "ttg.num-warps" = 32 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func @default_grf_count_64b(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    // CHECK-LABEL: tt.func @default_grf_count_64b
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #dpas7>
+    %c128_i32 = arith.constant 128 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %c0_i64 = arith.constant 0 : i64
+    %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <128x64xf16>
+    %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x128xf16>
+    // KEEP7-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK7:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
+    // SINK7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
+    // KEEP7:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<128x64xf16>
+    %2 = tt.descriptor_load %0[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<128x64xf16> -> tensor<128x64xf16, #dot0_7>
+    ttig.descriptor_prefetch %1[%c0_i32, %c0_i32] : !tt.tensordesc<64x128xf16>
+    %4:2 = scf.for %arg3 = %c0_i32 to %c128_i32 step %c128_i32 iter_args(%arg4 = %cst, %arg5 = %c0_i32) -> (tensor<128x128xf32, #dpas7>, i32)  : i32 {
+      // CHECK:      scf.for
+      // SINK7:      tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
+      // SINK7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
+      // KEEP7-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<128x64xf16>
+      %7 = arith.addi %arg5, %c128_i32 : i32
+      ttig.descriptor_prefetch %1[%7, %c0_i32] : !tt.tensordesc<64x128xf16>
+      %8 = tt.descriptor_load %1[%arg5, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<64x128xf16> -> tensor<64x128xf16, #dot1_7>
+      %9 = tt.dot %2, %8, %arg4, inputPrecision = tf32 : tensor<128x64xf16, #dot0_7> * tensor<64x128xf16, #dot1_7> -> tensor<128x128xf32, #dpas7>
+      scf.yield %9, %7 : tensor<128x128xf32, #dpas7>, i32
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// COM: Peak 256 B/lane, the shape of @boundary_pressure_gate (32-byte registers),
+// COM: with `ttig.default_grf_count = 192`: "default" and "auto" now get 192's
+// COM: 384 B/lane, so the A load stays put there; only "128" (256) sinks it.
+#dpas8 = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0_8 = #ttg.dot_op<{opIdx = 0, parent = #dpas8, kWidth=1}>
+#dot1_8 = #ttg.dot_op<{opIdx = 1, parent = #dpas8, kWidth=2}>
+module attributes {ttig.support_2d_block_io, ttig.default_grf_count = 192 : i32, ttig.grf_register_size = 32 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
+  tt.func @default_grf_count_32b(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    // CHECK-LABEL: tt.func @default_grf_count_32b
+    %cst = arith.constant dense<0.000000e+00> : tensor<8x16xf32, #dpas8>
+    %c64_i32 = arith.constant 64 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %c0_i64 = arith.constant 0 : i64
+    %0 = tt.make_tensor_descriptor %arg0, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <8x64xf16>
+    %1 = tt.make_tensor_descriptor %arg1, [%c0_i32, %c0_i32], [%c0_i64, %c0_i64] : <f16>, <64x16xf16>
+    // KEEP8-NOT:  ttig.descriptor_prefetch {{.*}} : !tt.tensordesc<8x64xf16>
+    // SINK8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
+    // SINK8:      ttig.descriptor_prefetch %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>
+    // SINK8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
+    // KEEP8:      tt.descriptor_load %{{.*}}[%c0_i32, %c0_i32] {{.*}} : !tt.tensordesc<8x64xf16>
+    %2 = tt.descriptor_load %0[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<8x64xf16> -> tensor<8x64xf16, #dot0_8>
+    %3 = scf.for %arg2 = %c0_i32 to %c64_i32 step %c64_i32 iter_args(%arg3 = %cst) -> (tensor<8x16xf32, #dpas8>) : i32 {
+      // CHECK:      scf.for
+      ttig.descriptor_prefetch %1[%c0_i32, %c0_i32] : !tt.tensordesc<64x16xf16>
+      %4 = tt.descriptor_load %1[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x16xf16> -> tensor<64x16xf16, #dot1_8>
+      // SINK8:      tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
+      // SINK8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
+      // KEEP8-NOT:  tt.descriptor_load {{.*}} : !tt.tensordesc<8x64xf16>
+      %5 = tt.dot %2, %4, %arg3, inputPrecision = tf32 : tensor<8x64xf16, #dot0_8> * tensor<64x16xf16, #dot1_8> -> tensor<8x16xf32, #dpas8>
+      scf.yield %5 : tensor<8x16xf32, #dpas8>
     }
     tt.return
   }

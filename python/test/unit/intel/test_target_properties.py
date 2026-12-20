@@ -31,6 +31,7 @@ CONTRACT = ("architecture", "device_id", "driver_version", "sub_group_sizes", "m
 ALL_GRF_MODES = ("128", "160", "192", "256", "512")
 # The per-arch GRF table, restated: a change to it must show up here.
 EXPECTED_GRF_MODES = {"cri": ALL_GRF_MODES, "bmg": ("128", "256"), "pvc": ("128", "256"), "lnl": ("128", "256")}
+EXPECTED_DEFAULT_GRF_COUNT = {"cri": 192, "bmg": 128, "pvc": 128, "lnl": 128}
 
 
 def _driver():
@@ -152,7 +153,7 @@ def _accepted_grf_modes(backend):
 
 def test_options_match_across_entry_points():
     fields = ("max_grf_mode", "is_lts", "core_clock_rate", "local_mem_size", "has_spirv_2d_block_io",
-              "grf_register_size")
+              "grf_register_size", "default_grf_count")
     backends = {name: _backend(t) for name, t in _targets().items()}
     ref = backends["driver"]
     ref_opts = ref.parse_options({})
@@ -177,6 +178,8 @@ def test_per_arch_policy_for_every_entry_point(device_arch, monkeypatch, fresh_d
         assert props["max_grf_mode"] == max(expected, key=int), name
         assert props["max_grf_mode"] in props["grf_modes"], name
         assert props["l1_store_write_bypass"] == (device_arch == "bmg"), name
+        assert props["default_grf_count"] == EXPECTED_DEFAULT_GRF_COUNT[device_arch], name
+        assert _backend(target).parse_options({}).default_grf_count == EXPECTED_DEFAULT_GRF_COUNT[device_arch], name
     # The deprecated lookups keep their answers for the driver target, the one that carries 'arch'.
     driver_arch = targets["driver"].arch
     assert get_grf_modes(driver_arch) == expected
@@ -197,6 +200,16 @@ def test_explicit_grf_register_size_wins_and_is_validated():
     assert _backend(GPUTarget("xpu", {**cap, "grf_register_size": other}, 32)).properties["grf_register_size"] == other
     with pytest.raises(AssertionError, match="invalid grf_register_size"):
         _backend(GPUTarget("xpu", {**cap, "grf_register_size": 48}, 32))
+
+
+def test_explicit_default_grf_count_wins_and_is_validated():
+    cap = _torch_cap()
+    assert _backend(GPUTarget("xpu", {**cap, "default_grf_count": 256}, 32)).properties["default_grf_count"] == 256
+    with pytest.raises(AssertionError, match="invalid default_grf_count"):
+        _backend(GPUTarget("xpu", {**cap, "default_grf_count": 100}, 32))
+    # A count must be an int, as `grf_register_size` must; the string of a valid mode is rejected.
+    with pytest.raises(AssertionError, match="invalid default_grf_count"):
+        _backend(GPUTarget("xpu", {**cap, "default_grf_count": "256"}, 32))
 
 
 def test_max_grf_mode_override_needs_a_retry_flag(monkeypatch, fresh_driver_target):
@@ -249,6 +262,7 @@ def test_module_attributes_follow_properties(device):
     assert int(re.search(r'ttig\.min_sg_size"? = (\d+)', ttgir).group(1)) == min(props["sub_group_sizes"])
     alignment = re.search(r'ttig\.2d_block_io_base_alignment"? = (\d+)', ttgir)
     assert int(alignment.group(1)) == props["block_io_base_alignment"]
+    assert f"ttig.default_grf_count = {props['default_grf_count']} : i32" in ttgir
 
 
 def _ttgir(target):
@@ -263,6 +277,13 @@ def _ttgir(target):
     backend.add_stages(stages, options, src.language)
     metadata = {}
     return str(stages["ttgir"](stages["ttir"](mod, metadata), metadata))
+
+
+@pytest.mark.parametrize("alignment", [4, 16])
+def test_module_pitch_alignment_follows_target(alignment):
+    cap = {**_driver().get_current_target().arch, "block_io_pitch_alignment": alignment}
+    ttgir = _ttgir(GPUTarget("xpu", cap, 32))
+    assert f"ttig.2d_block_io_pitch_alignment = {alignment} : i32" in ttgir
 
 
 @pytest.mark.parametrize("key", sorted(MODULE_ATTRS))
