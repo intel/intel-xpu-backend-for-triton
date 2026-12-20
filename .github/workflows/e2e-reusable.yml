@@ -268,6 +268,11 @@ jobs:
       - name: Run e2e ${{ inputs.test_mode }} tests
         env:
           HUGGING_FACE_HUB_TOKEN: ${{ secrets.HUGGING_FACE_HUB_TOKEN }}
+          # Interim: Triton ignores `enable_fp_fusion` (which Inductor passes) unless
+          # this opt-in is set, so a*b+c is not contracted to an FMA and Inductor
+          # kernels round differently from eager (intel-xpu-backend-for-triton#8901).
+          # Accuracy runs only; '0' keeps the current behavior for other modes.
+          TRITON_ALLOW_FP_FUSION: ${{ inputs.test_mode == 'accuracy' && '1' || '0' }}
         run: |
           cd pytorch
 
