@@ -62,6 +62,7 @@ INVALIDATING_KNOBS = {
     # cache keys on `XPUBackend.hash()` and `str(config)`, and the warm-up pool
     # hands its workers only the set's env vars.
     "opt_reduction_locality",
+    "dot_b_load_one_k_step",
 }
 
 # Same, for cache-affecting env vars the backend reads directly rather than
@@ -88,6 +89,7 @@ INVALIDATING_RAW_ENV_VARS = (
 # Knobs reflected into the `XPUOptions` field named here.
 KNOBS_REFLECTED_IN_OPTIONS = {
     "disable_optimize_load_masks": "optimize_load_masks",
+    "dot_b_load_one_k_step": "dot_b_load_one_k_step",
     "dynamic_shared_memory": "dynamic_shared_memory",
     "enable_code_sinking": "code_sinking",
     "enable_loop_distribution": "loop_distribute",

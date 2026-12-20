@@ -5959,7 +5959,7 @@ struct Subgroup2DBlockLoadOpConversion
     BlockIOTileSizeInfo sizeInfo = getBlockIOLoadTileSize(
         llEncoding.value(), contiguousDim, elemSizeInBits,
         /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
-        /*innerRowDimOnly=*/true);
+        /*innerRowDimOnly=*/true, getBlockIOLoadMaxTileHeight(op, tensorType));
     assert(sizeInfo.isValid() && "expected valid tile size");
 
     Location loc = op.getLoc();
@@ -6204,9 +6204,10 @@ struct Subgroup2DBlockLoadFromPtrOpConversion
           const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
               .getAxisInfo(op.getMask());
 
-    BlockIOTileSizeInfo sizeInfo =
-        getBlockIOLoadTileSize(*llEncoding, contiguousDim, elemSizeInBits,
-                               maskAxisInfo, oneMatrixPerLoadForBT);
+    BlockIOTileSizeInfo sizeInfo = getBlockIOLoadTileSize(
+        *llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
+        oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false,
+        getBlockIOLoadMaxTileHeight(op, tensorType));
     if (!sizeInfo.isValid())
       return failure();
 

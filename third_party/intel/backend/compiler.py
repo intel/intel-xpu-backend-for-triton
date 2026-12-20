@@ -67,6 +67,9 @@ class XPUOptions:
     prefetch_cost_model: bool = False
     # Opt-in (TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY when unset); a kernel option, so a triton.Config can autotune it.
     optimize_reduction_locality: bool = False
+    # Opt-in (TRITON_INTEL_DOT_B_LOAD_ONE_K_STEP when unset); a kernel option, so a triton.Config can autotune it.
+    # Loads a DPAS B operand one DPAS K step of rows per 2D block load (16 rows for 16-bit types instead of 32).
+    dot_b_load_one_k_step: bool = False
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
     extern_libs: dict = None
     debug: bool = False
@@ -476,6 +479,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
         if "optimize_reduction_locality" not in args:
             args["optimize_reduction_locality"] = knobs.intel.opt_reduction_locality
+        if "dot_b_load_one_k_step" not in args:
+            args["dot_b_load_one_k_step"] = knobs.intel.dot_b_load_one_k_step
         if "tile_barrier" not in args:
             args["tile_barrier"] = knobs.intel.pipeline_tile_barrier
         options = XPUOptions(**args)
@@ -677,6 +682,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
     @classmethod
     @track
     def make_ttgir(cls, mod, metadata, opt, properties):
+        intel.set_dot_b_load_one_k_step(mod, opt.dot_b_load_one_k_step)
         # Annotate module with information required by subsequent transformations.
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -810,6 +816,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
+        intel.set_dot_b_load_one_k_step(mod, options.dot_b_load_one_k_step)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
         # nanoseconds.

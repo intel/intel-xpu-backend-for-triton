@@ -68,9 +68,19 @@ struct BlockIOTileSizeInfo {
 /// dimension is not fixed by the lanes, it is the dimension whose register
 /// bases give the tallest tile. \p innerRowDimOnly restricts that choice to the
 /// inner two dimensions, for descriptor loads, which can only tile those.
+/// A non-zero \p maxTileHeight stops a non-transposed tile from growing its
+/// rows from registers past that height (see getBlockIOLoadMaxTileHeight).
 BlockIOTileSizeInfo getBlockIOLoadTileSize(const LinearLayout &, unsigned,
                                            unsigned, AxisInfo *, bool,
-                                           bool innerRowDimOnly = false);
+                                           bool innerRowDimOnly = false,
+                                           unsigned maxTileHeight = 0);
+
+/// Return the `maxTileHeight` to size a 2D block load of \p type by, for the
+/// load \p op: the K depth of one DPAS instruction if \p type is a DPAS B
+/// operand and the module has `ttig.dot_b_load_one_k_step`, else 0 (the
+/// hardware limit). estimateLoadHWCost leaves it out (see there).
+unsigned getBlockIOLoadMaxTileHeight(Operation *op, RankedTensorType type);
+
 BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &, unsigned,
                                                unsigned, AxisInfo *,
                                                bool allow256Bytes);
@@ -109,13 +119,14 @@ bool check2DBlockAddressPayloadRestriction(unsigned packedElemSizeInBits,
 /// Validate that a load with the given encoding and element size can be
 /// lowered to 2D block I/O. Checks tile size, HW address restrictions,
 /// inner-dim constraints, and transpose shuffle mapping. Returns true if valid.
-/// \p innerRowDimOnly is as for getBlockIOLoadTileSize.
+/// \p innerRowDimOnly and \p maxTileHeight are as for getBlockIOLoadTileSize.
 bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
                              unsigned elemSizeInBits,
                              RankedTensorType tensorType,
                              bool oneMatrixPerLoadForBT = false,
                              AxisInfo *maskAxisInfo = nullptr,
-                             bool innerRowDimOnly = false);
+                             bool innerRowDimOnly = false,
+                             unsigned maxTileHeight = 0);
 
 /// Validate that a store with the given encoding and element size can be
 /// lowered to 2D block I/O, applying the constraints the store lowering

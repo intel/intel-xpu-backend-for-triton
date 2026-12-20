@@ -235,6 +235,13 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.one_matrix_per_load";
     }
 
+    /// Get the name of the module attribute that makes a non-transposed 2D
+    /// block load of a DPAS B operand load one DPAS K step of rows at a time
+    /// (set by the `dot_b_load_one_k_step` kernel option).
+    static constexpr llvm::StringRef getDotBLoadOneKStepAttrName() {
+      return "ttig.dot_b_load_one_k_step";
+    }
+
     /// Get the name of the attribute used to record chained dot
     /// classification for warp-tiling decisions.
     static constexpr llvm::StringRef getChainedDotKindAttrName() {

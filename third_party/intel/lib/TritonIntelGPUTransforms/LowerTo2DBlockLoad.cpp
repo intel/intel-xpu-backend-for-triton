@@ -752,15 +752,17 @@ private:
     LinearLayout llEncoding =
         cast<ttg::DistributedEncodingTrait>(encoding).toLinearLayout(
             tensorTy.getShape());
-    if (!ttgi::validate2DBlockLoadTile(llEncoding, contiguousDim,
-                                       elemSizeInBits, tensorTy,
-                                       oneMatrixPerLoadForBT, maskAxisInfo)) {
+    unsigned maxTileHeight = ttgi::getBlockIOLoadMaxTileHeight(op, tensorTy);
+    if (!ttgi::validate2DBlockLoadTile(
+            llEncoding, contiguousDim, elemSizeInBits, tensorTy,
+            oneMatrixPerLoadForBT, maskAxisInfo,
+            /*innerRowDimOnly=*/false, maxTileHeight)) {
       LDBG("Tile validation failed for load: " << *op);
       return;
     }
-    auto sizeInfo =
-        ttgi::getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
-                                     maskAxisInfo, oneMatrixPerLoadForBT);
+    auto sizeInfo = ttgi::getBlockIOLoadTileSize(
+        llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
+        oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxTileHeight);
     rowDim = sizeInfo.rowDim;
     colDim = sizeInfo.colDim;
     tileWidth = sizeInfo.tileWidth;
@@ -802,16 +804,17 @@ private:
            << "; falling back to masked load: " << *op);
       boundaryMask = std::nullopt;
       maskAxisInfo = axisInfoAnalysis.getAxisInfo(op.getMask());
-      if (!ttgi::validate2DBlockLoadTile(llEncoding, contiguousDim,
-                                         elemSizeInBits, tensorTy,
-                                         oneMatrixPerLoadForBT, maskAxisInfo)) {
+      if (!ttgi::validate2DBlockLoadTile(
+              llEncoding, contiguousDim, elemSizeInBits, tensorTy,
+              oneMatrixPerLoadForBT, maskAxisInfo,
+              /*innerRowDimOnly=*/false, maxTileHeight)) {
         LDBG("Tile validation failed for load (boundary-mask fallback): "
              << *op);
         return;
       }
-      sizeInfo = ttgi::getBlockIOLoadTileSize(llEncoding, contiguousDim,
-                                              elemSizeInBits, maskAxisInfo,
-                                              oneMatrixPerLoadForBT);
+      sizeInfo = ttgi::getBlockIOLoadTileSize(
+          llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
+          oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxTileHeight);
       rowDim = sizeInfo.rowDim;
       colDim = sizeInfo.colDim;
       tileWidth = sizeInfo.tileWidth;
