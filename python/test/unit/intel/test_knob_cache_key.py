@@ -20,7 +20,9 @@ least one:
    for a knob consumed somewhere other than `XPUOptions` (a build flag, an
    `ocloc` argument, a raw `os.environ` read in the pass pipeline).
 2. It is reflected into an `XPUOptions` field, which `XPUOptions.hash()`
-   digests along with the rest of `__dict__`.
+   digests along with the rest of `__dict__`. Such a knob also needs its env
+   var in the set of item 1: the autotune disk cache and the warm-up pool's IR
+   path see env vars, never resolved options.
 3. It is reflected into `XPUBackend.properties`, which `XPUBackend.hash()`
    digests.
 
@@ -38,6 +40,7 @@ import triton
 import triton.language as tl
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
+from triton._compile_warmup_pool import _cache_invalidating_env_vars
 from triton._internal_testing import is_xpu
 from triton.backends.intel.compiler import XPUBackend, XPUOptions
 from triton.backends.intel.native import intel
@@ -57,11 +60,6 @@ INVALIDATING_KNOBS = {
     "disable_store_l1_write_back",
     "dump_shader_info",
     "fast_math",
-    # Also reflected into an `XPUOptions` field (below). The env var stays in the
-    # set for the caches that do not hash resolved options: the autotune disk
-    # cache keys on `XPUBackend.hash()` and `str(config)`, and the warm-up pool
-    # hands its workers only the set's env vars.
-    "opt_reduction_locality",
 }
 
 # Same, for cache-affecting env vars the backend reads directly rather than
@@ -85,7 +83,11 @@ INVALIDATING_RAW_ENV_VARS = (
     "TRITON_USE_SPIRV_BACKEND",
 )
 
-# Knobs reflected into the `XPUOptions` field named here.
+# Knobs reflected into the `XPUOptions` field named here. Their env vars are in
+# the set as well, for the caches that do not hash resolved options: the
+# autotune disk cache keys on `XPUBackend.hash()` and `str(config)`, and the
+# warm-up pool's IR path hands its workers the raw options and only the set's
+# env vars.
 KNOBS_REFLECTED_IN_OPTIONS = {
     "disable_optimize_load_masks": "optimize_load_masks",
     "dynamic_shared_memory": "dynamic_shared_memory",
@@ -141,11 +143,13 @@ def test_every_intel_knob_is_cache_classified():
     assert set(knobs.intel.knob_descriptors) == classified
 
 
-@pytest.mark.parametrize("knob", sorted(INVALIDATING_KNOBS))
+@pytest.mark.parametrize("knob", sorted(INVALIDATING_KNOBS | set(KNOBS_REFLECTED_IN_OPTIONS)))
 def test_knob_env_var_is_cache_invalidating(knob, monkeypatch):
     env_var = knobs.intel.knob_descriptors[knob].key
     monkeypatch.setenv(env_var, "1")
     assert env_var in intel.get_cache_invalidating_env_vars()
+    # What the warm-up pool hands its workers with each task.
+    assert _cache_invalidating_env_vars().get(env_var) == "1"
 
 
 @pytest.mark.parametrize("env_var", INVALIDATING_RAW_ENV_VARS)
@@ -224,14 +228,18 @@ def test_knob_changes_the_compile_cache_key(monkeypatch):
 
 
 @pytest.mark.skipif(not is_xpu(), reason="needs an XPU target for the backend hash")
-def test_flipping_reduction_locality_env_var_retunes(monkeypatch, tmp_path):
-    """A config that leaves `optimize_reduction_locality` unset takes it from
-    TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY, and the autotune disk cache does not
-    hash resolved options: without the env var in the backend hash, timings
-    measured with the pass off would pick the config once it is on.
+@pytest.mark.parametrize("knob", sorted(KNOBS_REFLECTED_IN_OPTIONS))
+def test_flipping_an_option_knob_env_var_retunes(knob, monkeypatch, tmp_path):
+    """A config that leaves the knob's option unset takes it from the env var, and
+    the autotune disk cache does not hash resolved options: without the env var in
+    the backend hash, timings measured with one setting would pick the config
+    under the other.
     """
+    env_var = knobs.intel.knob_descriptors[knob].key
+    # The setting that flips the option: these two default to on.
+    flipped = "0" if knob in ("in_loop_sink", "pipeline_tile_barrier") else "1"
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
-    monkeypatch.delenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", raising=False)
+    monkeypatch.delenv(env_var, raising=False)
     configs = [triton.Config({}, num_warps=4), triton.Config({}, num_warps=8)]
 
     def served_from_disk():
@@ -245,7 +253,7 @@ def test_flipping_reduction_locality_env_var_retunes(monkeypatch, tmp_path):
 
     assert not served_from_disk()
     assert served_from_disk()
-    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    monkeypatch.setenv(env_var, flipped)
     assert not served_from_disk()
 
 
