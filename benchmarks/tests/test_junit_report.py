@@ -66,7 +66,7 @@ def test_junit_report_all_passing(tmp_path):
 def test_junit_report_records_one_failing_config(tmp_path):
     passing, failing = FakeConfig("softmax"), FakeConfig("gemm", fail=True)
 
-    with pytest.raises(RuntimeError, match="gemm"):
+    with pytest.raises(RuntimeError, match="Benchmark configs failed: gemm$"):
         _run([failing, passing], tmp_path)
 
     suite, cases = _read_junit(tmp_path)
@@ -78,7 +78,7 @@ def test_junit_report_records_one_failing_config(tmp_path):
 
 
 def test_junit_report_records_all_failing_configs(tmp_path):
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="Benchmark configs failed: softmax, gemm$"):
         _run([FakeConfig("softmax", fail=True), FakeConfig("gemm", fail=True)], tmp_path)
 
     suite, cases = _read_junit(tmp_path)
@@ -95,7 +95,7 @@ def test_junit_report_stays_well_formed_with_control_characters(tmp_path):
 
 
 def test_failing_config_raises_without_junit_report():
-    with pytest.raises(RuntimeError, match="gemm"):
+    with pytest.raises(RuntimeError, match="Benchmark configs failed: gemm$"):
         BenchmarkConfigs(configs=[FakeConfig("gemm", fail=True), FakeConfig("softmax")], junit_report=False).run()
 
 
@@ -110,7 +110,7 @@ def test_junit_report_escapes_config_keys(tmp_path):
 def test_junit_report_records_a_report_building_error(tmp_path):
     configs = [FakeConfig("report", broken="build_report"), FakeConfig("ok")]
 
-    with pytest.raises(RuntimeError, match="report"):
+    with pytest.raises(RuntimeError, match="Benchmark configs failed: report$"):
         _run(configs, tmp_path)
 
     suite, cases = _read_junit(tmp_path)
@@ -123,11 +123,13 @@ def test_unresolvable_config_still_aborts_the_run(tmp_path):
     with pytest.raises(ImportError, match="describe"):
         _run([FakeConfig("describe", broken="str"), FakeConfig("ok")], tmp_path)
 
+    assert not (tmp_path / "triton-benchmarks.xml").exists()
+
 
 def test_junit_report_creates_missing_reports_dir(tmp_path):
     reports_dir = tmp_path / "not" / "created" / "yet"
 
-    with pytest.raises(RuntimeError, match="gemm"):
+    with pytest.raises(RuntimeError, match="Benchmark configs failed: gemm$"):
         _run([FakeConfig("gemm", fail=True)], reports_dir)
 
     assert _read_junit(reports_dir)[0].get("failures") == "1"
@@ -189,7 +191,8 @@ def test_junit_message_includes_the_exception_chain(tmp_path):
     assert "ValueError: unsupported operation in the inner kernel" in message
 
 
-def test_chained_exception_frames_are_released_without_garbage_collection(tmp_path):
+@pytest.mark.parametrize("link", ["cause_and_context", "context_only", "cause_only"])
+def test_chained_exception_frames_are_released_without_garbage_collection(tmp_path, link):
 
     class Holder:
         pass
@@ -209,10 +212,17 @@ def test_chained_exception_frames_are_released_without_garbage_collection(tmp_pa
     class ChainedFailureConfig(FakeConfig):
 
         def run(self, _args):
+            saved = None
             try:
                 inner_kernel()
             except ValueError as inner:
-                raise RuntimeError("outer") from inner
+                saved = inner
+                if link == "cause_and_context":
+                    raise RuntimeError("outer") from inner
+                if link == "context_only":
+                    raise RuntimeError("outer")  # pylint: disable=raise-missing-from
+            # reached only for "cause_only": the error is chained without being handled
+            raise RuntimeError("outer") from saved
 
     class NextConfig(FakeConfig):
         local_was_alive = None

@@ -155,8 +155,8 @@ class BenchmarkConfigs(MarkArgs):
                     run_result.build_report(reports_folder=self.reports, tag=self.tag)
             except Exception as error:  # pylint: disable=broad-exception-caught
                 traceback.print_exc()
-                # Drop the frames' locals (e.g. GPU tensors) so the next config does not run out of memory
                 description = _describe_exception(error)
+                # Drop the frames' locals (e.g. GPU tensors) so the next config does not run out of memory
                 _clear_frames(error)
                 failures.append(_ConfigFailure(config.key, time.perf_counter() - config_start_t, description))
                 continue
@@ -264,7 +264,7 @@ class BenchmarkConfigs(MarkArgs):
             reporting_group.add_argument(
                 "--junit-report",
                 action="store_true",
-                help="Save run results report('triton_benchmark.xml') in junit format in the reports folder.",
+                help="Save run results report('triton-benchmarks.xml') in junit format in the reports folder.",
             )
             reporting_group.add_argument(
                 "--tag",
