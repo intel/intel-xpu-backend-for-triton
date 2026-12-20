@@ -295,12 +295,14 @@ jobs:
           # run after the numpy pin: the model's safe-globals list names numpy 1.x modules
           # (numpy.core.*), and a numpy 2 re-save would pickle numpy._core.* instead.
           if [[ "${{ inputs.suite }}" == "torchbench" ]]; then
-            python - <<'PY'
+            # Run outside the pytorch checkout, or `import torch` picks up the source tree.
+            (cd /tmp && BATCH_PT="$GITHUB_WORKSPACE/benchmark/torchbenchmark/models/maml_omniglot/batch.pt" python - <<'PY'
           import os, torch
-          p = "../benchmark/torchbenchmark/models/maml_omniglot/batch.pt"
+          p = os.environ["BATCH_PT"]
           if os.path.exists(p):
               torch.save(torch.load(p, weights_only=False), p)
           PY
+            )
           fi
 
           export WORKSPACE=$GITHUB_WORKSPACE
