@@ -200,6 +200,18 @@ Attribute canonicalCoalescedDescStoreLayout(RankedTensorType type, int numWarps,
 Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
                             Value ptr, unsigned dim);
 
+/// The largest value of a 2D block surface field (width, height, pitch): the
+/// fields are 24 bits, see the `triton_gen.2Dblockload` verifier.
+constexpr int64_t kMax2DBlockField = int64_t(1) << 24;
+/// Row pitch limits of a 2D block surface, in bytes: at least
+/// `kMinBlockPitchBytes`, a multiple of the target's pitch alignment (see
+/// `get2DBlockIOPitchAlignment`), and at most `kMaxBlockPitchBytes`.
+constexpr int64_t kMinBlockPitchBytes = 64;
+constexpr int64_t kMaxBlockPitchBytes = kMax2DBlockField;
+/// The most the TritonGEN lowering adds to a message's `base_width` when it
+/// aligns the surface base down to 64 bytes.
+constexpr int64_t kMaxBlockBaseAlignBytes = 63;
+
 /// Whether a 2D block surface supports this row pitch. Shared by
 /// MaterializeBlockPointer and LowerTo2DBlockLoad so they cannot drift.
 /// A constant pitch must be >= 64 bytes, meet the target alignment and fit in
@@ -216,6 +228,18 @@ bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
 /// Whether a scalar or integer attribute is divisible, treating null as zero.
 bool isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
                           triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+
+/// Build an i1 that is true when the runtime pitch `stride * elemSizeInBytes`
+/// is at least 64 bytes, a multiple of `pitchAlignment` (the target's, see
+/// `get2DBlockIOPitchAlignment`), within 24 bits, and covers a row of the
+/// tile, `fullRowBytes` (the widest `base_width` a message gets before the
+/// base is aligned down to 64 bytes). Computed in i64, so a stride that would
+/// wrap in i32 fails. Null for a stride that is not an index or an integer of
+/// at most 64 bits.
+Value materializeRuntimePitchCheck(OpBuilder &builder, Location loc,
+                                   Value stride, unsigned elemSizeInBytes,
+                                   int64_t fullRowBytes,
+                                   unsigned pitchAlignment);
 
 /// Build `stride * elemSizeInBytes` as an i32; null for non-integer stride.
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,

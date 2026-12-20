@@ -36,14 +36,11 @@ Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
                            bool hasRuntimeStride, int64_t fullRowBytes,
                            unsigned pitchAlignment) {
-  constexpr int64_t minPitch = 64;
-  // The pitch field is 24 bits (see the `triton_gen.2Dblockload` verifier).
-  constexpr int64_t maxPitch = int64_t(1) << 24;
   if (constPitchBytes)
-    return *constPitchBytes >= minPitch &&
+    return *constPitchBytes >= kMinBlockPitchBytes &&
            *constPitchBytes % pitchAlignment == 0 &&
-           *constPitchBytes <= maxPitch;
-  return hasRuntimeStride && fullRowBytes >= minPitch;
+           *constPitchBytes <= kMaxBlockPitchBytes;
+  return hasRuntimeStride && fullRowBytes >= kMinBlockPitchBytes;
 }
 
 // Check a descriptor's load/store-time index in the stride-one dimension.
@@ -154,6 +151,50 @@ Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
   Value elemSizeV = arith::ConstantOp::create(
       builder, loc, builder.getI32IntegerAttr(elemSizeInBytes));
   return arith::MulIOp::create(builder, loc, strideI32, elemSizeV);
+}
+
+Value materializeRuntimePitchCheck(OpBuilder &builder, Location loc,
+                                   Value stride, unsigned elemSizeInBytes,
+                                   int64_t fullRowBytes,
+                                   unsigned pitchAlignment) {
+  assert(llvm::isPowerOf2_32(pitchAlignment) &&
+         "pitch alignment must be a power of 2");
+  Type i64Ty = builder.getI64Type();
+  Value strideI64 = stride;
+  if (stride.getType().isIndex()) {
+    strideI64 = arith::IndexCastOp::create(builder, loc, i64Ty, stride);
+  } else if (auto intTy = dyn_cast<IntegerType>(stride.getType())) {
+    if (intTy.getWidth() < 64)
+      strideI64 = arith::ExtSIOp::create(builder, loc, i64Ty, stride);
+    else if (intTy.getWidth() > 64)
+      return {};
+  } else {
+    return {};
+  }
+  auto cst = [&](int64_t v) {
+    return arith::ConstantOp::create(builder, loc,
+                                     builder.getI64IntegerAttr(v));
+  };
+  Value pitch =
+      arith::MulIOp::create(builder, loc, strideI64, cst(elemSizeInBytes));
+  // The lowering puts each message's surface origin at the tile's first
+  // column, so the widest `base_width` is the whole tile row, and the pitch
+  // must cover it. Aligning the base down to 64 bytes then adds up to
+  // `kMaxBlockBaseAlignBytes` to the width, not to the pitch. No slack is
+  // asked for that: the pitch only steps from one row to the next, so the
+  // rows are read at the same addresses (a contiguous matrix one tile wide
+  // has no slack to give, and its hinted loads are block-loaded on main).
+  Value geMin =
+      arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sge, pitch,
+                            cst(std::max(kMinBlockPitchBytes, fullRowBytes)));
+  Value leMax = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sle,
+                                      pitch, cst(kMaxBlockPitchBytes));
+  Value aligned = arith::CmpIOp::create(
+      builder, loc, arith::CmpIPredicate::eq,
+      arith::AndIOp::create(builder, loc, pitch, cst(pitchAlignment - 1)),
+      cst(0));
+  return arith::AndIOp::create(
+      builder, loc, arith::AndIOp::create(builder, loc, geMin, leMax), aligned);
 }
 
 template <typename T> static T product(const std::vector<T> &vec) {
@@ -1246,7 +1287,6 @@ bool isDescriptorLoadLowerableTo2DBlock(
   //    it would move narrow descriptors off 2D block I/O.
   //  - pitch >= width (a TritonGEN verifier rule) is not a range check and
   //    is not enforced here either.
-  constexpr int64_t kMax2DBlockField = int64_t(1) << 24;
   int64_t maxBaseWidth = needs2DBlockIOAlignmentCompensation(op)
                              ? kMax2DBlockField - 63
                              : kMax2DBlockField;
