@@ -225,15 +225,6 @@ jobs:
             # install all models
             python install.py --continue_on_fail
           fi
-          # maml_omniglot / functorch_maml_omniglot load batch.pt with weights_only=True, which
-          # PyTorch rejects for the legacy (non-zip) file torchbench's bucket serves. Re-save it
-          # once in the zip format; the file comes from torchbench's own data bucket.
-          python - <<'PY'
-          import os, torch
-          p = "torchbenchmark/models/maml_omniglot/batch.pt"
-          if os.path.exists(p):
-              torch.save(torch.load(p, weights_only=False), p)
-          PY
           pip install -e .
 
       - name: Sync model list from torch-xpu-ops
@@ -297,6 +288,20 @@ jobs:
           # Resolve ml_dtypes together with numpy: a numpy>=2 build of ml_dtypes (e.g. 0.7.0)
           # fails to import under numpy 1.26 (dlrm imports it through onnx).
           pip install --upgrade 'numpy==1.26.4' ml_dtypes
+
+          # maml_omniglot / functorch_maml_omniglot load batch.pt with weights_only=True, which
+          # PyTorch rejects for the legacy (non-zip) file torchbench's bucket serves. Re-save it
+          # once in the zip format; the file comes from torchbench's own data bucket. This must
+          # run after the numpy pin: the model's safe-globals list names numpy 1.x modules
+          # (numpy.core.*), and a numpy 2 re-save would pickle numpy._core.* instead.
+          if [[ "${{ inputs.suite }}" == "torchbench" ]]; then
+            python - <<'PY'
+          import os, torch
+          p = "../benchmark/torchbenchmark/models/maml_omniglot/batch.pt"
+          if os.path.exists(p):
+              torch.save(torch.load(p, weights_only=False), p)
+          PY
+          fi
 
           export WORKSPACE=$GITHUB_WORKSPACE
 
