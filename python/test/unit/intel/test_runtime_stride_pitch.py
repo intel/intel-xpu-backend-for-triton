@@ -552,22 +552,27 @@ def test_valid_pitch_variant_after_host_descriptor(device):
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
-@pytest.mark.parametrize("signature, recorded, expected", [
+@pytest.mark.parametrize("signature, recorded, expected, arg_names", [
     # A rank-2 descriptor is 11 kernel arguments: the stride after it is argument 11, at signature path (1, ).
-    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(11, 32, 1 << 23, 8)], [((1, ), (1, ), 32, 1 << 23, 8)]),
+    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(11, 32, 1 << 23, 8)], [((1, ), (1, ), 32, 1 << 23, 8)], ()),
     # A constexpr is no kernel argument.
-    ({"p": "*fp16", "c": "constexpr", "s": "i64"}, [(1, 32, 1 << 23, 8)], [((2, ), (2, ), 32, 1 << 23, 8)]),
+    ({"p": "*fp16", "c": "constexpr", "s": "i64"}, [(1, 32, 1 << 23, 8)], [((2, ), (2, ), 32, 1 << 23, 8)], ()),
+    # A signature that leaves out a constexpr: the launch path indexes the signature, the attribute path the
+    # function's arguments.
+    ({"p": "*fp16", "n": "i32", "s": "i32"}, [(2, 32, 1 << 23, 8)], [((2, ), (3, ), 32, 1 << 23, 8)],
+     ("p", "BLOCK", "n", "s")),
     # A field of a descriptor (its row stride), a narrow integer and an argument past the signature: no variant.
-    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(3, 32, 1 << 23, 8)], []),
-    ({"p": "*fp16", "s": "i16"}, [(1, 32, 1 << 23, 8)], []),
-    ({"p": "*fp16", "s": "i32"}, [(2, 32, 1 << 23, 8)], []),
+    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(3, 32, 1 << 23, 8)], [], ()),
+    ({"p": "*fp16", "s": "i16"}, [(1, 32, 1 << 23, 8)], [], ()),
+    ({"p": "*fp16", "s": "i32"}, [(2, 32, 1 << 23, 8)], [], ()),
 ])
-def test_valid_pitch_variant_argument_layout(signature, recorded, expected):
+def test_valid_pitch_variant_argument_layout(signature, recorded, expected, arg_names):
     """The launcher maps a recorded kernel argument number to the launch argument it checks."""
     from types import SimpleNamespace
 
     driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
-    src = SimpleNamespace(fn=object(), ext="ttir", signature=signature, constants={}, attrs={})
+    src = SimpleNamespace(fn=SimpleNamespace(arg_names=arg_names), ext="ttir", signature=signature, constants={},
+                          attrs={})
     assert driver._PitchVariant.find(src, SimpleNamespace(runtime_pitch_args=recorded)) == expected
 
 

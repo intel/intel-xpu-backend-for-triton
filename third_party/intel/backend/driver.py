@@ -841,6 +841,10 @@ class _PitchVariant:
         # an argument that is an integer in the signature is one the launch can check as it is.
         signature = tuple(src.signature.values())
         layout = get_kernel_argument_layout(signature)
+        # The attributes are keyed by the argument's index in the function, which differs from its index in the
+        # signature when the signature leaves out a constexpr.
+        name_to_fn_idx = {n: idx for idx, n in enumerate(getattr(fn, "arg_names", ()))}
+        names = tuple(src.signature)
         checks = []
         for arg_no, lo, hi, multiple in recorded:
             if arg_no >= len(layout):
@@ -848,7 +852,7 @@ class _PitchVariant:
             path = tuple(layout[arg_no][0])
             if not re.fullmatch(r"[iu](32|64)", str(get_iterable_path(signature, path))):
                 return []  # a field of a tensor descriptor, or a narrow integer: keep the checked kernel
-            checks.append((path, path, lo, hi, multiple))
+            checks.append((path, (name_to_fn_idx.get(names[path[0]], path[0]), *path[1:]), lo, hi, multiple))
         return checks
 
     def select(self, args):
