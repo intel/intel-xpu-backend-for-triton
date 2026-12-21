@@ -1170,7 +1170,8 @@ private:
 
   /// The kernel argument \p stride is, looking through casts that keep the
   /// value of a stride within the limits above (extensions, and an
-  /// `index_cast` that does not narrow); null if it is anything else.
+  /// `index_cast` that does not narrow); null if it is anything else, an
+  /// argument of another function, or one narrower than 32 bits.
   static BlockArgument getKernelArgument(Value stride) {
     while (Operation *def = stride.getDefiningOp()) {
       bool widens = isa<arith::ExtSIOp, arith::ExtUIOp>(def);
@@ -1187,7 +1188,18 @@ private:
       stride = def->getOperand(0);
     }
     auto arg = dyn_cast<BlockArgument>(stride);
-    if (!arg || !isa<tt::FuncOp>(arg.getOwner()->getParentOp()))
+    if (!arg)
+      return nullptr;
+    // Only an argument of the kernel itself is a launch argument: the
+    // arguments of a function it calls are numbered in that function.
+    auto func = dyn_cast<tt::FuncOp>(arg.getOwner()->getParentOp());
+    if (!func || !func.isPublic() || arg.getOwner() != &func.front())
+      return nullptr;
+    // The launcher checks the Python integer. An argument of at least 32
+    // bits holds every valid stride (at most 2^24) as it is, whatever its
+    // signedness; a narrower one may hold another value.
+    auto type = dyn_cast<IntegerType>(arg.getType());
+    if (!type || type.getWidth() < 32)
       return nullptr;
     return arg;
   }

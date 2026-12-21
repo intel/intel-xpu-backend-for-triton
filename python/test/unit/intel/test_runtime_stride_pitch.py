@@ -517,6 +517,60 @@ def test_valid_pitch_variant_disabled(device, monkeypatch):
     assert kernel.run.pitch_variant is None
 
 
+@triton.jit
+def _gemm_after_descriptor(b_desc, a_ptr, c_ptr, K, sam, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                           BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    a_ptrs = a_ptr + om[:, None] * sam + tl.arange(0, BK)[None, :]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, K, BK):
+        acc += tl.dot(tl.load(a_ptrs), b_desc.load([k, 0]))
+        a_ptrs += BK
+    tl.store(c_ptr + om[:, None] * N + on[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_after_host_descriptor(device):
+    """A host tensor descriptor takes several kernel arguments: the stride argument after it is still the one the
+    launcher checks, so a valid stride runs a kernel with no check and an invalid one the checked kernel."""
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 256
+    gemm = triton.jit(_gemm_after_descriptor.fn)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    b_desc = TensorDescriptor(b, shape=[K, N], strides=[N, 1], block_shape=[32, N])
+    for kind, checked in (("valid", False), ("zero", True), ("under_64_bytes", True), ("padded", False)):
+        a, sam, a_ref = _make_a(kind, M, K, device)
+        c = torch.empty(M, N, device=device, dtype=torch.float16)
+        kernel = gemm[(1, )](b_desc, a, c, K, sam, N=N, BM=M, BN=N, BK=32, num_warps=4)
+        torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+        assert ("scf.if" in launched_kernel(kernel).asm["ttgir"]) == checked, kind
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.parametrize("signature, recorded, expected", [
+    # A rank-2 descriptor is 11 kernel arguments: the stride after it is argument 11, at signature path (1, ).
+    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(11, 32, 1 << 23, 8)], [((1, ), (1, ), 32, 1 << 23, 8)]),
+    # A constexpr is no kernel argument.
+    ({"p": "*fp16", "c": "constexpr", "s": "i64"}, [(1, 32, 1 << 23, 8)], [((2, ), (2, ), 32, 1 << 23, 8)]),
+    # A field of a descriptor (its row stride), a narrow integer and an argument past the signature: no variant.
+    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(3, 32, 1 << 23, 8)], []),
+    ({"p": "*fp16", "s": "i16"}, [(1, 32, 1 << 23, 8)], []),
+    ({"p": "*fp16", "s": "i32"}, [(2, 32, 1 << 23, 8)], []),
+])
+def test_valid_pitch_variant_argument_layout(signature, recorded, expected):
+    """The launcher maps a recorded kernel argument number to the launch argument it checks."""
+    from types import SimpleNamespace
+
+    driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
+    src = SimpleNamespace(fn=object(), ext="ttir", signature=signature, constants={}, attrs={})
+    assert driver._PitchVariant.find(src, SimpleNamespace(runtime_pitch_args=recorded)) == expected
+
+
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
                    run=False)

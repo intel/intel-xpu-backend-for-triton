@@ -16,6 +16,7 @@ from functools import cached_property, lru_cache
 
 from triton import knobs
 from triton._C.libtriton import getenv_bool
+from triton._utils import get_iterable_path
 import triton
 from triton.runtime import _allocation
 from triton.runtime.build import platform_key, _load_module_from_path
@@ -836,25 +837,18 @@ class _PitchVariant:
             return []
         if not getenv_bool("TRITON_INTEL_PITCH_VARIANT", True):
             return []
-        name_to_fn_idx = {n: idx for idx, n in enumerate(getattr(fn, "arg_names", ()))}
-        constants = {(name_to_fn_idx.get(p, p), ) if isinstance(p, str) else tuple(p) for p in src.constants}
-        # The kernel's IR arguments, in order: every non-constant leaf of the signature.
-        ir_args = []
-
-        def visit(ty, arg_path, attr_path):
-            if isinstance(ty, tuple):
-                for j, t in enumerate(ty):
-                    visit(t, arg_path + (j, ), attr_path + (j, ))
-            elif ty != "constexpr" and attr_path not in constants:
-                ir_args.append((arg_path, attr_path, ty))
-
-        for sig_idx, (name, ty) in enumerate(src.signature.items()):
-            visit(ty, (sig_idx, ), (name_to_fn_idx.get(name, sig_idx), ))
+        # The kernel's IR arguments, in launch order: a tensor descriptor takes several, constexprs take none. Only
+        # an argument that is an integer in the signature is one the launch can check as it is.
+        signature = tuple(src.signature.values())
+        layout = get_kernel_argument_layout(signature)
         checks = []
         for arg_no, lo, hi, multiple in recorded:
-            if arg_no >= len(ir_args) or not re.fullmatch(r"[iu]\d+", str(ir_args[arg_no][2])):
+            if arg_no >= len(layout):
                 return []  # not the argument layout this expects: keep the checked kernel
-            checks.append((*ir_args[arg_no][:2], lo, hi, multiple))
+            path = tuple(layout[arg_no][0])
+            if not re.fullmatch(r"[iu](32|64)", str(get_iterable_path(signature, path))):
+                return []  # a field of a tensor descriptor, or a narrow integer: keep the checked kernel
+            checks.append((path, path, lo, hi, multiple))
         return checks
 
     def select(self, args):

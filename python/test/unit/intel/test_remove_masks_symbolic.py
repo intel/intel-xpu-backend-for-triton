@@ -147,6 +147,8 @@ def test_masked_k_sum_no_oob(K, symbolic, monkeypatch, device):
 @pytest.mark.enable_warmup
 def test_masked_k_matmul_no_oob(K, symbolic, monkeypatch, device):
     monkeypatch.setenv("TRITON_INTEL_SYMBOLIC_MASKS", symbolic)
+    # The launcher's valid pitch variant is compiled at the first launch, which the compile warmup does not see.
+    monkeypatch.setenv("TRITON_INTEL_PITCH_VARIANT", "0")
     BLOCK_K = 64
     torch.manual_seed(17)
 
