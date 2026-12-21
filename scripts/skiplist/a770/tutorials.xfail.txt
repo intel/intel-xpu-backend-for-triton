@@ -1,2 +1,0 @@
-# Platform limit on A770: no fp64 support
-python/test/tutorials/test_tutorials.py::test_03a_matrix_multiplication_tensor_descriptor

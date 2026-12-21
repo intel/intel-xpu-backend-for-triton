@@ -1,3 +1,7 @@
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9375
+# test_03a_matrix_multiplication_tensor_descriptor: the PyTorch reference fails to cast FP8 to FP16
+python/test/tutorials/test_tutorials.py::test_03a_matrix_multiplication_tensor_descriptor
+
 # https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
 # test_06_fused_attention: _attn_fwd exceeds PTSS
 python/test/tutorials/test_tutorials.py::test_06_fused_attention[default]
