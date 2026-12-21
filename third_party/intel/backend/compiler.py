@@ -848,6 +848,10 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttgpuir.add_mark_fast_math_reassoc_barriers(pm)
         intel.passes.ttgpuir.add_to_llvmir(pm, options.dynamic_shared_memory)
         intel.passes.ttgpuir.add_gen_to_llvm(pm)
+        # Two tensors of different layouts that share one LLVM struct and reach the same block argument, such as a
+        # loop value carried in two layouts, leave a tensor -> tensor `unrealized_conversion_cast` chain that the
+        # conversion does not fold, and `llvm.to_module` rejects it.
+        passes.convert.add_reconcile_unrealized_casts(pm)
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # Attach variable debug info while each thread's slice of a tensor is still a single struct; the
