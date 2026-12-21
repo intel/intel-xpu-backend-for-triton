@@ -87,11 +87,11 @@ extern "C" EXPORT_FUNC void init_probe_devices() {
 }
 
 // Ground-truth probe for a SPIR-V capability or a build flag: hands `spirv`
-// (declaring only the capability under test) and `build_flags` to the
-// driver's JIT via `zeModuleCreate`, the same call every real kernel goes
-// through. True if the module builds, False if its build fails, None if no
-// matching device is found or module creation fails for another reason (out
-// of memory, device lost, ...).
+// (declaring only the capability under test, or none for a build flag) and
+// `build_flags` to the driver's JIT via `zeModuleCreate`, the same call every
+// real kernel goes through. True if the module builds, False if its build
+// fails, None if no matching device is found or module creation fails for
+// another reason (out of memory, device lost, ...).
 extern "C" EXPORT_FUNC PyObject *probe_spirv_module(int device_id,
                                                     const unsigned char *spirv,
                                                     size_t spirv_size,

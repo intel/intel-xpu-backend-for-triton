@@ -53,6 +53,7 @@ def isolated_probe_caches(monkeypatch, tmp_path):
     monkeypatch.setenv("TRITON_INTEL_DEVICE_ARCH", "no_such_chip")
     monkeypatch.delenv("TRITON_XPU_GEN_NATIVE_CODE", raising=False)
     monkeypatch.delenv("TRITON_INTEL_ENABLE_IGC_SHADER_DUMP", raising=False)
+    monkeypatch.delenv("TRITON_INTEL_RA_BLOCK_LOCAL_SCAN", raising=False)
     _clear_all_probe_caches()
     yield
     _clear_all_probe_caches()
@@ -96,6 +97,13 @@ def _helper_run(returncode, *lines):
 def _unpack_batch(payload: bytes) -> list[tuple[bytes, bytes]]:
     """The `(module, build flags)` records of a helper's stdin, read by the helper's own parser."""
     return list(runpy.run_path(spirv_probes._WORKER_SCRIPT)["read_probes"](payload))
+
+
+def _check_build_flags(payload: bytes) -> None:
+    """Each record of a helper's stdin carries its probe's build flags: the flag probe's, and none for the others."""
+    flag = spirv_probes.RA_BLOCK_LOCAL_SCAN_FLAG.encode()
+    for module, flags in _unpack_batch(payload):
+        assert flags == (flag if module == spirv_probes._EMPTY_KERNEL_PROBE_SPV else b""), module
 
 
 def _answer_all_true(cmd, input):
@@ -297,6 +305,7 @@ def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkey
 
     def fake_run(cmd, input, **kwargs):
         spawns.append(len(_unpack_batch(input)))
+        _check_build_flags(input)
         return _answer_all_true(cmd, input)
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
@@ -331,6 +340,7 @@ def test_batched_worker_crash_resumes_at_next_probe(monkeypatch, tmp_path, crash
 
     def fake_run(cmd, input, **kwargs):
         spawns.append(len(_unpack_batch(input)))
+        _check_build_flags(input)  # in a resumed helper too
         assert len(spawns) <= len(expected_spawns), "a helper that makes no progress must not respawn forever"
         if len(spawns) == 2 and crash == "hang":
             raise subprocess.TimeoutExpired(cmd, 60, output=f"{READY}\n".encode())
@@ -362,7 +372,7 @@ def test_worker_gets_the_dll_directories(monkeypatch):
         return _helper_run(0, READY, "SPIRV_PROBE_RESULT:0:True")(cmd)
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
-    assert spirv_probes._run_probe_worker_batch(5, (b"spv", )) == [(True, True)]
+    assert spirv_probes._run_probe_worker_batch(5, (b"spv", ), ("", )) == [(True, True)]
     assert commands[0][-3:] == ["5", "C:/sycl/bin", "C:/sycl/lib"]
 
 
@@ -377,7 +387,7 @@ def test_probe_library_is_handed_over_as_a_path(monkeypatch):
 def test_worker_that_cannot_start_is_inconclusive(monkeypatch):
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
     monkeypatch.setattr(spirv_probes.subprocess, "run", MagicMock(side_effect=OSError("cannot fork")))
-    assert spirv_probes._run_probe_worker_batch(5, (b"spv", )) == [(None, False)]
+    assert spirv_probes._run_probe_worker_batch(5, (b"spv", ), ("", )) == [(None, False)]
 
 
 def test_worker_markers_match_the_parser():
@@ -432,7 +442,7 @@ def test_helper_and_ocloc_share_one_timeout(monkeypatch):
     monkeypatch.setattr(spirv_probes, "_PROBE_TIMEOUT_SECONDS", 7)
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
-    spirv_probes._run_probe_worker_batch(5, (b"spv", ))
+    spirv_probes._run_probe_worker_batch(5, (b"spv", ), ("", ))
     spirv_probes._ocloc_builds("no_such_chip", b"spv")  # the new probes
     spirv_probes.ocloc_accepts_long_vector("no_such_chip")  # main's three
     assert timeouts == [7, 7, 7]
@@ -480,7 +490,7 @@ def test_worker_records_carry_each_probe_s_build_flags(monkeypatch):
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
     assert spirv_probes._run_probe_worker_batch(5, (b"a", b"b"), ("", "-x y")) == [(True, True)] * 2
-    assert spirv_probes._run_probe_worker_batch(5, (b"c", )) == [(True, True)]
+    assert spirv_probes._run_probe_worker_batch(5, (b"c", ), ("", )) == [(True, True)]
     assert [_unpack_batch(i) for i in inputs] == [[(b"a", b""), (b"b", b"-x y")], [(b"c", b"")]]
 
 

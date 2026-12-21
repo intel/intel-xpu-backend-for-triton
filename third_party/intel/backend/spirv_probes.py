@@ -77,11 +77,11 @@ def _parse_worker_output(stdout: bytes | None) -> tuple[bool, dict[int, tuple[bo
 
 
 def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...],
-                            build_flags: tuple[str, ...] | None = None) -> list[tuple[bool | None, bool]]:
+                            build_flags: tuple[str, ...]) -> list[tuple[bool | None, bool]]:
     """Run JIT probes one by one in a helper subprocess, isolating crashes.
 
-    Each module builds with the matching `build_flags` entry (none if `build_flags` is None). Returns a list of
-    `(result, definitive)` matching `probes_spv`. A verdict is definitive. A probe that ends the
+    Each module builds with the matching `build_flags` entry. Returns a list of `(result, definitive)` matching
+    `probes_spv`. A verdict is definitive. A probe that ends the
     helper (an abort, or an exit as IGC does for a disabled SPIR-V extension) runs once more in a fresh helper; ending
     that one too is a definitive "unsupported", and a new helper resumes at the next probe. A probe on which a fresh
     helper times out before reporting anything counts as unsupported, not definitively. A helper that times out after
@@ -89,7 +89,7 @@ def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...],
     `PROBE_READY_MARKER` leaves the rest inconclusive. Callers persist only definitive results.
     """
     n = len(probes_spv)
-    flags = tuple(build_flags) if build_flags is not None else ('', ) * n
+    flags = tuple(build_flags)
     assert len(flags) == n
     results: list[tuple[bool | None, bool]] = [(None, False)] * n
     try:
@@ -221,7 +221,8 @@ _EMPTY_KERNEL_PROBE_SPV = (
 # vISA option that makes IGC's register allocator place the values used near a send (such as a 2D block load) on
 # registers that do not hold a result still in flight, so code after the send does not stall to overwrite it
 # (#8803). Only recent IGC has it (2.43 and later do, 2.41 does not), and an IGC without it crashes on any build that
-# passes it (IGC 2.30: "-raBlockLocalScan: unrecognized option", then SIGSEGV), so it is probed in the helper.
+# passes it (IGC 2.30: "-raBlockLocalScan: unrecognized option", then SIGSEGV), so it is probed first: with `ocloc`
+# for an AOT compile, otherwise with the driver's JIT in the probe helper.
 RA_BLOCK_LOCAL_SCAN_FLAG = '-Xfinalizer -raBlockLocalScan'
 
 
@@ -399,8 +400,7 @@ def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes
     """Memoize a JIT probe result on disk, so a warm process doesn't re-spawn the probe subprocesses.
 
     The result depends only on the driver build, the device, the probe module and its build flags, which form the
-    key. Without a
-    `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
+    key. Without a `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
     `(result, definitive)`; only definitive results (a verdict, or a probe that ended two helpers in a row) are
     persisted, so a one-off failure can't permanently disable a feature.
     """
