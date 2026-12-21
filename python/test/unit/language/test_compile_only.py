@@ -1,5 +1,6 @@
 import pytest
 import re
+import sys
 
 import triton
 import triton.language as tl
@@ -333,7 +334,15 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     assert k.asm["cubin"] != b""
 
 
-@pytest.mark.parametrize("instrumentation_mode", ["", "consan", "gsan", "iisan", "fpsan", "gsan,consan"])
+NO_GSAN_ON_WINDOWS = pytest.mark.skipif(sys.platform == "win32",
+                                        reason="the NVIDIA GSan runtime is not built on Windows")
+
+
+@pytest.mark.parametrize("instrumentation_mode", [
+    "", "consan",
+    pytest.param("gsan", marks=NO_GSAN_ON_WINDOWS), "iisan", "fpsan",
+    pytest.param("gsan,consan", marks=NO_GSAN_ON_WINDOWS)
+])
 def test_maxnreg_instrumentation_mode(instrumentation_mode, monkeypatch, fresh_triton_cache):
 
     class UnavailableDriver:

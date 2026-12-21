@@ -1,4 +1,5 @@
 import os
+import socket
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from multiprocessing.connection import Client
@@ -84,6 +85,7 @@ def test_compile_warmup_random_helpers_preserve_normal_randomness():
         assert random_float() == 0.5
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="the warmup coordinator listens on an AF_UNIX socket")
 @pytest.mark.parametrize("fails", [False, True])
 def test_compile_warmup_coordinator_deduplicates_and_propagates_errors(monkeypatch, fails):
     coordinator = SharedWarmupCoordinator(max_workers=1, trace_directory=None)
@@ -236,6 +238,7 @@ def test_gsan_runner_isolates_distributed_tests_when_multiple_gpus_are_visible(m
         assert commands[1][0][commands[1][0].index("-n") + 1] == "1"
 
 
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="the test runner stops a timed-out command with os.killpg")
 def test_gsan_runner_terminates_stalled_pytest_processes():
     command = [sys.executable, "-c", "import time; time.sleep(60)"]
     assert _test_runner._run(command, timeout=0.05) == 1

@@ -1003,12 +1003,14 @@ class HIPBackend(BaseBackend):
         if knobs.compilation.enable_asan:
             target_features.append('+xnack')
         hsaco = assemble_amdgcn(src, options.arch, ','.join(target_features))
-        with tempfile.NamedTemporaryFile() as tmp_out:
-            with tempfile.NamedTemporaryFile() as tmp_in:
-                with open(tmp_in.name, "wb") as fd_in:
-                    fd_in.write(hsaco)
-                amd.link_hsaco(tmp_in.name, tmp_out.name)
-            with open(tmp_out.name, "rb") as fd_out:
+        # Not NamedTemporaryFile: Windows cannot open it again by name while it is open.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_in = os.path.join(tmp_dir, "in.o")
+            tmp_out = os.path.join(tmp_dir, "out.hsaco")
+            with open(tmp_in, "wb") as fd_in:
+                fd_in.write(hsaco)
+            amd.link_hsaco(tmp_in, tmp_out)
+            with open(tmp_out, "rb") as fd_out:
                 ret = fd_out.read()
         return ret
 
