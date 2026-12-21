@@ -1042,6 +1042,76 @@ def test_helpers_explain_why_icpx_is_not_used(monkeypatch, request, tmp_path: pa
         assert "is not used" not in str(error.value)
 
 
+class _HelperBuilt(Exception):
+    pass
+
+
+def _helper_build(monkeypatch, name: str, inject_pytorch: bool, libraries: list[str]):
+    """The cache key and the libraries of a `compile_module_from_src` build, with `libraries` as the helper's."""
+    helper = CompilationHelper()
+    # The options `_compute_compilation_options_lazy` leaves without a SYCL install to build against.
+    helper.__dict__.update(library_dir=[], include_dir=[], libsycl_dir=[], use_sycl_compiler=False)
+    helper.libraries = libraries
+    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", helper)
+    monkeypatch.setenv("INJECT_PYTORCH", str(inject_pytorch))
+    intel_driver.get_hasher_common.cache_clear()
+    seen = {}
+
+    def no_cache(key):
+        seen["key"] = key
+        return types.SimpleNamespace(get_file=lambda filename: None)
+
+    def build(name, src, srcdir, library_dirs, include_dirs, libraries, **kwargs):
+        seen["libraries"] = libraries
+        raise _HelperBuilt
+
+    monkeypatch.setattr(intel_driver, "get_cache_manager", no_cache)
+    monkeypatch.setattr(intel_driver, "_build", build)
+    with pytest.raises(_HelperBuilt):
+        intel_driver.compile_module_from_src("int helper;\n", name)
+    return seen["key"], seen["libraries"]
+
+
+@pytest.mark.parametrize("name", ["spirv_probes_impl", "arch_utils", "extension_utils_impl", "proton_utils"])
+def test_only_spirv_utils_links_libtorch(monkeypatch, request, name):
+    """With `INJECT_PYTORCH=True` only `spirv_utils` links libtorch, and the key holds what a helper links.
+
+    The SPIR-V probe worker could not load a probe library linked against libtorch, so every JIT probe failed
+    (#9372). A build that linked other libraries, such as one cached before, must not be reused.
+    """
+    request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
+    base, with_torch = ["sycl", "ze_loader"], ["sycl", "ze_loader", "torch"]
+
+    assert _helper_build(monkeypatch, "spirv_utils", True, with_torch)[1] == with_torch
+    key, libraries = _helper_build(monkeypatch, name, True, with_torch)
+    assert libraries == base
+    assert _helper_build(monkeypatch, name, False, base) == (key, base)
+    assert _helper_build(monkeypatch, name, False, base + ["extra"])[0] != key
+
+
+def test_probed_options_unchanged_by_inject_pytorch(device, tmp_path):
+    """In a cold cache, `INJECT_PYTORCH=True` (set by the benchmark suite) gives the same probed options and target.
+
+    `INJECT_PYTORCH=True` used to link libtorch into the SPIR-V probe library too, which the `python -I` probe
+    worker could not load, so every JIT probe came back False (#9372).
+    """
+    script = ("import torch\n"
+              "from triton.runtime.driver import driver\n"
+              "from triton.compiler.compiler import make_backend\n"
+              "target = driver.active.get_current_target()\n"
+              "options = make_backend(target).parse_options({})\n"
+              "print(sorted(vars(options).items()), sorted(target.arch.items()))\n")
+    seen = {}
+    for inject_pytorch in ("False", "True"):
+        env = dict(os.environ, INJECT_PYTORCH=inject_pytorch, TRITON_CACHE_DIR=str(tmp_path / inject_pytorch))
+        # The JIT probes; an AOT compile asks `ocloc` instead.
+        env.pop("TRITON_XPU_GEN_NATIVE_CODE", None)
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=600)
+        assert proc.returncode == 0, proc.stderr
+        seen[inject_pytorch] = proc.stdout
+    assert seen["True"] == seen["False"]
+
+
 @pytest.mark.skipif(sys.platform.startswith("win"), reason="host compilers are looked up as on Linux")
 @pytest.mark.parametrize("sycl_compiler", [None, "icpx"])
 @pytest.mark.parametrize("use_sycl_compiler", [True, False])

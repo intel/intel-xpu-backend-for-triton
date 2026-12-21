@@ -389,6 +389,11 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
     # set `INJECT_PYTORCH`) is reused and the profiler scope silently disappears.
     if name == "spirv_utils" and COMPILATION_HELPER.inject_pytorch_dep:
         hasher.update("inject_pytorch=True".encode("utf-8"))
+    # Only `spirv_utils` links libtorch, for that scope. The SPIR-V probe library is loaded by a `python -I`
+    # worker that does not import torch, and nothing tells the loader where libtorch is, so linking it there
+    # makes every JIT probe fail. The key holds the libraries, so a build that links others is not reused.
+    libraries = [lib for lib in COMPILATION_HELPER.libraries if name == "spirv_utils" or lib != "torch"]
+    hasher.update(f"libraries={libraries}".encode("utf-8"))
     key = hasher.hexdigest()
     cache = get_cache_manager(key)
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
@@ -419,7 +424,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
 
             try:
                 so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
-                            COMPILATION_HELPER.libraries, ccflags=extra_compiler_args,
+                            libraries, ccflags=extra_compiler_args,
                             use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
             except RuntimeError as error:
                 if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
