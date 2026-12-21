@@ -342,8 +342,8 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     int numRows = inVals.size();
     int threadsPerWarp = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
     unsigned bytesPerElement = elementType.getIntOrFloatBitWidth() / 8;
-    // Padded rows: bank conflicts and, for sub-dword elements, dword alignment
-    // of the per-lane row loads below.
+    // 16-byte-aligned rows, for the block writes and the per-lane row loads
+    // below.
     int rowLength =
         intel::getSubGroupTransposeRowLength(threadsPerWarp, bytesPerElement);
     Type offsetType = getTypeConverter()->getIndexType();
@@ -414,13 +414,12 @@ struct ConvertLayoutOpUsingLinearLayoutsConversion
     VectorType vecType = vec_ty(elementType, vecLoadWidth);
     assert(threadsPerWarp % vecLoadWidth == 0 &&
            "Column must be loadable with N loads");
-    // The row pitch only guarantees the per-lane row loads 4-byte alignment, or
-    // 8-byte for 8-byte elements (scratch buffers start 128-byte aligned).
-    // State it, rather than let LLVM assume the vector type's natural
-    // alignment of 16 to 128 bytes: with the former 17- and 34-byte rows of 8-
-    // and 16-bit elements, that over-claim read wrong data on CRI, PVC and BMG
-    // (#8749).
-    unsigned loadAlignment = std::max(4u, bytesPerElement);
+    // The row pitch guarantees the per-lane row loads 16-byte alignment
+    // (scratch buffers start 128-byte aligned). State it, rather than let LLVM
+    // assume the vector type's natural alignment of up to 128 bytes: with the
+    // former 17- and 34-byte rows of 8- and 16-bit elements, that over-claim
+    // read wrong data on CRI, PVC and BMG (#8749).
+    unsigned loadAlignment = intel::subGroupTransposeRowAlignment;
     assert((rowLength * bytesPerElement) % loadAlignment == 0 &&
            "Row pitch must keep the per-lane loads aligned");
     for (unsigned i = 0; i < rowsPerThread; ++i) {

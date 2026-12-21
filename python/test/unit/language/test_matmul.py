@@ -1716,10 +1716,9 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
             props['has_subgroup_scaled_matrix_multiply_accumulate_fp4'] or "float4" != A_DATA_TYPE
             or "float4" != B_DATA_TYPE)
         if not native and not (WITH_A_SCALE and WITH_B_SCALE):
-            pytest.xfail("None scale has not been tested on XPU without native scaled DPAS (#9079)")
+            pytest.xfail("None scale has not been tested on XPU without native scaled DPAS")
         if not native and not (A_DATA_TYPE == "float8e5" and B_DATA_TYPE == "float4"):
-            pytest.xfail(f"(A: {A_DATA_TYPE}, B: {B_DATA_TYPE}) has not been tested on XPU without native scaled DPAS "
-                         "(#9079)")
+            pytest.xfail(f"(A: {A_DATA_TYPE}, B: {B_DATA_TYPE}) has not been tested on XPU without native scaled DPAS")
         if ((BLOCK_M, BLOCK_N, BLOCK_K) == (128, 256, 256) and triton.runtime.driver.active.utils.get_device_properties(
                 triton.runtime.driver.active.get_current_device())["max_shared_mem"] < 196608):
             pytest.xfail("XPU: Not enough shared memory")
@@ -1768,8 +1767,10 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
     a, a_ref = create_operand(A_DATA_TYPE, M, K, 1)
     b, b_ref = create_operand(B_DATA_TYPE, K, N, 0, B_TRANS, PACK_B_ALONG_K)
 
-    a_scale_mxfp4 = MXScaleTensor(size=(M, (K + 32 - 1) // 32), device=device).random(high=32.0)
-    b_scale_mxfp4 = MXScaleTensor(size=(N, (K + 32 - 1) // 32), device=device).random(high=32.0)
+    # CDNA5 scaled WMMA rounds partial sums to a step set by the largest block scale.
+    scale_high = 16.0 if is_hip_cdna5() else 32.0
+    a_scale_mxfp4 = MXScaleTensor(size=(M, (K + 32 - 1) // 32), device=device).random(high=scale_high)
+    b_scale_mxfp4 = MXScaleTensor(size=(N, (K + 32 - 1) // 32), device=device).random(high=scale_high)
     a_scale = a_scale_mxfp4.data
     b_scale = b_scale_mxfp4.data
 

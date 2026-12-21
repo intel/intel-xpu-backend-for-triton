@@ -848,13 +848,12 @@ protected:
   const triton::intel::TargetInfo &targetInfo;
 };
 
-/// The 2D-block-IO HW encodes base_width / base_height / base_pitch in
-/// **24 bits** on the wire (the TritonGEN→LLVM lowering subtracts 1 before
-/// passing the field, so the user-facing max is 2^24; anything larger
-/// wraps mod 2^24 and produces a garbage surface). See
-/// verify2DBlockAddressPayloadRestriction() in TritonGEN which enforces
-/// the same 24-bit bound on already-emitted ops.
-static constexpr int64_t kMax2DBlockField = int64_t(1) << 24;
+// kMax2DBlockField (BlockIOUtils.h): the 2D-block-IO HW encodes base_width /
+// base_height / base_pitch in **24 bits** on the wire (the TritonGEN→LLVM
+// lowering subtracts 1 before passing the field, so the user-facing max is
+// 2^24; anything larger wraps mod 2^24 and produces a garbage surface). See
+// verify2DBlockAddressPayloadRestriction() in TritonGEN which enforces the
+// same 24-bit bound on already-emitted ops.
 
 struct BlockIOConversionBase : public LoadStoreConversionBase {
   explicit BlockIOConversionBase(
@@ -982,13 +981,12 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
 
     int64_t stride = getStride(ptr, dim);
     // If the stride is 0, we assume a minimum pitch of 64 bytes.
-    constexpr int64_t MIN_PITCH = 64;
     if (stride == 0)
-      return b.i32_val(MIN_PITCH);
+      return b.i32_val(kMinBlockPitchBytes);
 
     if (stride > 0) {
       int64_t pitch = stride * elemSizeInBits / 8;
-      if (pitch < MIN_PITCH)
+      if (pitch < kMinBlockPitchBytes)
         return nullptr; // unsupported pitch
       // The HW pitch field is 24 bits (value encoded as value-1); bail
       // rather than silently truncating.
@@ -1005,21 +1003,28 @@ struct BlockIOConversionBase : public LoadStoreConversionBase {
   // Returns null if there is no runtime stride or the row is too narrow.
   //
   // A runtime pitch cannot be range-checked at compile time and the verifier
-  // only checks constant pitches, so we reuse the load path guards: the
-  // 16-byte alignment is proven by MaterializeBlockPointer, and the
-  // full_row >= 64 check below covers the minimum. Only prefetch uses this;
-  // the store path still needs a constant pitch.
+  // only checks constant pitches, so `pitchOk` is set to an i1 that checks it
+  // when the kernel runs; when it is false, the caller must keep the pitch
+  // from the hardware (prefetch issues the message with a dummy pitch, out of
+  // bounds). Only prefetch uses this; the store path still needs a constant
+  // pitch.
   Value getRuntimePitch(ConversionPatternRewriter &rewriter, Value ptr,
                         unsigned elemSizeInBits, unsigned dim,
-                        int64_t fullRowElems) const {
+                        int64_t fullRowElems, Value &pitchOk) const {
     Location loc = ptr.getLoc();
 
-    constexpr int64_t MIN_PITCH = 64;
-    if (fullRowElems * elemSizeInBits / 8 < MIN_PITCH)
+    if (fullRowElems * elemSizeInBits / 8 < kMinBlockPitchBytes)
       return nullptr;
 
     Value lda = getRuntimeStrideValue(strideAnalysis, ptr, dim);
     if (!lda)
+      return nullptr;
+    pitchOk = materializeRuntimePitchCheck(
+        rewriter, loc, lda, elemSizeInBits / 8,
+        fullRowElems * elemSizeInBits / 8,
+        get2DBlockIOPitchAlignment(
+            rewriter.getInsertionBlock()->getParentOp()));
+    if (!pitchOk)
       return nullptr;
     return materializePitchBytes(rewriter, loc, lda, elemSizeInBits / 8);
   }
@@ -1542,10 +1547,11 @@ static Value narrowSurfaceRowsOrNull(ConversionPatternRewriter &rewriter,
 /// `Value()` when the byte product folds to a value exceeding the HW's
 /// 24-bit field (see kMax2DBlockField). Callers should bail with
 /// `failure()` on null. Non-foldable (runtime) strides pass through
-/// unchecked — the HW pitch operand is i32 but only 24 bits are honored,
-/// so the caller is trusting the stride to fit at runtime; that matches
-/// getRuntimePitch()'s policy. Lower-bound (positivity / MIN_PITCH) policy
-/// is left to callers. For row-valued fields (base_height) use
+/// unchecked here: the HW pitch operand is i32 but only 24 bits are
+/// honored, and a runtime pitch is checked when the kernel runs, before the
+/// loop nest by MaterializeBlockPointer. Lower-bound (positivity /
+/// MIN_PITCH) policy is left to callers. For row-valued fields
+/// (base_height) use
 /// narrowSurfaceRowsOrNull instead.
 static Value narrowSurfaceBytesOrNull(ConversionPatternRewriter &rewriter,
                                       Location loc, Value stride,
@@ -1921,12 +1927,22 @@ struct PrefetchOpConversion
     unsigned pitchDim = isTransposeRequired ? colDim : rowDim;
     Value rowStrideInBytes =
         getPitch(rewriter, op.getPtr(), elemSizeInBits, pitchDim);
+    // Set for a runtime pitch: whether it is valid when the kernel runs.
+    Value runtimePitchOk;
     if (!rowStrideInBytes) {
       // No constant pitch: a prefetch may use a runtime stride. The full row
-      // width is the contiguous tensor dimension.
-      int64_t fullRowElems = tensorShape[rowDim];
-      rowStrideInBytes = getRuntimePitch(rewriter, op.getPtr(), elemSizeInBits,
-                                         pitchDim, fullRowElems);
+      // width is the contiguous tensor dimension, the one the pitch is not
+      // along, as for the load.
+      int64_t fullRowElems = tensorShape[isTransposeRequired ? rowDim : colDim];
+      rowStrideInBytes =
+          getRuntimePitch(rewriter, op.getPtr(), elemSizeInBits, pitchDim,
+                          fullRowElems, runtimePitchOk);
+      if (rowStrideInBytes) {
+        // An invalid pitch must not reach the hardware: use the largest valid
+        // one instead, and push every message out of bounds below.
+        rowStrideInBytes = b.select(runtimePitchOk, rowStrideInBytes,
+                                    b.i32_val(kMax2DBlockField));
+      }
     }
     if (!rowStrideInBytes)
       return failure();
@@ -2024,6 +2040,8 @@ struct PrefetchOpConversion
       } else if (maskElems.size()) {
         pred = targetInfo.shuffleIdx(rewriter, loc, maskElems[registerIdx], 0);
       }
+      if (runtimePitchOk)
+        pred = pred ? b.and_(pred, runtimePitchOk) : runtimePitchOk;
 
       if (pred) {
         // We leverage the GPU block I/O hardware out-of-bound protection
@@ -2709,27 +2727,26 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
   struct DescriptorGatherLoadConfig {
     int numPackedVals;
     std::optional<SetVector<unsigned>> regPackedBases;
-    unsigned numPtrsPerLoad;
-    unsigned ptrsPerRow;
+    unsigned numAddressSlots;
+    unsigned numLoadsPerTile;
     unsigned bytesPerPtr;
     unsigned numElemsPerLoad;
     LinearLayout offsetMapping;
   };
 
-  static FailureOr<DescriptorGatherLoadConfig>
-  buildDescriptorGatherLoadConfig(MLIRContext *ctx,
-                                  const LinearLayout &llEncoding,
-                                  const LinearLayout &offsetsXLLEncoding,
-                                  Type valueElemTy, unsigned threadsPerWarp) {
-    // Both fast paths read each row offset from one lane, so rows must not vary
-    // across lanes.
-    if (!llEncoding.sublayoutIsZero({S("lane")}, {S("dim0")}))
-      return failure();
+  static FailureOr<DescriptorGatherLoadConfig> buildDescriptorGatherLoadConfig(
+      MLIRContext *ctx, const LinearLayout &llEncoding,
+      const LinearLayout &offsetsXLLEncoding, Type valueElemTy,
+      unsigned threadsPerWarp, unsigned bytesPerPtr) {
     size_t resultRank = llEncoding.getNumOutDims();
     unsigned elemSizeInBits = std::max(8u, valueElemTy.getIntOrFloatBitWidth());
     BlockIOTileSizeInfo sizeInfo = getBlockIOLoadTileSize(
         llEncoding, resultRank - 1, elemSizeInBits, nullptr, false);
     if (!sizeInfo.isValid() || sizeInfo.transpose)
+      return failure();
+    // TODO: Support VNNI row packing with an additional shuffle and bitcast.
+    // The current shuffle reconstructs a non-VNNI register order.
+    if (sizeInfo.vnni)
       return failure();
 
     DescriptorGatherLoadConfig cfg{
@@ -2742,6 +2759,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         LinearLayout::empty(),
     };
 
+    // Keep the original conservative 256-byte cap on work per gather tile.
     constexpr unsigned totalBytesPerGatherLoadNonTrans = 256;
     unsigned bytesPerRow =
         sizeInfo.numElemPerPackedVal * sizeInfo.tileWidth * elemSizeInBits / 8;
@@ -2751,29 +2769,28 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
         sizeInfo.tileHeight,
         static_cast<int>(totalBytesPerGatherLoadNonTrans / bytesPerRow));
 
-    unsigned numPackedValsPerTile = sizeInfo.tileHeight * sizeInfo.tileWidth;
-    constexpr unsigned maxNumPtrsPerLoad = 32;
-    cfg.numPtrsPerLoad = std::min(numPackedValsPerTile, maxNumPtrsPerLoad);
-
-    unsigned numElemsPerTile = numPackedValsPerTile * cfg.numPackedVals;
+    unsigned numElemsPerTile =
+        sizeInfo.tileHeight * sizeInfo.tileWidth * cfg.numPackedVals;
     unsigned totalBytesPerTile = numElemsPerTile * (elemSizeInBits / 8);
-    cfg.bytesPerPtr = mlir::ceil(totalBytesPerTile, cfg.numPtrsPerLoad);
-    cfg.ptrsPerRow = mlir::ceil(bytesPerRow, cfg.bytesPerPtr);
-    cfg.numElemsPerLoad =
-        (sizeInfo.tileHeight * sizeInfo.tileWidth * cfg.numPackedVals) /
-        threadsPerWarp;
-    if (cfg.numElemsPerLoad == 0)
+    if (cfg.numPackedVals != 1 || bytesPerRow % bytesPerPtr != 0)
       return failure();
-    // Both fast paths map loaded bytes to registers like a 2D block load, which
-    // holds on hardware only for one element per lane load, and for unpacked
-    // sub-group loads of at least 4 bytes per address.
-    if (cfg.numPtrsPerLoad == threadsPerWarp
-            ? cfg.numElemsPerLoad != 1
-            : cfg.numPackedVals != 1 || cfg.bytesPerPtr < 4)
+    cfg.bytesPerPtr = bytesPerPtr;
+    cfg.numAddressSlots = totalBytesPerTile / bytesPerPtr;
+    unsigned ptrsPerRow = bytesPerRow / bytesPerPtr;
+    // A row must fit within the logical address lanes; excess tile addresses
+    // are split into multiple loads per subgroup.
+    if (cfg.numAddressSlots < threadsPerWarp ||
+        cfg.numAddressSlots % threadsPerWarp != 0 ||
+        ptrsPerRow > threadsPerWarp)
+      return failure();
+    cfg.numLoadsPerTile = cfg.numAddressSlots / threadsPerWarp;
+    cfg.numElemsPerLoad = numElemsPerTile / threadsPerWarp;
+    if (cfg.numAddressSlots != threadsPerWarp &&
+        !llEncoding.sublayoutIsZero({S("lane")}, {S("dim0")}))
       return failure();
 
     FailureOr<LinearLayout> offsetMapping = buildDescriptorGatherOffsetMapping(
-        ctx, llEncoding, offsetsXLLEncoding, cfg.numPtrsPerLoad, cfg.ptrsPerRow,
+        ctx, llEncoding, offsetsXLLEncoding, cfg.numAddressSlots, ptrsPerRow,
         cfg.bytesPerPtr, elemSizeInBits);
     if (failed(offsetMapping))
       return failure();
@@ -2783,7 +2800,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
 
   static FailureOr<LinearLayout> buildDescriptorGatherOffsetMapping(
       MLIRContext *ctx, const LinearLayout &llEncoding,
-      const LinearLayout &offsetsXLLEncoding, unsigned numPtrsPerLoad,
+      const LinearLayout &offsetsXLLEncoding, unsigned numAddressSlots,
       unsigned ptrsPerRow, unsigned bytesPerPtr, unsigned elemSizeInBits) {
     StringAttr kRegister = StringAttr::get(ctx, "register");
     StringAttr kLane = StringAttr::get(ctx, "lane");
@@ -2791,7 +2808,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     StringAttr kBlock = StringAttr::get(ctx, "block");
     StringAttr dim0Attr = StringAttr::get(ctx, "dim0");
     StringAttr dim1Attr = StringAttr::get(ctx, "dim1");
-    StringAttr offxIdxAttr = StringAttr::get(ctx, "offx_idx");
+    StringAttr rowSelectorAttr = StringAttr::get(ctx, "row_selector");
 
     auto subLayout = llEncoding.sublayout(
         llvm::to_vector(llEncoding.getInDimNames()), {dim0Attr});
@@ -2807,12 +2824,15 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       return failure();
 
     auto offsetYLayout = llEncoding.sublayout(kRegister, {dim1Attr});
-    if (!llvm::isPowerOf2_32(numPtrsPerLoad) ||
+    if (!llvm::isPowerOf2_32(numAddressSlots) ||
         !llvm::isPowerOf2_32(ptrsPerRow))
+      return failure();
+    unsigned rowsPerTile = numAddressSlots / ptrsPerRow;
+    if (rowsPerTile > offsetsXLLEncoding.getOutDimSize(dim0Attr))
       return failure();
 
     std::vector<std::vector<int>> ptrBases;
-    for (unsigned i = 0; i < llvm::Log2_32(numPtrsPerLoad); ++i) {
+    for (unsigned i = 0; i < llvm::Log2_32(numAddressSlots); ++i) {
       if (i < llvm::Log2_32(ptrsPerRow)) {
         ptrBases.push_back({0, (int)(bytesPerPtr / (elemSizeInBits / 8)) << i});
       } else {
@@ -2820,20 +2840,25 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       }
     }
 
-    auto offsetXIndexBases = getInputDimBasesOrCrash(*conversion, "register");
-    auto offsetYBases = getInputDimBasesOrCrash(offsetYLayout, "register");
+    const auto &offsetXIndexBases =
+        getInputDimBasesOrCrash(*conversion, "register");
+    const auto &offsetYBases =
+        getInputDimBasesOrCrash(offsetYLayout, "register");
     std::vector<std::vector<int>> offsetMapBases;
     for (auto const &[offsetXBase, offsetYBase] :
          llvm::zip(offsetXIndexBases, offsetYBases)) {
       offsetMapBases.push_back({offsetXBase[0], offsetYBase[0]});
     }
 
-    auto inDimSize = offsetsXLLEncoding.getInDimSize(kRegister);
-    return LinearLayout(
-        {{kRegister, offsetMapBases}, {StringAttr::get(ctx, "ptrs"), ptrBases}},
-        {{offxIdxAttr, inDimSize},
-         {dim1Attr, llEncoding.getOutDimSize(dim1Attr)}},
-        /*requireSurjective=*/false);
+    // Register bases index the original offsets, while lane bases describe
+    // rows in the address tile; the intermediate domain must fit both.
+    int32_t rowSelectorSize =
+        std::max(offsetsXLLEncoding.getInDimSize(kRegister),
+                 static_cast<int32_t>(rowsPerTile));
+    return LinearLayout({{kRegister, offsetMapBases}, {kLane, ptrBases}},
+                        {{rowSelectorAttr, rowSelectorSize},
+                         {dim1Attr, llEncoding.getOutDimSize(dim1Attr)}},
+                        /*requireSurjective=*/false);
   }
 
   struct GatherAddressAndPred {
@@ -2842,13 +2867,16 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
   };
 
   struct GatherLayoutConfig {
-    unsigned numPackedVals = 1;
-    unsigned numPtrsPerLoad = 1;
     unsigned numElemsPerLoad = 1;
-    // A load predicated only on its first column also reads the next ones.
-    bool chunksSpanColumns = false;
+    unsigned numLoadsPerTile = 1;
+    // The fast path redistributes components with a subgroup bitcast shuffle.
+    bool needsSubgroupBitcastShuffle = false;
     LinearLayout regMapping;
-    LinearLayout offMapping;
+    // Maps address registers, lanes, warps and blocks to column displacements.
+    LinearLayout offsetYMapping;
+    // Maps registers, lanes, warps and blocks to logical dim0 row coordinates.
+    // Defines the prepared Offset-X encoding, including register broadcasts.
+    LinearLayout offsetXLayout;
   };
 
   static Value
@@ -2883,106 +2911,49 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     return {pred, addr};
   }
 
+  /// Build the default per-lane mapping without redistributing row offsets.
   static GatherLayoutConfig
-  buildLayoutConfig(const LinearLayout &llEncoding, RankedTensorType resultType,
-                    const LinearLayout &offsetsXLLEncoding, Type valueElemTy,
-                    ModuleOp moduleOp, bool allowFastPath) {
+  buildDefaultLayoutConfig(const LinearLayout &llEncoding,
+                           RankedTensorType resultType) {
     MLIRContext *ctx = resultType.getContext();
     StringAttr kRegister = S("register");
-    StringAttr kLane = S("lane");
-    StringAttr kPtrs = S("ptrs");
-    StringAttr kOffIdx = S("offx_idx");
     StringAttr kDim0 = S("dim0");
     StringAttr kDim1 = S("dim1");
-    unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(moduleOp);
     unsigned numElems = getTotalElemsPerThread(resultType);
 
     GatherLayoutConfig config;
-    config.numPtrsPerLoad = threadsPerWarp;
-
-    FailureOr<DescriptorGatherLoadConfig> gatherLoadCfgOr = failure();
-    if (allowFastPath)
-      gatherLoadCfgOr = buildDescriptorGatherLoadConfig(
-          ctx, llEncoding, offsetsXLLEncoding, valueElemTy, threadsPerWarp);
-    if (succeeded(gatherLoadCfgOr)) {
-      DescriptorGatherLoadConfig &gatherLoadCfg = *gatherLoadCfgOr;
-      config.numPackedVals = gatherLoadCfg.numPackedVals;
-      std::optional<SetVector<unsigned>> regPackedBases =
-          std::move(gatherLoadCfg.regPackedBases);
-      config.numPtrsPerLoad = gatherLoadCfg.numPtrsPerLoad;
-      config.numElemsPerLoad = gatherLoadCfg.numElemsPerLoad;
-      config.offMapping = std::move(gatherLoadCfg.offsetMapping);
-      unsigned elemBytes =
-          std::max(8u, valueElemTy.getIntOrFloatBitWidth()) / 8;
-      config.chunksSpanColumns = config.numPtrsPerLoad == threadsPerWarp
-                                     ? config.numElemsPerLoad > 1
-                                     : gatherLoadCfg.bytesPerPtr > elemBytes;
-
-      // Validate ptr decomposition on the original ptr-based mapping.
-      auto ptrToOffX = config.offMapping.sublayout({kPtrs}, {kOffIdx});
-      auto ptrToOffY = config.offMapping.sublayout({kPtrs}, {kDim1});
-      unsigned numPtrToOffY =
-          ptrToOffY.removeZeroBasesAlongDim(kPtrs).getInDimSize(kPtrs);
-      unsigned numPtrToOffX =
-          ptrToOffX.removeZeroBasesAlongDim(kPtrs).getInDimSize(kPtrs);
-      assert(numPtrToOffX * numPtrToOffY == config.numPtrsPerLoad &&
-             "invalid ptrToOffMapping");
-
-      if (config.numPtrsPerLoad == threadsPerWarp) {
-        // If the number of pointers for gather load matches the warp size, map
-        // pointers onto lanes so we can use the per-lane load path.
-        auto newMapping =
-            LinearLayout::identity1D(config.offMapping.getInDimSize(kRegister),
-                                     {kRegister}, {kRegister}) *
-            LinearLayout::identity1D(config.numPtrsPerLoad, {kLane}, {kPtrs});
-        config.offMapping = newMapping.compose(config.offMapping);
-      }
-      assert(regPackedBases.has_value() &&
-             "invalid register bases for packing elems.");
-      config.regMapping =
-          buildRegisterMapping(*regPackedBases, llEncoding, ctx);
-      return config;
-    }
 
     config.regMapping =
         LinearLayout::identity1D(numElems, {kRegister}, {kRegister});
 
-    auto subLayout = llEncoding.sublayout(
+    config.offsetXLayout = llEncoding.sublayout(
         llvm::to_vector(llEncoding.getInDimNames()), {kDim0});
-    LinearLayout valueToOffsetMap =
-        subLayout.invertAndCompose(offsetsXLLEncoding);
-    valueToOffsetMap = valueToOffsetMap.sublayout({kRegister}, {kRegister});
-    valueToOffsetMap =
-        renameLinearLayoutDims(valueToOffsetMap, /*inDimRenames=*/{},
-                               /*outDimRenames=*/{{kRegister, kOffIdx}});
-    valueToOffsetMap =
-        valueToOffsetMap.concatOuts(llEncoding.sublayout({kRegister}, {kDim1}));
-    LinearLayout laneMapping = llEncoding.sublayout({kLane}, {kDim1});
-    laneMapping = LinearLayout::zeros1D(threadsPerWarp, {kLane}, {kOffIdx},
-                                        valueToOffsetMap.getOutDimSize(kOffIdx))
-                      .concatOuts(laneMapping);
-    config.offMapping = valueToOffsetMap.concatIns(laneMapping);
+    config.offsetYMapping = llEncoding.sublayout(
+        llvm::to_vector(llEncoding.getInDimNames()), {kDim1});
     return config;
   }
 
-  // Each lane loads or stores `vec` registers that are adjacent columns of one
-  // row with one predicated vector access, as tt.load and tt.store do. `vec`
-  // divides shape[1] and is aligned with y, so a chunk is either wholly in or
-  // wholly out of bounds and its first column's predicate covers it.
+  // For the default gather and scatter paths, each lane accesses `vec`
+  // adjacent columns of one row. `vec` divides shape[1] and is aligned with y,
+  // so a chunk is wholly in or out of bounds and its first predicate covers it.
+  // The fast gather path instead uses a subgroup bitcast shuffle.
   struct VectorizedAccess {
     unsigned vec;
     Type type;
     unsigned alignment;
   };
 
-  VectorizedAccess getVectorizedAccess(Operation *op, Value desc, Value yOffset,
-                                       RankedTensorType tensorTy,
-                                       Type valueElemTy) const {
-    SmallVector<Value> fastDimIndex{yOffset, yOffset};
-    unsigned vec = getDescriptorVecSize(hasSupport256bLoadStore(op), desc,
-                                        fastDimIndex, tensorTy, valueElemTy);
-    if (triton::gpu::toGenericLinearEncoding(tensorTy).getOrder()[0] != 1)
-      vec = 1;
+  VectorizedAccess getVectorizedAccess(Operation *op, RankedTensorType tensorTy,
+                                       Type valueElemTy,
+                                       unsigned descriptorAlignment) const {
+    auto encoding = triton::gpu::toGenericLinearEncoding(tensorTy);
+    unsigned vec = 1;
+    if (encoding.getOrder()[0] == 1) {
+      unsigned maxVec = getMaxVecWidth(hasSupport256bLoadStore(op),
+                                       valueElemTy.getIntOrFloatBitWidth());
+      unsigned contiguity = std::min(maxVec, encoding.getContigPerThread()[1]);
+      vec = std::min(1u << llvm::Log2_32(contiguity), descriptorAlignment);
+    }
     unsigned elemBits = std::max(8u, valueElemTy.getIntOrFloatBitWidth());
     unsigned totalWidth = elemBits * vec;
     unsigned width = std::min(totalWidth, std::max(32u, elemBits));
@@ -2990,6 +2961,215 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
     Type wordTy = IntegerType::get(tensorTy.getContext(), width);
     Type type = nWords > 1 ? vec_ty(wordTy, nWords) : wordTy;
     return {vec, type, nWords * width / 8};
+  }
+
+  struct GatherLoweringConfig {
+    GatherLayoutConfig layout;
+    VectorizedAccess access;
+  };
+
+  // Redistribute a tile into contiguous address chunks: low address bits
+  // select columns, followed by row bits. Each subgroup load uses one address
+  // per lane; any remaining address bits become low register bits for
+  // successive loads. Convert the row offsets to this address layout, load
+  // and pack the chunks, then use a subgroup bitcast shuffle to restore the
+  // result layout. The shuffle orders components across lanes before moving
+  // to the next component.
+  //
+  // For a tile with W columns, element size E bytes, address size A bytes,
+  // and subgroup size S, there are W * E / A lanes per row and S divided by
+  // that value rows per subgroup load. The number of loads follows from the
+  // tile's total address count divided by S.
+  //
+  // Unlike the default path, which coalesces only elements already adjacent
+  // within each lane, redistribution can gather a larger tile with fewer
+  // per-lane load operations when elements are distributed across lanes.
+  // This trades the offset conversion and result shuffle for wider accesses.
+  static FailureOr<GatherLoweringConfig> buildFastLayoutConfig(
+      Operation *op, RankedTensorType resultType, RankedTensorType offXTy,
+      const LinearLayout &llEncoding, const LinearLayout &offsetsXLLEncoding,
+      Type valueElemTy, unsigned descriptorAlignment, unsigned bytesPerPtr) {
+    MLIRContext *ctx = op->getContext();
+    ModuleOp mod = op->getParentOfType<ModuleOp>();
+    // LTS does not implement the GenISA subgroup bitcast shuffle.
+    if (mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName()))
+      return failure();
+    StringAttr kRegister = S("register");
+    StringAttr kLane = S("lane");
+    StringAttr kWarp = S("warp");
+    StringAttr kBlock = S("block");
+    StringAttr kDim1 = S("dim1");
+    unsigned elemBits = std::max(8u, valueElemTy.getIntOrFloatBitWidth());
+    if (getFreeVariableMasks(resultType)[kRegister] != 0)
+      return failure();
+
+    unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
+    auto loadConfig = buildDescriptorGatherLoadConfig(
+        ctx, llEncoding, offsetsXLLEncoding, valueElemTy, threadsPerWarp,
+        bytesPerPtr);
+    if (failed(loadConfig))
+      return failure();
+
+    unsigned elemBytes = elemBits / 8;
+    unsigned chunkElems = loadConfig->bytesPerPtr / elemBytes;
+    // Redistribution only saves loads when an address combines elements.
+    if (chunkElems == 1)
+      return failure();
+    if (loadConfig->bytesPerPtr % elemBytes != 0 ||
+        !llvm::isPowerOf2_32(chunkElems) ||
+        descriptorAlignment % chunkElems != 0)
+      return failure();
+
+    StringAttr kDim0 = S("dim0");
+    StringAttr kRowSelector = S("row_selector");
+    GatherLayoutConfig layout;
+    layout.needsSubgroupBitcastShuffle = true;
+    layout.numElemsPerLoad = loadConfig->numElemsPerLoad;
+    layout.numLoadsPerTile = loadConfig->numLoadsPerTile;
+    LinearLayout offsetMapping = std::move(loadConfig->offsetMapping);
+
+    auto ptrToOffX = offsetMapping.sublayout({kLane}, {kRowSelector});
+    auto ptrToOffY = offsetMapping.sublayout({kLane}, {kDim1});
+    unsigned numPtrToOffY =
+        ptrToOffY.removeZeroBasesAlongDim(kLane).getInDimSize(kLane);
+    unsigned numPtrToOffX =
+        ptrToOffX.removeZeroBasesAlongDim(kLane).getInDimSize(kLane);
+    assert(numPtrToOffX * numPtrToOffY == loadConfig->numAddressSlots &&
+           "invalid ptrToOffMapping");
+
+    LinearLayout::BasesT rowBases;
+    unsigned laneRowMask = 0;
+    for (unsigned i = 0; i < offsetMapping.getInDimSizeLog2(kLane); ++i)
+      laneRowMask |= offsetMapping.getBasis(kLane, i, kRowSelector);
+    for (StringAttr dim : offsetsXLLEncoding.getInDimNames()) {
+      std::vector<std::vector<int>> bases;
+      if (dim == kRegister) {
+        for (unsigned i = 0; i < offsetMapping.getInDimSizeLog2(kRegister);
+             ++i) {
+          unsigned offsetReg =
+              offsetMapping.getBasis(kRegister, i, kRowSelector);
+          int row = offsetsXLLEncoding
+                        .apply({{kRegister, offsetReg},
+                                {kLane, 0},
+                                {kWarp, 0},
+                                {kBlock, 0}})[0]
+                        .second;
+          // Rows within the packed tile are now selected by lanes.
+          bases.push_back({row & ~static_cast<int>(laneRowMask)});
+        }
+      } else if (dim == kLane) {
+        for (unsigned i = 0; i < offsetMapping.getInDimSizeLog2(kLane); ++i)
+          bases.push_back({offsetMapping.getBasis(kLane, i, kRowSelector)});
+      } else {
+        bases = getInputDimBasesOrCrash(offsetsXLLEncoding, dim.getValue());
+      }
+      rowBases.insert({dim, std::move(bases)});
+    }
+    layout.offsetXLayout = LinearLayout(
+        std::move(rowBases), {{kDim0, offsetsXLLEncoding.getOutDimSize(kDim0)}},
+        /*requireSurjective=*/false);
+    if (!layout.offsetXLayout.isSurjective())
+      return failure();
+    if (loadConfig->numAddressSlots > threadsPerWarp) {
+      // Keep the excess address bits in the low register bits.
+      auto splitAddressLanes = [&](const LinearLayout &mapping) {
+        SmallVector<StringAttr> originalOrder(mapping.getInDimNames());
+        SmallVector<StringAttr> reshapeOrder{kLane, kRegister};
+        SmallVector<std::pair<StringAttr, int32_t>> dimensions{
+            {kLane, threadsPerWarp},
+            {kRegister,
+             mapping.getInDimSize(kRegister) * loadConfig->numLoadsPerTile}};
+        for (StringAttr dim : originalOrder) {
+          if (dim == kLane || dim == kRegister)
+            continue;
+          reshapeOrder.push_back(dim);
+          dimensions.push_back({dim, mapping.getInDimSize(dim)});
+        }
+        return mapping.transposeIns(reshapeOrder)
+            .reshapeIns(dimensions)
+            .transposeIns(originalOrder);
+      };
+      offsetMapping = splitAddressLanes(offsetMapping);
+      layout.offsetXLayout = splitAddressLanes(layout.offsetXLayout);
+    }
+    assert(loadConfig->regPackedBases.has_value() &&
+           "invalid register bases for packing elems.");
+    layout.regMapping =
+        buildRegisterMapping(*loadConfig->regPackedBases, llEncoding, ctx);
+
+    auto dstType = RankedTensorType::get(
+        offXTy.getShape(), offXTy.getElementType(),
+        LinearEncodingAttr::get(ctx, layout.offsetXLayout));
+    auto conversion = minimalCvtLayout(offXTy, dstType);
+    if (llvm::is_contained(conversion.getInDimNames(), kWarp) ||
+        llvm::is_contained(conversion.getInDimNames(), kBlock))
+      return failure();
+
+    unsigned outerColumnBits = 0;
+    unsigned threadColumnBits = 0;
+    for (StringAttr dim : {kWarp, kBlock})
+      for (unsigned i = 0; i < llEncoding.getInDimSizeLog2(dim); ++i)
+        outerColumnBits |= llEncoding.getBasis(dim, i, kDim1);
+    for (StringAttr dim : {kRegister, kLane})
+      for (unsigned i = 0; i < llEncoding.getInDimSizeLog2(dim); ++i)
+        threadColumnBits |= llEncoding.getBasis(dim, i, kDim1);
+    // Preserve disjoint outer and thread columns of the address tile.
+    if (outerColumnBits & threadColumnBits)
+      return failure();
+
+    layout.offsetYMapping =
+        offsetMapping.sublayout({kRegister, kLane}, {kDim1})
+            .concatIns(llEncoding.sublayout({kWarp, kBlock}, {kDim1}));
+    // Shape and y alignment keep the column predicate constant across a
+    // chunk. Check every address basis, including SG16's extra register bit.
+    for (StringAttr dim : {kRegister, kLane})
+      for (unsigned i = 0; i < layout.offsetYMapping.getInDimSizeLog2(dim); ++i)
+        if (layout.offsetYMapping.getBasis(dim, i, kDim1) % chunkElems != 0)
+          return failure();
+    if (outerColumnBits % chunkElems != 0)
+      return failure();
+
+    assert(llvm::isPowerOf2_32(layout.numElemsPerLoad) &&
+           "elements per load must be a power of two");
+    unsigned loadBits = layout.numElemsPerLoad * elemBits;
+    unsigned addressBits = loadConfig->bytesPerPtr * 8;
+    assert(loadBits == addressBits * layout.numLoadsPerTile &&
+           "load width must match the address decomposition");
+    VectorizedAccess access{
+        layout.numElemsPerLoad,
+        vec_ty(IntegerType::get(ctx, addressBits), loadBits / addressBits),
+        addressBits / 8};
+    return GatherLoweringConfig{std::move(layout), access};
+  }
+
+  /// Prefer a redistributed tile whose column chunks share bounds predicates;
+  /// otherwise coalesce per lane.
+  GatherLoweringConfig buildLayoutConfig(
+      Operation *op, RankedTensorType resultType, RankedTensorType offXTy,
+      Value desc, Value yOffset, const LinearLayout &llEncoding,
+      const LinearLayout &offsetsXLLEncoding, Type valueElemTy) const {
+    unsigned elemBits = std::max(8u, valueElemTy.getIntOrFloatBitWidth());
+    // Both paths predicate a whole contiguous chunk using its first column.
+    unsigned descriptorAlignment =
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
+            .getDescriptorAlignment(desc, /*dim=*/1, yOffset, elemBits);
+    // The subgroup bitcast shuffle assumes unpacked loads of at least 4 bytes
+    // per address; try the wider chunks first.
+    if (!mlir::triton::intel_env::getBoolEnv(
+            "TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH"))
+      for (unsigned bytesPerPtr : {8u, 4u})
+        if (auto config = buildFastLayoutConfig(
+                op, resultType, offXTy, llEncoding, offsetsXLLEncoding,
+                valueElemTy, descriptorAlignment, bytesPerPtr);
+            succeeded(config))
+          return std::move(*config);
+
+    GatherLayoutConfig layout =
+        buildDefaultLayoutConfig(llEncoding, resultType);
+    VectorizedAccess access =
+        getVectorizedAccess(op, resultType, valueElemTy, descriptorAlignment);
+    layout.numElemsPerLoad = access.vec;
+    return {std::move(layout), access};
   }
 };
 
@@ -3014,119 +3194,106 @@ struct DescriptorGatherOpConversion
   matchAndRewrite(mlir::triton::gpu::intel::DescriptorGatherOp op,
                   OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    if (succeeded(lowerDescriptorGather(op, adaptor, rewriter)))
-      return success();
-
-    return rewriter.notifyMatchFailure(
-        op, "failed to lower ttig.descriptor_gather");
+    return lowerDescriptorGather(op, adaptor, rewriter);
   }
 
 private:
   struct GatherLoadCommon {
     const DescriptorFields &desc;
     ArrayRef<Value> offsetsX;
-    Value basicOffsetY;
+    Value offsetY;
     Type valueElemTy;
     Type unpackedType;
+    Type loadType;
+    unsigned alignment;
   };
 
   struct GatherStringAttrs {
     StringAttr kRegister;
     StringAttr kLane;
-    StringAttr kPtrs;
-    StringAttr kOffIdx;
     StringAttr kDim1;
   };
 
-  Value generatePerLaneLoad(Location loc, ConversionPatternRewriter &rewriter,
-                            const GatherLoadCommon &common,
-                            const GatherStringAttrs &attrs, Value laneId,
-                            unsigned registerIdx,
-                            const LinearLayout &offMapping) const {
+  Value emitGatherLoad(mlir::triton::gpu::intel::DescriptorGatherOp op,
+                       Location loc, ConversionPatternRewriter &rewriter,
+                       Type loadType, const GatherAddressAndPred &gatherAddr,
+                       unsigned alignment) const {
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-
-    auto offsetsForX =
-        offMapping.apply({{attrs.kRegister, registerIdx}, {attrs.kLane, 0}});
-    auto offsetXIdx = offsetsForX[0];
-    assert(offsetXIdx.first == attrs.kOffIdx);
-
-    auto offsetsForY = applyLinearLayout(
-        loc, rewriter, offMapping,
-        {{attrs.kRegister, b.i32_val(registerIdx)}, {attrs.kLane, laneId}});
-
-    Value offsetX = common.offsetsX[offsetXIdx.second];
-    Value laneOffsetY =
-        b.add(common.basicOffsetY, getNamedOffset(offsetsForY, attrs.kDim1));
-    GatherAddressAndPred gatherAddr =
-        buildGatherAddressAndPred(b, rewriter.getContext(), common.valueElemTy,
-                                  common.desc, offsetX, laneOffsetY);
+    Value zero = LLVM::ZeroOp::create(rewriter, loc, loadType);
+    if (canUsePredicatedInstructions(op))
+      return TritonGEN::PredicatedLoadOp::create(
+          rewriter, loc, loadType, gatherAddr.addr, gatherAddr.pred, zero,
+          TritonGEN::LoadCacheControl::DEFAULT);
 
     auto createLoad = [&]() {
-      return SmallVector<Value>{b.load(common.unpackedType, gatherAddr.addr,
-                                       /*align=*/1,
-                                       /*isVolatile=*/false,
-                                       /*isNonTemporal=*/false)};
+      return SmallVector<Value>{b.load(loadType, gatherAddr.addr, alignment)};
     };
-    // Out-of-bounds lanes read zero, as in the pointer-based expansion.
-    Block &endBlock = LLVM::intel::createPredicatedBlock(
-        rewriter, loc, gatherAddr.pred,
-        SmallVector<Value, 1>{
-            LLVM::ZeroOp::create(rewriter, loc, common.unpackedType)},
-        createLoad);
-    return *endBlock.args_begin();
+    return *LLVM::intel::createPredicatedBlock(rewriter, loc, gatherAddr.pred,
+                                               SmallVector<Value, 1>{zero},
+                                               createLoad)
+                .args_begin();
   }
 
-  Value generateSubgroupGatherLoad(
-      Location loc, ConversionPatternRewriter &rewriter,
-      const GatherLoadCommon &common, const GatherStringAttrs &attrs,
-      unsigned registerIdx, const LinearLayout &offMapping,
-      unsigned numPtrToOffX, unsigned numPtrToOffY) const {
+  Value generatePerLaneLoad(mlir::triton::gpu::intel::DescriptorGatherOp op,
+                            Location loc, ConversionPatternRewriter &rewriter,
+                            const GatherLoadCommon &common,
+                            const GatherStringAttrs &attrs, Value laneId,
+                            Value warpId, unsigned registerIdx,
+                            const GatherLayoutConfig &layout) const {
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    Type indexTy = getTypeConverter()->getIndexType();
+    MLIRContext *ctx = rewriter.getContext();
 
-    SmallVector<Value> addrs, predicts;
-    // Compute the addresses one by one.
-    for (size_t i = 0; i < numPtrToOffX; ++i) {
-      unsigned ptrIdx = i * numPtrToOffY;
-      auto offsetsForX = offMapping.apply(
-          {{attrs.kRegister, registerIdx}, {attrs.kPtrs, ptrIdx}});
-      auto offsetXIdx = offsetsForX[0];
-      assert(offsetXIdx.first == attrs.kOffIdx);
-
-      // Note: here assume the offsetX is uniform value which is deduced
-      // from slice layout of the result layout.
-      // TODO: need to improve this.
-      Value offsetX = targetInfo.shuffleIdx(
-          rewriter, loc, common.offsetsX[offsetXIdx.second], 0);
-
-      for (size_t j = 0; j < numPtrToOffY; ++j) {
-        ptrIdx = i * numPtrToOffY + j;
-        auto offsetsForY = offMapping.apply(
-            {{attrs.kRegister, registerIdx}, {attrs.kPtrs, ptrIdx}});
-        auto linearOffsetY = offsetsForY[1];
-        assert(linearOffsetY.first == attrs.kDim1);
-        Value ptrOffsetY =
-            b.add(common.basicOffsetY, b.i32_val(linearOffsetY.second));
-        // The address and pred are uniform value.
-        GatherAddressAndPred gatherAddr = buildGatherAddressAndPred(
-            b, rewriter.getContext(), common.valueElemTy, common.desc, offsetX,
-            ptrOffsetY);
-
-        predicts.push_back(gatherAddr.pred);
-        addrs.push_back(b.ptrtoint(i64_ty, gatherAddr.addr));
-      }
+    unsigned numAddresses = 1;
+    unsigned wordsPerAddress = 0;
+    VectorType packedType;
+    Type addressLoadType = common.loadType;
+    Value packed;
+    if (layout.needsSubgroupBitcastShuffle) {
+      numAddresses = layout.numLoadsPerTile;
+      packedType = cast<VectorType>(common.loadType);
+      wordsPerAddress = packedType.getNumElements() / numAddresses;
+      addressLoadType = vec_ty(packedType.getElementType(), wordsPerAddress);
+      packed = b.undef(common.loadType);
     }
+    for (unsigned addressIdx = 0; addressIdx < numAddresses; ++addressIdx) {
+      // Excess logical lane bits are low register bits in offsetYMapping.
+      unsigned addressRegister = registerIdx * numAddresses + addressIdx;
+      auto offsetsForY =
+          applyLinearLayout(loc, rewriter, layout.offsetYMapping,
+                            {{attrs.kRegister, b.i32_val(addressRegister)},
+                             {attrs.kLane, laneId},
+                             {S("warp"), warpId},
+                             {S("block"), b.i32_val(0)}});
+      Value columnOffset = getNamedOffset(offsetsForY, attrs.kDim1);
 
-    Value ptrVec = b.undef(vec_ty(i64_ty, addrs.size()));
-    Value predVec = b.undef(vec_ty(i1_ty, addrs.size()));
-    for (size_t i = 0; i < addrs.size(); ++i) {
-      Value sVal = createIndexAttrConstant(rewriter, loc, indexTy, i);
-      ptrVec = b.insert_element(ptrVec, addrs[i], sVal);
-      predVec = b.insert_element(predVec, predicts[i], sVal);
+      Value offsetX = common.offsetsX[addressRegister];
+      Value laneOffsetY = b.add(common.offsetY, columnOffset);
+      GatherAddressAndPred gatherAddr = buildGatherAddressAndPred(
+          b, rewriter.getContext(), common.valueElemTy, common.desc, offsetX,
+          laneOffsetY);
+
+      Value loadRet = emitGatherLoad(op, loc, rewriter, addressLoadType,
+                                     gatherAddr, common.alignment);
+      if (!layout.needsSubgroupBitcastShuffle)
+        return loadRet;
+      for (unsigned word = 0; word < wordsPerAddress; ++word)
+        packed =
+            b.insert_element(packed,
+                             b.extract_element(packedType.getElementType(),
+                                               loadRet, b.i32_val(word)),
+                             b.i32_val(addressIdx * wordsPerAddress + word));
     }
-
-    return TritonGEN::SubGroupGatherLoadOp::create(
-        rewriter, loc, common.unpackedType, ptrVec, predVec);
+    Value loadRet = packed;
+    auto unpackedType = cast<VectorType>(common.unpackedType);
+    Type integerType =
+        vec_ty(int_ty(common.valueElemTy.getIntOrFloatBitWidth()),
+               unpackedType.getNumElements());
+    loadRet = TritonGEN::SubGroupBitcastShuffleOp::create(rewriter, loc,
+                                                          integerType, loadRet)
+                  ->getResult(0);
+    if (integerType != common.unpackedType)
+      loadRet = b.bitcast(loadRet, common.unpackedType);
+    return loadRet;
   }
 
   LogicalResult
@@ -3134,7 +3301,6 @@ private:
                         OpAdaptor adaptor,
                         ConversionPatternRewriter &rewriter) const {
     Location loc = op->getLoc();
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto typeConverter = getTypeConverter();
     MLIRContext *ctx = rewriter.getContext();
     // Get the descriptor and indices (no IR generated yet).
@@ -3158,185 +3324,79 @@ private:
 
     StringAttr kRegister = S("register");
     StringAttr kLane = S("lane");
-    StringAttr kBlock = S("block");
-    StringAttr kWarp = S("warp");
-    StringAttr kPtrs = S("ptrs");
-    StringAttr kOffIdx = S("offx_idx");
     StringAttr kDim1 = S("dim1");
-    GatherStringAttrs gatherAttrs{kRegister, kLane, kPtrs, kOffIdx, kDim1};
+    GatherStringAttrs gatherAttrs{kRegister, kLane, kDim1};
 
     Type valueElemTy = typeConverter->convertType(resultType.getElementType());
     unsigned numElems = getTotalElemsPerThread(resultType);
-    ModuleOp mod = op->getParentOfType<ModuleOp>();
-    unsigned threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
-
     auto descType = cast<triton::TensorDescType>(op.getDesc().getType());
     RankedTensorType descTensorType = descType.getBlockType();
     size_t descRank = descTensorType.getRank();
 
-    // The per-lane and sub-group fast paths are disabled; their code is kept
-    // for a later, measured re-enable. Every gather takes the vectorized path
-    // below.
-    constexpr bool kEnableGatherFastPaths = false;
-    GatherLayoutConfig layoutConfig = buildLayoutConfig(
-        *llEncoding, resultType, *offsetsXLLEncoding, valueElemTy, mod,
-        /*allowFastPath=*/kEnableGatherFastPaths);
+    GatherLoweringConfig config =
+        buildLayoutConfig(op, resultType, offXTy, op.getDesc(), op.getYOffset(),
+                          *llEncoding, *offsetsXLLEncoding, valueElemTy);
+    const GatherLayoutConfig &layoutConfig = config.layout;
     // All validity checks passed; now generate IR.
-    SmallVector<Value> offsetsX =
-        unpackLLElements(loc, adaptor.getXOffsets(), rewriter);
     DescriptorFields desc = unpackDescriptor(llDesc, descRank, loc, rewriter);
 
-    auto emitVectorized = [&]() -> Value {
-      VectorizedAccess access = getVectorizedAccess(
-          op, op.getDesc(), op.getYOffset(), resultType, valueElemTy);
-      unsigned vec = access.vec;
-      Type retTy = access.type;
-      Value zero = LLVM::ZeroOp::create(rewriter, loc, retTy);
-      bool predicated = canUsePredicatedInstructions(op);
-      unsigned regMask = getFreeVariableMasks(resultType)[kRegister];
+    auto dstEncoding = LinearEncodingAttr::get(ctx, layoutConfig.offsetXLayout);
+    auto dstType = RankedTensorType::get(offXTy.getShape(),
+                                         offXTy.getElementType(), dstEncoding);
+    auto cvt =
+        ConvertLayoutOp::create(rewriter, loc, dstType, op.getXOffsets());
+    cvt.setForceWarpShuffleAttr(rewriter.getUnitAttr());
+    Type loweredType = typeConverter->convertType(dstType);
+    // TODO: we can use a new pass to decompose the convert layout inside
+    // lowering and remove the conversion cost here by backward propagating the
+    // conversion to the source of the offsets.
+    Value lowered = UnrealizedConversionCastOp::create(
+                        rewriter, loc, loweredType, cvt.getResult())
+                        .getResult(0);
+    SmallVector<Value> offsetsX =
+        unpackTensorElements(loc, lowered, rewriter, dstType);
 
-      // Index columns through the full layout with the shared lane and warp
-      // IDs, as other ops do, so LLVM CSEs the i32 column with theirs. A lone
-      // copy gets widened to i64, which IGC emulates and schedules worse.
-      auto [threadLaneId, threadWarpId] = getLaneAndWarpId(rewriter, loc);
-      SmallVector<Value> loadedVals;
-      for (unsigned vecStart = 0; vecStart < numElems; vecStart += vec) {
-        if (unsigned canonical = getCanonicalIndex(vecStart, regMask);
-            canonical != vecStart) {
-          for (unsigned i = 0; i < vec; ++i)
-            loadedVals.push_back(loadedVals[canonical + i]);
-          continue;
-        }
-        auto offsetXIdx = layoutConfig.offMapping.apply(
-            {{kRegister, vecStart}, {kLane, 0}})[0];
-        assert(offsetXIdx.first == kOffIdx);
-        auto idx = applyLinearLayout(loc, rewriter, *llEncoding,
-                                     {{kRegister, b.i32_val(vecStart)},
-                                      {kLane, threadLaneId},
-                                      {kWarp, threadWarpId},
-                                      {kBlock, b.i32_val(0)}});
-        Value colY = b.add(offsetY, getNamedOffset(idx, kDim1));
-        GatherAddressAndPred gatherAddr = buildGatherAddressAndPred(
-            b, ctx, valueElemTy, desc, offsetsX[offsetXIdx.second], colY);
+    // Share lane and warp IDs across column calculations so LLVM can CSE the
+    // i32 column offset; a lone copy can then be widened to i64.
+    auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 
-        Value ret;
-        if (predicated) {
-          ret = TritonGEN::PredicatedLoadOp::create(
-              rewriter, loc, retTy, gatherAddr.addr, gatherAddr.pred, zero,
-              TritonGEN::LoadCacheControl::DEFAULT);
-        } else {
-          auto createLoad = [&]() {
-            return SmallVector<Value>{
-                b.load(retTy, gatherAddr.addr, access.alignment)};
-          };
-          ret = *LLVM::intel::createPredicatedBlock(
-                     rewriter, loc, gatherAddr.pred,
-                     SmallVector<Value, 1>{zero}, createLoad)
-                     .args_begin();
-        }
-        Value elems = b.bitcast(ret, vec_ty(valueElemTy, vec));
+    unsigned vec = layoutConfig.numElemsPerLoad;
+    unsigned regMask = getFreeVariableMasks(resultType)[kRegister];
+    LinearLayout shuffleMapping =
+        LinearLayout::identity1D(vec, kRegister, kRegister);
+    Type unpackedType = LLVM::getVectorType(valueElemTy, vec);
+    GatherLoadCommon common{desc,
+                            offsetsX,
+                            offsetY,
+                            valueElemTy,
+                            unpackedType,
+                            config.access.type,
+                            config.access.alignment};
+
+    SmallVector<Value> loadedVals(numElems);
+    for (unsigned elemIdx = 0; elemIdx < numElems; elemIdx += vec) {
+      if (unsigned canonical = getCanonicalIndex(elemIdx, regMask);
+          canonical != elemIdx) {
         for (unsigned i = 0; i < vec; ++i)
-          loadedVals.push_back(
-              b.extract_element(valueElemTy, elems, b.i32_val(i)));
-      }
-      return packTensorElements(loc, typeConverter, loadedVals, rewriter,
-                                op.getType());
-    };
-    if (!kEnableGatherFastPaths) {
-      rewriter.replaceOp(op, {emitVectorized()});
-      return success();
-    }
-
-    Value laneId = getLaneAndWarpId(rewriter, loc).first;
-    // IGC must see the warp ID as uniform: it feeds the `rw.u` address operand
-    // of the sub-group gather load, which IGC rejects if it cannot prove it.
-    Value warpId = arith::IndexCastOp::create(
-        rewriter, loc, i32_ty,
-        mlir::gpu::SubgroupIdOp::create(rewriter, loc, /*upperBound=*/nullptr));
-    // Get the sub offset Y from the warp ID.
-    auto offsets = applyLinearLayout(loc, rewriter, *llEncoding,
-                                     {{kRegister, b.i32_val(0)},
-                                      {kLane, b.i32_val(0)},
-                                      {kWarp, warpId},
-                                      {kBlock, b.i32_val(0)}});
-    // Add sub-offset Y from warp Id.
-    Value basicOffsetY = b.add(offsetY, getNamedOffset(offsets, kDim1));
-    Type llvmResultStructTy = typeConverter->convertType(op.getType());
-
-    auto emitGather = [&](const GatherLayoutConfig &cfg) -> Value {
-      LinearLayout shuffleMapping =
-          LinearLayout::identity1D(cfg.numElemsPerLoad, kRegister, kRegister);
-      Type unpackedType = LLVM::getVectorType(valueElemTy, cfg.numElemsPerLoad);
-      GatherLoadCommon common{desc, offsetsX, basicOffsetY, valueElemTy,
-                              unpackedType};
-      unsigned numPtrToOffX = 0;
-      unsigned numPtrToOffY = 0;
-      if (cfg.numPtrsPerLoad != threadsPerWarp) {
-        auto ptrToOffX = cfg.offMapping.sublayout({kPtrs}, {kOffIdx});
-        auto ptrToOffY = cfg.offMapping.sublayout({kPtrs}, {kDim1});
-        numPtrToOffY =
-            ptrToOffY.removeZeroBasesAlongDim(kPtrs).getInDimSize(kPtrs);
-        numPtrToOffX =
-            ptrToOffX.removeZeroBasesAlongDim(kPtrs).getInDimSize(kPtrs);
-        assert(numPtrToOffX * numPtrToOffY == cfg.numPtrsPerLoad &&
-               "invalid ptrToOffMapping");
+          loadedVals[elemIdx + i] = loadedVals[canonical + i];
+        continue;
       }
 
-      SmallVector<Value> loadedVals(numElems);
-      for (size_t elemIdx = 0; elemIdx < numElems;
-           elemIdx += cfg.numElemsPerLoad) {
-        unsigned registerIdx =
-            cfg.regMapping.apply({{kRegister, elemIdx}})[0].second;
-
-        Value ret;
-        if (cfg.numPtrsPerLoad == threadsPerWarp) {
-          ret = generatePerLaneLoad(loc, rewriter, common, gatherAttrs, laneId,
-                                    registerIdx, cfg.offMapping);
-        } else {
-          ret = generateSubgroupGatherLoad(loc, rewriter, common, gatherAttrs,
-                                           registerIdx, cfg.offMapping,
-                                           numPtrToOffX, numPtrToOffY);
-        }
-
-        unpackBlockLoadResult(ret, loadedVals, elemIdx, cfg.regMapping,
-                              shuffleMapping, {}, unpackedType,
-                              cfg.numElemsPerLoad, cfg.numPackedVals, {}, {},
-                              /*nanMaskElems=*/{}, loc, rewriter, ctx);
-      }
-      return packLLElements(loc, typeConverter, loadedVals, rewriter,
-                            llvmResultStructTy);
-    };
-
-    if (!layoutConfig.chunksSpanColumns) {
-      rewriter.replaceOp(op, {emitGather(layoutConfig)});
-      return success();
+      unsigned registerIdx =
+          layoutConfig.regMapping.apply({{kRegister, elemIdx}})[0].second;
+      Value ret =
+          generatePerLaneLoad(op, loc, rewriter, common, gatherAttrs, laneId,
+                              warpId, registerIdx, layoutConfig);
+      // Out-of-bounds elements read zero.
+      unpackBlockLoadResult(ret, loadedVals, elemIdx, layoutConfig.regMapping,
+                            shuffleMapping, {}, unpackedType, vec,
+                            /*numPackedVals=*/1, {}, {},
+                            /*nanMaskElems=*/{}, loc, rewriter, ctx);
     }
 
-    // The fast path checks bounds once per chunk, so take it only when the
-    // whole column window is in bounds; otherwise check every element.
-    Value y64 = b.sext(i64_ty, offsetY);
-    Value yEnd = b.add(y64, b.i64_val(resultType.getShape()[1]));
-    Value colsInBounds =
-        b.and_(b.icmp_sge(y64, b.i64_val(0)), b.icmp_sle(yEnd, desc.shapes[1]));
-    GatherLayoutConfig perElemConfig =
-        buildLayoutConfig(*llEncoding, resultType, *offsetsXLLEncoding,
-                          valueElemTy, mod, /*allowFastPath=*/false);
-
-    Block *curBlock = rewriter.getInsertionBlock();
-    Block *fastBlock =
-        rewriter.splitBlock(curBlock, rewriter.getInsertionPoint());
-    Block *slowBlock = rewriter.splitBlock(fastBlock, fastBlock->begin());
-    Block *endBlock = rewriter.splitBlock(slowBlock, slowBlock->begin());
-    rewriter.setInsertionPointToEnd(curBlock);
-    cf::CondBranchOp::create(rewriter, loc, colsInBounds, fastBlock, slowBlock);
-    for (auto [block, cfg] : {std::pair{fastBlock, &layoutConfig},
-                              std::pair{slowBlock, &perElemConfig}}) {
-      rewriter.setInsertionPointToStart(block);
-      Value armResult = emitGather(*cfg);
-      cf::BranchOp::create(rewriter, loc, endBlock, armResult);
-    }
-    rewriter.setInsertionPointToStart(endBlock);
-    rewriter.replaceOp(op, endBlock->addArgument(llvmResultStructTy, loc));
+    Value result = packTensorElements(loc, typeConverter, loadedVals, rewriter,
+                                      op.getType());
+    rewriter.replaceOp(op, {result});
     return success();
   }
 };
@@ -3373,11 +3433,22 @@ struct DescriptorScatterOpConversion
     s.valueElemTy = getTypeConverter()->convertType(srcTy.getElementType());
     s.threadsPerWarp = TritonGPUDialect::getThreadsPerWarp(mod);
     s.ll = triton::gpu::toLinearLayout(srcTy);
-    s.offMapping = buildLayoutConfig(
-                       s.ll, srcTy,
-                       triton::gpu::toLinearLayout(op.getXOffsets().getType()),
-                       s.valueElemTy, mod, /*allowFastPath=*/false)
-                       .offMapping;
+    MLIRContext *ctx = rewriter.getContext();
+    StringAttr kRegister = S("register");
+    StringAttr kDim0 = S("dim0");
+    StringAttr kOffXIdx = S("offx_idx");
+    auto rowLayout =
+        s.ll.sublayout(llvm::to_vector(s.ll.getInDimNames()), {kDim0});
+    auto rowRegisterMapping = rowLayout.invertAndCompose(
+        triton::gpu::toLinearLayout(op.getXOffsets().getType()));
+    rowRegisterMapping = rowRegisterMapping.sublayout({kRegister}, {kRegister});
+    rowRegisterMapping =
+        renameLinearLayoutDims(rowRegisterMapping, /*inDimRenames=*/{},
+                               /*outDimRenames=*/{{kRegister, kOffXIdx}});
+    StringAttr kLane = S("lane");
+    s.offMapping = rowRegisterMapping.concatIns(
+        LinearLayout::zeros1D(s.threadsPerWarp, kLane, kOffXIdx,
+                              rowRegisterMapping.getOutDimSize(kOffXIdx)));
 
     // The alignment that isAlignedNativeScatter checks in TTIR: rows and y are
     // 16-byte aligned and stride1 is 1.
@@ -3523,7 +3594,7 @@ private:
     }
   }
 
-  // The gather's vectorized path (emitVectorized), with stores.
+  // Coalesce adjacent columns within each lane, as in the default gather path.
   void emitPerLaneStores(mlir::triton::gpu::intel::DescriptorScatterOp op,
                          const ScatterOperands &s,
                          ConversionPatternRewriter &rewriter) const {
@@ -3537,8 +3608,12 @@ private:
     StringAttr kDim1 = S("dim1");
     RankedTensorType srcTy = op.getSrc().getType();
 
-    VectorizedAccess access = getVectorizedAccess(
-        op, op.getDesc(), op.getYOffset(), srcTy, s.valueElemTy);
+    unsigned descriptorAlignment =
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
+            .getDescriptorAlignment(op.getDesc(), /*dim=*/1, op.getYOffset(),
+                                    s.valueElemTy.getIntOrFloatBitWidth());
+    VectorizedAccess access =
+        getVectorizedAccess(op, srcTy, s.valueElemTy, descriptorAlignment);
     unsigned vec = access.vec;
 
     llvm::MapVector<StringAttr, int32_t> freeVarMasks =
@@ -4132,10 +4207,12 @@ struct DescriptorStoreOpToBlockIOConversion
       LLVMTypeConverter &converter, const triton::intel::TargetInfo &targetInfo,
       const triton::intel::ModuleAxisInfoAnalysis &axisAnalysisPass,
       triton::intel::ModuleStrideAnalysis &strideAnalysis,
+      const PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
       PatternBenefit benefit)
       : ConvertTritonGPUOpToLLVMPattern<triton::DescriptorStoreOp>(converter,
                                                                    benefit),
-        BlockIOConversionBase(targetInfo, axisAnalysisPass, strideAnalysis) {}
+        BlockIOConversionBase(targetInfo, axisAnalysisPass, strideAnalysis),
+        packedAlignment(packedAlignment) {}
 
   LogicalResult
   matchAndRewrite(triton::DescriptorStoreOp op, OpAdaptor adaptor,
@@ -4211,12 +4288,18 @@ struct DescriptorStoreOpToBlockIOConversion
     assert(!useVNNIFormat && "2D block store does not support VNNI");
     unsigned packedElemSizeInBits = elemSizeInBits * numPackedVals;
 
-    AxisInfo *colInfo =
-        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
-            .getAxisInfo(op.getIndices().back());
-    if (packedElemSizeInBits > 32 &&
+    auto &axisInfo =
+        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass);
+    AxisInfo *colInfo = axisInfo.getAxisInfo(op.getIndices().back());
+    if (numPackedVals > 1 &&
         (!colInfo || colInfo->getDivisibility(0) % numPackedVals))
       return failure();
+    if (needs2DBlockIOAlignmentCompensation(op) && packedElemSizeInBits > 32) {
+      assert(packedElemSizeInBits == 64 &&
+             "d64 is the only packed size wider than 32 bits");
+      if (!packedAlignment.isAligned(op))
+        return failure();
+    }
 
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -4247,8 +4330,7 @@ struct DescriptorStoreOpToBlockIOConversion
     // Each leading index selects a 2D plane: fold it into the base, as
     // LowerTo2DBlockLoad does for loads, and bounds-check it in the predicate.
     ValueRange leadingIndices = adaptor.getIndices().take_front(rankDelta);
-    // A sub-byte stride has no byte size to check, as in
-    // isLeadingRebaseAligned.
+    // Sub-byte elements cannot be checked using byte-sized strides.
     if (!leadingIndices.empty() && elemSizeInBits % 8 != 0)
       return failure();
     // A 2D block store needs the 4-byte-aligned base MaterializeBlockPointer
@@ -4447,6 +4529,9 @@ struct DescriptorStoreOpToBlockIOConversion
     rewriter.eraseOp(op);
     return success();
   }
+
+private:
+  const PackedDescriptorStoreAlignmentAnalysis &packedAlignment;
 };
 
 struct StoreOpToBlockIOConversion
@@ -4491,8 +4576,9 @@ struct StoreOpToBlockIOConversion
     int64_t pitch = rowStride * elemSizeInBits / 8;
     std::optional<int64_t> pitchBytes;
     if (!op->hasAttr(TritonIntelGPUDialect::getBlockIOStrideAttrName()) &&
-        rowStride > 0 && pitch >= 64 && pitch <= kMax2DBlockField &&
-        pitch % 16 == 0)
+        rowStride > 0 &&
+        isBlockPitchSupported(pitch, /*hasRuntimeStride=*/false, 0,
+                              get2DBlockIOPitchAlignment(op)))
       pitchBytes = pitch;
     StoreBoundaryClamp clamp = matchStoreBoundaryClamp(
         op, contiguousDim, pitchBytes,
@@ -4636,12 +4722,16 @@ struct StoreOpToBlockIOConversion
     assert(!useVNNIFormat && "2D block store does not support VNNI");
     unsigned packedElemSizeInBits = elemSizeInBits * numPackedVals;
 
-    AxisInfo *ptrInfo =
-        const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
-            .getAxisInfo(op.getPtr());
-    if (packedElemSizeInBits > 32 &&
-        (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % 8))
-      return failure();
+    if (needs2DBlockIOAlignmentCompensation(op)) {
+      AxisInfo *ptrInfo =
+          const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
+              .getAxisInfo(op.getPtr());
+      // Compensation expresses the base remainder in packed-element units.
+      unsigned packedElemSizeInBytes = packedElemSizeInBits / 8;
+      if (!ptrInfo ||
+          ptrInfo->getDivisibility(contiguousDim) % packedElemSizeInBytes)
+        return failure();
+    }
 
     Location loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -6202,8 +6292,8 @@ struct Subgroup2DBlockLoadFromPtrOpConversion
       // Widening it would admit columns past the bound, so move the surface
       // origin left by the shortfall instead: the right edge stays on the
       // bound and the columns gained lie left of the tile, where no message
-      // reads. The width is a whole number of 4-byte granules, so X stays
-      // aligned.
+      // reads. LowerTo2DBlockLoad checks that the column limit preserves
+      // alignment to the packed instruction element size.
       Value adjustedBaseWidth;
       if (isColLimitWidth) {
         Value shortfallBytes =
@@ -6446,7 +6536,9 @@ void mlir::triton::intel::populateLoadStoreOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns,
     const intel::ModuleAxisInfoAnalysis &axisInfoAnalysis,
-    intel::ModuleStrideAnalysis &strideAnalysis, PatternBenefit benefit) {
+    intel::ModuleStrideAnalysis &strideAnalysis,
+    const PackedDescriptorStoreAlignmentAnalysis &packedAlignment,
+    PatternBenefit benefit) {
 
   patterns.add<AtomicCASOpConversion, AtomicRMWOpConversion, LoadOpConversion,
                DescriptorLoadOpConversion, StoreOpConversion,
@@ -6457,10 +6549,13 @@ void mlir::triton::intel::populateLoadStoreOpToLLVMPatterns(
   patterns.add<LocalAtomicScatterRMWOpConversion>(typeConverter, targetInfo,
                                                   benefit);
   // Block IO store patterns (loads are handled via ttig.2d_block_load path).
-  patterns.add<StoreOpToBlockIOConversion, DescriptorStoreOpToBlockIOConversion,
-               DescriptorGatherOpConversion, DescriptorScatterOpConversion>(
+  patterns.add<StoreOpToBlockIOConversion, DescriptorGatherOpConversion,
+               DescriptorScatterOpConversion>(typeConverter, targetInfo,
+                                              axisInfoAnalysis, strideAnalysis,
+                                              benefit.getBenefit() + 2);
+  patterns.add<DescriptorStoreOpToBlockIOConversion>(
       typeConverter, targetInfo, axisInfoAnalysis, strideAnalysis,
-      benefit.getBenefit() + 2);
+      packedAlignment, benefit.getBenefit() + 2);
   // TTIG ops from LowerTo2DBlockLoad TTGIR pass.
   patterns.add<ExtractDescOpConversion>(typeConverter, benefit);
   patterns.add<Subgroup2DBlockLoadOpConversion,

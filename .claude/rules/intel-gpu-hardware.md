@@ -27,7 +27,7 @@ paths:
 Each hardware thread has a private register file. **Do not guess** GRF register specs or mode details (128/256/512/auto flags) — read them from `.claude/reference/hardware-reference.md`.
 
 ### Auto-GRF Mode Selection (`grf_mode='default'`)
-1. Compile with default (small) GRF
+1. Compile with no GRF flag (IGC sizes it, up to 192 GRF on CRI without losing threads)
 2. Extract spill size from ZEBIN `.ze_info` section (AOT) or query Level Zero
    `spillMemSize` (JIT) — both are **bytes per hardware thread**
 3. If the spill reaches **1024 B per hardware thread** → recompile with the
@@ -63,7 +63,7 @@ Rolling only. On LTS, `accepts_default_grf` rebuilds for **any** positive spill
 symmetric there.
 
 ### Constraints
-- **256-GRF and 512-GRF require `num_warps ≤ 32`** (256-GRF halves, and 512-GRF quarters, the hardware threads available per subslice — see the occupancy column in `.claude/reference/hardware-reference.md`'s GRF mode table — capping the launchable work-group size below what `num_warps > 32` needs)
+- **256-GRF and 512-GRF require `num_warps ≤ 32`** (256-GRF and, on CRI, 512-GRF halve the hardware threads available per subslice, capping the launchable work-group size below what `num_warps > 32` needs; see the occupancy column in `.claude/reference/hardware-reference.md`'s GRF mode table)
 - `grf_mode` options: `'default'`, `'auto'`, `'128'`, `'256'`; CRI also accepts `'160'`, `'192'` and `'512'` (`GRF_MODES` in `compiler.py`, exposed as `properties['grf_modes']`)
 
 ## Subgroups and SIMD Execution
@@ -116,11 +116,12 @@ The budget is the mode's register count times the target's register width
 PVC/BMG/LNL/PTL/NVL/CRI, 32 B on DG2/MTL/ARL, 32 B if the attribute is absent or
 not 32/64). At `threads-per-warp = 16` with 64 B registers that is 512 B/lane
 for `'128'`, 1024 for `'256'`, and 2048 for `'512'` (half that with 32 B
-registers). `'default'` and `'auto'` get the `'128'` budget: on BMG, PVC and
-DG2 a `'default'` compile starts at 128 registers and is rebuilt larger only if
-that build spills, so sinking against a larger budget would leave the pressure
-that pushes it there; `'auto'` uses the same budget. `HoistLayoutConversions`
-takes a hoist that raises a point only if the points it newly spans fit this
+registers). `'default'` and `'auto'` get the budget of `ttig.default_grf_count`
+(`properties['default_grf_count']`, 128 if absent): the largest GRF count with
+128 GRF's threads per XVE, 192 on CRI and 128 elsewhere. IGC grows a
+`'default'` kernel up to it for free; past it a mode costs threads, so sinking
+against a larger budget would leave the pressure that pushes it there.
+`HoistLayoutConversions` takes a hoist that raises a point only if the points it newly spans fit this
 budget. There is no fixed tensor-size floor; sizes only matter through their
 contribution to the measured pressure.
 

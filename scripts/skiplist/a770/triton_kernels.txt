@@ -1,1 +1,3 @@
 python/triton_kernels/tests/test_matmul.py::test_op
+# FPSan with split_k=3: each case fails after about 24 min, which runs the job into its timeout (#9255)
+python/triton_kernels/tests/test_matmul.py::test_matmul_mixed_fp8_matches_upcast[r"shape1-constraints1-True-.*"]@regexp

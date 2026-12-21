@@ -7,6 +7,7 @@
 #include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
@@ -19,6 +20,7 @@
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
+#include <numeric>
 #include <optional>
 
 #define DEBUG_TYPE "tritonintelgpu-lower-to-2d-block-load"
@@ -83,6 +85,39 @@ static Value createZeroSplat(OpBuilder &builder, Location loc,
   Value zeroVal =
       arith::ConstantOp::create(builder, loc, cast<TypedAttr>(zeroAttr));
   return tt::SplatOp::create(builder, loc, tensorTy, zeroVal);
+}
+
+/// Axis info of the mask forwarded for a boundary-check load: the AND of its
+/// leftover conjuncts \p extraPreds, each as `materializeExtraPred` rebuilds
+/// it (broadcast to \p maskTy from its unbroadcast source). The LLVM lowering
+/// sizes its tile with this mask's axis info, so this pass has to as well.
+/// Only the constancy is used for tile sizing: a broadcast dim is constant
+/// across its whole extent, and an AND is constant where both operands are
+/// (the gcd, as in the axis analysis). Returns std::nullopt if a conjunct has
+/// no axis info.
+static std::optional<tt::AxisInfo>
+getExtraPredsAxisInfo(ArrayRef<Value> extraPreds, RankedTensorType maskTy,
+                      tt::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+  unsigned rank = maskTy.getRank();
+  SmallVector<int64_t> constancy(maskTy.getShape());
+  for (Value pred : extraPreds) {
+    Value src = pred;
+    if (src.getType() != maskTy)
+      while (auto bcast = src.getDefiningOp<tt::BroadcastOp>())
+        src = bcast.getSrc();
+    // Every conjunct, peeled or not, is a ranked tensor of the mask's rank.
+    auto srcTy = cast<RankedTensorType>(src.getType());
+    tt::AxisInfo *info = axisInfoAnalysis.getAxisInfo(src);
+    if (!info)
+      return std::nullopt;
+    for (unsigned d = 0; d < rank; ++d) {
+      int64_t c = (srcTy.getDimSize(d) == 1) ? maskTy.getDimSize(d)
+                                             : info->getConstancy(d);
+      constancy[d] = std::gcd(constancy[d], c);
+    }
+  }
+  SmallVector<int64_t> ones(rank, 1);
+  return tt::AxisInfo(ones, ones, constancy);
 }
 
 struct TritonIntelGPULowerTo2DBlockLoadPass
@@ -213,13 +248,14 @@ private:
     // A misaligned pitch is an error whatever the layout, so this check is not
     // part of isDescriptorLoadLowerableTo2DBlock.
     int64_t elemBytesConst = elemSizeInBits / 8;
+    unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(op);
     for (tt::MakeTensorDescOp d : defs) {
       std::optional<int64_t> stride = tt::intel::getFoldedConstantValue(
           d->getOperand(/*pitch stride*/ 1 + descRank + (descRank - 2)));
-      if (stride && (*stride * elemBytesConst) % 16 != 0) {
+      if (stride && (*stride * elemBytesConst) % pitchAlignment != 0) {
         op->emitOpError("descriptor pitch of ")
-            << *stride * elemBytesConst
-            << " bytes is not a multiple of 16 bytes";
+            << *stride * elemBytesConst << " bytes is not a multiple of "
+            << pitchAlignment << " bytes";
         hasFailed = true;
         return true;
       }
@@ -651,7 +687,8 @@ private:
 
     // A boundary-check mask can become `base_height` / `base_width` instead
     // of per-element masking (hardware zero-fill). Decided up front so
-    // tile-size computation below can treat this load as unmasked.
+    // tile-size computation below sizes the tile with only the conjuncts the
+    // bounds leave over, or treats the load as unmasked when there are none.
     std::optional<ttgi::BoundaryMaskInfo> boundaryMask;
     if (op.getMask() && rank >= 2) {
       unsigned pitchTensorDim =
@@ -673,11 +710,27 @@ private:
     }
 
     // Retrieve mask axis info to validate tile constraints consistently
-    // with the downstream LLVM lowering. Skipped for a boundary-check mask:
-    // its bounds are handled via base_height/base_width below, not by
-    // clamping the tile.
+    // with the downstream LLVM lowering, which sizes its tile with the axis
+    // info of the mask it receives. For a boundary-check mask that is the AND
+    // of its leftover uniform conjuncts (`extraPreds`, forwarded below), or no
+    // mask info when there are none, since the bounds become
+    // base_height/base_width.
+    std::optional<tt::AxisInfo> extraPredsAxisInfo;
+    if (boundaryMask && !boundaryMask->extraPreds.empty()) {
+      extraPredsAxisInfo = getExtraPredsAxisInfo(
+          boundaryMask->extraPreds,
+          cast<RankedTensorType>(op.getMask().getType()), axisInfoAnalysis);
+      if (!extraPredsAxisInfo) {
+        // A conjunct the analysis did not reach: no tile can be proven uniform
+        // along it, so keep the whole mask.
+        LDBG("No axis info for a leftover mask conjunct: " << *op);
+        boundaryMask = std::nullopt;
+      }
+    }
     tt::AxisInfo *maskAxisInfo = nullptr;
-    if (op.getMask() && !boundaryMask)
+    if (boundaryMask)
+      maskAxisInfo = extraPredsAxisInfo ? &*extraPredsAxisInfo : nullptr;
+    else if (op.getMask())
       maskAxisInfo = axisInfoAnalysis.getAxisInfo(op.getMask());
 
     // Whether this load was annotated by the 1D→2D reshape in
@@ -732,12 +785,21 @@ private:
         ((boundaryMask->rowBound && boundaryMask->boundedDim != pitchDim) ||
          (boundaryMask->colBound &&
           (isTranspose ? rowDim : colDim) != contiguousDim));
-    if (boundOnWrongDim) {
+    // A rank > 2 row bound with a forwarded predicate puts the tile's rows on
+    // the bounded dim, and a short one there costs more than the masked
+    // path's one-row messages: in a loop, 2-row tiles ran at 0.60x-0.79x of
+    // the masked path on BMG and CRI, 4-row tiles at 0.92x and up.
+    constexpr int kMinRowBoundTileHeight = 4;
+    bool rowBoundTileTooShort = !boundOnWrongDim && boundaryMask &&
+                                boundaryMask->rowBound &&
+                                !boundaryMask->extraPreds.empty() && rank > 2 &&
+                                tileHeight < kMinRowBoundTileHeight;
+    if (boundOnWrongDim || rowBoundTileTooShort) {
       LDBG("Boundary-check mask bounds dims "
            << boundaryMask->boundedDim << "/" << contiguousDim
-           << " but the tile's surface dims differ; falling back to masked "
-              "load: "
-           << *op);
+           << (boundOnWrongDim ? " but the tile's surface dims differ"
+                               : " with a tile too short for its row bound")
+           << "; falling back to masked load: " << *op);
       boundaryMask = std::nullopt;
       maskAxisInfo = axisInfoAnalysis.getAxisInfo(op.getMask());
       if (!ttgi::validate2DBlockLoadTile(llEncoding, contiguousDim,
@@ -759,11 +821,30 @@ private:
       pitchDim = isTranspose ? colDim : rowDim;
     }
 
+    // Compensation moves the surface base remainder into packed-element X.
     // Check the final tile, after any row-limit fallback.
     tt::AxisInfo *ptrInfo = axisInfoAnalysis.getAxisInfo(op.getPtr());
-    if (elemSizeInBits * numPackedVals > 32 &&
-        (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % 8))
+    if (ttgi::needs2DBlockIOAlignmentCompensation(op) &&
+        elemSizeInBits * numPackedVals > 32) {
+      unsigned packedBytes = elemSizeInBits * numPackedVals / 8;
+      // This covers every contiguous group base, including other rows/batches.
+      if (!ptrInfo || ptrInfo->getDivisibility(contiguousDim) % packedBytes) {
+        LDBG("Compensated pointer base is not aligned to packed elements: "
+             << *op);
+        return;
+      }
+    }
+
+    // The column clamp shifts the surface origin by its width shortfall.
+    // That shift becomes X and must be representable in packed elements.
+    if (boundaryMask && boundaryMask->colBound && numPackedVals > 1 &&
+        (!ttgi::isProvablyMultipleOf(boundaryMask->colBound, numPackedVals,
+                                     axisInfoAnalysis) ||
+         !ttgi::isProvablyMultipleOf(boundaryMask->colBase, numPackedVals,
+                                     axisInfoAnalysis))) {
+      LDBG("Column clamp is not aligned to packed elements: " << *op);
       return;
+    }
 
     // Compute pitch from stride analysis or the 1D->2D reshape attribute.
     // For the HW surface: width is along memory-contiguous direction, height
@@ -772,14 +853,12 @@ private:
     // width/height.
     unsigned surfaceWidthDim = isTranspose ? rowDim : colDim;
     unsigned surfaceHeightDim = isTranspose ? colDim : rowDim;
-    // Dummy pitch for broadcast loads below; see isBlockPitchSupported for
-    // the validity check.
-    constexpr int64_t MIN_PITCH = 64;
-
-    // Pitch is either a compile-time constant or a runtime SSA value,
-    // never both.
+    // Pitch is either a compile-time constant or a runtime stride, never
+    // both.
     int64_t pitch = -1;
-    Value pitchValue;
+    Value runtimeStride;
+    // Whether MaterializeBlockPointer checked the runtime pitch already.
+    bool pitchChecked = false;
     bool isBroadcast = false;
     if (has1DReshapeStride) {
       auto strideAttr = op->getAttrOfType<IntegerAttr>(
@@ -810,42 +889,60 @@ private:
         // constraint is never violated at runtime.
         int64_t fullRowBytes =
             tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8;
-        constexpr int64_t MAX_ALIGN_OVERHEAD = 63;
-        int64_t maxAdjustedWidth = fullRowBytes + MAX_ALIGN_OVERHEAD;
-        // Pitch must be a multiple of 16 bytes.
-        pitch =
-            llvm::alignTo(std::max(MIN_PITCH, maxAdjustedWidth), int64_t(16));
+        int64_t maxAdjustedWidth = fullRowBytes + ttgi::kMaxBlockBaseAlignBytes;
+        // A multiple of 16 bytes meets every target's pitch alignment.
+        pitch = llvm::alignTo(
+            std::max(ttgi::kMinBlockPitchBytes, maxAdjustedWidth), int64_t(16));
       } else {
         int64_t pitchStride = getStride(strideAnalysis, op.getPtr(), pitchDim);
         if (pitchStride < 0) {
           // No constant stride: use the runtime stride that StrideAnalysis
-          // recovered. MaterializeBlockPointer already checked its 16-byte
-          // alignment.
+          // recovered. Divisibility cannot rule out a stride of 0 (from
+          // `expand`), a negative one, one past 24 bits or one narrower than
+          // the tile row, so the pitch is checked when the kernel runs. For a
+          // load in a loop, MaterializeBlockPointer checks it before the loop
+          // nest, versions the nest on it, and records the dim it checked. A
+          // load in a loop without that record, or whose tile takes its pitch
+          // from another dim (a rank > 2 tile with its rows on a batch dim),
+          // is left as it is: a check here would put the fallback load inside
+          // the loop. A load outside any loop is checked here.
           Value lda = ttgi::getRuntimeStrideValue(strideAnalysis, op.getPtr(),
                                                   pitchDim);
           if (!lda) {
             LDBG("No runtime stride source for load: " << *op);
             return;
           }
-          OpBuilder bld(op);
-          pitchValue = ttgi::materializePitchBytes(bld, op.getLoc(), lda,
-                                                   elemSizeInBits / 8);
-          if (!pitchValue) {
+          auto checkedDim = op->getAttrOfType<IntegerAttr>(
+              ttgi::TritonIntelGPUDialect::getBlockIOCheckedPitchDimAttrName());
+          pitchChecked = checkedDim && checkedDim.getInt() == pitchDim;
+          if (!pitchChecked &&
+              (checkedDim || op->getParentOfType<LoopLikeOpInterface>())) {
+            LDBG("Runtime pitch along dim "
+                 << pitchDim
+                 << " was not checked before the loop nest: " << *op);
+            return;
+          }
+          // What materializePitchBytes and materializeRuntimePitchCheck take.
+          auto intTy = dyn_cast<IntegerType>(lda.getType());
+          if (!lda.getType().isIndex() && (!intTy || intTy.getWidth() > 64)) {
             LDBG("Unsupported lda type: " << lda.getType());
             return;
           }
+          runtimeStride = lda;
         } else {
           pitch = pitchStride * elemSizeInBits / 8;
         }
       }
     }
 
-    // A runtime pitch can't be range-checked here; MaterializeBlockPointer
-    // proved it 16-byte aligned and the row-width check covers the minimum.
+    // A runtime pitch can't be range-checked here: it is checked when the
+    // kernel runs, through `pitchOk` below or before the loop nest by
+    // MaterializeBlockPointer (or proven valid there).
     if (!ttgi::isBlockPitchSupported(
-            pitchValue ? std::nullopt : std::optional<int64_t>(pitch),
-            /*hasRuntimeStride=*/pitchValue != nullptr,
-            tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8)) {
+            runtimeStride ? std::nullopt : std::optional<int64_t>(pitch),
+            /*hasRuntimeStride=*/runtimeStride != nullptr,
+            tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8,
+            ttgi::get2DBlockIOPitchAlignment(op))) {
       LDBG("Unsupported pitch for load: " << *op);
       return;
     }
@@ -868,6 +965,20 @@ private:
 
     OpBuilder builder(op);
     Location loc = op.getLoc();
+
+    // For a runtime pitch: its value, and, unless MaterializeBlockPointer
+    // checked it before the loop nest, whether it meets the hardware rules
+    // when the kernel runs.
+    Value pitchValue, pitchOk;
+    if (runtimeStride) {
+      pitchValue = ttgi::materializePitchBytes(builder, loc, runtimeStride,
+                                               elemSizeInBits / 8);
+      if (!pitchChecked)
+        pitchOk = ttgi::materializeRuntimePitchCheck(
+            builder, loc, runtimeStride, elemSizeInBits / 8,
+            tensorTy.getDimSize(surfaceWidthDim) * elemSizeInBits / 8,
+            ttgi::get2DBlockIOPitchAlignment(op));
+    }
 
     // Compute constant surface parameters.
     // For broadcast loads, height is always 1.
@@ -939,6 +1050,20 @@ private:
           builder, loc,
           builder.getI32IntegerAttr(static_cast<int32_t>(baseWidthBytes)));
 
+    // With a runtime pitch not checked before a loop nest (a load outside any
+    // loop), take the 2D block load only when the pitch is valid and keep the
+    // original load, without `ttig.block_io`, otherwise.
+    scf::IfOp pitchIf;
+    if (pitchOk) {
+      pitchIf = scf::IfOp::create(builder, loc, TypeRange{op.getType()},
+                                  pitchOk, /*withElseRegion=*/true);
+      builder.setInsertionPointToStart(pitchIf.elseBlock());
+      Operation *fallback = builder.clone(*op);
+      fallback->removeAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
+      scf::YieldOp::create(builder, loc, fallback->getResult(0));
+      builder.setInsertionPointToStart(pitchIf.thenBlock());
+    }
+
     auto blockPtrLoadOp = ttgi::Subgroup2DBlockLoadFromPtrOp::create(
         builder, loc, op.getType(), op.getPtr(), pitchOperand, heightOperand,
         widthOperand, mask, other,
@@ -962,7 +1087,12 @@ private:
           ttgi::TritonIntelGPUDialect::getBlockIORuntimeColLimitAttrName(),
           builder.getUnitAttr());
 
-    op.replaceAllUsesWith(blockPtrLoadOp.getResult());
+    Value result = blockPtrLoadOp.getResult();
+    if (pitchIf) {
+      scf::YieldOp::create(builder, loc, result);
+      result = pitchIf.getResult(0);
+    }
+    op.replaceAllUsesWith(result);
     op.erase();
     LDBG("Converted load to ttig.2d_block_load_from_ptr: " << *blockPtrLoadOp);
   }

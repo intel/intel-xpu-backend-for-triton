@@ -1,6 +1,6 @@
 // clang-format off
 // copied-from: lib/Dialect/TritonGPU/Transforms/RemoveLayoutConversions.cpp
-// copied-from-sha256: 634dbc73b14b06f40af681b7e3893442e0dfbe162510b97e3e05b5a78d6c360b
+// copied-from-sha256: d0cde776ac0d9789c0552df9ca2d0b7dbd149e7178c03c9b4c97917b27a78b20
 // clang-format on
 #include "intel/include/Utils/GetEnv.h"
 #include "mlir/Analysis/SliceAnalysis.h"
@@ -275,7 +275,8 @@ public:
   void rewriteSlice(
       SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
       const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
-      ttg::ConvertLayoutOp convertOp, IRMapping &mapping);
+      ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
+      const DenseMap<OpOperand *, Attribute> &yieldConversions = {});
   void rewriteSlice(
       SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
       const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
@@ -1363,7 +1364,8 @@ void LayoutRematerialization::updateRematMapping(
 void LayoutRematerialization::rewriteSlice(
     SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
-    ttg::ConvertLayoutOp convertOp, IRMapping &mapping) {
+    ttg::ConvertLayoutOp convertOp, IRMapping &mapping,
+    const DenseMap<OpOperand *, Attribute> &yieldConversions) {
   bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
@@ -1504,7 +1506,19 @@ void LayoutRematerialization::rewriteSlice(
       // results/arguments.
       std::sort(operandsToRewrite.begin(), operandsToRewrite.end());
       for (int operandIdx : operandsToRewrite) {
-        yieldOperands.push_back(mapping.lookup(yieldOp.getOperand(operandIdx)));
+        OpOperand &edge = op->getOpOperand(operandIdx);
+        Value value = mapping.lookupOrDefault(edge.get());
+        if (Attribute encoding = yieldConversions.lookup(&edge)) {
+          // If %x is rematerialized as %x_new before the if, %x_new
+          // dominates both yields and can feed the else conversion. If
+          // %x_new is defined inside then, convert the original %x in else.
+          if (!domInfo.dominates(value, op))
+            value = edge.get();
+          auto type = cast<RankedTensorType>(value.getType());
+          value = ttg::ConvertLayoutOp::create(
+              builder, op->getLoc(), type.cloneWithEncoding(encoding), value);
+        }
+        yieldOperands.push_back(value);
       }
       scf::YieldOp::create(builder, op->getLoc(), yieldOperands);
       op->erase();
@@ -1594,9 +1608,40 @@ LayoutRematerialization::propagateToUsers(DenseMap<Value, Attribute> &values,
     // multiple times, producing incorrect results (e.g., double-counting).
     if (!canBeRemat(user))
       continue;
-    if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
-        user->hasTrait<OpTrait::Elementwise>())
-      setEncoding(values, user->getResults(), layout, changed, user);
+    if (!user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() &&
+        !user->hasTrait<OpTrait::Elementwise>())
+      continue;
+    // Rewriting a user whose other operands are not available in `layout`
+    // converts each of them, so propagating into it trades the user's convert
+    // for one per operand and leaves the rest of its slice in both layouts.
+    // An operand is available if it is propagated to `layout`, has a remat in
+    // it, or is a value whose convert canonicalization folds away: a splat, a
+    // make_range or a splat constant. Like those folds, it looks only at the
+    // operand's definition: for an operand such as muli(splat, splat) the user
+    // is not rewritten, and the slice values it uses are then made in both
+    // layouts, without a convert. A remat that does not dominate the user is a
+    // convert that survived its own remat; getValueAs converts the operand
+    // again, and a later CSE merges the two converts.
+    // Still propagate through a user whose results already have a remat in
+    // `layout`: forwardPropagateRemat does not rewrite it, so its users are
+    // still propagated.
+    auto isAvailable = [&](Value operand) {
+      if (!isa<RankedTensorType>(operand.getType()) ||
+          values.lookup(operand) == layout || getRematValue(operand, layout))
+        return true;
+      Operation *def = operand.getDefiningOp();
+      if (isa_and_nonnull<tt::SplatOp, tt::MakeRangeOp>(def))
+        return true;
+      auto cst = dyn_cast_or_null<arith::ConstantOp>(def);
+      return cst && isa<SplatElementsAttr>(cst.getValue());
+    };
+    auto hasRemat = [&](Value result) {
+      return static_cast<bool>(getRematValue(result, layout));
+    };
+    if (!llvm::all_of(user->getOperands(), isAvailable) &&
+        !llvm::all_of(user->getResults(), hasRemat))
+      continue;
+    setEncoding(values, user->getResults(), layout, changed, user);
   }
   return changed;
 }
@@ -2804,10 +2849,8 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
                                       layout, existingRemats, isIfOp)))
     return;
 
-  // These are the conditional edges above which conversions should be hoisted.
-  // The value represents the `scf.if` op result and the operand represents the
-  // edge into one of the branches.
-  SmallVector<std::pair<Value, OpOperand *>> hoistAbove;
+  // Only the new yield operand on a failed edge needs an explicit conversion.
+  DenseMap<OpOperand *, Attribute> yieldConversions;
 
   // The list of `scf.if` op results in the slice that are not rematerializable.
   // Hoisting is terminated at these values.
@@ -2872,15 +2915,11 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     // The layout conversion can be rematerialized along one edge but not the
     // other. We can hoist the conversion into the other branch. Push this
     // into the subslice list for analysis.
-    if (succeeded(thenResult)) {
-      hoistAbove.emplace_back(v, &elseRes);
-    } else {
-      hoistAbove.emplace_back(v, &thenRes);
-    }
+    yieldConversions[succeeded(thenResult) ? &elseRes : &thenRes] = rootLayout;
   }
 
   // Exit early if there is nothing to do.
-  if (hoistAbove.empty())
+  if (yieldConversions.empty())
     return;
 
   // Rematerialize failed hoists right before the condtional, and hoist those
@@ -2901,10 +2940,6 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     OpBuilder b(v.getContext());
     b.setInsertionPointAfter(v.getDefiningOp());
     hoistRemat(b, v, layout.at(v));
-  }
-  for (auto [result, edge] : hoistAbove) {
-    OpBuilder b(edge->getOwner());
-    hoistRemat(b, edge->get(), layout.at(result));
   }
 
   // Do not hoist a convert into conditionals if doing so would degrade a load
@@ -2929,7 +2964,8 @@ void LayoutRematerialization::hoistConvertIntoConditionals(
     return;
   }
 
-  rewriteSlice(slice, layout, existingRemats, convertOp, mapping);
+  rewriteSlice(slice, layout, existingRemats, convertOp, mapping,
+               yieldConversions);
 }
 
 bool backwardRematerialization(

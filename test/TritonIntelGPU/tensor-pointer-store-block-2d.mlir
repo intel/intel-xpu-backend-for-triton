@@ -5,7 +5,7 @@
 #slice = #ttg.slice<{dim = 1, parent = #blocked}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32} {
   // CHECK-LABEL: @regular_pointer_block_io
-  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<i8>) {
+  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
     %0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #slice}>>
     %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #slice}>> -> tensor<256x1xi32, #slice>
     %2 = arith.constant dense<64> : tensor<256x1xi32, #slice>
@@ -30,7 +30,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32} {
 #blocked = #ttg.blocked<{sizePerThread = [4, 2], threadsPerWarp = [1, 32], warpsPerCTA = [8, 2], order = [1, 0]}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32} {
   // CHECK-LABEL: @regular_pointer_block_io
-  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<i8>) {
+  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
     %0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
     %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<256x1xi32, #blocked>
     %2 = arith.constant dense<64> : tensor<256x1xi32, #blocked>
@@ -56,7 +56,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32} {
 #dot_a = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 2}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: @regular_pointer_block_io
-  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<i8>) {
+  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
     %0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_a}>>
     %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_a}>> -> tensor<256x1xi32, #dot_a>
     %2 = arith.constant dense<64> : tensor<256x1xi32, #dot_a>
@@ -82,7 +82,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32, "ttg.th
 #dot_a = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: @regular_pointer_block_io
-  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<f32>) {
+  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     %0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_a}>>
     %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_a}>> -> tensor<256x1xi32, #dot_a>
     %2 = arith.constant dense<64> : tensor<256x1xi32, #dot_a>
@@ -108,7 +108,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32, "ttg.th
 #dot_b = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 1}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: @regular_pointer_block_io
-  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<f32>) {
+  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     %0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_b}>>
     %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dot_b}>> -> tensor<256x1xi32, #dot_b>
     %2 = arith.constant dense<64> : tensor<256x1xi32, #dot_b>
@@ -133,7 +133,7 @@ module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32, "ttg.th
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 1, threadsPerWarp = 16, warpsPerCTA = [4, 4], repCluster = [2, 2]}>
 module attributes {ttig.support_2d_block_io, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: @regular_pointer_block_io
-  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<f32>) {
+  tt.func public @regular_pointer_block_io(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     %0 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dpas}>>
     %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<256xi32, #ttg.slice<{dim = 1, parent = #dpas}>> -> tensor<256x1xi32, #dpas>
     %2 = arith.constant dense<64> : tensor<256x1xi32, #dpas>
