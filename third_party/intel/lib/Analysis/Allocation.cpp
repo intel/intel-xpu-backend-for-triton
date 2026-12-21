@@ -29,8 +29,7 @@ unsigned allocationAnalysisScratchSizeFn(gpu::ConvertLayoutOp convertLayout) {
     assert(numElements % subGroupSize == 0 &&
            "Sub-group transposable tensors have a number of elements multiple "
            "of the sub-group size");
-    // Rows are padded (bank conflicts, dword alignment); see
-    // getSubGroupTransposeRowLength.
+    // Rows are 16-byte aligned; see getSubGroupTransposeRowLength.
     unsigned numMatrixCells = (numElements / subGroupSize) *
                               gpu::intel::getSubGroupTransposeRowLength(
                                   subGroupSize, bytesPerElement);

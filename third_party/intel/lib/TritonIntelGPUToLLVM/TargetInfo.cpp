@@ -199,7 +199,8 @@ static Value intsToPtrs(RewriterBase &rewriter, Location loc, Value val,
 }
 
 void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                              Value ctaId, Value val, Value pred) const {
+                              Value ctaId, Value val, Value pred,
+                              bool mayBeRedundant) const {
   if (isa<LLVM::LLVMPointerType>(getElementTypeOrSelf(val.getType())))
     val = ptrsToInts(rewriter, loc, val);
   LLVM::intel::createPredicatedBlock(rewriter, loc, pred, [&] {

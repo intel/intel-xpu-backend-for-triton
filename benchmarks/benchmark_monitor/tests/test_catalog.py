@@ -63,6 +63,14 @@ def test_strict_validate_unmatched_selector():
     cat.validate(["gemm"])  # non-strict: fine
 
 
+def test_strict_validate_reaches_family_and_scope_checks():
+    with pytest.raises(CatalogError, match="family 'flash-attn'"):
+        load_catalog().validate(["softmax"], strict=True)
+    text = BASE + METRICS + "platforms: {p: {match: P}}\nscopes: {s: {source: micro, platform: p, benchmarks: ['nope*']}}\n"
+    with pytest.raises(CatalogError, match="selector 'nope\\*'"):
+        load_catalog(text).validate(["gemm"], strict=True)
+
+
 def test_overlay_adds_scope_but_not_thresholds(tmp_path: Path):
     ok = "version: 1\nplatforms: {x1: {match: 'X1'}}\nscopes: {s: {source: artifact, platform: x1}}\nimportance: {gemm: 1}\n"
     cat = load_catalog(overlays=[ok])
@@ -82,6 +90,14 @@ def test_transform_results_metrics_are_declared():
     assert not cat.resolve(key(metric="time_ms")).higher_is_better
     assert not cat.resolve(key(metric="ns_per_arg")).higher_is_better
     assert [cat.metric_state(m) for m in ("tflops", "cpu_mhz", "nope")] == ["gated", "ungated", "undeclared"]
+
+
+def test_signed_metrics():
+    cat = load_catalog()
+    assert [cat.is_signed(m) for m in ("ns_per_arg", "tflops", "nope")] == [True, False, False]
+    with pytest.raises(CatalogError, match="signed"):
+        load_catalog("version: 1\ndefaults: {min_drop_pct: 5, z: 3, min_history: 8, window: 20, max_cv_pct: 15, "
+                     "lock_mad_frac: 0.05}\nmetrics: {m: {higher_is_better: true, signed: 1}}\n")
 
 
 def test_undeclared_metric_raises_instead_of_defaulting():
@@ -134,6 +150,11 @@ def test_scope_fields_are_validated(scope):
     base = DEFAULT_CATALOG_PATH.read_text(encoding="utf-8").split("scopes:")[0]
     with pytest.raises(CatalogError):
         load_catalog(base + f"scopes:\n  s: {scope}\nimportance: {{}}\n")
+
+
+def test_bool_version_is_rejected():  # True == 1 in Python; schema.json says const 1
+    with pytest.raises(CatalogError, match="unsupported version"):
+        load_catalog(BASE.replace("version: 1", "version: true"))
 
 
 def test_single_line_text_is_yaml_not_a_path():
@@ -288,6 +309,8 @@ def test_schema_agrees_with_loader():
         good.replace("  max_cv_pct: 15.0\n", ""),  # threshold missing from defaults
         good.replace("defaults:\n", "defaults_gone:\n"),
         good.replace("expected_nightly: true", "expected_nightly: 'true'", 1),
+        good.replace("signed: true", "signed: 'yes'"),
+        good.replace("version: 1", "version: true"),  # True == 1 in Python; the schema says const 1
     ]
     for text in bad:
         assert list(validator.iter_errors(yaml.safe_load(text))), text

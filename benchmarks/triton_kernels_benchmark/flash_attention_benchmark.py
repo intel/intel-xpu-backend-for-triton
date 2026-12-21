@@ -167,8 +167,21 @@ configs = [
     for s in [2, 3, 4] \
     for w in [8, 16, 32] \
     ]
+# FP8 also tunes the reduction rewrite (issue #9305), which wins for some of its shapes.
+configs += [
+    triton.Config({**c.kwargs, 'optimize_reduction_locality': True}, num_stages=c.num_stages, num_warps=c.num_warps)
+    for c in configs
+]
 
-tuner = triton.autotune(configs, key=['N_CTX', 'HEAD_DIM', 'STAGE'])
+
+def prune_fwd_configs(candidates, named_args, **kwargs):
+    if kwargs['FP8_INPUT']:
+        return candidates
+    return [c for c in candidates if 'optimize_reduction_locality' not in c.kwargs]
+
+
+tuner = triton.autotune(configs, key=['N_CTX', 'HEAD_DIM', 'STAGE'],
+                        prune_configs_by={'early_config_prune': prune_fwd_configs})
 
 bwd_configs = [
     triton.Config({

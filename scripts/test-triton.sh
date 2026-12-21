@@ -701,7 +701,7 @@ run_language_tests() {
 }
 
 run_matmul_tests() {
-  run_language_test matmul -k "not test_mxfp and not test_preshuffle_scale_mxfp_cdna4 or test_mxfp8_mxfp4_matmul"
+  run_language_test matmul -k "not test_mxfp or test_mxfp8_mxfp4_matmul"
 }
 
 run_scaled_dot_tests() {

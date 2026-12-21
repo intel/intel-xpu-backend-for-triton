@@ -67,7 +67,7 @@ def test_intel_knobs_fresh_process_import_order(tmp_path):
     # The SPIR-V probe worker runs `python -m <pkg>._spirv_probe_worker`, importing the backend package before triton.
     # Passing a non-integer device id verifies module import succeeds and execution reaches main().
     res = subprocess.run(
-        [sys.executable, "-m", f"{pkg}._spirv_probe_worker", "nonexistent_probe"],
+        [sys.executable, "-m", f"{pkg}._spirv_probe_worker", "nonexistent_lib", "nonexistent_probe"],
         cwd=tmp_path,
         capture_output=True,
         text=True,

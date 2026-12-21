@@ -1,5 +1,7 @@
 #include "intel/include/Analysis/AliasAnalysis.h"
+#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 
+#include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Analysis/DataFlow/SparseAnalysis.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -20,6 +22,7 @@
 
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
+namespace ttgi = mlir::triton::gpu::intel;
 
 namespace mlir::triton::intel {
 
@@ -31,10 +34,8 @@ namespace mlir::triton::intel {
 /// tensor of Triton pointers. Tensor descriptors are included so that the
 /// dataflow framework propagates Unknown through descriptors that escape
 /// unresolvable control flow (e.g., mismatched `scf.if` branches), keeping
-/// the opaque-sentinel path in `getMemOpPointer` sound. Used by both the
-/// dataflow seeding (see `AliasDataflow`) and the interface-tracked pointer
-/// resolution in `getMemOpPointer`; keeping a single definition ensures
-/// op-collection and dataflow seeding agree on what "pointer-like" means.
+/// the opaque-sentinel path in `getMemOpPointers` sound. Used by the dataflow
+/// seeding (see `AliasDataflow`).
 static bool isPointerLike(Type type) {
   if (isa<tt::PointerType, tt::TensorDescType>(type))
     return true;
@@ -43,83 +44,110 @@ static bool isPointerLike(Type type) {
   return false;
 }
 
-/// True iff `op` is one of the "modeled" memory-effect ops with a known
-/// pointer-resolution rule: `tt.load/store/atomic_rmw/atomic_cas` and the
-/// five `tt.descriptor_*` ops. Interface-tracked ops (any
-/// `MemoryEffectOpInterface` op with a Read/Write effect) are additionally
-/// handled via `hasReadOrWriteEffect` + `getMemOpPointer`'s default branch;
-/// see the ctor.
-static bool isTrackedMemOp(Operation *op) {
-  return isa<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp,
-             tt::DescriptorLoadOp, tt::DescriptorStoreOp,
-             tt::DescriptorGatherOp, tt::DescriptorScatterOp,
-             tt::DescriptorReduceOp>(op);
+using MemOpPointers = SmallVector<Value, 1>;
+
+/// True if `op` or an op nested in it has no effect information or writes a
+/// resource other than shared memory and the L2 cache. A copy of
+/// `ttgi::mayWriteMemory(op, /*ignoreSharedMemory=*/true)`: that one lives in
+/// TritonIntelGPUTransforms, which links this library.
+static bool writesGlobalMemory(Operation *op) {
+  std::optional<SmallVector<MemoryEffects::EffectInstance>> effects =
+      getEffectsRecursively(op);
+  if (!effects)
+    return true;
+  return llvm::any_of(*effects, [](const MemoryEffects::EffectInstance &e) {
+    if (!isa<MemoryEffects::Write>(e.getEffect()))
+      return false;
+    return !isa<ttg::SharedMemory, ttgi::L2Cache>(e.getResource());
+  });
 }
 
-/// True iff `op` implements `MemoryEffectOpInterface` and has at least one
-/// `MemoryEffects::Read` or `MemoryEffects::Write` effect. Used to identify
-/// interface-tracked peers alongside the nine modeled op types.
-static bool hasReadOrWriteEffect(Operation *op) {
-  auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
-  if (!memEffects)
-    return false;
-  return memEffects.hasEffect<MemoryEffects::Read>() ||
-         memEffects.hasEffect<MemoryEffects::Write>();
-}
-
-/// Returns the pointer operand for a tracked memory-effect op.
-/// For the nine "modeled" op types (tt.load/store/atomic_rmw/atomic_cas and
-/// the five tt.descriptor_* ops), returns the pointer operand directly. For
-/// descriptor ops, traces the base pointer through SCF iter_args, yields,
-/// `scf.if`, `arith.select`, and unrealized casts via
-/// `findMakeTensorDescOp`. When that trace fails
-/// (e.g., the descriptor comes from a call, a region with mismatched
-/// branches, or any unmodeled producer), returns the descriptor Value
-/// itself. That value is never seeded by the dataflow, so the snapshot
-/// comes back as uninitialized and the op is conservatively treated as
-/// Unknown — MayAlias everything — rather than being silently dropped.
+/// Returns the pointers through which a memory-effect op accesses global
+/// memory, or std::nullopt if the op is not tracked. An empty list means the
+/// op may access any global memory: it is a cache-hint peer of every op.
 ///
-/// For any other op implementing `MemoryEffectOpInterface` with a Read or
-/// Write effect, returns the first pointer-like operand (per
-/// `isPointerLike`). Returns a null Value if the op has no pointer-like
-/// operand; the caller (ctor) still tracks such ops so they act as
-/// universal MayAlias peers.
+/// For the "modeled" op types (tt.load/store/atomic_rmw/atomic_cas, the
+/// tt.descriptor_* ops and ttig.descriptor_gather/scatter), returns
+/// the pointer operand directly. For descriptor ops, traces the base pointer
+/// through SCF iter_args, yields, `scf.if`, `arith.select`, and unrealized
+/// casts via `findMakeTensorDescOp`. When that trace fails (a call result, a
+/// mismatched scf.if, any unmodeled producer), returns the descriptor Value
+/// itself; the lattice treats it as Unknown (AliasDataflow::visitOperation),
+/// except a !tt.tensordesc kernel argument, its own Known root
+/// (setToEntryState), distinct from every pointer argument.
 ///
-/// Returns a null Value for ops that are neither modeled nor interface-
+/// A tt.call's pointers are its pointer-like operands, a descriptor resolved
+/// to its base as above. This assumes the callee (noinline, so it survives
+/// inlining) reaches global memory only through the pointers it is passed,
+/// not through a pointer it loads or an integer address, as distinct
+/// arguments are assumed not to overlap. A call with no such operand is not
 /// tracked.
-static Value getMemOpPointer(Operation *op) {
-  return TypeSwitch<Operation *, Value>(op)
-      .Case<tt::LoadOp>([](auto op) { return op.getPtr(); })
-      .Case<tt::StoreOp>([](auto op) { return op.getPtr(); })
-      .Case<tt::AtomicRMWOp>([](auto op) { return op.getPtr(); })
-      .Case<tt::AtomicCASOp>([](auto op) { return op.getPtr(); })
+///
+/// Any other op is tracked through the Read and Write effects it declares
+/// on global memory (GlobalMemory or the default resource); effects on other
+/// resources, such as shared memory or a cache, are ignored. Its pointers
+/// are the operands those effects name. An effect that names no operand,
+/// as declared by impure inline asm, impure extern_elementwise and tt.print,
+/// means the op may
+/// access any global memory.
+static std::optional<MemOpPointers> getMemOpPointers(Operation *op) {
+  auto descPointer = [](Value desc) -> Value {
+    if (std::optional<tt::MakeTensorDescOp> d =
+            tt::intel::findMakeTensorDescOp(desc))
+      return d->getBase();
+    // Couldn't resolve to a unique MakeTensorDescOp: keep the op alive by
+    // returning the descriptor itself as an opaque sentinel.
+    return desc;
+  };
+  return TypeSwitch<Operation *, std::optional<MemOpPointers>>(op)
+      .Case<tt::LoadOp, tt::StoreOp, tt::AtomicRMWOp, tt::AtomicCASOp>(
+          [](auto op) { return MemOpPointers{op.getPtr()}; })
       .Case<tt::DescriptorLoadOp, tt::DescriptorStoreOp, tt::DescriptorGatherOp,
-            tt::DescriptorScatterOp, tt::DescriptorReduceOp>(
-          [](auto op) -> Value {
-            Value desc = op.getDesc();
-            if (std::optional<tt::MakeTensorDescOp> d =
-                    tt::intel::findMakeTensorDescOp(desc))
-              return d->getBase();
-            // Couldn't resolve to a unique MakeTensorDescOp — keep the op
-            // alive by returning the descriptor itself as an opaque sentinel.
-            return desc;
-          })
-      .Default([](Operation *op) -> Value {
-        // Interface-tracked path: any op with a Read or Write effect. Find
-        // the single pointer-like operand; if none, return null (the op is
-        // still tracked by the ctor as a universal peer).
+            tt::DescriptorScatterOp, tt::DescriptorReduceOp,
+            ttgi::DescriptorGatherOp, ttgi::DescriptorScatterOp>(
+          [&](auto op) -> MemOpPointers { return {descPointer(op.getDesc())}; })
+      .Case<tt::CallOp>([&](tt::CallOp call) -> std::optional<MemOpPointers> {
+        MemOpPointers ptrs;
+        for (Value operand : call.getOperands()) {
+          if (!isPointerLike(operand.getType()))
+            continue;
+          Value ptr = isa<tt::TensorDescType>(operand.getType())
+                          ? descPointer(operand)
+                          : operand;
+          if (!llvm::is_contained(ptrs, ptr))
+            ptrs.push_back(ptr);
+        }
+        if (ptrs.empty())
+          return std::nullopt;
+        return ptrs;
+      })
+      .Default([](Operation *op) -> std::optional<MemOpPointers> {
         auto memEffects = dyn_cast<MemoryEffectOpInterface>(op);
         if (!memEffects)
-          return Value();
-        if (!memEffects.hasEffect<MemoryEffects::Read>() &&
-            !memEffects.hasEffect<MemoryEffects::Write>())
-          return Value();
-        auto isPtr = [](Value v) { return isPointerLike(v.getType()); };
-        assert(llvm::count_if(op->getOperands(), isPtr) <= 1 &&
-               "interface-tracked memory-effect op must have at most one "
-               "pointer-like operand");
-        auto it = llvm::find_if(op->getOperands(), isPtr);
-        return it == op->operand_end() ? Value() : *it;
+          return std::nullopt;
+        SmallVector<MemoryEffects::EffectInstance> effects;
+        memEffects.getEffects(effects);
+        std::optional<MemOpPointers> ptrs;
+        for (const MemoryEffects::EffectInstance &effect : effects) {
+          // Compare with the default resource itself: isa<DefaultResource>
+          // also matches every resource that does not override getParent().
+          SideEffects::Resource *resource = effect.getResource();
+          if (!isa<MemoryEffects::Read, MemoryEffects::Write>(
+                  effect.getEffect()) ||
+              !(isa<tt::GlobalMemory>(resource) ||
+                resource == SideEffects::DefaultResource::get()))
+            continue;
+          Value value = effect.getValue();
+          // An effect that names no value may access any global memory, so the
+          // op is a universal peer whatever its other effects name.
+          if (!value)
+            return MemOpPointers{};
+          if (!ptrs)
+            ptrs.emplace();
+          if (!llvm::is_contained(*ptrs, value))
+            ptrs->push_back(value);
+        }
+        return ptrs;
       });
 }
 
@@ -131,8 +159,8 @@ static Value getMemOpPointer(Operation *op) {
 /// resolve to. Three states:
 ///   - Bottom (⊥): default-constructed, uninitialized. No information yet.
 ///   - Known: a concrete, possibly multi-element set of root SSA values.
-///   - Unknown (⊤): the pointer has an unresolved/opaque origin and must be
-///     assumed to MayAlias any other pointer.
+///   - Unknown (⊤): the pointer has an unresolved/opaque origin; it shares
+///     roots with every pointer.
 ///
 /// Lattice order: ⊥ ⊑ Known ⊑ ⊤. `join` is set union for two Known states;
 /// joining with ⊤ yields ⊤; ⊥ is the identity under join.
@@ -193,7 +221,7 @@ private:
 //===----------------------------------------------------------------------===//
 
 /// Sparse forward dataflow analysis that propagates `AliasInfo` through the
-/// pointer-producing op set enumerated in the plan. SCF forwarding (iter_args,
+/// passthrough ops in `visitOperation`. SCF forwarding (iter_args,
 /// yields, while-region plumbing) is handled by the framework via
 /// `RegionBranchOpInterface`.
 class AliasDataflow : public dataflow::SparseForwardDataFlowAnalysis<
@@ -218,7 +246,7 @@ public:
       }
       // Pointer-typed anchor with unresolved origin (e.g., a block argument
       // not handled by the framework, or a value outside this analysis's
-      // purview). Must be treated as MayAlias anything.
+      // purview). Treated as Unknown.
       propagateIfChanged(lattice, lattice->join(AliasInfo::getUnknown()));
       return;
     }
@@ -246,7 +274,7 @@ public:
 
     // Any other op: pointer-typed results come from an opaque producer
     // (e.g., arith.select between two pointers) and must be treated as
-    // Unknown (⊤) — MayAlias anything. Non-pointer results stay at Bottom.
+    // Unknown (⊤). Non-pointer results stay at Bottom.
     for (auto *result : results) {
       if (isPointerLike(result->getAnchor().getType()))
         propagateIfChanged(result, result->join(AliasInfo::getUnknown()));
@@ -279,22 +307,13 @@ private:
 //===----------------------------------------------------------------------===//
 
 AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
-  // Collect every memory-effect op in program order.
+  // Collect every tracked op in program order.
   func.walk([&](Operation *op) {
-    bool modeled = isTrackedMemOp(op);
-    bool interfaceTracked = !modeled && hasReadOrWriteEffect(op);
-    if (!modeled && !interfaceTracked)
+    std::optional<MemOpPointers> ptrs = getMemOpPointers(op);
+    if (!ptrs)
       return;
-    Value ptr = getMemOpPointer(op);
-    // For modeled ops, `getMemOpPointer` is guaranteed non-null: descriptor
-    // ops fall back to the descriptor value as an opaque sentinel, and the
-    // other four types (load/store/atomic_rmw/atomic_cas) directly return
-    // a required operand. For interface-tracked ops, `ptr` may be null:
-    // the op has no pointer-like operand and will be treated as a universal
-    // MayAlias peer by `getAliasingMemOps`.
-    assert((!modeled || ptr) && "modeled op returned null pointer");
     memOps.push_back(op);
-    memOpPtrs.push_back(ptr); // may be null for interface-tracked ops
+    memOpPtrs.push_back(std::move(*ptrs));
   });
 
   // Run the dataflow solver.
@@ -308,12 +327,6 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
 
   // Snapshot AliasInfo for every tracked memory-op pointer.
   auto snapshotRoots = [&](Value ptr) {
-    // Interface-tracked ops with no pointer-like operand are tracked with a
-    // null ptr; they act as universal MayAlias peers and are handled
-    // purely by the short-circuit in `getAliasingMemOps`, not by the
-    // pointer-roots map.
-    if (!ptr)
-      return;
     if (pointerRoots.contains(ptr))
       return;
     const auto *lattice = analysis->getLatticeElement(ptr);
@@ -325,7 +338,7 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
       const AliasInfo &info = lattice->getValue();
       if (info.isUnknown() || info.isUninitialized()) {
         // Uninitialized (bottom) also treated as Unknown: the solver never
-        // resolved this pointer, so we cannot prove NoAlias.
+        // resolved this pointer, so its roots are not known.
         snap.unknown = true;
       } else {
         for (Value r : info.getRoots())
@@ -334,29 +347,23 @@ AliasAnalysis::AliasAnalysis(tt::FuncOp func) {
     }
     pointerRoots.try_emplace(ptr, std::move(snap));
   };
-  for (Value ptr : memOpPtrs)
-    snapshotRoots(ptr);
+  for (ArrayRef<Value> ptrs : memOpPtrs)
+    for (Value ptr : ptrs)
+      snapshotRoots(ptr);
 }
 
-ArrayRef<Operation *>
-AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
-  auto [it, inserted] = resultCache.try_emplace(queryOp);
-  if (!inserted)
-    return it->second;
-
-  SmallVector<Operation *> &peers = it->second;
-
-  // A query op is "tracked" iff it was collected by the ctor into `memOps`.
-  // This covers both modeled ops (the 9 specific types) and interface-
-  // tracked ops (MemoryEffectOpInterface with Read/Write). Ops outside this
-  // set (e.g., arith.addi) return an empty peer list.
-  bool queryTracked = llvm::is_contained(memOps, queryOp);
-  if (!queryTracked)
+SmallVector<Operation *>
+AliasAnalysis::getCacheHintPeersAssumingDistinctArgs(Operation *queryOp) const {
+  SmallVector<Operation *> peers;
+  auto queryIt = llvm::find(memOps, queryOp);
+  // An op the ctor did not collect into `memOps` (no Read or Write effect
+  // declared on global memory, or created after construction) may still touch
+  // memory, so it gets every tracked op unless it has no memory effect.
+  if (queryIt == memOps.end()) {
+    if (!isMemoryEffectFree(queryOp))
+      peers.append(memOps.begin(), memOps.end());
     return peers;
-
-  Value qPtr = getMemOpPointer(queryOp);
-  // qPtr may be null: interface-tracked op with no pointer-like operand.
-  // Such an op acts as a universal MayAlias peer in both directions.
+  }
 
   if (pessimizeAll) {
     for (Operation *op : memOps)
@@ -365,20 +372,27 @@ AliasAnalysis::getAliasingMemOps(Operation *queryOp) const {
     return peers;
   }
 
-  for (auto [mPtr, mOp] : llvm::zip(memOpPtrs, memOps)) {
+  // An op with no pointer may access any global memory, so it is a peer of
+  // every op. Otherwise two ops are peers if any pair of their pointers shares
+  // a root.
+  ArrayRef<Value> qPtrs = memOpPtrs[queryIt - memOps.begin()];
+  for (auto [mPtrs, mOp] : llvm::zip(memOpPtrs, memOps)) {
     if (mOp == queryOp)
       continue;
-    // Null qPtr or null peer ptr: one side has no resolvable pointer, so
-    // MayAlias conservatively. Otherwise consult the dataflow snapshot.
-    if (!qPtr || !mPtr || mayAlias(qPtr, mPtr))
+    bool peer = qPtrs.empty() || mPtrs.empty();
+    for (Value q : qPtrs)
+      for (Value m : mPtrs)
+        peer = peer || mayShareRoots(q, m);
+    if (peer)
       peers.push_back(mOp);
   }
 
-  LDBG("getAliasingMemOps(" << *queryOp << "): " << peers.size() << " peer(s)");
+  LDBG("getCacheHintPeersAssumingDistinctArgs("
+       << *queryOp << "): " << peers.size() << " peer(s)");
   return peers;
 }
 
-bool AliasAnalysis::mayAlias(Value a, Value b) const {
+bool AliasAnalysis::mayShareRoots(Value a, Value b) const {
   auto itA = pointerRoots.find(a);
   auto itB = pointerRoots.find(b);
   // A pointer with no entry is treated as Unknown (it was never seeded).
@@ -413,14 +427,25 @@ AliasAnalysis::getPointerRoots(Value ptr) const {
   return result;
 }
 
-ArrayRef<Operation *>
-AliasAnalysis::getAliasingMemOps(tt::LoadOp loadOp) const {
-  return getAliasingMemOps(loadOp.getOperation());
-}
-
-ArrayRef<Operation *>
-AliasAnalysis::getAliasingMemOps(tt::DescriptorLoadOp loadOp) const {
-  return getAliasingMemOps(loadOp.getOperation());
+bool mayClobberGlobalRead(Operation *op) {
+  // Split barriers: see the header for why they are exempt.
+  if (isa<tt::TritonGEN::SplitBarrierArriveOp,
+          tt::TritonGEN::SplitBarrierWaitOp>(op))
+    return false;
+  // global_read makes the reads before the barrier complete before other
+  // threads pass it, so it orders them before those threads' later writes.
+  if (auto barrier = dyn_cast<ttg::BarrierOp>(op))
+    return barrier.hasGlobalRead() || barrier.hasGlobalWrite();
+  if (!op->hasTrait<OpTrait::HasRecursiveMemoryEffects>() ||
+      isa<MemoryEffectOpInterface>(op))
+    return writesGlobalMemory(op);
+  // Recurse so that nested split barriers and ttg.barrier follow the policy
+  // above rather than counting as ops without effect information.
+  for (Region &region : op->getRegions())
+    for (Operation &nestedOp : region.getOps())
+      if (mayClobberGlobalRead(&nestedOp))
+        return true;
+  return false;
 }
 
 } // namespace mlir::triton::intel

@@ -76,6 +76,8 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "whether to enable DPAS for 32 subgroup size kernels">,
     Option<"blockIOBaseAlignment", "2d-block-io-base-alignment", "unsigned", /*default*/"64",
            "HW base-address alignment requirement (in bytes) for 2D block IO">,
+    Option<"blockIOPitchAlignment", "2d-block-io-pitch-alignment", "unsigned", /*default*/"16",
+           "HW surface-pitch alignment in bytes for 2D block IO (4 or 16)">,
     Option<"maxGRFMode", "max-grf-mode", "std::string", /*default*/"\"\"",
            "largest GRF mode (\"128\", \"256\" or \"512\") the backend's automatic escalation "
            "paths target for the device; empty (the default) means unknown, so the module "
@@ -84,7 +86,11 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "width in bytes of one GRF register on the device (32 or 64); 0 (the default) "
            "means unknown, so the module attribute is left unstamped and "
            "getGRFRegisterSizeBytes's 32-byte fallback applies (read by "
-           "RegisterPressureAnalysis and supportsSubGroupBlockIO)">
+           "RegisterPressureAnalysis and supportsSubGroupBlockIO)">,
+    Option<"defaultGRFCount", "default-grf-count", "unsigned", /*default*/"0",
+           "GRF count the register-pressure budget of a \"default\" or \"auto\" kernel "
+           "assumes: 128, 160, 192, 256 or 512; any other value means 128 (0, the default, "
+           "leaves the attribute unstamped)">
   ];
 }
 

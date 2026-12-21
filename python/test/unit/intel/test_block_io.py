@@ -1,14 +1,108 @@
-import os
 import itertools
+import os
+import pathlib
+import re
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
-import pathlib
 
 import triton
 import triton.language as tl
 from triton._internal_testing import is_compile_warmup, is_xpu, xpu_properties
+from triton._C.libtriton import ir as triton_ir
+from triton.backends.intel.compiler import XPUBackend, XPUOptions
+from triton.backends.intel.native import intel
+from triton.language.semantic import TritonSemantic
+
+
+@pytest.mark.parametrize("arch, expected", [("cri", 4), ("ptl_h", 16), ("bmg", 16), ("pvc", 16), ("unknown", 16)])
+@pytest.mark.parametrize("override", [None, 4, 16])
+def test_block_io_pitch_alignment_target(arch, expected, override):
+    backend = object.__new__(XPUBackend)
+    backend.device_arch = arch
+    target = {"arch": arch, "sub_group_sizes": [16, 32], "__intel_already_queried_extensions__": True}
+    if override is not None:
+        target["block_io_pitch_alignment"] = override
+        expected = override
+    backend.properties = backend.parse_target(target)
+    assert backend.properties["block_io_pitch_alignment"] == expected
+    assert backend.get_codegen_implementation(None)["tensor_descriptor_pitch_alignment"]() == expected
+
+
+@pytest.mark.parametrize("arch, expected", [("cri", 4), ("bmg", 64), ("pvc", 64), ("unknown", 64)])
+@pytest.mark.parametrize("override", [None, 4, 64])
+def test_block_io_base_alignment_target(arch, expected, override):
+    backend = object.__new__(XPUBackend)
+    backend.device_arch = arch
+    target = {"arch": arch, "sub_group_sizes": [16, 32], "__intel_already_queried_extensions__": True}
+    if override is not None:
+        target["block_io_base_alignment"] = override
+        expected = override
+    assert backend.parse_target(target)["block_io_base_alignment"] == expected
+
+
+def test_block_io_cri_alignments_in_ttgir(tmp_path):
+    backend = object.__new__(XPUBackend)
+    backend.device_arch = "cri"
+    properties = backend.parse_target({"sub_group_sizes": [16, 32], "__intel_already_queried_extensions__": True})
+    context = triton_ir.context()
+    triton_ir.load_dialects(context)
+    backend.load_dialects(context)
+    source = tmp_path / "empty.mlir"
+    source.write_text("module { tt.func @empty() { tt.return } }")
+    module = triton_ir.parse_mlir_module(str(source), context)
+    options = intel.passes.ttgpuir.AnnotateModuleOptions()
+    backend.annotate_module(options, properties, XPUOptions())
+    pm = triton_ir.pass_manager(context)
+    intel.passes.ttgpuir.add_triton_annotate_module(pm, options)
+    pm.run(module, "test_cri_alignments")
+    assert "ttig.2d_block_io_base_alignment = 4 : i32" in str(module)
+    assert "ttig.2d_block_io_pitch_alignment = 4 : i32" in str(module)
+
+
+@pytest.mark.parametrize("alignment", [0, 3, 8, 32])
+def test_block_io_pitch_alignment_invalid(alignment):
+    backend = object.__new__(XPUBackend)
+    backend.device_arch = "cri"
+    with pytest.raises(ValueError, match="block_io_pitch_alignment must be 4 or 16 bytes"):
+        backend.parse_target({"block_io_pitch_alignment": alignment})
+
+
+@pytest.mark.parametrize("alignment", [None, 4, 16])
+@pytest.mark.parametrize("stride", [2540, 2541, 2544])
+def test_block_io_pitch_alignment_frontend(alignment, stride):
+    codegen_fns = {} if alignment is None else {"tensor_descriptor_pitch_alignment": lambda: alignment}
+    semantic = TritonSemantic(SimpleNamespace(codegen_fns=codegen_fns))
+    expected_alignment = alignment or 16
+    if stride * 2 % expected_alignment == 0:
+        semantic._check_tensor_descriptor_alignment_static([tl.constexpr(stride), tl.constexpr(1)], 2)
+    else:
+        with pytest.raises(ValueError, match=f"strides must be {expected_alignment}-byte aligned"):
+            semantic._check_tensor_descriptor_alignment_static([tl.constexpr(stride), tl.constexpr(1)], 2)
+
+
+@pytest.mark.parametrize("alignment", [4, 16])
+def test_block_io_pitch_alignment_ttir(alignment, tmp_path):
+    backend = object.__new__(XPUBackend)
+    context = triton_ir.context()
+    triton_ir.load_dialects(context)
+    backend.load_dialects(context)
+    source = tmp_path / "empty.mlir"
+    source.write_text("module { tt.func @empty() { tt.return } }")
+    module = triton_ir.parse_mlir_module(str(source), context)
+    module.context = context
+    backend.make_ttir(module, {"target": SimpleNamespace(arch={})}, XPUOptions(),
+                      {"block_io_pitch_alignment": alignment})
+    assert f"ttig.2d_block_io_pitch_alignment = {alignment} : i32" in str(module)
+
+    options = intel.passes.ttgpuir.AnnotateModuleOptions()
+    options.block_io_pitch_alignment = alignment
+    pm = triton_ir.pass_manager(context)
+    intel.passes.ttgpuir.add_triton_annotate_module(pm, options)
+    pm.run(module, "test_pitch_alignment")
+    assert f"ttig.2d_block_io_pitch_alignment = {alignment} : i32" in str(module)
 
 
 @pytest.fixture(autouse=True)
@@ -120,6 +214,66 @@ layouts = [
     # Slice layout
     SliceLayout(dim=1, parent=BlockedLayout([1, 4, 1], [2, 1, 16], [2, 1, 2], [2, 1, 0])),
 ]
+
+
+@pytest.mark.parametrize("offset", [0, 4, 8])
+@pytest.mark.skipif(not is_xpu(), reason="2D block loads are specific to the XPU backend")
+def test_packed_pointer_load_base_alignment(offset: int, device: str, tmp_path: pathlib.Path):
+    props = xpu_properties()
+    if not props["has_2d_block_io"] or 32 not in props["sub_group_sizes"]:
+        pytest.skip("Requires 2D block I/O and subgroup size 32")
+    if props["block_io_base_alignment"] > 4:
+        pytest.skip("Requires a device with at most 4-byte 2D block I/O base alignment")
+
+    ir = f"""
+    #blocked = #ttg.blocked<{{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}}>
+    module attributes {{ttg.target = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.2d_block_io_base_alignment = {props["block_io_base_alignment"]} : i32, ttig.support_2d_block_io}} {{
+      tt.func public @packed_load(%src: !tt.ptr<i8> {{tt.divisibility = 16 : i32}}, %dst: !tt.ptr<i8> {{tt.divisibility = 16 : i32}}) {{
+        %stride = arith.constant dense<64> : tensor<32x1xi32, #blocked>
+        %dststride = arith.constant dense<32> : tensor<32x1xi32, #blocked>
+        %offset = arith.constant {offset} : i32
+        %r = tt.make_range {{end = 32 : i32, start = 0 : i32}} : tensor<32xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>>
+        %row = tt.expand_dims %r {{axis = 1 : i32}} : tensor<32xi32, #ttg.slice<{{dim = 1, parent = #blocked}}>> -> tensor<32x1xi32, #blocked>
+        %c = tt.make_range {{end = 32 : i32, start = 0 : i32}} : tensor<32xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>>
+        %col = tt.expand_dims %c {{axis = 0 : i32}} : tensor<32xi32, #ttg.slice<{{dim = 0, parent = #blocked}}>> -> tensor<1x32xi32, #blocked>
+        %cols = tt.broadcast %col : tensor<1x32xi32, #blocked> -> tensor<32x32xi32, #blocked>
+        %start = tt.addptr %src, %offset : !tt.ptr<i8>, i32
+        %rows = arith.muli %row, %stride : tensor<32x1xi32, #blocked>
+        %base = tt.splat %start : !tt.ptr<i8> -> tensor<32x1x!tt.ptr<i8>, #blocked>
+        %rowptr = tt.addptr %base, %rows : tensor<32x1x!tt.ptr<i8>, #blocked>, tensor<32x1xi32, #blocked>
+        %rowptrs = tt.broadcast %rowptr : tensor<32x1x!tt.ptr<i8>, #blocked> -> tensor<32x32x!tt.ptr<i8>, #blocked>
+        %srcptr = tt.addptr %rowptrs, %cols : tensor<32x32x!tt.ptr<i8>, #blocked>, tensor<32x32xi32, #blocked>
+        %v = tt.load %srcptr {{ttig.block_io = "row_major"}} : tensor<32x32x!tt.ptr<i8>, #blocked>
+        %outrows = arith.muli %row, %dststride : tensor<32x1xi32, #blocked>
+        %outrow = tt.broadcast %outrows : tensor<32x1xi32, #blocked> -> tensor<32x32xi32, #blocked>
+        %outoff = arith.addi %outrow, %cols : tensor<32x32xi32, #blocked>
+        %outbase = tt.splat %dst : !tt.ptr<i8> -> tensor<32x32x!tt.ptr<i8>, #blocked>
+        %outptr = tt.addptr %outbase, %outoff : tensor<32x32x!tt.ptr<i8>, #blocked>, tensor<32x32xi32, #blocked>
+        tt.store %outptr, %v : tensor<32x32x!tt.ptr<i8>, #blocked>
+        tt.return
+      }}
+    }}
+    """
+    path = tmp_path / "packed_load.ttgir"
+    path.write_text(ir)
+    kernel = triton.compile(str(path), options={"num_warps": 4, "warp_size": 32})
+    calls = [
+        line for line in kernel.asm["llir"].splitlines()
+        if re.search(r"call.*(?:Subgroup2DBlockLoad|LSC2DBlockRead)", line)
+    ]
+    assert calls, "Expected a d64 2D block load"
+    for call in calls:
+        if "Subgroup2DBlockLoad" in call:
+            assert re.search(r"Subgroup2DBlockLoad\w*\(i32 8,", call), call
+        else:
+            args = call.split("LSC2DBlockRead", 1)[1].split("(", 1)[1].split(")", 1)[0].split(",")
+            assert args[6].strip() == "i32 64", call
+
+    src = (torch.arange(32 * 64, dtype=torch.int32, device=device) % 251 - 125).to(torch.int8)
+    dst = torch.empty((32, 32), dtype=torch.int8, device=device)
+    assert src.data_ptr() % 64 == 0
+    kernel[(1, 1, 1)](src, dst)
+    assert torch.equal(dst, src.reshape(32, 64)[:, offset:offset + 32])
 
 
 @pytest.mark.parametrize("M, N", [[M, N] for M, N in itertools.product([64, 128], [64, 128])])
@@ -574,6 +728,48 @@ def test_block_io_rank_reduced_store_runtime_stride(device, with_allocator):
 
     expect = torch.full_like(buf, -1)
     expect[batch * stride_b:batch * stride_b + M * N] = src
+    assert torch.equal(buf, expect)
+    llir = kernel.asm["llir"]
+    assert 'spirv_Subgroup2DBlockStoreINTEL' in llir or 'GenISA.LSC2DBlockWrite' in llir
+
+
+@triton.jit
+def _promoted_store_kernel(src_ptr, bias_ptr, dst_ptr, B, stride_b, batch, M: tl.constexpr, N: tl.constexpr,
+                           MODE: tl.constexpr):
+    rows = tl.arange(0, M)[:, None]
+    eye = (rows == tl.arange(0, M)[None, :]).to(tl.bfloat16)
+    acc = tl.dot(eye, tl.load(src_ptr + rows * N + tl.arange(0, N)[None, :]))
+    desc = tl.make_tensor_descriptor(dst_ptr, shape=[B, M, N], strides=[stride_b, N, 1], block_shape=[1, M, N])
+    if MODE == "reshape_then_cast":
+        out = acc.reshape([1, M, N]).to(tl.bfloat16)
+    elif MODE == "expand_dims":
+        out = acc.to(tl.bfloat16)[None, :, :]
+    else:
+        bias_desc = tl.make_tensor_descriptor(bias_ptr, shape=[B, M, N], strides=[stride_b, N, 1],
+                                              block_shape=[1, M, N])
+        out = (acc.reshape([1, M, N]) + bias_desc.load([batch, 0, 0]).to(tl.float32)).to(tl.bfloat16)
+    desc.store([batch, 0, 0], out)
+
+
+# A reshape or [None] promotion with a cast or an epilogue must not keep the store from taking 2D blocks (#9138).
+@pytest.mark.parametrize("mode", ["reshape_then_cast", "expand_dims", "epilogue"])
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block stores not supported on this architecture",
+                   run=False)
+@pytest.mark.skipif(not is_xpu(), reason="Block store tests are specific to the XPU backend")
+def test_block_io_rank_reduced_store_promoted(mode, device, with_allocator):
+    B, M, N, batch = 4, 32, 64, 3
+    stride_b = M * N + 8
+    src = torch.randn(M, N, device=device).to(torch.bfloat16)
+    bias = torch.randn((B + 1) * stride_b, device=device).to(torch.bfloat16)
+    buf = torch.zeros((B + 1) * stride_b, dtype=torch.bfloat16, device=device)
+    kernel = _promoted_store_kernel[(1, )](src, bias, buf, B, stride_b, batch, M, N, mode)
+
+    plane = slice(batch * stride_b, batch * stride_b + M * N)
+    out = src.float()
+    if mode == "epilogue":
+        out = out + bias[plane].float().reshape(M, N)
+    expect = torch.zeros_like(buf)
+    expect[plane] = out.to(torch.bfloat16).flatten()
     assert torch.equal(buf, expect)
     llir = kernel.asm["llir"]
     assert 'spirv_Subgroup2DBlockStoreINTEL' in llir or 'GenISA.LSC2DBlockWrite' in llir

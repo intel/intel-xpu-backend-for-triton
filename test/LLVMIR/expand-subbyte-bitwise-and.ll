@@ -24,6 +24,36 @@ define i3 @and_i3(i3 %a, i3 %b) {
   ret i3 %r
 }
 
+; CHECK-LABEL: @and_i2
+define i2 @and_i2(i2 %a, i2 %b) {
+; CHECK-NOT: and i2
+; CHECK:     [[A32:%.*]] = zext i2 %a to i32
+; CHECK:     [[B32:%.*]] = zext i2 %b to i32
+; CHECK:     [[R32:%.*]] = and i32 [[A32]], [[B32]]
+; CHECK:     [[RES:%.*]] = trunc i32 [[R32]] to i2
+; CHECK:     ret i2 [[RES]]
+  %r = and i2 %a, %b
+  ret i2 %r
+}
+
+; `and i1` is not touched: the SPIR-V translator emits it as OpLogicalAnd on
+; OpTypeBool.
+; CHECK-LABEL: @and_i1
+define i1 @and_i1(i1 %a, i1 %b) {
+; CHECK-NEXT: [[R:%.*]] = and i1 %a, %b
+; CHECK-NEXT: ret i1 [[R]]
+  %r = and i1 %a, %b
+  ret i1 %r
+}
+
+; CHECK-LABEL: @and_v4i1
+define <4 x i1> @and_v4i1(<4 x i1> %a, <4 x i1> %b) {
+; CHECK-NEXT: [[R:%.*]] = and <4 x i1> %a, %b
+; CHECK-NEXT: ret <4 x i1> [[R]]
+  %r = and <4 x i1> %a, %b
+  ret <4 x i1> %r
+}
+
 ; >=8-bit `and` is not touched.
 ; CHECK-LABEL: @and_i8
 define i8 @and_i8(i8 %a, i8 %b) {

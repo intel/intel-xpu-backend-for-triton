@@ -21,6 +21,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/Utils/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
 
@@ -108,9 +109,10 @@ bool isDivisible(Value value, int64_t divisor) {
         return isDivisible(forOp.getTiedLoopInit(blockArg)->get(), divisor) &&
                isDivisible(step, divisor);
       }
-      // Nested loops aren't currently handled.
-      if (forOp->template getParentOfType<scf::ForOp>())
-        return false;
+      // The induction variable holds `lb + i * step` on iteration i, so it is
+      // divisible if both are. This holds whether or not the loop is nested:
+      // `lb` and `step` are defined outside this loop, so the recursion moves
+      // outward and checks an enclosing loop's variables by these same rules.
       if (!forOp.getSingleInductionVar())
         return false;
       return isDivisible(forOp.getLowerBound(), divisor) &&
@@ -984,6 +986,18 @@ bool mayWriteMemory(Operation *op, bool ignoreSharedMemory) {
       return false;
     return !isa<L2Cache>(resource);
   });
+}
+
+std::optional<LinearLayout>
+getEmulatedMixedFp4OperandLayout(ArrayRef<int64_t> packedShape,
+                                 DotOperandEncodingAttr dotEnc) {
+  SmallVector<int64_t> shape(packedShape);
+  shape[0] *= 2;
+  LinearLayout ll = toLinearLayout(shape, dotEnc);
+  auto outDims = llvm::to_vector(ll.getOutDimNames());
+  LinearLayout split = LinearLayout::identity1D(
+      2, StringAttr::get(dotEnc.getContext(), "register"), outDims[0]);
+  return divideLeft(ll, split);
 }
 
 } // namespace mlir::triton::gpu::intel

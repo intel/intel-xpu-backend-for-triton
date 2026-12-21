@@ -8,7 +8,8 @@ compiled binary is served from the on-disk cache. That is worst for the
 `disable_*` debugging switches, which exist precisely to A/B a suspected bug.
 
 There are three ways a knob can legitimately reach the key, and
-`test_every_intel_knob_is_cache_classified` requires every knob to use one:
+`test_every_intel_knob_is_cache_classified` requires every knob to use at
+least one:
 
 1. Its env var is in the backend's `CACHE_INVALIDATING_ENV_VARS`
    (`intel/include/Utils/GetEnv.h`), whose values `XPUBackend.hash()` folds in.
@@ -56,6 +57,10 @@ INVALIDATING_KNOBS = {
     "disable_store_l1_write_back",
     "dump_shader_info",
     "fast_math",
+    # Also reflected into an `XPUOptions` field (below). The env var stays in the
+    # set for the caches that do not hash resolved options: the autotune disk
+    # cache keys on `XPUBackend.hash()` and `str(config)`, and the warm-up pool
+    # hands its workers only the set's env vars.
     "opt_reduction_locality",
 }
 
@@ -91,6 +96,7 @@ KNOBS_REFLECTED_IN_OPTIONS = {
     "gen_native_code": "generate_native_code",
     "in_loop_sink": "in_loop_sink",
     "libdevice_path": "extern_libs",
+    "opt_reduction_locality": "optimize_reduction_locality",
     "pipeline_tile_barrier": "tile_barrier",
 }
 
@@ -110,20 +116,17 @@ CACHE_NEUTRAL_KNOBS = {
 }
 
 
-# A `tl.dot` feeding a row-wise `tl.sum`, so that
-# `-tritonintelgpu-optimize-reduction-locality` -- which only matches a
-# reduction whose operand carries a DPAS encoding -- really does rewrite it.
+# Any kernel will do: the knob `test_knob_changes_the_compile_cache_key` sets
+# adds `-cl-opt-disable` to the IGC build flags of every kernel.
 @triton.jit
-def _dot_reduce_kernel(a_ptr, b_ptr, y_ptr):
+def _kernel(x_ptr, y_ptr):
     offs = tl.arange(0, 64)
-    a = tl.load(a_ptr + offs[:, None] * 64 + offs[None, :])
-    b = tl.load(b_ptr + offs[:, None] * 64 + offs[None, :])
-    tl.store(y_ptr + offs, tl.sum(tl.dot(a, b), axis=1))
+    tl.store(y_ptr + offs, tl.load(x_ptr + offs))
 
 
 def _cache_key():
     backend = make_backend(driver.active.get_current_target())
-    src = ASTSource(fn=_dot_reduce_kernel, signature={"a_ptr": "*fp16", "b_ptr": "*fp16", "y_ptr": "*fp32"})
+    src = ASTSource(fn=_kernel, signature={"x_ptr": "*fp32", "y_ptr": "*fp32"})
     return get_cache_key(src, backend, backend.parse_options({}), get_cache_invalidating_env_vars())
 
 
@@ -202,7 +205,7 @@ def test_backend_hash_follows_env(monkeypatch):
     # JITFunction.device_caches keeps one backend per device, so hash() must not be cached.
     backend = make_backend(driver.active.get_current_target())
     before = backend.hash()
-    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_IGC_OPT", "1")
     assert backend.hash() != before
 
 
@@ -210,14 +213,40 @@ def test_backend_hash_follows_env(monkeypatch):
 def test_knob_changes_the_compile_cache_key(monkeypatch):
     """End-to-end check that a knob in `INVALIDATING_KNOBS` moves the key.
 
-    `TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY` stands in for the group: it adds
-    a pass that measurably changes `_dot_reduce_kernel`'s TTGIR and SPIR-V, yet
-    before #6790 the key was byte-identical with the knob on and off, so the
-    second run was served the first run's binary.
+    `TRITON_INTEL_DISABLE_IGC_OPT` stands in for the group: it adds
+    `-cl-opt-disable` to `_kernel`'s IGC build flags, yet before #6790 the key
+    was byte-identical with the knob on and off, so the second run was served
+    the first run's kernel, built without the flag.
     """
     before = _cache_key()
-    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_IGC_OPT", "1")
     assert _cache_key() != before
+
+
+@pytest.mark.skipif(not is_xpu(), reason="needs an XPU target for the backend hash")
+def test_flipping_reduction_locality_env_var_retunes(monkeypatch, tmp_path):
+    """A config that leaves `optimize_reduction_locality` unset takes it from
+    TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY, and the autotune disk cache does not
+    hash resolved options: without the env var in the backend hash, timings
+    measured with the pass off would pick the config once it is on.
+    """
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    monkeypatch.delenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", raising=False)
+    configs = [triton.Config({}, num_warps=4), triton.Config({}, num_warps=8)]
+
+    def served_from_disk():
+        # A new Autotuner has an empty in-memory cache, as in a fresh process.
+        tuner = triton.autotune(configs=configs, key=[])(_kernel)
+
+        def bench():
+            tuner.configs_timings = {config: [1.0] for config in configs}
+
+        return tuner.check_disk_cache(("tuning key", ), configs, bench)
+
+    assert not served_from_disk()
+    assert served_from_disk()
+    monkeypatch.setenv("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", "1")
+    assert not served_from_disk()
 
 
 def test_backend_env_vars_preserve_raw_value_and_empty(monkeypatch):
