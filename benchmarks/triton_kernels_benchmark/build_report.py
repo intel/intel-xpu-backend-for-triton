@@ -4,11 +4,18 @@ from dataclasses import asdict, dataclass, fields
 import argparse
 import warnings
 import os
+import sys
 import uuid
 import json
 import datetime
+from pathlib import Path
 
 import pandas as pd
+
+_BENCHMARKS_DIR = Path(__file__).resolve().parents[1]
+if (_BENCHMARKS_DIR / "transform_results.py").is_file() and str(_BENCHMARKS_DIR) not in sys.path:
+    sys.path.insert(0, str(_BENCHMARKS_DIR))
+from transform_results import extension_comment, resolve_compiler  # noqa: E402  # pylint: disable=wrong-import-position
 
 
 @dataclass
@@ -112,8 +119,11 @@ def build_report(args: PassedArgs, results_df: Optional[pd.DataFrame] = None):
     else:
         df_results["datetime"] = df["datetime"]
     df_results["benchmark"] = args.benchmark
-    df_results["compiler"] = args.compiler
+    df_results["compiler"] = resolve_compiler(args.compiler)
     df_results["tag"] = args.tag
+    comment = extension_comment()
+    if comment:
+        df_results["comment"] = comment
 
     for name, val in asdict(HostInfo.from_env()).items():
         df_results[name] = val
