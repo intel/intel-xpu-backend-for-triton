@@ -47,7 +47,7 @@ on:
       out_of_tree:
         description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
         type: boolean
-        default: false
+        default: true
 
   # This workflow is also called from workflows triton-benchmarks-*.yml.
   workflow_call:
@@ -66,7 +66,7 @@ on:
       out_of_tree:
         description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
         type: boolean
-        default: false
+        default: true
 
 # Cancels in-progress PR runs when the PR is updated. Manual runs are never cancelled.
 concurrency:
