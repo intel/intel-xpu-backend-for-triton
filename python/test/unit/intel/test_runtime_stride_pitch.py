@@ -95,7 +95,8 @@ def test_runtime_stride_pitch(kind, mask, device):
     c = torch.empty(M, N, device=device, dtype=torch.float16)
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
     gemm = triton.jit(_gemm.fn)
-    kernel = gemm[grid](a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride(), BM=BM, BN=BN, BK=BK, MASK=mask, num_warps=4)
+    kernel = gemm[grid](a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride(), BM=BM, BN=BN, BK=BK, MASK=mask, num_warps=4,
+                        pitch_variant=False)
     assert kernel.run.pitch_variant is None
     ref = (a_ref.float() @ b.float()).half()
     torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-2)
@@ -128,7 +129,7 @@ def test_runtime_stride_pitch_no_loop(kind, device):
     a, sam, a_ref = _make_a(kind, M, K, device)
     b = torch.randn(K, N, device=device, dtype=torch.float16)
     c = torch.empty(M, N, device=device, dtype=torch.float16)
-    kernel = triton.jit(_dot.fn)[(1, )](a, b, c, sam, BM=M, BN=N, BK=K, num_warps=4)
+    kernel = triton.jit(_dot.fn)[(1, )](a, b, c, sam, BM=M, BN=N, BK=K, num_warps=4, pitch_variant=False)
     torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
     # A's load is stamped too (B's, with a constant pitch, always is): the pitch check guards it.
     ttgir = kernel.asm["ttgir"]
