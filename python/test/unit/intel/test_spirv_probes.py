@@ -4,6 +4,7 @@ All targets are synthetic and subprocess / `ocloc` calls are monkeypatched, exce
 missing library and where the LLVM IR probes are translated to SPIR-V.
 """
 
+import hashlib
 import os
 import re
 import runpy
@@ -264,6 +265,54 @@ def test_disk_cache_key_covers_driver_device_and_module():
     # A driver update, another device or another module must probe again.
     keys = [(ROLLING, 1, b"spv"), ("1.6.35096+10", 1, b"spv"), (ROLLING, 2, b"spv"), (ROLLING, 1, b"other")]
     assert len({spirv_probes._disk_cache_path(*key) for key in keys}) == len(keys)
+
+
+def test_disk_cache_key_covers_igc(monkeypatch):
+    # IGC can change while the driver version stays (#9371): a verdict cached with one IGC is not read with another.
+    monkeypatch.setattr(spirv_probes, "_igc_identity_found", b"/usr/lib/libigc.so.2.45.0+36667.22281 106930080 1")
+    spirv_probes._disk_cache_write(ROLLING, 1, b"spv", True)
+    assert spirv_probes._disk_cache_read(ROLLING, 1, b"spv") is True
+    monkeypatch.setattr(spirv_probes, "_igc_identity_found", b"/usr/lib/libigc.so.2.30.0+32188.20624 98631104 1")
+    assert spirv_probes._disk_cache_read(ROLLING, 1, b"spv") is None
+    # With no IGC mapped, the key is the one it was without IGC.
+    monkeypatch.setattr(spirv_probes, "_igc_identity_found", b"")
+    monkeypatch.setattr(spirv_probes, "_igc_files_identity", lambda: b"")
+    key = hashlib.sha256(b"\0".join([ROLLING.encode(), b"1", b"spv"])).hexdigest()
+    assert os.path.basename(spirv_probes._disk_cache_path(ROLLING, 1, b"spv")) == key
+
+
+def test_igc_files_identity_names_each_mapped_igc_file(tmp_path):
+    igc, fcl, sycl = (tmp_path / name for name in ("libigc.so.2.45.0+1", "libigdfcl.so.2.45.0+1", "libsycl.so.9"))
+    for library in (igc, fcl, sycl):
+        library.write_bytes(b"elf")
+    maps = tmp_path / "maps"
+
+    def identity(*paths):
+        # address perms offset dev inode path, and an anonymous mapping without a path
+        maps.write_text("".join(f"7f00-7f01 r-xp 00000000 08:01 1    {path}\n" for path in paths) +
+                        "7f02-7f03 rw-p 00000000 00:00 0\n")
+        return spirv_probes._igc_files_identity(str(maps)).decode()
+
+    def line(path):
+        return f"{os.path.realpath(path)} {path.stat().st_size} {path.stat().st_mtime_ns}"
+
+    assert identity(sycl, igc, fcl, igc, "[heap]") == f"{line(igc)}\n{line(fcl)}"
+    igc.write_bytes(b"other elf")  # e.g. a local IGC build installed over the packaged one
+    assert identity(igc) == line(igc)
+    gone = f"{os.path.realpath(tmp_path)}/libigc.so.2.30.0+2 (deleted)"
+    assert identity(gone) == gone
+    assert identity(sycl) == ""
+    assert spirv_probes._igc_files_identity(str(tmp_path / "no_maps")) == b""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the graphics driver package carries IGC on Windows")
+def test_igc_identity_names_the_igc_the_driver_loaded(device):
+    import torch
+
+    torch.zeros(1, device=device)  # the driver is initialized, as before any probe
+    paths = [line.split(" ")[0] for line in spirv_probes._igc_files_identity().decode().splitlines()]
+    assert any(os.path.basename(path).startswith("libigc.so.") for path in paths), paths
+    assert all(os.path.isfile(path) for path in paths), paths
 
 
 def test_disk_cache_keeps_only_definitive_results(monkeypatch, tmp_path):
