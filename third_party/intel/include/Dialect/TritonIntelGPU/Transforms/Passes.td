@@ -404,6 +404,18 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
     This pass annotates load operations using a block pointer with information required to exploit 2D
     block HW instructions during lowering (e.g. whether the memory access pattern is row or column major).
 
+    A pointer load whose pitch stride is only known at run time is annotated only when it feeds a dot
+    operand. Its pitch is then checked when the kernel runs, once, before the loop nest the load is in:
+    one flag says whether every runtime pitch the nest uses is valid, and the outermost loop is versioned
+    on it, `scf.if (flag) { nest } else { copy of the nest without the annotation }`. A stride defined
+    in the nest is checked by a loop, built before the nest, that computes its values ahead of time. The
+    load is marked `ttig.block_io_checked_pitch_dim` with the dim that was checked. A load whose pitch
+    can't be checked before the nest is not annotated, nor is one whose offsets carry a contiguity hint
+    (`tl.max_contiguous`), since those may wrap. A pitch whose alignment the pointer divisibility proves
+    and whose range the stride's integer range (`tl.assume`) proves needs no check: the load is marked
+    with no versioning. `TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING=1` annotates none of these loads.
+    A load outside any loop is annotated as it is, and LowerTo2DBlockLoad guards it.
+
     With `enable-descriptor-relayout`, the pass may also re-encode a rank-2, row-major descriptor load
     whose blocked layout does not lower to 2D block reads, in a function without `tt.dot` or
     `tt.dot_scaled`. It does so only when the load's users are layout converts, elementwise ops or
@@ -527,36 +539,36 @@ tt.func @test(%arg0: tensor<16x32xf32, #mma>) -> tensor<16xf32, #ttg.slice<{dim 
     ```
     Is converted to:
     ```mlir
-#blocked = #ttg.blocked<{sizePerThread = [1, 8, 2, 2, 1, 1, 1], threadsPerWarp = [16, 1, 1, 1, 1, 1, 1], warpsPerCTA = [1, 1, 1, 1, 1, 1, 1], order = [0, 1, 2, 3, 4, 5, 6]}>
-#blocked1 = #ttg.blocked<{sizePerThread = [16, 1, 1, 1, 1], threadsPerWarp = [1, 8, 2, 1, 1], warpsPerCTA = [1, 1, 1, 1, 1], order = [0, 1, 2, 3, 4]}>
-#blocked2 = #ttg.blocked<{sizePerThread = [16, 1, 1, 1], threadsPerWarp = [1, 16, 1, 1], warpsPerCTA = [1, 1, 1, 1], order = [0, 1, 2, 3]}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 2, 8, 1, 1, 2, 1], threadsPerWarp = [1, 1, 1, 1, 1, 1, 16], warpsPerCTA = [1, 1, 1, 1, 1, 1, 1], order = [6, 2, 5, 1, 3, 4, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 1, 1, 16], threadsPerWarp = [1, 2, 8, 1, 1], warpsPerCTA = [1, 1, 1, 1, 1], order = [4, 2, 1, 3, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1, 1, 16], threadsPerWarp = [1, 16, 1, 1], warpsPerCTA = [1, 1, 1, 1], order = [3, 1, 2, 0]}>
 #blocked3 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [0, 1]}>
 #mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [2, 2], A = [16, 16], B = [16, 32], C = [16, 32]}>
 tt.func @test(%arg0: tensor<16x32xf32, #mma>) -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #mma}>> {
-  %0 = tt.reshape %arg0 efficient_layout : tensor<16x32xf32, #mma> -> tensor<16x8x2x2x1x1x1xf32, #blocked>
-  %1 = "tt.reduce"(%0) <{axis = 2 : i32}> ({
+  %0 = tt.reshape %arg0 efficient_layout : tensor<16x32xf32, #mma> -> tensor<1x2x8x1x1x2x16xf32, #blocked>
+  %1 = "tt.reduce"(%0) <{axis = 5 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x8x2x2x1x1x1xf32, #blocked>) -> tensor<16x8x2x1x1x1xf32, #ttg.slice<{dim = 2, parent = #blocked}>>
-  %2 = "tt.reduce"(%1) <{axis = 4 : i32}> ({
+  }) : (tensor<1x2x8x1x1x2x16xf32, #blocked>) -> tensor<1x2x8x1x1x16xf32, #ttg.slice<{dim = 5, parent = #blocked}>>
+  %2 = "tt.reduce"(%1) <{axis = 3 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x8x2x1x1x1xf32, #ttg.slice<{dim = 2, parent = #blocked}>>) -> tensor<16x8x2x1x1xf32, #ttg.slice<{dim = 4, parent = #ttg.slice<{dim = 2, parent = #blocked}>}>>
-  %3 = ttg.convert_layout %2 : tensor<16x8x2x1x1xf32, #ttg.slice<{dim = 4, parent = #ttg.slice<{dim = 2, parent = #blocked}>}>> -> tensor<16x8x2x1x1xf32, #blocked1>
-  %4 = tt.reshape %3 efficient_layout : tensor<16x8x2x1x1xf32, #blocked1> -> tensor<16x16x1x1xf32, #blocked2>
-  %5 = "tt.reduce"(%4) <{axis = 0 : i32}> ({
+  }) : (tensor<1x2x8x1x1x16xf32, #ttg.slice<{dim = 5, parent = #blocked}>>) -> tensor<1x2x8x1x16xf32, #ttg.slice<{dim = 3, parent = #ttg.slice<{dim = 5, parent = #blocked}>}>>
+  %3 = ttg.convert_layout %2 : tensor<1x2x8x1x16xf32, #ttg.slice<{dim = 3, parent = #ttg.slice<{dim = 5, parent = #blocked}>}>> -> tensor<1x2x8x1x16xf32, #blocked1>
+  %4 = tt.reshape %3 efficient_layout : tensor<1x2x8x1x16xf32, #blocked1> -> tensor<1x16x1x16xf32, #blocked2>
+  %5 = "tt.reduce"(%4) <{axis = 3 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x16x1x1xf32, #blocked2>) -> tensor<16x1x1xf32, #ttg.slice<{dim = 0, parent = #blocked2}>>
-  %6 = "tt.reduce"(%5) <{axis = 1 : i32}> ({
+  }) : (tensor<1x16x1x16xf32, #blocked2>) -> tensor<1x16x1xf32, #ttg.slice<{dim = 3, parent = #blocked2}>>
+  %6 = "tt.reduce"(%5) <{axis = 2 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x1x1xf32, #ttg.slice<{dim = 0, parent = #blocked2}>>) -> tensor<16x1xf32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 0, parent = #blocked2}>}>>
-  %7 = tt.reshape %6 efficient_layout : tensor<16x1xf32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 0, parent = #blocked2}>}>> -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked3}>>
+  }) : (tensor<1x16x1xf32, #ttg.slice<{dim = 3, parent = #blocked2}>>) -> tensor<1x16xf32, #ttg.slice<{dim = 2, parent = #ttg.slice<{dim = 3, parent = #blocked2}>}>>
+  %7 = tt.reshape %6 efficient_layout : tensor<1x16xf32, #ttg.slice<{dim = 2, parent = #ttg.slice<{dim = 3, parent = #blocked2}>}>> -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked3}>>
   %8 = ttg.convert_layout %7 : tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked3}>> -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #mma}>>
   tt.return %8 : tensor<16xf32, #ttg.slice<{dim = 1, parent = #mma}>>
 }
@@ -752,10 +764,18 @@ def TritonIntelGPULowerTo2DBlockLoad
     After this pass every load is a 2D block load or a `tt.load`.
     `TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD=1` leaves those descriptor
     loads unchanged for the LLVM lowering instead.
+
+    A runtime pitch is checked when the kernel runs. For a load in a loop,
+    MaterializeBlockPointer checks it before the loop nest and marks the load
+    `ttig.block_io_checked_pitch_dim`; a load in a loop without that mark, or
+    whose tile takes its pitch from another dim, stays a `tt.load`. A load
+    outside any loop is guarded here:
+    `scf.if (pitch valid) { 2D block load } else { tt.load }`.
   }];
 
   let dependentDialects = [
     "mlir::arith::ArithDialect",
+    "mlir::scf::SCFDialect",
     "mlir::triton::TritonDialect",
     "mlir::triton::gpu::intel::TritonIntelGPUDialect"
   ];

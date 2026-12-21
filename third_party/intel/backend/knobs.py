@@ -92,6 +92,9 @@ class intel_knobs(base_knobs):
 
     dump_shader_info: env_bool = env_bool("TRITON_INTEL_ENABLE_IGC_SHADER_DUMP", False)
     gen_native_code: env_bool = env_bool("TRITON_XPU_GEN_NATIVE_CODE", False)
+    # Default for the `optimize_reduction_locality` option: split a row reduction of a DPAS tensor into an
+    # in-register step, a sub-group transpose and a cross-warp step (issue #9305). Off by default, since it wins
+    # for some attention kernels and loses for others.
     opt_reduction_locality: env_bool = env_bool("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", False)
     descriptor_block_io_relayout: env_bool = env_bool("TRITON_INTEL_DESCRIPTOR_BLOCK_IO_RELAYOUT", True)
     disable_igc_opt: env_bool = env_bool("TRITON_INTEL_DISABLE_IGC_OPT", False)

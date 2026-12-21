@@ -50,7 +50,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// COM: Same, with a runtime row stride.
+// COM: Same, with a runtime row stride, which MaterializeBlockPointer checked
+// COM: before the loop nest (`ttig.block_io_checked_pitch_dim`).
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
@@ -84,7 +85,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
       %off = arith.addi %rowb, %colb : tensor<64x32xi32, #dot0>
       %ptr0 = tt.addptr %base, %off : tensor<64x32x!tt.ptr<f16>, #dot0>, tensor<64x32xi32, #dot0>
       %res:2 = scf.for %k = %c0_i32 to %ktiles step %c1_i32 iter_args(%p = %ptr0, %acc = %zero) -> (tensor<64x32x!tt.ptr<f16>, #dot0>, tensor<64x32xf16, #dot0>) : i32 {
-        %ld = tt.load %p {ttig.block_io = "row_major"} : tensor<64x32x!tt.ptr<f16>, #dot0>
+        %ld = tt.load %p {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32} : tensor<64x32x!tt.ptr<f16>, #dot0>
         %acc2 = arith.addf %acc, %ld : tensor<64x32xf16, #dot0>
         %pn = tt.addptr %p, %cst32 : tensor<64x32x!tt.ptr<f16>, #dot0>, tensor<64x32xi32, #dot0>
         scf.yield %pn, %acc2 : tensor<64x32x!tt.ptr<f16>, #dot0>, tensor<64x32xf16, #dot0>

@@ -65,6 +65,8 @@ class XPUOptions:
     tile_barrier: bool = True
     # Opt-in (TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL when unset); a kernel option, so a triton.Config can autotune it.
     prefetch_cost_model: bool = False
+    # Opt-in (TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY when unset); a kernel option, so a triton.Config can autotune it.
+    optimize_reduction_locality: bool = False
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
     extern_libs: dict = None
     debug: bool = False
@@ -472,6 +474,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["in_loop_sink"] = knobs.intel.in_loop_sink
         if "prefetch_cost_model" not in args:
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
+        if "optimize_reduction_locality" not in args:
+            args["optimize_reduction_locality"] = knobs.intel.opt_reduction_locality
         if "tile_barrier" not in args:
             args["tile_barrier"] = knobs.intel.pipeline_tile_barrier
         options = XPUOptions(**args)
@@ -753,7 +757,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         passes.common.add_symbol_dce(pm)
         passes.common.add_sccp(pm)
         passes.common.add_canonicalizer(pm)
-        if knobs.intel.opt_reduction_locality:
+        if opt.optimize_reduction_locality:
             intel.passes.ttgpuir.add_optimize_reduction_locality(pm)
         intel.passes.arith.add_arith_emulate_unsupported_floats(pm, ["bf16"], "f32")
         if is_enabled(opt, "fpsan"):
