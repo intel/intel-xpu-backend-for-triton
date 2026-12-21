@@ -816,7 +816,8 @@ class _PitchVariant:
     their arguments satisfy the facts and the checked kernel otherwise. As for `_HostDescriptorVariants`, a variant
     that fails to compile or load is not retried, `warmup()` does not precompile it, consumers that load the
     kernel's binary themselves get the checked kernel, and the variant's compile bypasses
-    `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`. TRITON_INTEL_PITCH_VARIANT=0 disables it.
+    `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`. Opt-in: the `pitch_variant` kernel option, whose
+    default is TRITON_INTEL_PITCH_VARIANT.
     """
 
     def __init__(self, src, metadata, checks):
@@ -828,14 +829,14 @@ class _PitchVariant:
     @staticmethod
     def find(src, metadata):
         """`(arg_path, attr_path, min, max, multiple)` per recorded argument; [] if there is none, for
-        non-Triton/variant sources, under TRITON_KERNEL_OVERRIDE, or with TRITON_INTEL_PITCH_VARIANT=0."""
+        non-Triton/variant sources, under TRITON_KERNEL_OVERRIDE, or without the `pitch_variant` option."""
         recorded = getattr(metadata, "runtime_pitch_args", None)
         fn = getattr(src, "fn", None)
         if not recorded or fn is None or getattr(src, "ext", None) != "ttir":
             return []
         if getattr(src, "_intel_pitch_variant", False) or knobs.compilation.override:
             return []
-        if not getenv_bool("TRITON_INTEL_PITCH_VARIANT", True):
+        if not getattr(metadata, "pitch_variant", False):
             return []
         # The kernel's IR arguments, in launch order: a tensor descriptor takes several, constexprs take none. Only
         # an argument that is an integer in the signature is one the launch can check as it is.

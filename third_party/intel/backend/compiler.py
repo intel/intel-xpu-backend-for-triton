@@ -67,6 +67,9 @@ class XPUOptions:
     prefetch_cost_model: bool = False
     # Opt-in (TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY when unset); a kernel option, so a triton.Config can autotune it.
     optimize_reduction_locality: bool = False
+    # Opt-in (TRITON_INTEL_PITCH_VARIANT when unset); a kernel option, so a triton.Config can set it. The launcher
+    # reads it from the kernel's metadata (`_PitchVariant` in driver.py).
+    pitch_variant: bool = False
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
     extern_libs: dict = None
     debug: bool = False
@@ -476,6 +479,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
         if "optimize_reduction_locality" not in args:
             args["optimize_reduction_locality"] = knobs.intel.opt_reduction_locality
+        if "pitch_variant" not in args:
+            args["pitch_variant"] = knobs.intel.pitch_variant
         if "tile_barrier" not in args:
             args["tile_barrier"] = knobs.intel.pipeline_tile_barrier
         options = XPUOptions(**args)

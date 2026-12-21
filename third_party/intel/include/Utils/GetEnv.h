@@ -47,6 +47,8 @@ inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
     // autotune disk cache and the warm-up pool, which see only these env vars,
     // not resolved options.
     "TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY",
+    // The default of the `pitch_variant` option, listed for the same reason.
+    "TRITON_INTEL_PITCH_VARIANT",
     "TRITON_INTEL_PREDICATED_LOAD",
     "TRITON_INTEL_PREDICATED_STORE",
     "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP",
