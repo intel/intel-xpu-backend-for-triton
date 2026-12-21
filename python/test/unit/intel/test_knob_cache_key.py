@@ -83,11 +83,7 @@ INVALIDATING_RAW_ENV_VARS = (
     "TRITON_USE_SPIRV_BACKEND",
 )
 
-# Knobs reflected into the `XPUOptions` field named here. Their env vars are in
-# the set as well, for the caches that do not hash resolved options: the
-# autotune disk cache keys on `XPUBackend.hash()` and `str(config)`, and the
-# warm-up pool's IR path hands its workers the raw options and only the set's
-# env vars.
+# Knobs reflected into the `XPUOptions` field named here.
 KNOBS_REFLECTED_IN_OPTIONS = {
     "disable_optimize_load_masks": "optimize_load_masks",
     "dynamic_shared_memory": "dynamic_shared_memory",
