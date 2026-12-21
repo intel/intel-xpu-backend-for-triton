@@ -159,6 +159,7 @@ jobs:
         # Newer PyTorch drops torch.jit.script, so importing e.g.
         # transformers.models.deberta_v2 fails with AttributeError. Fall back to a
         # no-op decorator; PyTorch builds that still have torch.jit.script keep using it.
+        # Same approach as intel/torch-xpu-ops#6440 (.github/actions/linux-testenv/action.yml).
         if: ${{ inputs.suite == 'huggingface' || inputs.suite == 'torchbench' }}
         run: |
           site="$(cd /tmp && python -c 'import os, transformers; print(os.path.dirname(transformers.__file__))')"
@@ -206,6 +207,7 @@ jobs:
         run: |
           cd benchmark
           # Newer PyTorch drops torch.jit.interface (BERT_pytorch); fall back to a no-op decorator.
+          # Same approach as intel/torch-xpu-ops#6440 (.github/actions/linux-testenv/action.yml).
           grep -rlE '^\s*@torch\.jit\.interface\s*$' torchbenchmark | xargs -r sed -i -E \
             's/^(\s*)@torch\.jit\.interface\s*$/\1@getattr(torch.jit, "interface", lambda c: c)/'
           # torchbench pins its own transformers/timm; drop them so they don't
@@ -286,7 +288,8 @@ jobs:
 
           # Some models are still not compatible with numpy>2.0
           # Resolve ml_dtypes together with numpy: a numpy>=2 build of ml_dtypes (e.g. 0.7.0)
-          # fails to import under numpy 1.26 (dlrm imports it through onnx).
+          # fails to import under numpy 1.26 (dlrm imports it through onnx). torch-xpu-ops does the
+          # same in .github/actions/linux-testenv/action.yml (reinstalls ml_dtypes with "numpy<2").
           pip install --upgrade 'numpy==1.26.4' ml_dtypes
 
           # maml_omniglot batch.pt is a legacy torch file that PyTorch now rejects with
