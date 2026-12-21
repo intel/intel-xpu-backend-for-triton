@@ -1,1 +1,17 @@
-[]
+[
+  {
+    "issue_number": 6496,
+    "issue_title": "[Release/2.16][BMG] timm_models_accuracy_training_amp_bfloat16 fbnetv3_b fail_accuracy",
+    "labels": [],
+    "table_rows": [
+      [
+        "timm_models",
+        "amp_bf16",
+        "training",
+        "fbnetv3_b",
+        "fail_accuracy",
+        "intel/torch-xpu-ops#6496"
+      ]
+    ]
+  }
+]
