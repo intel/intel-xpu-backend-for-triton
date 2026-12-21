@@ -4,7 +4,6 @@ The fork defines these inside core's own package tree; PyTorch and the fork's us
 
 | name | used by |
 | --- | --- |
-| `triton.runtime.errors.IntelGPUError` | PyTorch Inductor (`triton_compat.py`, autotuner skips configs that raise it) |
 | `triton.language.extra.intel` (`libdevice`, ...) | PyTorch's Triton kernel tests, user kernels |
 | `triton.experimental.gluon.language.intel` (`IntelDPASLayout`) | Gluon kernels |
 | `triton.knobs.intel` | the fork's tests and users |
@@ -17,9 +16,7 @@ from the files in this package. `triton.backends.intel` is an alias of the backe
 Monkeypatches: injecting names into core modules is a monkeypatch; see #8313. The Gluon layout hook
 (`GluonOpBuilder.get_gluon_layout_from_tensor`, or core's converter registry when it has one) replaces the DPAS
 branch the fork adds to core's `layoutToGluon` (python/src/gluon_ir.cc). `triton.knobs.intel` is set by the
-backend itself (third_party/intel/backend/__init__.py), in both builds. `IntelGPUError` is the backend's
-(`errors.py`); its deprecated alias `triton.runtime.errors.IntelGPUError` is core's in tree (#8472) and set here
-out of tree, until PyTorch imports it from the backend.
+backend itself (third_party/intel/backend/__init__.py), in both builds.
 """
 from __future__ import annotations
 
@@ -102,13 +99,6 @@ def _backend_names(backend):
     sys.modules.setdefault("triton.backends.intel", backend)
 
 
-def _intel_gpu_error(backend_errors):
-    # Importing the backend from a core-errors callback can re-enter backend discovery during import triton.
-    errors = sys.modules["triton.runtime.errors"]
-    if not hasattr(errors, "IntelGPUError"):
-        errors.IntelGPUError = backend_errors.IntelGPUError
-
-
 def install() -> None:
     # Core first: when this package is imported before triton, `import triton` imports the backend, which must not
     # start from inside this function.
@@ -117,6 +107,5 @@ def install() -> None:
     if not any(isinstance(f, _AliasFinder) for f in sys.meta_path):
         sys.meta_path.insert(0, _AliasFinder())
     after_import("triton_intel.backend", _backend_names)
-    after_import("triton_intel.backend.errors", _intel_gpu_error)
     after_import("triton.language.extra", _language_extra)
     after_import("triton.experimental.gluon.language", _gluon_language)

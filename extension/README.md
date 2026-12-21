@@ -108,10 +108,9 @@ CI gates, in order:
 
 ### Compat aliases
 
-`_compat` provides the fork's public Python names on unmodified core (#8313): `triton.runtime.errors.IntelGPUError`
-(a deprecated alias, #8472), `triton.language.extra.intel`, `triton.experimental.gluon.language.intel`
-(`ttgl.intel`) and `triton.backends.intel`. The backend itself sets `triton.knobs.intel` in both builds, and FP
-fusion follows core's `knobs.language.*` defaults.
+`_compat` provides the fork's public Python names on unmodified core (#8313): `triton.language.extra.intel`,
+`triton.experimental.gluon.language.intel` (`ttgl.intel`) and `triton.backends.intel`. The backend itself sets
+`triton.knobs.intel` in both builds, and FP fusion follows core's `knobs.language.*` defaults.
 
 ### Temporary bridges
 
