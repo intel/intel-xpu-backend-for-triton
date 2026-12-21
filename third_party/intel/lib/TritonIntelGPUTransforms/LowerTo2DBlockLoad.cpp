@@ -752,17 +752,17 @@ private:
     LinearLayout llEncoding =
         cast<ttg::DistributedEncodingTrait>(encoding).toLinearLayout(
             tensorTy.getShape());
-    unsigned maxTileHeight = ttgi::getBlockIOLoadMaxTileHeight(op, tensorTy);
-    if (!ttgi::validate2DBlockLoadTile(
-            llEncoding, contiguousDim, elemSizeInBits, tensorTy,
-            oneMatrixPerLoadForBT, maskAxisInfo,
-            /*innerRowDimOnly=*/false, maxTileHeight)) {
+    if (!ttgi::validate2DBlockLoadTile(llEncoding, contiguousDim,
+                                       elemSizeInBits, tensorTy,
+                                       oneMatrixPerLoadForBT, maskAxisInfo)) {
       LDBG("Tile validation failed for load: " << *op);
       return;
     }
+    unsigned maxRowGrowthHeight =
+        ttgi::getBlockIOLoadMaxRowGrowthHeight(op, tensorTy);
     auto sizeInfo = ttgi::getBlockIOLoadTileSize(
         llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
-        oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxTileHeight);
+        oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxRowGrowthHeight);
     rowDim = sizeInfo.rowDim;
     colDim = sizeInfo.colDim;
     tileWidth = sizeInfo.tileWidth;
@@ -804,17 +804,16 @@ private:
            << "; falling back to masked load: " << *op);
       boundaryMask = std::nullopt;
       maskAxisInfo = axisInfoAnalysis.getAxisInfo(op.getMask());
-      if (!ttgi::validate2DBlockLoadTile(
-              llEncoding, contiguousDim, elemSizeInBits, tensorTy,
-              oneMatrixPerLoadForBT, maskAxisInfo,
-              /*innerRowDimOnly=*/false, maxTileHeight)) {
+      if (!ttgi::validate2DBlockLoadTile(llEncoding, contiguousDim,
+                                         elemSizeInBits, tensorTy,
+                                         oneMatrixPerLoadForBT, maskAxisInfo)) {
         LDBG("Tile validation failed for load (boundary-mask fallback): "
              << *op);
         return;
       }
       sizeInfo = ttgi::getBlockIOLoadTileSize(
           llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
-          oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxTileHeight);
+          oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxRowGrowthHeight);
       rowDim = sizeInfo.rowDim;
       colDim = sizeInfo.colDim;
       tileWidth = sizeInfo.tileWidth;

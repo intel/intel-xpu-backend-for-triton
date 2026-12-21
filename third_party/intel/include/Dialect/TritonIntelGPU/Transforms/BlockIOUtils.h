@@ -68,18 +68,22 @@ struct BlockIOTileSizeInfo {
 /// dimension is not fixed by the lanes, it is the dimension whose register
 /// bases give the tallest tile. \p innerRowDimOnly restricts that choice to the
 /// inner two dimensions, for descriptor loads, which can only tile those.
-/// A non-zero \p maxTileHeight stops a non-transposed tile from growing its
-/// rows from registers past that height (see getBlockIOLoadMaxTileHeight).
+/// A non-zero \p maxRowGrowthHeight stops a non-transposed tile from growing
+/// its rows from registers past that height (see
+/// getBlockIOLoadMaxRowGrowthHeight). It does not cap the tile height: rows
+/// from the lanes or from VNNI packing stay, and a transposed tile ignores it.
 BlockIOTileSizeInfo getBlockIOLoadTileSize(const LinearLayout &, unsigned,
                                            unsigned, AxisInfo *, bool,
                                            bool innerRowDimOnly = false,
-                                           unsigned maxTileHeight = 0);
+                                           unsigned maxRowGrowthHeight = 0);
 
-/// Return the `maxTileHeight` to size a 2D block load of \p type by, for the
-/// load \p op: the K depth of one DPAS instruction if \p type is a DPAS B
-/// operand and the module has `ttig.dot_b_load_one_k_step`, else 0 (the
-/// hardware limit). estimateLoadHWCost leaves it out (see there).
-unsigned getBlockIOLoadMaxTileHeight(Operation *op, RankedTensorType type);
+/// Return the `maxRowGrowthHeight` to size a 2D block load of \p type by, for
+/// the load \p op: the K depth of one DPAS instruction if \p type is a DPAS B
+/// operand and the module has `ttig.dot_b_load_one_k_step`, else 0 (no limit
+/// beyond the hardware's). It only changes how the tile is split into loads,
+/// never whether the load can use 2D block I/O, so the validity checks leave
+/// it out; estimateLoadHWCost does too (see there).
+unsigned getBlockIOLoadMaxRowGrowthHeight(Operation *op, RankedTensorType type);
 
 BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &, unsigned,
                                                unsigned, AxisInfo *,
@@ -119,14 +123,13 @@ bool check2DBlockAddressPayloadRestriction(unsigned packedElemSizeInBits,
 /// Validate that a load with the given encoding and element size can be
 /// lowered to 2D block I/O. Checks tile size, HW address restrictions,
 /// inner-dim constraints, and transpose shuffle mapping. Returns true if valid.
-/// \p innerRowDimOnly and \p maxTileHeight are as for getBlockIOLoadTileSize.
+/// \p innerRowDimOnly is as for getBlockIOLoadTileSize.
 bool validate2DBlockLoadTile(const LinearLayout &ll, unsigned memContiguousDim,
                              unsigned elemSizeInBits,
                              RankedTensorType tensorType,
                              bool oneMatrixPerLoadForBT = false,
                              AxisInfo *maskAxisInfo = nullptr,
-                             bool innerRowDimOnly = false,
-                             unsigned maxTileHeight = 0);
+                             bool innerRowDimOnly = false);
 
 /// Validate that a store with the given encoding and element size can be
 /// lowered to 2D block I/O, applying the constraints the store lowering
