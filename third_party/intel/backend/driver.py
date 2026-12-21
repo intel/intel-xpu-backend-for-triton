@@ -34,7 +34,7 @@ from .sycl_runtime import find_sycl_dpclang, find_sycl_icpx  # noqa: F401
 # there are no other ways to detect that the runtime environment has changed. For example, a shared
 # library has been updated as a result of updated dependencies.
 # See https://github.com/intel/intel-xpu-backend-for-triton/issues/3095.
-__CACHE_VERSION = "1"
+__CACHE_VERSION = "2"
 
 PyKernelArg = None
 ARG_CONSTEXPR = None
@@ -86,6 +86,9 @@ class CompilationHelper:
             ]
             library_dir += [os.path.join(torch_path, "../../lib")]
             self.libraries += ['torch']
+            if os.name == "nt":
+                # A DLL resolves all its imports at link time; the RECORD_FUNCTION scope needs c10 and torch_cpu.
+                self.libraries += ['torch_cpu', 'c10']
 
         self._library_dir = library_dir
         self._include_dir = include_dir
@@ -399,11 +402,12 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(src)
             extra_compiler_args = []
+            extra_linker_args = []
             if COMPILATION_HELPER.libsycl_dir:
                 if os.name == "nt":
-                    extra_compiler_args += ["/LIBPATH:" + dir for dir in COMPILATION_HELPER.libsycl_dir]
+                    extra_linker_args += ["/LIBPATH:" + dir for dir in COMPILATION_HELPER.libsycl_dir]
                 else:
-                    extra_compiler_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
+                    extra_linker_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
 
             if COMPILATION_HELPER.inject_pytorch_dep and name == "spirv_utils":
                 if os.name == "nt":
@@ -420,7 +424,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             try:
                 so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
                             COMPILATION_HELPER.libraries, ccflags=extra_compiler_args,
-                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
+                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler, ldflags=extra_linker_args)
             except RuntimeError as error:
                 if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
                     raise
@@ -519,6 +523,9 @@ class XPUUtils(object):
         return torch.xpu.current_stream().sycl_queue
 
     def _use_eventless_submit(self):
+        # Not on Windows yet: device_assert and device_print without the event (driver.c) are untested there.
+        if os.name == "nt":
+            return False
         import torch
         properties = torch.xpu.get_device_capability(torch.xpu.current_device())
         # Event-less submission only saves time on the Level Zero v2 adapter, whose platform name ends in "V2". On v1
