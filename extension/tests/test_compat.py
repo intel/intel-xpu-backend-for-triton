@@ -20,7 +20,7 @@ def test_alias_import_keeps_the_real_spec():
 
 
 def test_fork_names():
-    from triton.runtime.errors import IntelGPUError
+    from triton.backends.intel.errors import IntelGPUError
     from triton.language.extra.intel import libdevice
     import triton.knobs as knobs
     from triton.backends.intel import compiler
