@@ -1046,47 +1046,69 @@ class _HelperBuilt(Exception):
     pass
 
 
-def _helper_build(monkeypatch, name: str, inject_pytorch: bool, libraries: list[str]):
-    """The cache key and the libraries of a `compile_module_from_src` build, with `libraries` as the helper's."""
-    helper = CompilationHelper()
-    # The options `_compute_compilation_options_lazy` leaves without a SYCL install to build against.
-    helper.__dict__.update(library_dir=[], include_dir=[], libsycl_dir=[], use_sycl_compiler=False)
-    helper.libraries = libraries
-    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", helper)
+def _helper_build(monkeypatch, name: str, inject_pytorch: bool):
+    """The cache key of a `compile_module_from_src` build and what `_build` gets."""
     monkeypatch.setenv("INJECT_PYTORCH", str(inject_pytorch))
-    intel_driver.get_hasher_common.cache_clear()
     seen = {}
 
     def no_cache(key):
         seen["key"] = key
         return types.SimpleNamespace(get_file=lambda filename: None)
 
-    def build(name, src, srcdir, library_dirs, include_dirs, libraries, **kwargs):
-        seen["libraries"] = libraries
+    def build(name, src, srcdir, library_dirs, include_dirs, libraries, ccflags, **kwargs):
+        seen.update(library_dirs=library_dirs, include_dirs=include_dirs, libraries=libraries, ccflags=ccflags)
         raise _HelperBuilt
 
     monkeypatch.setattr(intel_driver, "get_cache_manager", no_cache)
     monkeypatch.setattr(intel_driver, "_build", build)
     with pytest.raises(_HelperBuilt):
         intel_driver.compile_module_from_src("int helper;\n", name)
-    return seen["key"], seen["libraries"]
+    return seen
+
+
+@pytest.fixture
+def compilation_helper(monkeypatch):
+    """A `COMPILATION_HELPER` that has not computed its options yet, and finds no SYCL."""
+    monkeypatch.setattr(intel_driver, "find_sycl", lambda include_dir: (include_dir, [], False))
+    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
+    intel_driver.get_hasher_common.cache_clear()
+    yield intel_driver.COMPILATION_HELPER
+    intel_driver.get_hasher_common.cache_clear()
 
 
 @pytest.mark.parametrize("name", ["spirv_probes_impl", "arch_utils", "extension_utils_impl", "proton_utils"])
-def test_only_spirv_utils_links_libtorch(monkeypatch, request, name):
+def test_only_spirv_utils_links_libtorch(monkeypatch, compilation_helper, name):
     """With `INJECT_PYTORCH=True` only `spirv_utils` links libtorch, and the key holds what a helper links.
 
     The SPIR-V probe worker could not load a probe library linked against libtorch, so every JIT probe failed
     (#9372). A build that linked other libraries, such as one cached before, must not be reused.
     """
-    request.addfinalizer(intel_driver.get_hasher_common.cache_clear)
-    base, with_torch = ["sycl", "ze_loader"], ["sycl", "ze_loader", "torch"]
+    with_torch = _helper_build(monkeypatch, "spirv_utils", True)
+    helper = _helper_build(monkeypatch, name, True)
+    assert with_torch["libraries"] == helper["libraries"] + ["torch"]
+    assert "torch" not in helper["libraries"]
+    assert _helper_build(monkeypatch, name, False) == helper
+    compilation_helper.libraries = compilation_helper.libraries + ["extra"]
+    assert _helper_build(monkeypatch, name, False)["key"] != helper["key"]
 
-    assert _helper_build(monkeypatch, "spirv_utils", True, with_torch)[1] == with_torch
-    key, libraries = _helper_build(monkeypatch, name, True, with_torch)
-    assert libraries == base
-    assert _helper_build(monkeypatch, name, False, base) == (key, base)
-    assert _helper_build(monkeypatch, name, False, base + ["extra"])[0] != key
+
+def test_inject_pytorch_set_after_another_helper_was_built(monkeypatch, compilation_helper):
+    """`spirv_utils` gets torch's headers and libtorch if `INJECT_PYTORCH` is set after the first helper is loaded.
+
+    `triton_kernels_benchmark` sets it when imported, which can come after the target was queried. The build must be
+    the one of a process that had it set from the start, and not the one without the profiler scope.
+    """
+    _helper_build(monkeypatch, "arch_utils", False)
+    plain = _helper_build(monkeypatch, "spirv_utils", False)
+    late = _helper_build(monkeypatch, "spirv_utils", True)
+    assert any(os.path.isfile(os.path.join(path, "ATen", "record_function.h")) for path in late["include_dirs"])
+    assert any("INJECT_PYTORCH" in flag for flag in late["ccflags"])
+    assert "torch" in late["libraries"] and len(late["library_dirs"]) == len(plain["library_dirs"]) + 1
+    assert late["key"] != plain["key"]
+    assert _helper_build(monkeypatch, "spirv_utils", False) == plain
+
+    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
+    assert _helper_build(monkeypatch, "spirv_utils", True) == late
 
 
 def test_probed_options_unchanged_by_inject_pytorch(device, tmp_path):
