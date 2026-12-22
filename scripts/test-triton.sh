@@ -1630,6 +1630,23 @@ run_triton_kernels_tests() {
     # FIXME: reconsider in the future
     max_procs=${PYTEST_MAX_PROCESSES:-4}
   fi
+  # A770 #8674 investigation. Warm only the 39 FP32 cases in batch 00.
+  # Each pytest invocation gets its own XPU worker, selection and report.
+  local batches="$SCRIPTS_DIR/8674-a770-test-op"
+  if [[ "$TRITON_TEST_SELECTFILE" == "$batches/batch-00.txt" ]]; then
+    local confirm batch name
+    confirm=$(mktemp -d)
+    # Check reproducibility with different groups and different positions in the worker.
+    cat "$batches"/batch-*.txt | split -n r/17 -d --additional-suffix=.txt - "$confirm/recheck-"
+    for batch in "$batches"/batch-*.txt "$confirm"/recheck-*.txt; do
+      name=$(basename "$batch" .txt)
+      echo "Running $name in a fresh process ($(wc -l < "$batch") cases)"
+      TRITON_TEST_SELECTFILE="$batch" TRITON_TEST_SUITE="triton_kernels_$name" \
+        pytest -s --tb=short -vvv -n 1 --device xpu --select-fail-on-missing tests/test_matmul.py::test_op
+    done
+    return
+  fi
+
   # skipping mxfp, they are part of mxfp_tests suite
   TRITON_TEST_SUITE=triton_kernels \
     run_pytest_command -vvv -n $max_procs --device xpu tests -k 'not test_mxfp'
