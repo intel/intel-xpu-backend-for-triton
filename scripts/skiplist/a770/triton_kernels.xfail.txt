@@ -47,7 +47,5 @@ python/triton_kernels/tests/test_matmul.py::test_persistent_matmul_scale_bias_ro
 # rowidxs path requires CUDA
 python/triton_kernels/tests/test_reduce.py::test_unpadded_batch_size_rowidxs_subtile
 
-# Platform limit on A770: no fp64 support, and shared memory over the hardware limit
-# test_op: PyTorch ops in the data generation of triton_kernels/testing.py need the fp64 aspect;
-# the float32 x float32 ids get past it and exceed the shared memory instead (73728 and 131072 > 65536)
-python/triton_kernels/tests/test_matmul.py::test_op
+# Platform limit on A770: unpadded FP32 matmul needs 73728 or 131072 bytes of shared memory (limit 65536).
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-(16|128)-1024-1000-2048-ragged-float32-float32-"]@regexp
