@@ -329,7 +329,7 @@ def _igc_files_identity(maps: str = '/proc/self/maps') -> bytes:
     """The IGC files `maps` lists, each with its size and modification time; empty if it lists none."""
     from .sycl_runtime import mapped_files  # deferred, like the other imports from the package
     found = []
-    for path in sorted({os.path.realpath(p) for p in mapped_files(maps) or () if p.startswith('/')}):
+    for path in sorted({os.path.realpath(p) for p in mapped_files(maps) if p.startswith('/')}):
         if not os.path.basename(path).startswith(_IGC_FILES):
             continue
         try:
@@ -337,7 +337,7 @@ def _igc_files_identity(maps: str = '/proc/self/maps') -> bytes:
             found.append(f'{path} {stat.st_size} {stat.st_mtime_ns}')
         except OSError:  # replaced since it was mapped: the path then ends with " (deleted)"
             found.append(path)
-    return '\n'.join(found).encode()
+    return os.fsencode('\n'.join(found))  # `mapped_files` gives `os.fsdecode` names
 
 
 def _igc_identity() -> bytes:
@@ -396,8 +396,8 @@ def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: 
 def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes, compute) -> bool:
     """Memoize a JIT probe result on disk, so a warm process doesn't re-spawn the probe subprocesses.
 
-    The result depends only on the driver build, the device and the probe module, which form the key. Without a
-    `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
+    The result depends only on the driver build, the IGC it loads, the device and the probe module, which form the
+    key. Without a `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
     `(result, definitive)`; only definitive results (a verdict, or a probe that ended two helpers in a row) are
     persisted, so a one-off failure can't permanently disable a feature.
     """

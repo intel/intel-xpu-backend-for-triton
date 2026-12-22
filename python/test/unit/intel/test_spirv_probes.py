@@ -281,6 +281,7 @@ def test_disk_cache_key_covers_igc(monkeypatch):
     assert os.path.basename(spirv_probes._disk_cache_path(ROLLING, 1, b"spv")) == key
 
 
+@pytest.mark.skipif(os.name == "nt", reason="reads Linux paths and /proc/self/maps")
 def test_igc_files_identity_names_each_mapped_igc_file(tmp_path):
     igc, fcl, sycl = (tmp_path / name for name in ("libigc.so.2.45.0+1", "libigdfcl.so.2.45.0+1", "libsycl.so.9"))
     for library in (igc, fcl, sycl):
@@ -302,15 +303,19 @@ def test_igc_files_identity_names_each_mapped_igc_file(tmp_path):
     gone = f"{os.path.realpath(tmp_path)}/libigc.so.2.30.0+2 (deleted)"
     assert identity(gone) == gone
     assert identity(sycl) == ""
+    # A path need not be valid UTF-8.
+    maps.write_bytes(b"7f00-7f01 r-xp 00000000 08:01 1    /no_such_dir/\xff/libigc.so.2\n")
+    assert spirv_probes._igc_files_identity(str(maps)) == b"/no_such_dir/\xff/libigc.so.2"
     assert spirv_probes._igc_files_identity(str(tmp_path / "no_maps")) == b""
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the graphics driver package carries IGC on Windows")
-def test_igc_identity_names_the_igc_the_driver_loaded(device):
+def test_igc_identity_names_the_igc_the_driver_loaded(monkeypatch, device):
     import torch
 
     torch.zeros(1, device=device)  # the driver is initialized, as before any probe
-    paths = [line.split(" ")[0] for line in spirv_probes._igc_files_identity().decode().splitlines()]
+    monkeypatch.setattr(spirv_probes, "_igc_identity_found", b"")  # what the key gets, not an earlier answer
+    paths = [line.split(" ")[0] for line in os.fsdecode(spirv_probes._igc_identity()).splitlines()]
     assert any(os.path.basename(path).startswith("libigc.so.") for path in paths), paths
     assert all(os.path.isfile(path) for path in paths), paths
 

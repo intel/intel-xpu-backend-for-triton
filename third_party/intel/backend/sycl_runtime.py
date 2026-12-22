@@ -274,8 +274,8 @@ def _windows_module_path(name: str) -> str | None:
     return path.value if 0 < length < len(path) else None
 
 
-def mapped_files(maps: str = "/proc/self/maps") -> set[str] | None:
-    """The files this process has mapped on Linux, as `maps` lists them; None if it cannot be read."""
+def mapped_files(maps: str) -> set[str]:
+    """The files that `maps`, a Linux `/proc/<pid>/maps`, lists; empty if it cannot be read."""
     try:
         # Read as bytes: a file name is any bytes, e.g. Latin-1, and `os.fsdecode` keeps it one that opens.
         with open(maps, "rb") as mappings:
@@ -286,7 +286,7 @@ def mapped_files(maps: str = "/proc/self/maps") -> set[str] | None:
                 if len(fields) == 6
             }
     except OSError:
-        return None
+        return set()
 
 
 def _loaded_sycl_runtime(runtime: str, maps: str = "/proc/self/maps") -> str | None:
@@ -301,11 +301,9 @@ def _loaded_sycl_runtime(runtime: str, maps: str = "/proc/self/maps") -> str | N
     """
     if _WINDOWS:
         return _windows_module_path(runtime)
-    if (paths := mapped_files(maps)) is None:
-        return None
     found = {
         os.path.realpath(path)
-        for path in paths
+        for path in mapped_files(maps)
         if _LINUX_SYCL_RUNTIME.fullmatch(os.path.basename(path)) and _soname(path) == runtime
     }
     return found.pop() if len(found) == 1 else None
