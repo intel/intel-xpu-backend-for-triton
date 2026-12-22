@@ -1,1 +1,52 @@
-python/triton_kernels/tests/test_matmul.py::test_op
+# test_op id fields: num_warps-is_persistent-do_gamma-do_gather-do_scatter-inner_expt_opt-block_m-m-n-k-mode-act-weight-
+# out-n_slices-split_k-a_hbm_swizzling-b_hbm_swizzling-c_hbm_swizzling-shuffle_mxfp4_w_layout-epilogue_subtile-
+# a_transpose-b_transpose-c_transpose-colmajor_mxfp_weight-swiglu_opts; "None-False-" means not persistent. Every line
+# below matches only failing ids, from a lists-off run of all 8544 ids; the other ids pass or xfail in the test body.
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9381
+# test_op: kernels with bf16 data make the process exit with status 10 (IGC disables the bf16 extensions on MTL)
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-(None|pad_a)-.*-ragged-mxfloat8_e4m3fn-.*-bfloat16-\w+-\w+-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-(None|pad_b)-.*-ragged-float8_e5m2-mxfloat4_e2m1-.*-1-\w+-\w+-\w+-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-.*-1024-1024-1024-batched-(float8_e5m2|mxfloat8_e4m3fn)-\w+-\w+-\w+-\w+-\w+-\w+-\w+-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-.*-mxfloat8_e4m3fn-.*-1-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-64-256-32-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-16-.*-bfloat16-bfloat16-10-\w+-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-16-720-576-768-.*-bfloat16-.*-1-.*-None$"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-16-768-512-1024-.*-bfloat16-mxfloat4_e2m1-.*-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-pad_b-.*-ragged-(bfloat16|float8_e5m2)-mxfloat8_e4m3fn-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-False-None-16-.*-bfloat16-None-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-None-.*-bfloat16-None-.*-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-None-16-.*-batched-.*-bfloat16-None-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-ragged-.*-bfloat16-None-.*-1-"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9382
+# test_op: no DPAS on MTL: the FMA path exceeds the PTSS limit (block_m=128)
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-(None|pad_a)-128-.*-ragged-mxfloat4_e2m1-\w+-\w+-\w+-\w+-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-(pad_a|pad_b)-128-.*-float32-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-128-(300|320)-400-400-.*-(float8_e4m3fn|float8_e5m2)-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-128-727-577-859-ragged-.*-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-128-768-512-1024-ragged-.*-(float16|float8_e5m2)-.*-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-False-None-128-.*-(float16|float8_e5m2)-.*-5-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-False-None-128-.*-batched-mxfloat4_e2m1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-.*-batched-mxfloat4_e2m1-bfloat16-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-.*-float8_e4m3fn-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-320-400-400-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-64-128-96-batched-mxfloat4_e2m1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-727-577-859-batched-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-768-512-1024-batched-.*-(float16|float8_e5m2)-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-True-\w+-\w+-128-.*-batched-mxfloat4_e2m1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-False-None-128-.*-bfloat16-.*-5-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-None-128-.*-batched-bfloat16-.*-5-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-None-128-.*-batched-mxfloat4_e2m1-"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9391
+# test_op: fp8 x fp8 with an fp8 output gives wrong results (block_m=16)
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-16-(300|320)-400-400-.*-(float8_e4m3fn|float8_e5m2)-\w+-\w+-\w+-\w+-\w+-\w+-\w+-\w+-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-16-768-512-1024-ragged-float8_e5m2-.*-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-16-768-512-1024-.*-float8_e5m2-.*-1-"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9382
+# test_op: no DPAS on MTL: IGC runs out of host memory building the fully unrolled FMA kernel, and the process is
+# killed in load_binary (mxfp4 operands, block_m=128)
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-.*-plain-mxfloat4_e2m1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-True-False-True-.*-128-1024-1024-1024-.*-mxfloat4_e2m1-float16-"]@regexp
