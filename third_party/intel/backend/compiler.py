@@ -145,6 +145,7 @@ GRF_MODE_BUILD_FLAGS = {
 }
 
 SPILL_SIZE_RE = re.compile(r'spill_size\s*[:=]\s*(\d+)')
+GRF_COUNT_RE = re.compile(r'grf_count\s*[:=]\s*(\d+)')
 PTSS_OVERFLOW_RE = re.compile(
     r'total scratch space.*?(\d+)\s*bytes.*?max permitted PTSS\s*(\d+)\s*bytes'
     r'|scratch space exceeds.*?limit'
@@ -179,6 +180,14 @@ def extract_spill_size_from_zebin(file):
         if match is not None:
             return int(match.group(1))
     return 0
+
+
+def extract_grf_count_from_zebin(file) -> int:
+    """GRF count IGC compiled the kernel with, or 0 if the zebin does not say."""
+    with open(file, 'rb') as f:
+        zeinfo = ELFFile(f).get_section_by_name(".ze_info")
+        match = GRF_COUNT_RE.search(zeinfo.data().decode('utf-8')) if zeinfo is not None else None
+    return int(match.group(1)) if match is not None else 0
 
 
 # The explicit `grf_mode` register counts each `device_arch` accepts besides 'default' and 'auto'; the largest is
@@ -988,6 +997,13 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                     if options.grf_mode == "default":
                         spill_size = extract_spill_size_from_zebin(fbin)
                         if accepts_default_grf(spill_size, options.is_lts):
+                            break
+                        # IGC can pick the retry's GRF mode by itself (512 on CRI, issue #9377). The rebuild would
+                        # only repeat this build, so skip it and report the flags it would have settled on.
+                        if extract_grf_count_from_zebin(fbin) == int(metadata['max_grf_mode']):
+                            metadata["zebin_build_flags"] = " ".join(flags for flags in (build_flags,
+                                                                                         retry_grf_mode_list[-1])
+                                                                     if flags)
                             break
                 except (subprocess.CalledProcessError, IntelGPUError) as e:
                     # If GRF mode was not last yet, retry with different GRF mode

@@ -398,6 +398,17 @@ private:
 // where 256 comes from.
 constexpr int64_t kRebuildSpillBytesPerThread = 256;
 
+// Logs the spill the rebuild gate acted on, and what it decided.
+static void logSpillGate(const std::string &kernelName, const char *decision,
+                         const char *grfMode, const Spills &spills) {
+  std::cout << "(I): Detected spills for \"" << kernelName << "\", " << decision
+            << " large GRF mode (" << grfMode << ", spill " << spills.getBytes()
+            << " B/hardware-thread = " << spills.slotsPerLane()
+            << " dword-equivalents/lane at SIMD" << spills.getSubgroupSize()
+            << ", rebuild at " << kRebuildSpillBytesPerThread
+            << " B/hardware-thread)" << std::endl;
+}
+
 // Converts a spill count to the `Py_BuildValue("i")` domain, saturating rather
 // than wrapping. Only the unknown-width byte passthrough can approach the
 // bound. Positive values only -- the -1 error sentinel must survive intact, so
@@ -662,9 +673,23 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   // Rebuild once spilling reaches `kRebuildSpillBytesPerThread`. Mirrors
   // `accepts_default_grf` in compiler.py, except that compiler.py rebuilds on
   // any spill for LTS drivers: `load_binary` has no `is_lts` input.
-  if (canRetryWithLargeGRF &&
-      (firstBuildFailed ||
-       n_spills.getBytes() >= kRebuildSpillBytesPerThread)) {
+  bool needsRebuild =
+      canRetryWithLargeGRF &&
+      (firstBuildFailed || n_spills.getBytes() >= kRebuildSpillBytesPerThread);
+  if (needsRebuild && !firstBuildFailed) {
+    // IGC can pick the retry's GRF mode by itself (512 on CRI, issue #9377).
+    // The rebuild would only repeat this build, so skip it and report the flags
+    // it would have settled on.
+    BuildFlags large_grf_flags = build_flags;
+    large_grf_flags.addGRFSizeFlag(resolvedMaxGRFMode);
+    if (compiledGRFCount(l0_kernel, 0) == large_grf_flags.n_regs()) {
+      if (debugEnabled)
+        logSpillGate(kernel_name, "already at", resolvedMaxGRFMode, n_spills);
+      build_flags = large_grf_flags;
+      needsRebuild = false;
+    }
+  }
+  if (needsRebuild) {
     PyObject *orig_type = nullptr, *orig_value = nullptr, *orig_tb = nullptr;
     // Save the original error before clearing it for the retry attempt.
     if (firstBuildFailed)
@@ -682,14 +707,8 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
                   << "\", retrying with large GRF mode (" << resolvedMaxGRFMode
                   << ")" << std::endl;
       else
-        std::cout << "(I): Detected spills for \"" << kernel_name
-                  << "\", retrying with large GRF mode (" << resolvedMaxGRFMode
-                  << ", spill " << n_spills.getBytes()
-                  << " B/hardware-thread = " << n_spills.slotsPerLane()
-                  << " dword-equivalents/lane at SIMD"
-                  << n_spills.getSubgroupSize() << ", rebuild at "
-                  << kRebuildSpillBytesPerThread << " B/hardware-thread)"
-                  << std::endl;
+        logSpillGate(kernel_name, "retrying with", resolvedMaxGRFMode,
+                     n_spills);
     }
 
     build_flags.addGRFSizeFlag(resolvedMaxGRFMode);
