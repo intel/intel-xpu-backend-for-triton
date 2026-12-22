@@ -17,10 +17,10 @@ from torch.overrides import TorchFunctionMode
 import triton
 
 # `fresh_knobs` deletes TRITON_XPU_GEN_NATIVE_CODE for the duration of any test that
-# uses it, but warmup's compile runs in a separate pool-worker process that never sees
-# that deletion -- flipping `generate_native_code`, and therefore the compile hash,
-# between warmup and the real run. Snapshot the ambient value before any test can
-# delete it, so `pytest_runtest_call` below can restore it for `enable_warmup` tests.
+# uses it. Snapshot the ambient value before any test can delete it, so
+# `pytest_runtest_call` below can restore it for `enable_warmup` tests: they then
+# compile with the ambient value in warm-up and in the real run alike (setting the
+# knob also sets the env var, which the warm-up pool sends with each task).
 _AMBIENT_GEN_NATIVE_CODE = triton.knobs.intel.gen_native_code
 _NO_OVERRIDE = object()
 
