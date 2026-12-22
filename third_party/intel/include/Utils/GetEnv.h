@@ -43,10 +43,6 @@ inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
     "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS",
     "TRITON_INTEL_ENABLE_IGC_SHADER_DUMP",
     "TRITON_INTEL_FAST_MATH",
-    // The default of the `optimize_reduction_locality` option. Listed for the
-    // autotune disk cache and the warm-up pool, which see only these env vars,
-    // not resolved options.
-    "TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY",
     "TRITON_INTEL_PREDICATED_LOAD",
     "TRITON_INTEL_PREDICATED_STORE",
     "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP",
@@ -60,6 +56,22 @@ inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
     "TRITON_INTEL_DISABLE_STORE_L1_WRITE_BACK",
     "TRITON_INTEL_ONE_MATRIX_PER_LOAD_BT",
     "TRITON_USE_SPIRV_BACKEND",
+    // Env vars that feed `XPUOptions` fields (KNOBS_REFLECTED_IN_OPTIONS in
+    // python/test/unit/intel/test_knob_cache_key.py). The compile cache hashes
+    // the resolved field; these are listed for the autotune disk cache and the
+    // warm-up pool's IR path, which see only these env vars, not resolved
+    // options.
+    "TRITON_INTEL_DISABLE_OPTIMIZE_LOAD_MASKS",
+    "TRITON_INTEL_DYNAMIC_SHARED_MEMORY",
+    "TRITON_INTEL_ENABLE_CODE_SINKING",
+    "TRITON_INTEL_ENABLE_DPAS_FOR_WARP_SIZE_32",
+    "TRITON_INTEL_ENABLE_LOOP_DISTRIBUTION",
+    "TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL",
+    "TRITON_INTEL_IN_LOOP_SINK",
+    "TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY",
+    "TRITON_INTEL_PIPELINE_TILE_BARRIER",
+    "TRITON_LIBDEVICE_PATH",
+    "TRITON_XPU_GEN_NATIVE_CODE",
     // clang-format on
 };
 
