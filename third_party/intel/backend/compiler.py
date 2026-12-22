@@ -7,8 +7,8 @@ from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext,
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
-from .spirv_probes import (accepts_long_vector, accepts_maximum_registers, accepts_subgroup_bitcast_shuffle,
-                           probe_target_capabilities)
+from .spirv_probes import (PROBED_CAPABILITIES, accepts_long_vector, accepts_maximum_registers,
+                           accepts_subgroup_bitcast_shuffle, probe_target_capabilities)
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import OutOfResources
@@ -89,6 +89,13 @@ class XPUOptions:
     allow_long_vector: bool = True
     allow_maximum_registers: bool = True
     allow_subgroup_bitcast_shuffle: bool = False
+    # The `PROBED_CAPABILITIES` for this kernel, set in `parse_options`.
+    has_16bit_atomics: bool = False
+    has_subgroup_scaled_matrix_multiply_accumulate: bool = False
+    has_subgroup_matrix_multiply_accumulate_bfloat8: bool = False
+    has_f8_conversions: bool = False
+    has_f4_conversions: bool = False
+    has_256b_prefetch: bool = False
     # Largest GRF mode the backend's automatic escalation will ever select
     # for this target, from `properties['max_grf_mode']` (see `GRF_MODES`).
     max_grf_mode: str = "256"
@@ -324,8 +331,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         dev_prop = {}
 
         # Capabilities the target doesn't report are probed against whichever side consumes the SPIR-V: `ocloc` when
-        # AOT compilation is requested via knobs, otherwise the driver's JIT. (A per-kernel `generate_native_code`
-        # option isn't known at this point.)
+        # AOT compilation is requested via knobs, otherwise the driver's JIT. For a kernel whose own
+        # `generate_native_code` option is on, `parse_options` takes `ocloc`'s verdicts from the same per-process memo.
         native = bool(knobs.intel.gen_native_code or knobs.intel.dump_shader_info)
         is_lts = self.is_lts(tgt_prop.get('driver_version'))
         probed = tgt_prop | probe_target_capabilities(tgt_prop, self.device_arch, native, is_lts)
@@ -467,6 +474,14 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                          if ocloc_version else self.properties['jit_has_spirv_2d_block_io'])
         options.has_bf16_fpext = (has_bf16_fpext(ocloc_version)
                                   if ocloc_version else self.properties['jit_has_bf16_fpext'])
+        # `parse_target` probed these against the side the knobs name. `ocloc` builds a native-code kernel even with
+        # the knobs off, so ask it for the ones the target doesn't report, by the same rules. Completed verdicts are
+        # memoized per process; a probe that raised runs again for the next kernel.
+        capabilities = {name: self.properties[name] for name in PROBED_CAPABILITIES}
+        if native and not (knobs.intel.gen_native_code or knobs.intel.dump_shader_info):
+            capabilities |= probe_target_capabilities(self.target.arch, self.device_arch, True, options.is_lts)
+        for name, value in capabilities.items():
+            setattr(options, name, value)
         return options
 
     @staticmethod
@@ -570,7 +585,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
     def annotate_module(cls, module_opts, properties, opt):
         # Annotate module with information required by subsequent transformations.
         module_opts.min_sg_size = min(properties["sub_group_sizes"])
-        module_opts.support_16bit_atomics = properties["has_16bit_atomics"]
+        module_opts.support_16bit_atomics = opt.has_16bit_atomics
         module_opts.support_sigmoid = properties["has_sigmoid"]
         module_opts.support_2d_block_io = properties["has_2d_block_io"]
         module_opts.support_bfloat16_arithmetic = properties["has_bfloat16_arithmetic"]
@@ -578,16 +593,16 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         module_opts.support_predicated_io = properties["has_predicated_io"]
         module_opts.support_subgroup_bitcast_shuffle = opt.allow_subgroup_bitcast_shuffle
         module_opts.support_subgroup_matrix_multiply_accumulate = properties["has_subgroup_matrix_multiply_accumulate"]
-        module_opts.support_subgroup_scaled_matrix_multiply_accumulate = properties[
-            "has_subgroup_scaled_matrix_multiply_accumulate"]
+        module_opts.support_subgroup_scaled_matrix_multiply_accumulate = (
+            opt.has_subgroup_scaled_matrix_multiply_accumulate)
         module_opts.support_subgroup_scaled_matrix_multiply_accumulate_fp4 = properties[
             "has_subgroup_scaled_matrix_multiply_accumulate_fp4"]
-        module_opts.support_f4_conversion = properties["has_f4_conversions"]
-        module_opts.support_f8_conversion = properties["has_f8_conversions"]
-        module_opts.support_256b_prefetch = properties["has_256b_prefetch"]
+        module_opts.support_f4_conversion = opt.has_f4_conversions
+        module_opts.support_f8_conversion = opt.has_f8_conversions
+        module_opts.support_256b_prefetch = opt.has_256b_prefetch
         module_opts.support_256b_load_store = properties["has_256b_load_store"]
-        module_opts.support_subgroup_matrix_multiply_accumulate_bf8 = properties[
-            "has_subgroup_matrix_multiply_accumulate_bfloat8"]
+        module_opts.support_subgroup_matrix_multiply_accumulate_bf8 = (
+            opt.has_subgroup_matrix_multiply_accumulate_bfloat8)
         module_opts.support_rounded_divide_sqrt = properties["has_rounded_divide_sqrt"]
         module_opts.threads_per_warp = opt.warp_size
         module_opts.sub_32_dpas = opt.sub_32_dpas

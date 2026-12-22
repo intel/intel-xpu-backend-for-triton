@@ -393,6 +393,9 @@ _TARGET_JIT_PROBES: dict[str, bytes | str] = {
     'has_f4_conversions': _F4_CONVERSIONS_IR,
     'has_256b_prefetch': _PREFETCH_256B_IR,
 }
+# The target capabilities `probe_target_capabilities` can probe. Kernels read them from their options, since a
+# `generate_native_code` kernel may be built by another compiler than the one `parse_target` asked.
+PROBED_CAPABILITIES = tuple(_TARGET_JIT_PROBES)
 # Baseline `parse_options` JIT probes warmed alongside target probes so a cold process spawns one worker total.
 _OPTION_JIT_PROBES: tuple[bytes, ...] = (
     _LONG_VECTOR_PROBE_SPV,
@@ -566,8 +569,8 @@ def probe_target_capabilities(tgt_prop: dict, device_arch: str, native: bool, is
     }
     # IGC builds a 256B prefetch even for parts without it unless it checks the block shape against the platform,
     # which its SPIR-V 2D block builtin resolver does. Kernels use that resolver on the same drivers
-    # (`has_spirv_2d_block_io`), so only those are probed, and only for the JIT; with the AOT knobs on, the target's
-    # value is kept.
+    # (`has_spirv_2d_block_io`), so only those are probed, and only for the JIT; for `ocloc`, the target's value is
+    # kept.
     if not native and has_spirv_2d_block_io(driver_version):
         probes['has_256b_prefetch'] = accepts_256b_prefetch
     memo_key = (native, device_arch, device_id, driver_version)
