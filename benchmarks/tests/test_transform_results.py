@@ -210,8 +210,11 @@ fp32,5.0,4.0,6.0,120.0,2026-10-02 10:00:00.000000,1
     assert set(e2e_df["comment"]) == {"upstream=3.9.0+gitaf075062"}
 
 
-def test_build_report_runs_as_standalone_script():
+def test_build_report_runs_as_standalone_script(tmp_path):
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    (stale / "transform_results.py").write_text("# older wheel without resolve_compiler\n", encoding="utf-8")
     script = BENCHMARKS_DIR / "triton_kernels_benchmark" / "build_report.py"
     proc = subprocess.run([sys.executable, str(script), "--help"], check=False, capture_output=True, text=True,
-                          env={"PATH": ""})
+                          env={"PATH": "", "PYTHONPATH": str(stale)})
     assert proc.returncode == 0, proc.stderr
