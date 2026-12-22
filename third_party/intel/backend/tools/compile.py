@@ -158,6 +158,10 @@ def compile_kernel(args: CompileArgs):
         "num_warps": args.num_warps, "num_stages": args.num_stages, "threads_per_warp": args.threads_per_warp,
         "grf_mode": args.grf_mode, "generate_native_code": args.generate_native_code
     }
+    if not args.generate_native_code:
+        # The driver of the machine that runs a SPIR-V stub builds it, and its IGC may be older than the one probed
+        # here. An IGC that does not know this option's build flag crashes on it.
+        kwargs["ra_block_local_scan"] = False
     options = backend.parse_options(kwargs)
     ccinfo = triton.compile(src, target=target, options=options.__dict__)
     args.threads_per_warp = ccinfo.metadata.threads_per_warp

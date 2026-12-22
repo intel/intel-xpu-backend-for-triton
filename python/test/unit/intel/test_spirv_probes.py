@@ -21,6 +21,7 @@ import triton.backends.intel.compiler as compiler
 import triton.backends.intel.spirv_probes as spirv_probes
 from triton.backends.compiler import GPUTarget
 from triton.backends.intel.driver import is_lts
+from triton.runtime import driver
 
 LTS, ROLLING = "1.3.30049+10", "1.6.35096+9"
 SHAPE_CHECKED = "1.13.39122"  # IGC 2.38: checks 2D block shapes against the platform
@@ -242,7 +243,7 @@ def test_target_probe_memo_key_separates_native_arch_device_driver(monkeypatch):
 
 def test_builds_memo_skips_disk_reads_on_repeat(monkeypatch):
     monkeypatch.setattr(spirv_probes, "_llvm_ir_to_spirv", lambda ir: b"fake_spv")
-    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags="": (True, True))
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags: (True, True))
     assert spirv_probes.accepts_bf8_dpas(False, "no_such_chip", 7, ROLLING) is True
     # A repeat call must hit the in-process memo without calling `_disk_cached`.
     monkeypatch.setattr(spirv_probes, "_disk_cached", _no_call)
@@ -251,8 +252,7 @@ def test_builds_memo_skips_disk_reads_on_repeat(monkeypatch):
 
 def test_ir_probe_cache_follows_the_translated_module(monkeypatch):
     probed = []
-    monkeypatch.setattr(spirv_probes, "_run_probe_worker",
-                        lambda dev, spv, flags="": probed.append(spv) or (True, True))
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags: probed.append(spv) or (True, True))
     for module in (b"translator A", b"translator B"):
         _clear_all_probe_caches()
         monkeypatch.setattr(spirv_probes, "_llvm_ir_to_spirv", lambda ir, module=module: module)
@@ -537,9 +537,9 @@ def test_jit_probe_keeps_one_result_per_build_flags(monkeypatch):
     # One module probed with and without flags gets two verdicts, in memory and on disk.
     batches = []
 
-    def fake_batch(device_id, probes_spv, build_flags=None):
+    def fake_batch(device_id, probes_spv, build_flags):
         batches.append(build_flags)
-        return [(flags == "", True) for flags in (build_flags or ("", ) * len(probes_spv))]
+        return [(flags == "", True) for flags in build_flags]
 
     monkeypatch.setattr(spirv_probes, "_run_probe_worker_batch", fake_batch)
     assert spirv_probes._jit_accepts(7, ROLLING, b"spv") is True
@@ -554,7 +554,7 @@ def test_jit_probe_keeps_one_result_per_build_flags(monkeypatch):
 def test_warmed_flag_probe_is_answered_from_memory(monkeypatch):
     # Without a driver version nothing reaches the disk, so only the warmed memo can answer.
     monkeypatch.setattr(spirv_probes, "_run_probe_worker_batch",
-                        lambda device_id, probes_spv, build_flags=None: [(True, False)] * len(probes_spv))
+                        lambda device_id, probes_spv, build_flags: [(True, False)] * len(probes_spv))
     spirv_probes.warm_jit_probes(7, None, ())
     monkeypatch.setattr(spirv_probes, "_run_probe_worker_batch", _no_call)
     assert spirv_probes.accepts_ra_block_local_scan(False, "no_such_chip", 7, None) is True
@@ -575,38 +575,77 @@ def test_ra_block_local_scan_ocloc_probe_passes_the_flag(monkeypatch, ocloc_retu
 
 def test_ra_block_local_scan_jit_probe_passes_the_flag(monkeypatch):
     probed = []
-    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags="": probed.append(
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags: probed.append(
         (spv, flags)) or (False, True))
     assert spirv_probes.accepts_ra_block_local_scan(False, "no_such_chip", 7, ROLLING) is False
     assert probed == [(spirv_probes._EMPTY_KERNEL_PROBE_SPV, spirv_probes.RA_BLOCK_LOCAL_SCAN_FLAG)]
 
 
+def test_jit_build_gets_the_probe_s_build_flags(device):
+    # The driver itself: the empty kernel builds, unless IGC gets a flag it does not know.
+    device_id = driver.active.get_current_target().arch["device_id"]
+    spv = spirv_probes._EMPTY_KERNEL_PROBE_SPV
+    assert spirv_probes._run_probe_worker(device_id, spv, "") == (True, True)
+    assert spirv_probes._run_probe_worker(device_id, spv, "-Xfinalizer -raBlockLocalScanBogus") == (False, True)
+
+
+@pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("driver_version, env, option, accepted, expected", [
     (ROLLING, None, None, True, True),
     (ROLLING, None, None, False, False),
     (ROLLING, "0", None, True, False),
     (ROLLING, "0", True, True, True),
     (ROLLING, "1", False, True, False),
+    (ROLLING, None, True, False, False),
     (LTS, None, None, True, False),
+    (LTS, None, True, True, False),
 ])
-def test_ra_block_local_scan_option(monkeypatch, driver_version, env, option, accepted, expected):
+def test_ra_block_local_scan_option(monkeypatch, native, driver_version, env, option, accepted, expected):
     # On by default (TRITON_INTEL_RA_BLOCK_LOCAL_SCAN); the option wins over the env var, and both need IGC to take
     # the flag. LTS is never probed.
     calls = _stub_probes(monkeypatch)
-    monkeypatch.setattr(compiler, "accepts_ra_block_local_scan", lambda *args: calls.append("ra") or accepted)
+    monkeypatch.setattr(compiler, "accepts_ra_block_local_scan", lambda native, *args: calls.append(
+        ("ra", native)) or accepted)
     if env is None:
         monkeypatch.delenv("TRITON_INTEL_RA_BLOCK_LOCAL_SCAN", raising=False)
     else:
         monkeypatch.setenv("TRITON_INTEL_RA_BLOCK_LOCAL_SCAN", env)
     backend = compiler.XPUBackend(_make_target(driver_version, device_id=91))
-    opts = backend.parse_options({} if option is None else {"ra_block_local_scan": option})
+    opts = backend.parse_options({"generate_native_code": native}
+                                 | ({} if option is None else {"ra_block_local_scan": option}))
     assert opts.ra_block_local_scan is expected
-    # Probed only when asked for, and not on LTS.
+    # Probed only when asked for, with the compiler that builds the kernel, and not on LTS.
     requested = option if option is not None else env != "0"
-    assert ("ra" in calls) is (requested and driver_version != LTS)
+    ra_probes = [call for call in calls if call[0] == "ra"]
+    assert ra_probes == ([("ra", native)] if requested and driver_version != LTS else [])
 
     fake_intel = MagicMock(translate_to_spirv=lambda *args: (b"spv", "kernel"))
     monkeypatch.setattr(compiler, "intel", fake_intel)
     metadata = {}
     backend.make_spv("llvm ir", metadata, opts)
     assert (spirv_probes.RA_BLOCK_LOCAL_SCAN_FLAG in metadata["build_flags"]) is expected
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_spirv_stub_leaves_ra_block_local_scan_off(monkeypatch, tmp_path, native):
+    # A SPIR-V stub is built by the driver of the machine that runs it, whose IGC may not know the flag that the one
+    # here takes. A native stub is built here.
+    from triton.backends.intel.tools import compile as aot
+
+    class Compiled(Exception):
+        pass
+
+    def fake_compile(src, target, options):
+        raise Compiled(options["ra_block_local_scan"])
+
+    _stub_probes(monkeypatch)
+    monkeypatch.setattr(aot.triton, "compile", fake_compile)
+    monkeypatch.setattr(aot, "parse_target", lambda target: _make_target(ROLLING, device_id=91))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    kernel = tmp_path / "kernel.py"
+    kernel.write_text("import triton\n\n\n@triton.jit\ndef kernel(x):\n    pass\n")
+    args = aot.CompileArgs(path=str(kernel), kernel_name="kernel", signature="*fp32", grid="1,1,1", target="xpu",
+                           grf_mode="256", generate_native_code=native)
+    with pytest.raises(Compiled) as compiled:
+        aot.compile_kernel(args)
+    assert compiled.value.args == (native, )

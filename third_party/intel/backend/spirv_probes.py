@@ -132,7 +132,7 @@ def _run_probe_worker_batch(device_id: int, probes_spv: tuple[bytes, ...],
     return results
 
 
-def _run_probe_worker(device_id: int, probe_spirv: bytes, build_flags: str = '') -> tuple[bool | None, bool]:
+def _run_probe_worker(device_id: int, probe_spirv: bytes, build_flags: str) -> tuple[bool | None, bool]:
     """Runs one JIT probe in the helper subprocess."""
     return _run_probe_worker_batch(device_id, (probe_spirv, ), (build_flags, ))[0]
 
@@ -381,7 +381,7 @@ def _disk_cache_read(driver_version: str | None, device_id: int | None, probe: b
 
 
 def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: bytes, result: bool,
-                      build_flags: str = '') -> None:
+                      build_flags: str) -> None:
     path = _disk_cache_path(driver_version, device_id, probe, build_flags)
     if path is None:
         return
@@ -395,8 +395,7 @@ def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: 
         pass
 
 
-def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes, compute,
-                 build_flags: str = '') -> bool:
+def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes, compute, build_flags: str) -> bool:
     """Memoize a JIT probe result on disk, so a warm process doesn't re-spawn the probe subprocesses.
 
     The result depends only on the driver build, the device, the probe module and its build flags, which form the
