@@ -395,14 +395,8 @@ private:
 // Spill at which `load_binary` rebuilds at large GRF, in the unit both spill
 // probes report: bytes per hardware thread. Mirrors
 // `REBUILD_SPILL_BYTES_PER_THREAD` in compiler.py -- see the comment there for
-// where 1024 comes from.
-//
-// Compared in bytes rather than in `slotsPerLane()`'s per-lane unit because the
-// compiled sub-group size has no part in the decision: routing the spill and
-// the threshold through the same truncating conversion cancels the divisor, so
-// the per-lane form of this gate decided exactly this comparison at every width
-// the backend can reach.
-constexpr int64_t kRebuildSpillBytesPerThread = 1024;
+// where 256 comes from.
+constexpr int64_t kRebuildSpillBytesPerThread = 256;
 
 // Converts a spill count to the `Py_BuildValue("i")` domain, saturating rather
 // than wrapping. Only the unknown-width byte passthrough can approach the
@@ -665,22 +659,9 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
   }
 
   const bool debugEnabled = getBoolEnv("TRITON_DEBUG");
-  // Rebuild once spilling reaches 1024 B per hardware thread -- the level that
-  // keeps an accepted kernel under inductor's `spill_threshold` of 16
-  // dword-equivalents/lane at SIMD16, the narrowest width we compile at; see
-  // `REBUILD_SPILL_BYTES_PER_THREAD` in compiler.py. Fixing a byte count rather
-  // than a per-lane slot count is what makes that hold at every width: #7959's
-  // rule compared slots at the compiled width, so the effective budget doubled
-  // with the sub-group size -- 2176 B at SIMD32 -- and the gate stayed silent
-  // across a band where rebuilding measurably paid (issue #8077). Inductor's
-  // threshold sets the level but grants no licence below it: it prunes configs
-  // from inductor's timing contest rather than approving them, so declining the
-  // rebuild leaves inductor timing the spilling default-GRF binary with no
-  // faster rival.
-  //
-  // Mirrors `accepts_default_grf` in compiler.py, except that compiler.py
-  // additionally rebuilds on any spill for LTS drivers: `load_binary` has no
-  // `is_lts` input, so this gate cannot express that carve-out.
+  // Rebuild once spilling reaches `kRebuildSpillBytesPerThread`. Mirrors
+  // `accepts_default_grf` in compiler.py, except that compiler.py rebuilds on
+  // any spill for LTS drivers: `load_binary` has no `is_lts` input.
   if (canRetryWithLargeGRF &&
       (firstBuildFailed ||
        n_spills.getBytes() >= kRebuildSpillBytesPerThread)) {
