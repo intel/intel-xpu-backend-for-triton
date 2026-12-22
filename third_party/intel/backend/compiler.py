@@ -7,8 +7,8 @@ from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext,
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
-from .spirv_probes import (accepts_long_vector, accepts_maximum_registers, accepts_subgroup_bitcast_shuffle,
-                           probe_target_capabilities)
+from .spirv_probes import (RA_BLOCK_LOCAL_SCAN_FLAG, accepts_long_vector, accepts_maximum_registers,
+                           accepts_ra_block_local_scan, accepts_subgroup_bitcast_shuffle, probe_target_capabilities)
 from triton import knobs
 from triton._instrumentation import instrument as _instrument, is_enabled
 from triton.runtime.errors import OutOfResources
@@ -67,6 +67,9 @@ class XPUOptions:
     prefetch_cost_model: bool = False
     # Opt-in (TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY when unset); a kernel option, so a triton.Config can autotune it.
     optimize_reduction_locality: bool = False
+    # Default TRITON_INTEL_RA_BLOCK_LOCAL_SCAN (on): pass IGC `RA_BLOCK_LOCAL_SCAN_FLAG`. `parse_options` turns it off
+    # where IGC does not take the flag (see `accepts_ra_block_local_scan`).
+    ra_block_local_scan: bool = True
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
     extern_libs: dict = None
     debug: bool = False
@@ -447,6 +450,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["optimize_reduction_locality"] = knobs.intel.opt_reduction_locality
         if "tile_barrier" not in args:
             args["tile_barrier"] = knobs.intel.pipeline_tile_barrier
+        if "ra_block_local_scan" not in args:
+            args["ra_block_local_scan"] = knobs.intel.ra_block_local_scan
         options = XPUOptions(**args)
 
         # Ground-truth probe of whichever side actually consumes this
@@ -461,6 +466,10 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             native, self.device_arch, device_id, driver_version))
         options.allow_subgroup_bitcast_shuffle = (not options.is_lts and accepts_subgroup_bitcast_shuffle(
             native, self.device_arch, device_id, driver_version))
+        # Not probed on LTS, whose IGC predates the flag.
+        options.ra_block_local_scan = (options.ra_block_local_scan
+                                       and not options.is_lts and accepts_ra_block_local_scan(
+                                           native, self.device_arch, device_id, driver_version))
         # Like the probes above: `ocloc` consumes the SPIR-V of an AOT compile, the driver that of a JIT one.
         ocloc_version = get_ocloc_version() if native else None
         options.has_spirv_2d_block_io = (has_spirv_2d_block_io(ocloc_version)
@@ -930,6 +939,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
 
         if knobs.intel.disable_igc_opt:
             metadata["build_flags"] += " -cl-opt-disable"
+        if options.ra_block_local_scan:
+            metadata["build_flags"] += f" {RA_BLOCK_LOCAL_SCAN_FLAG}"
         return spirv
 
     @classmethod

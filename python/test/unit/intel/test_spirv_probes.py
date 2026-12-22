@@ -4,12 +4,15 @@ All targets are synthetic and subprocess / `ocloc` calls are monkeypatched, exce
 missing library and where the LLVM IR probes are translated to SPIR-V.
 """
 
+import io
 import os
 import re
 import runpy
 import signal
 import struct
 import subprocess
+import sys
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,6 +21,7 @@ import triton.backends.intel.compiler as compiler
 import triton.backends.intel.spirv_probes as spirv_probes
 from triton.backends.compiler import GPUTarget
 from triton.backends.intel.driver import is_lts
+from triton.runtime import driver
 
 LTS, ROLLING = "1.3.30049+10", "1.6.35096+9"
 SHAPE_CHECKED = "1.13.39122"  # IGC 2.38: checks 2D block shapes against the platform
@@ -31,6 +35,8 @@ TARGET_PROBES = {
 }
 PROBED_KEYS = (*TARGET_PROBES, "has_256b_prefetch")
 OPTION_PROBES = ("accepts_long_vector", "accepts_maximum_registers", "accepts_subgroup_bitcast_shuffle")
+# Option probes of a build flag rather than an extension. Unlike `OPTION_PROBES` they fail closed under `ocloc`.
+FLAG_PROBES = ("accepts_ra_block_local_scan", )
 
 
 def _clear_all_probe_caches():
@@ -48,6 +54,7 @@ def isolated_probe_caches(monkeypatch, tmp_path):
     monkeypatch.setenv("TRITON_INTEL_DEVICE_ARCH", "no_such_chip")
     monkeypatch.delenv("TRITON_XPU_GEN_NATIVE_CODE", raising=False)
     monkeypatch.delenv("TRITON_INTEL_ENABLE_IGC_SHADER_DUMP", raising=False)
+    monkeypatch.delenv("TRITON_INTEL_RA_BLOCK_LOCAL_SCAN", raising=False)
     _clear_all_probe_caches()
     yield
     _clear_all_probe_caches()
@@ -70,7 +77,7 @@ def _stub_probes(monkeypatch):
     """Replace every probe, where its caller looks it up, with one that records its name and returns True."""
     calls = []
     for module, names in [(spirv_probes, (*TARGET_PROBES.values(), "accepts_256b_prefetch")),
-                          (compiler, OPTION_PROBES)]:
+                          (compiler, OPTION_PROBES + FLAG_PROBES)]:
         for name in names:
             monkeypatch.setattr(module, name, lambda *args, name=name: calls.append(name) or True)
     monkeypatch.setattr(spirv_probes, "warm_jit_probes", lambda *args: None)
@@ -78,7 +85,8 @@ def _stub_probes(monkeypatch):
 
 
 def _option_flags(opts):
-    return opts.allow_long_vector, opts.allow_maximum_registers, opts.allow_subgroup_bitcast_shuffle
+    return (opts.allow_long_vector, opts.allow_maximum_registers, opts.allow_subgroup_bitcast_shuffle,
+            opts.ra_block_local_scan)
 
 
 def _helper_run(returncode, *lines):
@@ -87,16 +95,16 @@ def _helper_run(returncode, *lines):
     return lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=b"")
 
 
-def _unpack_batch(payload: bytes) -> list[bytes]:
-    modules = []
-    pos = 0
-    while pos < len(payload):
-        (length, ) = struct.unpack_from("<I", payload, pos)
-        pos += 4
-        modules.append(payload[pos:pos + length])
-        pos += length
-    assert pos == len(payload)
-    return modules
+def _unpack_batch(payload: bytes) -> list[tuple[bytes, bytes]]:
+    """The `(module, build flags)` records of a helper's stdin, read by the helper's own parser."""
+    return list(runpy.run_path(spirv_probes._WORKER_SCRIPT)["read_probes"](payload))
+
+
+def _check_build_flags(payload: bytes) -> None:
+    """Each record of a helper's stdin carries its probe's build flags: the flag probe's, and none for the others."""
+    flag = spirv_probes.RA_BLOCK_LOCAL_SCAN_FLAG.encode()
+    for module, flags in _unpack_batch(payload):
+        assert flags == (flag if module == spirv_probes._EMPTY_KERNEL_PROBE_SPV else b""), module
 
 
 def _answer_all_true(cmd, input):
@@ -152,7 +160,7 @@ def test_lts_probes_only_long_vector(monkeypatch):
     calls = _stub_probes(monkeypatch)
     opts = compiler.XPUBackend(_make_target(LTS, device_id=1)).parse_options({})
     assert calls == ["accepts_long_vector"]
-    assert _option_flags(opts) == (True, False, False)
+    assert _option_flags(opts) == (True, False, False, False)
 
 
 def test_target_probes_follow_an_overridden_is_lts(monkeypatch):
@@ -235,7 +243,7 @@ def test_target_probe_memo_key_separates_native_arch_device_driver(monkeypatch):
 
 def test_builds_memo_skips_disk_reads_on_repeat(monkeypatch):
     monkeypatch.setattr(spirv_probes, "_llvm_ir_to_spirv", lambda ir: b"fake_spv")
-    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv: (True, True))
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags: (True, True))
     assert spirv_probes.accepts_bf8_dpas(False, "no_such_chip", 7, ROLLING) is True
     # A repeat call must hit the in-process memo without calling `_disk_cached`.
     monkeypatch.setattr(spirv_probes, "_disk_cached", _no_call)
@@ -244,7 +252,7 @@ def test_builds_memo_skips_disk_reads_on_repeat(monkeypatch):
 
 def test_ir_probe_cache_follows_the_translated_module(monkeypatch):
     probed = []
-    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv: probed.append(spv) or (True, True))
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags: probed.append(spv) or (True, True))
     for module in (b"translator A", b"translator B"):
         _clear_all_probe_caches()
         monkeypatch.setattr(spirv_probes, "_llvm_ir_to_spirv", lambda ir, module=module: module)
@@ -260,10 +268,13 @@ def test_unreadable_disk_cache_entry_is_a_miss():
     assert spirv_probes._disk_cache_read(ROLLING, 3, b"spv") is None
 
 
-def test_disk_cache_key_covers_driver_device_and_module():
-    # A driver update, another device or another module must probe again.
-    keys = [(ROLLING, 1, b"spv"), ("1.6.35096+10", 1, b"spv"), (ROLLING, 2, b"spv"), (ROLLING, 1, b"other")]
+def test_disk_cache_key_covers_driver_device_module_and_flags():
+    # A driver update, another device, another module or other build flags must probe again.
+    keys = [(ROLLING, 1, b"spv"), ("1.6.35096+10", 1, b"spv"), (ROLLING, 2, b"spv"), (ROLLING, 1, b"other"),
+            (ROLLING, 1, b"spv", "-flag")]
     assert len({spirv_probes._disk_cache_path(*key) for key in keys}) == len(keys)
+    # No flags keep the key a probe without flags had before flags were part of it.
+    assert spirv_probes._disk_cache_path(ROLLING, 1, b"spv", "") == spirv_probes._disk_cache_path(ROLLING, 1, b"spv")
 
 
 def test_disk_cache_keeps_only_definitive_results(monkeypatch, tmp_path):
@@ -285,7 +296,7 @@ def test_disk_cache_keeps_only_definitive_results(monkeypatch, tmp_path):
     assert len(list((tmp_path / "cache" / "spirv_probes").iterdir())) == 1
 
 
-@pytest.mark.parametrize("driver_version, n_probes", [(ROLLING, 8), (SHAPE_CHECKED, 9)])
+@pytest.mark.parametrize("driver_version, n_probes", [(ROLLING, 9), (SHAPE_CHECKED, 10)])
 def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkeypatch, tmp_path, driver_version,
                                                                           n_probes):
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
@@ -294,17 +305,18 @@ def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkey
 
     def fake_run(cmd, input, **kwargs):
         spawns.append(len(_unpack_batch(input)))
+        _check_build_flags(input)
         return _answer_all_true(cmd, input)
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
     for _ in range(2):  # A cold process, then a warm one: in-process caches cleared, disk cache kept.
         backend = compiler.XPUBackend(_make_target(driver_version, device_id=77))
-        assert _option_flags(backend.parse_options({})) == (True, True, True)
+        assert _option_flags(backend.parse_options({})) == (True, True, True, True)
         assert all(backend.properties[key] is True for key in TARGET_PROBES)
-        assert backend.properties["has_256b_prefetch"] is (n_probes == 9)
+        assert backend.properties["has_256b_prefetch"] is (n_probes == 10)
         _clear_all_probe_caches()
         monkeypatch.setattr(spirv_probes, "_probe_library_path", _no_call)
-    assert spawns == [n_probes]  # the target probes and the three option probes, in one helper
+    assert spawns == [n_probes]  # the target probes and the four option probes, in one helper
     assert len(list((tmp_path / "cache" / "spirv_probes").iterdir())) == n_probes
 
 
@@ -312,12 +324,12 @@ def test_batched_worker_runs_every_probe_in_one_subprocess_and_warms_disk(monkey
 # which is a definitive "unsupported" (IGC exits with code 10 on a disabled extension). "slow" times out while still
 # reporting, so a fresh helper retries probe 2; in "hang" the fresh helper gets nowhere on probe 2 either, so it is
 # skipped and not cached.
-@pytest.mark.parametrize("crash, expected_spawns, third_probe, n_cached", [("abort_once", [8, 6], True, 8),
-                                                                           ("exit_once", [8, 6], True, 8),
-                                                                           ("abort_twice", [8, 6, 5], False, 8),
-                                                                           ("exit_twice", [8, 6, 5], False, 8),
-                                                                           ("slow", [8, 6], True, 8),
-                                                                           ("hang", [8, 6, 5], False, 7)])
+@pytest.mark.parametrize("crash, expected_spawns, third_probe, n_cached", [("abort_once", [9, 7], True, 9),
+                                                                           ("exit_once", [9, 7], True, 9),
+                                                                           ("abort_twice", [9, 7, 6], False, 9),
+                                                                           ("exit_twice", [9, 7, 6], False, 9),
+                                                                           ("slow", [9, 7], True, 9),
+                                                                           ("hang", [9, 7, 6], False, 8)])
 def test_batched_worker_crash_resumes_at_next_probe(monkeypatch, tmp_path, crash, expected_spawns, third_probe,
                                                     n_cached):
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
@@ -328,6 +340,7 @@ def test_batched_worker_crash_resumes_at_next_probe(monkeypatch, tmp_path, crash
 
     def fake_run(cmd, input, **kwargs):
         spawns.append(len(_unpack_batch(input)))
+        _check_build_flags(input)  # in a resumed helper too
         assert len(spawns) <= len(expected_spawns), "a helper that makes no progress must not respawn forever"
         if len(spawns) == 2 and crash == "hang":
             raise subprocess.TimeoutExpired(cmd, 60, output=f"{READY}\n".encode())
@@ -343,7 +356,7 @@ def test_batched_worker_crash_resumes_at_next_probe(monkeypatch, tmp_path, crash
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
     backend = compiler.XPUBackend(_make_target(ROLLING, device_id=88))
-    assert _option_flags(backend.parse_options({})) == (True, True, True)
+    assert _option_flags(backend.parse_options({})) == (True, True, True, True)
     assert spawns == expected_spawns
     assert [backend.properties[key] for key in TARGET_PROBES] == [True, False, third_probe, True, True]
     assert len(list((tmp_path / "cache" / "spirv_probes").iterdir())) == n_cached
@@ -359,7 +372,7 @@ def test_worker_gets_the_dll_directories(monkeypatch):
         return _helper_run(0, READY, "SPIRV_PROBE_RESULT:0:True")(cmd)
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
-    assert spirv_probes._run_probe_worker_batch(5, (b"spv", )) == [(True, True)]
+    assert spirv_probes._run_probe_worker_batch(5, (b"spv", ), ("", )) == [(True, True)]
     assert commands[0][-3:] == ["5", "C:/sycl/bin", "C:/sycl/lib"]
 
 
@@ -374,7 +387,7 @@ def test_probe_library_is_handed_over_as_a_path(monkeypatch):
 def test_worker_that_cannot_start_is_inconclusive(monkeypatch):
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
     monkeypatch.setattr(spirv_probes.subprocess, "run", MagicMock(side_effect=OSError("cannot fork")))
-    assert spirv_probes._run_probe_worker_batch(5, (b"spv", )) == [(None, False)]
+    assert spirv_probes._run_probe_worker_batch(5, (b"spv", ), ("", )) == [(None, False)]
 
 
 def test_worker_markers_match_the_parser():
@@ -393,7 +406,7 @@ def test_probe_setup_failure_is_not_persisted(monkeypatch, tmp_path, library_pat
         monkeypatch.setattr(spirv_probes, "_probe_library_path", MagicMock(side_effect=OSError("no compiler")))
     monkeypatch.setattr(spirv_probes, "_llvm_ir_to_spirv", lambda ir: f"SPV:{hash(ir)}".encode())
     backend = compiler.XPUBackend(_make_target(ROLLING, device_id=90))
-    assert _option_flags(backend.parse_options({})) == (False, False, False)
+    assert _option_flags(backend.parse_options({})) == (False, False, False, False)
     assert all(backend.properties[key] is False for key in TARGET_PROBES)
     assert not list((tmp_path / "cache" / "spirv_probes").glob("*"))
 
@@ -415,6 +428,8 @@ def test_aot_new_probes_fail_closed_and_main_probes_fail_open(monkeypatch, ocloc
         assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is new_probes, name
     for name in OPTION_PROBES:  # As on main, so that `make_zebin` reports a missing or broken `ocloc`.
         assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is True, name
+    for name in FLAG_PROBES:  # An IGC that does not know the flag fails every build that passes it.
+        assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is new_probes, name
 
 
 def test_helper_and_ocloc_share_one_timeout(monkeypatch):
@@ -427,7 +442,7 @@ def test_helper_and_ocloc_share_one_timeout(monkeypatch):
     monkeypatch.setattr(spirv_probes, "_PROBE_TIMEOUT_SECONDS", 7)
     monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
-    spirv_probes._run_probe_worker_batch(5, (b"spv", ))
+    spirv_probes._run_probe_worker_batch(5, (b"spv", ), ("", ))
     spirv_probes._ocloc_builds("no_such_chip", b"spv")  # the new probes
     spirv_probes.ocloc_accepts_long_vector("no_such_chip")  # main's three
     assert timeouts == [7, 7, 7]
@@ -463,3 +478,174 @@ def test_prefetch_probe_has_256_byte_rows():
     call = re.search(r"PrefetchINTEL\w*\(i32 (\d+), i32 (\d+), i32 \d+, i32 (\d+),", spirv_probes._PREFETCH_256B_IR)
     elem_bytes, width, blocks = map(int, call.groups())
     assert elem_bytes * width * blocks == 256
+
+
+def test_worker_records_carry_each_probe_s_build_flags(monkeypatch):
+    monkeypatch.setattr(spirv_probes, "_probe_library_path", lambda: "/fake/lib.so")
+    inputs = []
+
+    def fake_run(cmd, input, **kwargs):
+        inputs.append(input)
+        return _answer_all_true(cmd, input)
+
+    monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
+    assert spirv_probes._run_probe_worker_batch(5, (b"a", b"b"), ("", "-x y")) == [(True, True)] * 2
+    assert spirv_probes._run_probe_worker_batch(5, (b"c", ), ("", )) == [(True, True)]
+    assert [_unpack_batch(i) for i in inputs] == [[(b"a", b""), (b"b", b"-x y")], [(b"c", b"")]]
+
+
+def _worker_main(monkeypatch, stdin, probe_spirv_module):
+    """Run the helper's `main` on `stdin`, with `probe_spirv_module` standing in for the probe library's."""
+    main = runpy.run_path(spirv_probes._WORKER_SCRIPT)["main"]
+    lib = SimpleNamespace(probe_spirv_module=probe_spirv_module, init_probe_devices=lambda: None)
+    fake_ctypes = SimpleNamespace(PyDLL=lambda path: lib, py_object=object, c_int=int, c_char_p=bytes, c_size_t=int)
+    monkeypatch.setitem(main.__globals__, "ctypes", fake_ctypes)
+    monkeypatch.setattr(sys, "argv", ["worker", "/fake/lib.so", "3"])
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(stdin)))
+    main()
+
+
+def test_worker_builds_each_module_with_its_flags(monkeypatch, capsys):
+    built = []
+
+    def probe_spirv_module(device_id, spv, size, flags):
+        built.append((device_id, spv, size, flags))
+        return flags == b""
+
+    record = struct.pack("<I", 3) + b"spv" + struct.pack("<I", 2) + b"-x" + struct.pack("<I", 2) + b"s2" + b"\0" * 4
+    _worker_main(monkeypatch, record, probe_spirv_module)
+    assert built == [(3, b"spv", 3, b"-x"), (3, b"s2", 2, b"")]
+    assert capsys.readouterr().out.split() == [READY, "SPIRV_PROBE_RESULT:0:False", "SPIRV_PROBE_RESULT:1:True"]
+
+
+def test_worker_exits_on_a_truncated_record(monkeypatch):
+    with pytest.raises(SystemExit) as exit_info:
+        _worker_main(monkeypatch, struct.pack("<I", 3) + b"spv" + struct.pack("<I", 2) + b"-", lambda *args: True)
+    assert exit_info.value.code == 2
+
+
+def test_worker_rejects_a_truncated_record():
+    read_probes = runpy.run_path(spirv_probes._WORKER_SCRIPT)["read_probes"]
+    record = struct.pack("<I", 3) + b"spv" + struct.pack("<I", 2) + b"-x"
+    assert list(read_probes(record)) == [(b"spv", b"-x")]
+    for truncated in (record[:-1], record[:7]):
+        with pytest.raises(ValueError):
+            list(read_probes(truncated))
+
+
+def test_jit_probe_keeps_one_result_per_build_flags(monkeypatch):
+    # One module probed with and without flags gets two verdicts, in memory and on disk.
+    batches = []
+
+    def fake_batch(device_id, probes_spv, build_flags):
+        batches.append(build_flags)
+        return [(flags == "", True) for flags in build_flags]
+
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker_batch", fake_batch)
+    assert spirv_probes._jit_accepts(7, ROLLING, b"spv") is True
+    assert spirv_probes._jit_accepts(7, ROLLING, b"spv", "-x") is False
+    assert batches == [("", ), ("-x", )]
+    _clear_all_probe_caches()
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker_batch", _no_call)
+    assert spirv_probes._jit_accepts(7, ROLLING, b"spv", "-x") is False
+    assert spirv_probes._jit_accepts(7, ROLLING, b"spv") is True
+
+
+def test_warmed_flag_probe_is_answered_from_memory(monkeypatch):
+    # Without a driver version nothing reaches the disk, so only the warmed memo can answer.
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker_batch",
+                        lambda device_id, probes_spv, build_flags: [(True, False)] * len(probes_spv))
+    spirv_probes.warm_jit_probes(7, None, ())
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker_batch", _no_call)
+    assert spirv_probes.accepts_ra_block_local_scan(False, "no_such_chip", 7, None) is True
+
+
+@pytest.mark.parametrize("ocloc_returncode, expected", [(0, True), (1, False)])
+def test_ra_block_local_scan_ocloc_probe_passes_the_flag(monkeypatch, ocloc_returncode, expected):
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, ocloc_returncode, stdout="", stderr="")
+
+    monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
+    assert spirv_probes.accepts_ra_block_local_scan(True, "no_such_chip", 1, ROLLING) is expected
+    assert commands[0][-2:] == ["-options", spirv_probes.RA_BLOCK_LOCAL_SCAN_FLAG]
+
+
+def test_ra_block_local_scan_jit_probe_passes_the_flag(monkeypatch):
+    probed = []
+    monkeypatch.setattr(spirv_probes, "_run_probe_worker", lambda dev, spv, flags: probed.append(
+        (spv, flags)) or (False, True))
+    assert spirv_probes.accepts_ra_block_local_scan(False, "no_such_chip", 7, ROLLING) is False
+    assert probed == [(spirv_probes._EMPTY_KERNEL_PROBE_SPV, spirv_probes.RA_BLOCK_LOCAL_SCAN_FLAG)]
+
+
+def test_jit_build_gets_the_probe_s_build_flags(device):
+    # The driver itself: the empty kernel builds, unless IGC gets a flag it does not know.
+    device_id = driver.active.get_current_target().arch["device_id"]
+    spv = spirv_probes._EMPTY_KERNEL_PROBE_SPV
+    assert spirv_probes._run_probe_worker(device_id, spv, "") == (True, True)
+    assert spirv_probes._run_probe_worker(device_id, spv, "-Xfinalizer -raBlockLocalScanBogus") == (False, True)
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("driver_version, env, option, accepted, expected", [
+    (ROLLING, None, None, True, True),
+    (ROLLING, None, None, False, False),
+    (ROLLING, "0", None, True, False),
+    (ROLLING, "0", True, True, True),
+    (ROLLING, "1", False, True, False),
+    (ROLLING, None, True, False, False),
+    (LTS, None, None, True, False),
+    (LTS, None, True, True, False),
+])
+def test_ra_block_local_scan_option(monkeypatch, native, driver_version, env, option, accepted, expected):
+    # On by default (TRITON_INTEL_RA_BLOCK_LOCAL_SCAN); the option wins over the env var, and both need IGC to take
+    # the flag. LTS is never probed.
+    calls = _stub_probes(monkeypatch)
+    monkeypatch.setattr(compiler, "accepts_ra_block_local_scan", lambda native, *args: calls.append(
+        ("ra", native)) or accepted)
+    if env is None:
+        monkeypatch.delenv("TRITON_INTEL_RA_BLOCK_LOCAL_SCAN", raising=False)
+    else:
+        monkeypatch.setenv("TRITON_INTEL_RA_BLOCK_LOCAL_SCAN", env)
+    backend = compiler.XPUBackend(_make_target(driver_version, device_id=91))
+    opts = backend.parse_options({"generate_native_code": native}
+                                 | ({} if option is None else {"ra_block_local_scan": option}))
+    assert opts.ra_block_local_scan is expected
+    # Probed only when asked for, with the compiler that builds the kernel, and not on LTS.
+    requested = option if option is not None else env != "0"
+    ra_probes = [call for call in calls if call[0] == "ra"]
+    assert ra_probes == ([("ra", native)] if requested and driver_version != LTS else [])
+
+    fake_intel = MagicMock(translate_to_spirv=lambda *args: (b"spv", "kernel"))
+    monkeypatch.setattr(compiler, "intel", fake_intel)
+    metadata = {}
+    backend.make_spv("llvm ir", metadata, opts)
+    assert (spirv_probes.RA_BLOCK_LOCAL_SCAN_FLAG in metadata["build_flags"]) is expected
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_spirv_stub_leaves_ra_block_local_scan_off(monkeypatch, tmp_path, native):
+    # A SPIR-V stub is built by the driver of the machine that runs it, whose IGC may not know the flag that the one
+    # here takes. A native stub is built here.
+    from triton.backends.intel.tools import compile as aot
+
+    class Compiled(Exception):
+        pass
+
+    def fake_compile(src, target, options):
+        raise Compiled(options["ra_block_local_scan"])
+
+    _stub_probes(monkeypatch)
+    monkeypatch.setattr(aot.triton, "compile", fake_compile)
+    monkeypatch.setattr(aot, "parse_target", lambda target: _make_target(ROLLING, device_id=91))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    kernel = tmp_path / "kernel.py"
+    kernel.write_text("import triton\n\n\n@triton.jit\ndef kernel(x):\n    pass\n")
+    args = aot.CompileArgs(path=str(kernel), kernel_name="kernel", signature="*fp32", grid="1,1,1", target="xpu",
+                           grf_mode="256", generate_native_code=native)
+    with pytest.raises(Compiled) as compiled:
+        aot.compile_kernel(args)
+    assert compiled.value.args == (native, )

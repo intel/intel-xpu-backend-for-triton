@@ -96,6 +96,7 @@ KNOBS_REFLECTED_IN_OPTIONS = {
     "libdevice_path": "extern_libs",
     "opt_reduction_locality": "optimize_reduction_locality",
     "pipeline_tile_barrier": "tile_barrier",
+    "ra_block_local_scan": "ra_block_local_scan",
 }
 
 # Knobs reflected into `XPUBackend.properties` (`parse_target` folds the
@@ -232,8 +233,8 @@ def test_flipping_an_option_knob_env_var_retunes(knob, monkeypatch, tmp_path):
     under the other.
     """
     env_var = knobs.intel.knob_descriptors[knob].key
-    # The setting that flips the option: these two default to on.
-    flipped = "0" if knob in ("in_loop_sink", "pipeline_tile_barrier") else "1"
+    # The setting that flips the option: these three default to on.
+    flipped = "0" if knob in ("in_loop_sink", "pipeline_tile_barrier", "ra_block_local_scan") else "1"
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
     monkeypatch.delenv(env_var, raising=False)
     configs = [triton.Config({}, num_warps=4), triton.Config({}, num_warps=8)]

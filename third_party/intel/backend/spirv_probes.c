@@ -86,14 +86,16 @@ extern "C" EXPORT_FUNC void init_probe_devices() {
   }
 }
 
-// Ground-truth probe for a SPIR-V capability: hands `spirv` (declaring only
-// the capability under test) to the driver's JIT via `zeModuleCreate`, the
-// same call every real kernel goes through. True if the module builds, False
-// if its build fails, None if no matching device is found or module creation
-// fails for another reason (out of memory, device lost, ...).
+// Ground-truth probe for a SPIR-V capability or a build flag: hands `spirv`
+// (declaring only the capability under test, or none for a build flag) and
+// `build_flags` to the driver's JIT via `zeModuleCreate`, the same call every
+// real kernel goes through. True if the module builds, False if its build
+// fails, None if no matching device is found or module creation fails for
+// another reason (out of memory, device lost, ...).
 extern "C" EXPORT_FUNC PyObject *probe_spirv_module(int device_id,
                                                     const unsigned char *spirv,
-                                                    size_t spirv_size) {
+                                                    size_t spirv_size,
+                                                    const char *build_flags) {
   try {
     initializeLevelZeroDevicesForProbingIfNeeded();
 
@@ -104,7 +106,7 @@ extern "C" EXPORT_FUNC PyObject *probe_spirv_module(int device_id,
 
     auto [module, error_no] = create_module(
         g_l0_probe_contexts[device_idx], g_l0_probe_devices[device_idx],
-        const_cast<unsigned char *>(spirv), spirv_size, "");
+        const_cast<unsigned char *>(spirv), spirv_size, build_flags);
     if (error_no == ZE_RESULT_SUCCESS) {
       zeModuleDestroy(module);
       Py_RETURN_TRUE;

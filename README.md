@@ -247,6 +247,11 @@ See [`python/triton/knobs.py`](python/triton/knobs.py) for the full list of conf
   putting a work-group barrier at the top of a loop that encloses a pipelined `tt.dot`
   loop. On by default: in a persistent kernel the barrier re-aligns the warps at every
   tile, which keeps their prefetches useful. It is also a kernel option (`tile_barrier`).
+- `TRITON_INTEL_RA_BLOCK_LOCAL_SCAN=0` (Intel XPU) stops Triton from passing IGC
+  `-Xfinalizer -raBlockLocalScan`, which makes the register allocator keep the values
+  used near a send off registers that still hold a send result in flight. On by default
+  where IGC takes the flag, as IGC 2.43 and later do; off on LTS drivers. It is also a
+  kernel option (`ra_block_local_scan`).
 - `MLIR_ENABLE_DIAGNOSTICS=<comma-separated>` controls diagnostic emission in MLIR.
   Options are: `warnings`, `remarks`, `stacktraces`, `operations`.
   Use comma-separated values to customize output. For example,
