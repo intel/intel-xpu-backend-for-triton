@@ -240,7 +240,11 @@ def test_parse_target_wrapper_keeps_its_keys(monkeypatch):
 
 # Tests key the native paths on these kernel module attributes, so each must follow its property.
 MODULE_ATTRS = {
+    "has_16bit_atomics": "support_16bit_atomics",
+    "has_256b_prefetch": "support_prefetch_256b",
     "has_2d_block_io": "support_2d_block_io",
+    "has_f4_conversions": "support_f4_conversion",
+    "has_f8_conversions": "support_f8_conversion",
     "has_subgroup_matrix_multiply_accumulate": "support_subgroup_matrix_multiply_accumulate",
     "has_subgroup_matrix_multiply_accumulate_bfloat8": "support_subgroup_matrix_multiply_accumulate_bf8",
     "has_subgroup_scaled_matrix_multiply_accumulate": "support_subgroup_scaled_matrix_multiply_accumulate",
