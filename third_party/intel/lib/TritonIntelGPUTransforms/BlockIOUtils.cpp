@@ -223,7 +223,8 @@ template <unsigned MAX_TILE_HEIGHT, unsigned MAX_BITS_WIDTH_TRANSPOSE>
 BlockIOTileSizeInfo
 getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                    unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
-                   bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
+                   bool oneMatrixPerLoadForBT, bool innerRowDimOnly,
+                   unsigned maxRowGrowthHeight = 0) {
   if (elemSizeInBits > 64)
     return BlockIOTileSizeInfo::unknown();
 
@@ -567,10 +568,15 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
     }
   }
   if (rowDim >= 0) {
+    // `maxRowGrowthHeight` only stops a non-transposed tile from growing its
+    // rows from registers, so it never rejects a tile.
+    unsigned rowGrowthLimit = maxRowGrowthHeight
+                                  ? std::min(maxTileHeight, maxRowGrowthHeight)
+                                  : maxTileHeight;
     while (std::optional<unsigned> regBaseIter =
                findRegBase(rowDim, tileShape[rowDim])) {
       if (!transpose) {
-        if ((tileShape[rowDim] << 1) > maxTileHeight)
+        if ((tileShape[rowDim] << 1) > rowGrowthLimit)
           break; // If the tile height is limited, we stop here.
       } else {
         if (((tileShape[rowDim] << 1) * elemSizeInBits) > MAX_BITS_WIDTH)
@@ -641,13 +647,14 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
 BlockIOTileSizeInfo
 getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                        unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
-                       bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
+                       bool oneMatrixPerLoadForBT, bool innerRowDimOnly,
+                       unsigned maxRowGrowthHeight) {
   constexpr unsigned MAX_TILE_HEIGHT_LOAD = 32;
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE = 8 * 4 * 8; // 8xd32. (and 4xd64)
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
           ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
-          oneMatrixPerLoadForBT, innerRowDimOnly);
+          oneMatrixPerLoadForBT, innerRowDimOnly, maxRowGrowthHeight);
 
   // Cap vBlocks for loads based on HW constraints.
   unsigned vBlocks = sizeInfo.vBlocks;
@@ -665,6 +672,19 @@ getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   }
   sizeInfo.vBlocks = vBlocks;
   return sizeInfo;
+}
+
+unsigned getBlockIOLoadMaxRowGrowthHeight(Operation *op,
+                                          RankedTensorType type) {
+  auto mod = op->getParentOfType<ModuleOp>();
+  if (!mod ||
+      !mod->hasAttr(TritonIntelGPUDialect::getDotBLoadOneKStepAttrName()))
+    return 0;
+  if (!hasDotDpasEncoding(type) ||
+      getOpIdx(type) != DpasEncodingAttr::OpIdx::OperandB)
+    return 0;
+  // Rows of B are its K dim, so one DPAS K step is the instruction's K depth.
+  return getDpasLayout(type).getDPASInstShapeB()[0];
 }
 
 BlockIOTileSizeInfo getBlockIOStoreTileSize(const LinearLayout &ll,
@@ -1352,7 +1372,11 @@ unsigned estimateLoadHWCost(RankedTensorType type, Operation *loadOp) {
   bool oneMatrixPerLoadForBT =
       loadOp->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
   // Size the tile the way the lowering will: a descriptor load can only tile
-  // its inner two dims.
+  // its inner two dims. The one exception is
+  // getBlockIOLoadMaxRowGrowthHeight's limit, left out here:
+  // `ttig.dot_b_load_one_k_step` trades messages for smaller loads on purpose,
+  // and costing that would make a DPAS B layout look worse than the layout it
+  // replaces, so the option would also change which layout a load gets.
   bool innerRowDimOnly = isa<triton::DescriptorLoadOp>(loadOp);
 
   if (!validate2DBlockLoadTile(ll, contiguousDim, elemSizeInBits, type,
