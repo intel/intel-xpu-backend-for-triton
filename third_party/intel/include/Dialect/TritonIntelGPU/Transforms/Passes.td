@@ -421,7 +421,8 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
     multiple, in elements). The launcher runs, for a launch whose arguments satisfy the record, a
     variant of the kernel compiled with these facts stated on the arguments (`ttig.launch_min`,
     `ttig.launch_max`, `ttig.launch_multiple_of`): the facts prove the pitch, so the variant has no
-    check and no copy of the nest.
+    check and no copy of the nest. A nest that also checks a pitch that is not a kernel argument
+    (a computed stride, or one loaded from memory) records nothing: a variant would keep its copy.
 
     With `enable-descriptor-relayout`, the pass may also re-encode a rank-2, row-major descriptor load
     whose blocked layout does not lower to 2D block reads, in a function without `tt.dot` or

@@ -978,15 +978,8 @@ class XPULauncher(object):
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
                  launch_exit_hook, *args):
-        if self.host_desc_variants is not None:
-            variant = self.host_desc_variants.select(args)
-            if variant is not None:
-                if launch_metadata is not None:
-                    launch_metadata = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)
-                return variant.run(gridX, gridY, gridZ, stream, variant.function, variant.packed_metadata,
-                                   launch_metadata, launch_enter_hook, launch_exit_hook, *args)
-        if self.pitch_variant is not None:
-            variant = self.pitch_variant.select(args)
+        for variants in (self.host_desc_variants, self.pitch_variant):
+            variant = variants.select(args) if variants is not None else None
             if variant is not None:
                 if launch_metadata is not None:
                     launch_metadata = variant.launch_metadata((gridX, gridY, gridZ), stream, *args)

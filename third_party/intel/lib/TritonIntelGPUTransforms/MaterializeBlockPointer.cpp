@@ -625,8 +625,9 @@ private:
                      strideInfo, otherDim, elemSizeInBytes,
                      tensorTy.getDimSize(fastChangeDim), pitchAlignment)) {
         // Checked when the kernel runs, alignment included, unless
-        // isPitchProvenValid proves it from the pointer's divisibility (a
-        // `tl.multiple_of` hint) and the stride's range (`tl.assume`).
+        // isPitchProvenValid proves it: from the pointer's divisibility (a
+        // `tl.multiple_of` hint) and the stride's range (`tl.assume`), or
+        // from what the launcher states on the kernel argument.
         LDBG("Runtime stride along dim " << otherDim << " checked at run time");
         checkedStride = strideInfo->getStrideValue(otherDim);
       } else {
@@ -721,13 +722,14 @@ private:
         LDBG("Runtime pitch versioning disabled: " << *op);
         return;
       }
-      recordRuntimePitchArgument(runtimeStride, elemBytes, rowBytes,
-                                 ttgi::get2DBlockIOPitchAlignment(op));
+      // A load in a loop is recorded with its nest (versionOnRuntimePitch).
       if (inLoop) {
         runtimePitchLoads.push_back({op, runtimeStride, elemBytes, rowBytes,
                                      pitchDim, mode, flattenLoop});
         return;
       }
+      recordRuntimePitchArgument(runtimeStride, elemBytes, rowBytes,
+                                 ttgi::get2DBlockIOPitchAlignment(op));
     }
 
     const StringRef blockIOAttrName =
@@ -888,8 +890,25 @@ private:
           nest.flattenLoops.push_back(load->flattenLoop);
         nest.loads.push_back(load->load);
       }
-      if (nest.flag)
-        versioned.push_back(std::move(nest));
+      if (!nest.flag)
+        return;
+      // Record the kernel arguments the nest's pitches are for the launcher
+      // (recordRuntimePitchArgument), unless the nest also checks a pitch that
+      // is not one: a variant would keep the check of that pitch, and so the
+      // copy of the nest, and its compile would buy little.
+      auto isChecked = [](const auto &entry) {
+        return entry.second != nullptr;
+      };
+      if (llvm::all_of(llvm::make_filter_range(checks, isChecked),
+                       [](const auto &entry) {
+                         return getKernelArgument(std::get<0>(entry.first)) !=
+                                nullptr;
+                       }))
+        for (const auto &entry : llvm::make_filter_range(checks, isChecked))
+          recordRuntimePitchArgument(
+              std::get<0>(entry.first), std::get<1>(entry.first),
+              std::get<2>(entry.first), ttgi::get2DBlockIOPitchAlignment(root));
+      versioned.push_back(std::move(nest));
     };
     for (Operation *root : roots)
       versionNest(root, nests[root], /*isFallback=*/false);
@@ -1119,7 +1138,9 @@ private:
   }
 
   /// Whether everything materializeRuntimePitchCheck checks at run time holds
-  /// for every value of \p stride: its alignment (the target's,
+  /// for every value of \p stride. Either the launcher states it on the
+  /// kernel argument the stride is (isPitchValidAtLaunch), or it follows from
+  /// what the kernel says: its alignment (the target's,
   /// `pitchAlignment`), from the pointer's divisibility along \p pitchDim
   /// (`tl.multiple_of`, as main accepts it), and its range, from the integer
   /// range analysis (`tl.assume`): at least the tile row (and 64 bytes), at
@@ -1143,11 +1164,10 @@ private:
         tt::intel::collectRange(*solver, stride);
     if (!range)
       return false;
-    int64_t minPitch = std::max(ttgi::kMinBlockPitchBytes, rowBytes);
-    int64_t minStride = llvm::divideCeil(minPitch, elemBytes);
-    int64_t maxStride = ttgi::kMaxBlockPitchBytes / elemBytes;
-    return range->smin().getSExtValue() >= minStride &&
-           range->smax().getSExtValue() <= maxStride;
+    PitchStrideLimits limits =
+        getPitchStrideLimits(elemBytes, rowBytes, pitchAlignment);
+    return range->smin().getSExtValue() >= limits.min &&
+           range->smax().getSExtValue() <= limits.max;
   }
 
   /// What a valid pitch asks of the stride, in elements: at least \p min, at
@@ -1174,16 +1194,7 @@ private:
   /// argument of another function, or one narrower than 32 bits.
   static BlockArgument getKernelArgument(Value stride) {
     while (Operation *def = stride.getDefiningOp()) {
-      bool widens = isa<arith::ExtSIOp, arith::ExtUIOp>(def);
-      if (isa<arith::IndexCastOp>(def)) {
-        auto width = [](Type type) {
-          return type.isIndex() ? IndexType::kInternalStorageBitWidth
-                                : type.getIntOrFloatBitWidth();
-        };
-        widens = width(def->getResult(0).getType()) >=
-                 width(def->getOperand(0).getType());
-      }
-      if (!widens)
+      if (!tt::intel::isWideningCast(def))
         return nullptr;
       stride = def->getOperand(0);
     }
@@ -1236,17 +1247,16 @@ private:
   /// one) must satisfy for its pitch to be valid: the launcher reads it
   /// (`ttig.runtime_pitch_args`) and, for a launch whose arguments satisfy
   /// it, compiles and runs a variant of the kernel that states it
-  /// (isPitchValidAtLaunch), so with no check and no fallback copy.
+  /// (isPitchValidAtLaunch), so with no check of this pitch. The argument of
+  /// a load in a loop is recorded only if every pitch its nest checks is a
+  /// recorded one, so that the variant has no fallback copy of the nest.
   static void recordRuntimePitchArgument(Value stride, unsigned elemBytes,
                                          int64_t rowBytes,
                                          unsigned pitchAlignment) {
     BlockArgument arg = getKernelArgument(stride);
     if (!arg)
       return;
-    Operation *func = arg.getOwner()->getParentOp();
-    auto mod = func->getParentOfType<ModuleOp>();
-    if (!mod)
-      return;
+    auto mod = arg.getOwner()->getParentOp()->getParentOfType<ModuleOp>();
     StringRef name = ttgi::TritonIntelGPUDialect::getRuntimePitchArgsAttrName();
     // Flat (argument, min, max, multiple) entries, one per argument.
     SmallVector<int64_t> entries;
