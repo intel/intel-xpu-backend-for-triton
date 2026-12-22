@@ -1296,3 +1296,33 @@ def test_issue8970(device):
     o = torch.empty(128, 1, 3, 3, dtype=torch.float32, device=device)
     conv2d_bwd_weight_kernel[(1, 1, 128)](xd, dyd, o, num_warps=8, num_stages=1)
     torch.testing.assert_close(o.cpu(), ref, rtol=1e-3, atol=3e-4)
+
+
+@pytest.mark.parametrize("variant", ["plain", "slice_op_before_convert", "other_in_loop_user"])
+def test_issue9238(variant, device):
+    # A loop-carried value reshaped around a tl.dot + tl.max used to be carried in two layouts, and the lowering to
+    # LLVM failed with `builtin.unrealized_conversion_cast` left in the module. The variants keep both slots in the
+    # loop: a slice op before the layout change, and another in-loop user of the carried value.
+
+    @triton.jit
+    def kernel(out_ptr, side_ptr, VARIANT: tl.constexpr):
+        q = tl.full([16, 16], 1.0, dtype=tl.float32)
+        k = tl.full([16, 16], 1.0, dtype=tl.float32)
+        m_i = tl.full([1, 16], 1.0 if VARIANT == "slice_op_before_convert" else float("-inf"), dtype=tl.float32)
+        for _ in tl.range(0, 2):
+            if VARIANT == "other_in_loop_user":
+                tl.store(side_ptr + tl.arange(0, 16), tl.reshape(m_i, [16]))
+            qk = tl.reshape(tl.dot(q, k), [1, 16, 16])
+            carried = -m_i if VARIANT == "slice_op_before_convert" else m_i
+            m_ij_keepdim = tl.maximum(carried[:, :, None], tl.reshape(tl.max(qk, 2), [1, 16, 1]))
+            m_i = tl.reshape(m_ij_keepdim, [1, 16])
+        tl.store(out_ptr + tl.arange(0, 16), tl.reshape(m_i, [16]))
+
+    out = torch.zeros((16, ), dtype=torch.float32, device=device)
+    side = torch.zeros((16, ), dtype=torch.float32, device=device)
+    kernel[(1, )](out, side, variant)
+
+    torch.testing.assert_close(out.cpu(), torch.full((16, ), 16.0))
+    if variant == "other_in_loop_user":
+        # The second iteration stores the value the first one computed.
+        torch.testing.assert_close(side.cpu(), torch.full((16, ), 16.0))

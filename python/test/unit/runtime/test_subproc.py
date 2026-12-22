@@ -1,3 +1,4 @@
+import contextlib
 import multiprocessing
 import os
 import time
@@ -35,6 +36,35 @@ def test_run_in_process_terminates_stalled_children(monkeypatch):
     monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "0.05")
     with pytest.raises(TimeoutError, match="test subprocess sleep exceeded"):
         run_in_process(time.sleep, args=(60, ))
+
+
+def write_to_stderr_and_exit(message):
+    # Exit without returning a result, as a child that a device assert aborts does.
+    os.write(2, message.encode())
+    os._exit(3)
+
+
+@pytest.mark.parametrize("pool", [False, True])
+def test_run_in_process_allow_abort_reports_the_stderr_of_a_child_that_exits(pool, monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "30")
+    with use_process_pool(__name__) if pool else contextlib.nullcontext():
+        result = run_in_process(write_to_stderr_and_exit, args=("message from the child", ), allow_abort=True)
+    assert isinstance(result.exc, RuntimeError)
+    assert result.exc.exitcode == 3
+    assert result.driver_stderr_output == "message from the child"
+
+
+@pytest.mark.parametrize("allow_abort", [False, True])
+def test_replenishing_process_pool_replaces_a_worker_that_exits(allow_abort):
+    with use_process_pool(__name__):
+        if allow_abort:
+            run_in_process(write_to_stderr_and_exit, args=("message from the child", ), allow_abort=True)
+        else:
+            with pytest.raises(RuntimeError, match="exited with code 3 without returning a result"):
+                run_in_process(write_to_stderr_and_exit, args=("message from the child", ))
+        # Runs in the spare process.
+        after = run_in_process(write_process_id_to_stderr)
+    assert after.exc is None
 
 
 def test_replenishing_process_pool_reuses_clean_processes() -> None:
