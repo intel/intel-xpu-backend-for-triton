@@ -202,9 +202,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
   // CHECK: llvm.store {{.*}} !llvm.ptr<3>
   // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
   // CHECK: llvm.store {{.*}} !llvm.ptr<3>
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
   // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
   // CHECK: llvm.call spir_funccc @_Z7barrierj
+  // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
   // CHECK: llvm.load {{.*}} : !llvm.ptr<3>
   // CHECK-NOT: llvm.call spir_funccc @_Z7barrierj
   // CHECK: llvm.return
