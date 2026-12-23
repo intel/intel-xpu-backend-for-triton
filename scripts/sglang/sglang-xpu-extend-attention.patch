@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..59a9457 100644
+index 6a7bff0..4b23371 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
@@ -288,7 +288,7 @@ index 6a7bff0..59a9457 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1461,463 @@ def extend_attention_fwd(
+@@ -1288,12 +1461,464 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -392,8 +392,9 @@ index 6a7bff0..59a9457 100644
 +@functools.lru_cache
 +def _xpu_before_xe2(device_index):
 +    """Whether this XPU is older than Xe2, as the Data Center GPU Max series is."""
-+    # The architecture is a packed IP version: the major is bits 22 and up, 20 for Xe2.
-+    return torch.xpu.get_device_properties(device_index).architecture >> 22 < 20
++    # SYCL's architecture value holds the IP version: its major is bits 30 and up, 20
++    # for Xe2.
++    return torch.xpu.get_device_properties(device_index).architecture >> 30 < 20
 +
 +
 +# The pool's slot count is the descriptors' height, a 24-bit field of the 2D
@@ -800,7 +801,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..05b86f8 100644
+index e260c39..3af0329 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
@@ -853,7 +854,7 @@ index e260c39..05b86f8 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +370,564 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +370,565 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -1266,13 +1267,14 @@ index e260c39..05b86f8 100644
 +            )
 +
 +    def test_xpu_before_xe2(self):
-+        # A packed IP version: 12.60 is a Data Center GPU Max, 20.1 a B580.
++        # SYCL's values for a Data Center GPU Max (IP version 12.60), a B580 (20.1) and
++        # a CRI (35.11), as torch returns them.
 +        from sglang.kernels.ops.attention import extend_attention as ea
 +
 +        for architecture, expected in (
-+            (0x030F0007, True),
-+            (0x05004000, False),
-+            (0x07800000, False),
++            (0x30F000700, True),
++            (0x500400400, False),
++            (0x8C2C00000, False),
 +        ):
 +            props = unittest.mock.MagicMock(architecture=architecture)
 +            with unittest.mock.patch.object(
