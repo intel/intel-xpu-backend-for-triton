@@ -1,3 +1,42 @@
-python/triton_kernels/tests/test_matmul.py::test_op
 # FPSan with split_k=3: each case fails after about 24 min, which runs the job into its timeout (#9255)
 python/triton_kernels/tests/test_matmul.py::test_matmul_mixed_fp8_matches_upcast[r"shape1-constraints1-True-.*"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9385
+# PyTorch requires fp64 in normalize_blocks or alloc_rand while generating matmul inputs.
+# The first seven fields are num_warps, is_persistent, do_gamma, do_gather, do_scatter, inner_expt_opt and block_m.
+# Dense FP16 inputs with nonzero K and at least one slice.
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-[1-9]\d*-plain-float16-float16-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-[1-9]\d*-batched-float16-float16-None-10-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-[1-9]\d*-ragged-float16-float16-"]@regexp
+# FP8 inputs without microscaling.
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-plain-float8_e4m3fn-b?float16-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-plain-b?float16-float8_e4m3fn-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-batched-float8_e5m2-float8_e5m2-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-ragged-float8_e5m2-float8_e5m2-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-ragged-float8_e4m3fn-float8_e4m3fn-"]@regexp
+# BF16 SwiGLU without gamma.
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-\w+-False-.*-None-.*-batched-bfloat16-bfloat16-None-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-\w+-False-.*-ragged-bfloat16-bfloat16-None-"]@regexp
+# Dense activations with MX weights. For pad_b, persistent kernels require swizzled weights.
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-(plain|batched)-bfloat16-mxfloat4_e2m1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-batched-float8_e5m2-mxfloat\w+-None-10-1-False-\w+-False-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-ragged-(bfloat16|float8_e5m2)-mxfloat\w+-None-10-\d+-False-\w+-False-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-pad_b-.*-ragged-(bfloat16|float8_e5m2)-mxfloat\w+-None-10-\d+-False-\w+-False-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-True-.*-pad_b-.*-ragged-(bfloat16|float8_e5m2)-mxfloat\w+-None-10-\d+-False-True-False-False-"]@regexp
+# MX activations with dense weights.
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-batched-mxfloat\w+-b?float16-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-(None|pad_a)-.*-ragged-mxfloat\w+-b?float16-bfloat16-10-1-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-True-\w+-False-\w+-(None|pad_a)-128-.*-ragged-mxfloat\w+-b?float16-bfloat16-10-1-True-"]@regexp
+# MX activations and weights without activation swizzling.
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-plain-mxfloat4_e2m1-mxfloat4_e2m1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-.*-mxfloat8_e4m3fn-mxfloat\w+-None-10-\d+-False-.*-True-None$"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r".*-None-128-1024-1024-1024-ragged-mxfloat8_e4m3fn-mxfloat4_e2m1-.*-False-None$"]@regexp
+# Swizzled MX activations require a persistent kernel, no gather and block_m=128.
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-True-\w+-False-\w+-None-128-.*-mxfloat8_e4m3fn-mxfloat4_e2m1-None-10-1-True-True-.*-None$"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-True-False-False-\w+-None-128-.*-mxfloat8_e4m3fn-mxfloat4_e2m1-.*-swiglu"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-True-False-False-False-None-128-32-256-128-plain-mxfloat8_e4m3fn-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-True-False-False-True-None-128-32-256-128-plain-mxfloat8_e4m3fn-.*-1-1-True-False-False-"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
+# Padded FP32 matmul with block_m=128 exceeds the per-thread scratch space limit on the FMA path.
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-pad_[ab]-128-1024-1000-2048-ragged-float32-float32-"]@regexp
