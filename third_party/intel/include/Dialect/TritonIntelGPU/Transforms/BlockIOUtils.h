@@ -8,6 +8,7 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include <optional>
@@ -18,6 +19,19 @@ class ModuleStrideAnalysis;
 } // namespace mlir::triton::intel
 
 namespace mlir::triton::gpu::intel {
+
+/// Proves d64 descriptor-store base alignment before dialect conversion.
+// TODO: Move descriptor-store block I/O eligibility into a separate transform
+// pass, like descriptor loads, instead of selecting the path during lowering.
+class PackedDescriptorStoreAlignmentAnalysis {
+public:
+  PackedDescriptorStoreAlignmentAnalysis(
+      ModuleOp module, triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+  bool isAligned(triton::DescriptorStoreOp op) const;
+
+private:
+  llvm::DenseSet<Operation *> alignedStores;
+};
 
 /// Information about a 2D block I/O tile shape, computed from a LinearLayout.
 struct BlockIOTileSizeInfo {
@@ -54,9 +68,23 @@ struct BlockIOTileSizeInfo {
 /// dimension is not fixed by the lanes, it is the dimension whose register
 /// bases give the tallest tile. \p innerRowDimOnly restricts that choice to the
 /// inner two dimensions, for descriptor loads, which can only tile those.
+/// A non-zero \p maxRowGrowthHeight stops a non-transposed tile from growing
+/// its rows from registers past that height (see
+/// getBlockIOLoadMaxRowGrowthHeight). It does not cap the tile height: rows
+/// from the lanes or from VNNI packing stay, and a transposed tile ignores it.
 BlockIOTileSizeInfo getBlockIOLoadTileSize(const LinearLayout &, unsigned,
                                            unsigned, AxisInfo *, bool,
-                                           bool innerRowDimOnly = false);
+                                           bool innerRowDimOnly = false,
+                                           unsigned maxRowGrowthHeight = 0);
+
+/// Return the `maxRowGrowthHeight` to size a 2D block load of \p type by, for
+/// the load \p op: the K depth of one DPAS instruction if \p type is a DPAS B
+/// operand and the module has `ttig.dot_b_load_one_k_step`, else 0 (no limit
+/// beyond the hardware's). It only changes how the tile is split into loads,
+/// never whether the load can use 2D block I/O, so the validity checks leave
+/// it out; estimateLoadHWCost does too (see there).
+unsigned getBlockIOLoadMaxRowGrowthHeight(Operation *op, RankedTensorType type);
+
 BlockIOTileSizeInfo getBlockIOPrefetchTileSize(const LinearLayout &, unsigned,
                                                unsigned, AxisInfo *,
                                                bool allow256Bytes);
@@ -158,7 +186,7 @@ bool isBlockIOEligible(OpTy loadOp, RankedTensorType tensorTy) {
 
 /// Return true if LowerTo2DBlockLoad would rewrite \p op to ttig.2d_block_load
 /// with result type \p tensorTy, which may differ from op.getType(). Emits no
-/// diagnostics and skips the 16-byte pitch check, which the pass reports as an
+/// diagnostics and skips the target pitch check, which the pass reports as an
 /// error, so true means "eligible", not "safe to emit" for hand-tagged IR.
 /// \p transposed: \p tensorTy is the load transposed by a tt.trans of its inner
 /// two dims.
@@ -186,16 +214,46 @@ Attribute canonicalCoalescedDescStoreLayout(RankedTensorType type, int numWarps,
 Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
                             Value ptr, unsigned dim);
 
+/// The largest value of a 2D block surface field (width, height, pitch): the
+/// fields are 24 bits, see the `triton_gen.2Dblockload` verifier.
+constexpr int64_t kMax2DBlockField = int64_t(1) << 24;
+/// Row pitch limits of a 2D block surface, in bytes: at least
+/// `kMinBlockPitchBytes`, a multiple of the target's pitch alignment (see
+/// `get2DBlockIOPitchAlignment`), and at most `kMaxBlockPitchBytes`.
+constexpr int64_t kMinBlockPitchBytes = 64;
+constexpr int64_t kMaxBlockPitchBytes = kMax2DBlockField;
+/// The most the TritonGEN lowering adds to a message's `base_width` when it
+/// aligns the surface base down to 64 bytes.
+constexpr int64_t kMaxBlockBaseAlignBytes = 63;
+
 /// Whether a 2D block surface supports this row pitch. Shared by
 /// MaterializeBlockPointer and LowerTo2DBlockLoad so they cannot drift.
-/// A constant pitch must be >= 64 bytes, a multiple of 16 and fit in 24 bits.
+/// A constant pitch must be >= 64 bytes, meet the target alignment and fit in
+/// 24 bits.
 /// A runtime pitch needs a stride value and a full row of >= 64 bytes.
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
-                           bool hasRuntimeStride, int64_t fullRowBytes);
+                           bool hasRuntimeStride, int64_t fullRowBytes,
+                           unsigned pitchAlignment);
 
 /// Whether the stride-one index `v` is provably a multiple of `divisor`.
 bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                               Value v, unsigned divisor);
+
+/// Whether a scalar or integer attribute is divisible, treating null as zero.
+bool isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
+                          triton::intel::ModuleAxisInfoAnalysis &axisInfo);
+
+/// Build an i1 that is true when the runtime pitch `stride * elemSizeInBytes`
+/// is at least 64 bytes, a multiple of `pitchAlignment` (the target's, see
+/// `get2DBlockIOPitchAlignment`), within 24 bits, and covers a row of the
+/// tile, `fullRowBytes` (the widest `base_width` a message gets before the
+/// base is aligned down to 64 bytes). Computed in i64, so a stride that would
+/// wrap in i32 fails. Null for a stride that is not an index or an integer of
+/// at most 64 bits.
+Value materializeRuntimePitchCheck(OpBuilder &builder, Location loc,
+                                   Value stride, unsigned elemSizeInBytes,
+                                   int64_t fullRowBytes,
+                                   unsigned pitchAlignment);
 
 /// Build `stride * elemSizeInBytes` as an i32; null for non-integer stride.
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
@@ -287,7 +345,9 @@ matchBoundaryCheckMask(Value mask, Value other, ArrayRef<int64_t> tensorShape,
 ///
 /// Both `ttig.block_io`-stamping in `MaterializeBlockPointer` and the rewrite
 /// in `LowerTo2DBlockLoad` must agree on this, or a load gets de-anchored
-/// without gaining a 2D block read.
+/// without gaining a 2D block read. Packed-load alignment additionally rejects
+/// a compensated d64 base or an offset X that is not representable in packed
+/// elements; those checks are in the lowering pass and in this utility.
 bool colLimitIsHWCompatible(const BoundaryMaskInfo &info,
                             triton::intel::ModuleAxisInfoAnalysis &axisInfo,
                             unsigned elemSizeInBits);

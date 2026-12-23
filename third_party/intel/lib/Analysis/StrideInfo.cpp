@@ -6,6 +6,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
+#include "mlir/IR/TypeUtilities.h"
 #include "triton/Analysis/Signedness.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -403,6 +404,15 @@ public:
   StrideInfo
   apply(Operation *op,
         ArrayRef<const dataflow::Lattice<StrideInfo> *> operands) const {
+    // Strides assume the integer arithmetic does not wrap, as for any i32
+    // offset. Narrower integers (e.g. an offset truncated to i16) wrap at
+    // values a real tensor reaches, which breaks the linear model: drop the
+    // stride there rather than describe addresses the program never computes.
+    if (op->getNumResults() == 1)
+      if (auto intTy =
+              dyn_cast<IntegerType>(getElementTypeOrSelf(op->getResult(0))))
+        if (intTy.getWidth() > 1 && intTy.getWidth() < 32)
+          return StrideInfo::getPessimisticValueState(op->getResult(0));
     for (auto &v : visitors)
       if (v->match(op))
         return v->getStrideInfo(op, operands);
@@ -427,6 +437,45 @@ public:
     assert(op->getNumOperands() == 1 &&
            "PassThroughStrideVisitor expects a single-operand op");
     return operands[0]->getValue();
+  }
+};
+
+/// The bit width of an integer or index element type (index as 64 bits), or
+/// 0 for any other type.
+static unsigned getIntOrIndexWidth(Type type) {
+  type = getElementTypeOrSelf(type);
+  if (auto intTy = dyn_cast<IntegerType>(type))
+    return intTy.getWidth();
+  if (isa<IndexType>(type))
+    return IndexType::kInternalStorageBitWidth;
+  return 0;
+}
+
+/// Whether the cast \p op keeps its operand's value: an extension, or an
+/// `index_cast` to a type at least as wide.
+static bool isWideningCast(Operation *op) {
+  if (isa<arith::ExtSIOp, arith::ExtUIOp>(op))
+    return true;
+  return isa<arith::IndexCastOp>(op) &&
+         getIntOrIndexWidth(op->getResult(0).getType()) >=
+             getIntOrIndexWidth(op->getOperand(0).getType());
+}
+
+// A cast that may narrow (`trunci`, `index_cast`): the integer strides pass
+// from operand 0, as for any offset (they assume it does not wrap), but a
+// narrowing cast drops the stride values: the rows of `trunc(row * s)` are
+// not `s` apart (`s & 1` for an i1, which the narrow-integer rule in
+// `StrideInfoVisitorList::apply` lets through for masks).
+template <typename OpTy>
+class NarrowingCastStrideVisitor final : public StrideInfoVisitorImpl<OpTy> {
+public:
+  StrideInfo getStrideInfo(
+      OpTy op,
+      ArrayRef<const dataflow::Lattice<StrideInfo> *> operands) const override {
+    const StrideInfo &info = operands[0]->getValue();
+    if (isWideningCast(op) || info.getRank() == 0)
+      return info;
+    return StrideInfo(info.getStride(), info.getIVStrides());
   }
 };
 
@@ -532,12 +581,11 @@ protected:
   }
 };
 
-/// Look through int casts and a splat; return the splatted scalar if it's a
-/// runtime (non-constant) value, else null.
+/// Look through widening int casts (see `isWideningCast`) and a splat; return
+/// the splatted scalar if it's a runtime (non-constant) value, else null.
 static Value getNonConstSplatScalar(Value v, const StrideInfoVisitor &visitor) {
   while (Operation *def = v.getDefiningOp()) {
-    if (isa<arith::ExtSIOp, arith::ExtUIOp, arith::TruncIOp,
-            arith::IndexCastOp>(def)) {
+    if (isWideningCast(def)) {
       v = def->getOperand(0);
       continue;
     }
@@ -560,6 +608,10 @@ protected:
     // `index * splat(s)`: when one side steps by exactly 1, the per-element
     // stride is exactly the scalar `s`, so we can name it. Any other step
     // would make the stride `c * s`, which is not a single value, so we skip.
+    // `getNonConstSplatScalar` looks through widening casts only (extensions
+    // and an `index_cast` that does not narrow), as a narrowing cast changes
+    // the value (`sext(trunc(s))`, or `s & 1` for an i1), and the splat side
+    // must keep stride 0 along the dim.
     if (!rhs)
       return {};
     unsigned rank = lhs.getRank();
@@ -567,9 +619,9 @@ protected:
     Value rhsScalar = getNonConstSplatScalar(op.getRhs(), *this);
     Value lhsScalar = getNonConstSplatScalar(op.getLhs(), *this);
     for (unsigned d = 0; d < rank; ++d) {
-      if (lhs.getStride(d) == 1 && rhsScalar)
+      if (lhs.getStride(d) == 1 && rhsScalar && rhs->getStride(d) == 0)
         values[d] = rhsScalar;
-      else if (rhs->getStride(d) == 1 && lhsScalar)
+      else if (rhs->getStride(d) == 1 && lhsScalar && lhs.getStride(d) == 0)
         values[d] = lhsScalar;
     }
     return values;
@@ -1071,8 +1123,8 @@ public:
     // PassThrough visitors
     visitors.append<PassThroughStrideVisitor<arith::ExtSIOp>,
                     PassThroughStrideVisitor<arith::ExtUIOp>,
-                    PassThroughStrideVisitor<arith::TruncIOp>,
-                    PassThroughStrideVisitor<arith::IndexCastOp>,
+                    NarrowingCastStrideVisitor<arith::TruncIOp>,
+                    NarrowingCastStrideVisitor<arith::IndexCastOp>,
                     PassThroughStrideVisitor<triton::gpu::ConvertLayoutOp>,
                     PassThroughStrideVisitor<triton::BitcastOp>>();
     visitors.append<UnrealizedConversionCastStrideVisitor>();

@@ -279,6 +279,13 @@ def _ttgir(target):
     return str(stages["ttgir"](stages["ttir"](mod, metadata), metadata))
 
 
+@pytest.mark.parametrize("alignment", [4, 16])
+def test_module_pitch_alignment_follows_target(alignment):
+    cap = {**_driver().get_current_target().arch, "block_io_pitch_alignment": alignment}
+    ttgir = _ttgir(GPUTarget("xpu", cap, 32))
+    assert f"ttig.2d_block_io_pitch_alignment = {alignment} : i32" in ttgir
+
+
 @pytest.mark.parametrize("key", sorted(MODULE_ATTRS))
 def test_module_attribute_follows_flipped_property(key, monkeypatch):
     # The current device leaves some properties False; flip each one so every attribute is seen present and absent.

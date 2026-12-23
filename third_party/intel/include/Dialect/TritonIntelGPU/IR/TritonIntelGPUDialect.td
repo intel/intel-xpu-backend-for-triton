@@ -125,6 +125,15 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.block_io_anchor";
     }
 
+    /// Get the name of the attribute holding the dim whose runtime stride is
+    /// the pitch of a `ttig.block_io` load that LowerTo2DBlockLoad need not
+    /// check: MaterializeBlockPointer checked it before the loop nest the load
+    /// is in (and versioned the nest on the check), or proved it valid at
+    /// compile time (`tl.multiple_of` and `tl.assume`).
+    static constexpr llvm::StringRef getBlockIOCheckedPitchDimAttrName() {
+      return "ttig.block_io_checked_pitch_dim";
+    }
+
     /// Get the name of the attribute marking a `ttig.2d_block_load_from_ptr`
     /// (or prefetch) whose `base_height` is a runtime row-limit bound, not a
     /// fixed per-message tile height (see ttgi::matchRowLimitMask).
@@ -226,6 +235,13 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.one_matrix_per_load";
     }
 
+    /// Get the name of the module attribute that makes a non-transposed 2D
+    /// block load of a DPAS B operand load one DPAS K step of rows at a time
+    /// (set by the `dot_b_load_one_k_step` kernel option).
+    static constexpr llvm::StringRef getDotBLoadOneKStepAttrName() {
+      return "ttig.dot_b_load_one_k_step";
+    }
+
     /// Get the name of the attribute used to record chained dot
     /// classification for warp-tiling decisions.
     static constexpr llvm::StringRef getChainedDotKindAttrName() {
@@ -286,6 +302,11 @@ def TritonIntelGPU_Dialect : Dialect {
     /// on BMG) the base address is compensated.
     static constexpr llvm::StringRef get2DBlockIOBaseAlignmentAttrName() {
       return "ttig.2d_block_io_base_alignment";
+    }
+
+    /// Surface-pitch alignment in bytes: 4 on Xe3p, 16 on older targets.
+    static constexpr llvm::StringRef get2DBlockIOPitchAlignmentAttrName() {
+      return "ttig.2d_block_io_pitch_alignment";
     }
   }];
 

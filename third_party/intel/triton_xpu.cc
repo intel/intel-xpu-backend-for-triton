@@ -180,6 +180,8 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
               &gpu::intel::TritonAnnotateModuleOptions::sub32DPAS)
       .def_rw("block_io_base_alignment",
               &gpu::intel::TritonAnnotateModuleOptions::blockIOBaseAlignment)
+      .def_rw("block_io_pitch_alignment",
+              &gpu::intel::TritonAnnotateModuleOptions::blockIOPitchAlignment)
       .def_rw("max_grf_mode",
               &gpu::intel::TritonAnnotateModuleOptions::maxGRFMode)
       .def_rw("grf_register_size",
@@ -536,6 +538,18 @@ void init_triton_intel(py::module_ &m) {
     constexpr llvm::StringRef name =
         TritonIntelGPUDialect::getUseBF16FPExtAttrName();
     if (!useFPExt)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
+  // Mirrors the `dot_b_load_one_k_step` option, so it also reaches Gluon and
+  // `.ttgir` inputs. Also clears the attribute, so a stale one is never kept.
+  m.def("set_dot_b_load_one_k_step", [](mlir::ModuleOp &mod, bool enable) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getDotBLoadOneKStepAttrName();
+    if (!enable)
       mod->removeAttr(name);
     else if (!mod->hasAttr(name))
       mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());

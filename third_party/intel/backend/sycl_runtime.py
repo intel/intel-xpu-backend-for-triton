@@ -274,6 +274,21 @@ def _windows_module_path(name: str) -> str | None:
     return path.value if 0 < length < len(path) else None
 
 
+def mapped_files(maps: str) -> set[str]:
+    """The files that `maps`, a Linux `/proc/<pid>/maps`, lists; empty if it cannot be read."""
+    try:
+        # Read as bytes: a file name is any bytes, e.g. Latin-1, and `os.fsdecode` keeps it one that opens.
+        with open(maps, "rb") as mappings:
+            # address perms offset dev inode path, the path padded and possibly holding spaces
+            return {
+                os.fsdecode(fields[5])
+                for fields in (line.rstrip(b"\n").split(None, 5) for line in mappings)
+                if len(fields) == 6
+            }
+    except OSError:
+        return set()
+
+
 def _loaded_sycl_runtime(runtime: str, maps: str = "/proc/self/maps") -> str | None:
     """Returns the file of the SYCL runtime named `runtime` (e.g. `libsycl.so.9`) this process has loaded.
 
@@ -286,20 +301,9 @@ def _loaded_sycl_runtime(runtime: str, maps: str = "/proc/self/maps") -> str | N
     """
     if _WINDOWS:
         return _windows_module_path(runtime)
-    try:
-        # Read as bytes: a file name is any bytes, e.g. Latin-1, and `os.fsdecode` keeps it one that opens.
-        with open(maps, "rb") as mappings:
-            # address perms offset dev inode path, the path padded and possibly holding spaces
-            paths = {
-                os.fsdecode(fields[5])
-                for fields in (line.rstrip(b"\n").split(None, 5) for line in mappings)
-                if len(fields) == 6
-            }
-    except OSError:
-        return None
     found = {
         os.path.realpath(path)
-        for path in paths
+        for path in mapped_files(maps)
         if _LINUX_SYCL_RUNTIME.fullmatch(os.path.basename(path)) and _soname(path) == runtime
     }
     return found.pop() if len(found) == 1 else None

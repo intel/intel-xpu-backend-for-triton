@@ -320,12 +320,48 @@ def _ocloc_builds(device_arch: str, spirv: bytes) -> bool:
 
 _ocloc_builds_cached = functools.lru_cache(maxsize=None)(_ocloc_builds)
 
+# IGC's compiler and frontend, as the files the driver maps are named, e.g. `libigc.so.2.45.0+36667.22281`.
+_IGC_FILES = ('libigc.so.', 'libigdfcl.so.')
+_igc_identity_found = b''
+
+
+def _igc_files_identity(maps: str = '/proc/self/maps') -> bytes:
+    """The IGC files `maps` lists, each with its size and modification time; empty if it lists none."""
+    from .sycl_runtime import mapped_files  # deferred, like the other imports from the package
+    found = []
+    for path in sorted({os.path.realpath(p) for p in mapped_files(maps) if p.startswith('/')}):
+        if not os.path.basename(path).startswith(_IGC_FILES):
+            continue
+        try:
+            stat = os.stat(path)
+            found.append(f'{path} {stat.st_size} {stat.st_mtime_ns}')
+        except OSError:  # replaced since it was mapped: the path then ends with " (deleted)"
+            found.append(path)
+    return os.fsencode('\n'.join(found))  # `mapped_files` gives `os.fsdecode` names
+
+
+def _igc_identity() -> bytes:
+    """The IGC this process's driver has loaded, for the probe keys; empty if unknown.
+
+    IGC builds the probe modules, but the driver version need not change with it: on Linux `libigc1` is a package
+    of its own, so an IGC upgrade or downgrade can keep the driver version. The driver maps IGC when it
+    initializes, which comes before any probe, and the probe worker gets the same IGC. If none is mapped, the key
+    stays as it was. On Windows the graphics driver package carries IGC, so its version changes with IGC.
+    """
+    global _igc_identity_found
+    if not _igc_identity_found and os.name != 'nt':
+        _igc_identity_found = _igc_files_identity()
+    return _igc_identity_found
+
 
 def _disk_cache_path(driver_version: str | None, device_id: int | None, probe: bytes) -> str | None:
     if not driver_version or device_id is None:
         return None
     from triton import knobs  # deferred: keeps this module importable standalone
-    key = hashlib.sha256(b'\0'.join([str(driver_version).encode(), str(device_id).encode(), probe])).hexdigest()
+    parts = [str(driver_version).encode(), str(device_id).encode(), probe]
+    if igc := _igc_identity():
+        parts.append(b'igc=' + igc)
+    key = hashlib.sha256(b'\0'.join(parts)).hexdigest()
     return os.path.join(knobs.cache.dir, 'spirv_probes', key)
 
 
@@ -360,8 +396,8 @@ def _disk_cache_write(driver_version: str | None, device_id: int | None, probe: 
 def _disk_cached(driver_version: str | None, device_id: int | None, probe: bytes, compute) -> bool:
     """Memoize a JIT probe result on disk, so a warm process doesn't re-spawn the probe subprocesses.
 
-    The result depends only on the driver build, the device and the probe module, which form the key. Without a
-    `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
+    The result depends only on the driver build, the IGC it loads, the device and the probe module, which form the
+    key. Without a `driver_version` the result can't be keyed safely, so nothing is cached. `compute` returns
     `(result, definitive)`; only definitive results (a verdict, or a probe that ended two helpers in a row) are
     persisted, so a one-off failure can't permanently disable a feature.
     """

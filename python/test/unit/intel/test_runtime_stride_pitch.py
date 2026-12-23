@@ -1,0 +1,389 @@
+"""A dot operand load with a runtime row stride gets 2D block reads only when its pitch is valid.
+
+MaterializeBlockPointer versions the loop nest on a pitch check made once, before the nest, when the
+kernel runs; a stride that is not a valid 2D block pitch (0 from `expand`, negative, past 24 bits, under
+64 bytes, narrower than the tile row) takes the copy of the nest without block IO. Both paths must give
+the right result.
+"""
+
+import pytest
+import torch
+
+import triton
+import triton.language as tl
+from triton._internal_testing import is_xpu, xpu_properties
+
+
+@triton.jit
+def _gemm(a_ptr, b_ptr, c_ptr, M, N, K, sam, sak, sbk, sbn, scm, scn, BM: tl.constexpr, BN: tl.constexpr,
+          BK: tl.constexpr, MASK: tl.constexpr):
+    om = tl.program_id(0) * BM + tl.arange(0, BM)
+    on = tl.program_id(1) * BN + tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    a_ptrs = a_ptr + om[:, None] * sam + ok[None, :] * sak
+    b_ptrs = b_ptr + ok[:, None] * sbk + on[None, :] * sbn
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, tl.cdiv(K, BK)):
+        if MASK:
+            a = tl.load(a_ptrs, mask=(om[:, None] < M) & (ok[None, :] < K - k * BK), other=0.0)
+            b = tl.load(b_ptrs, mask=(ok[:, None] < K - k * BK) & (on[None, :] < N), other=0.0)
+        else:
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+        acc += tl.dot(a, b)
+        a_ptrs += BK * sak
+        b_ptrs += BK * sbk
+    tl.store(c_ptr + om[:, None] * scm + on[None, :] * scn, acc.to(tl.float16),
+             mask=(om[:, None] < M) & (on[None, :] < N))
+
+
+def _make_a(kind, M, K, device):
+    """Return (a passed to the kernel, its row stride, the dense matrix it reads)."""
+    if kind == "valid":
+        a = torch.randn(M, K, device=device, dtype=torch.float16)
+        return a, a.stride(0), a
+    if kind == "padded":
+        # Rows padded to K + 64 elements: a valid pitch wider than the row.
+        a = torch.randn(M, K + 64, device=device, dtype=torch.float16)[:, :K]
+        return a, a.stride(0), a
+    if kind == "zero":
+        # 0 is divisible by 16, so a divisibility hint cannot rule it out.
+        a = torch.randn(1, K, device=device, dtype=torch.float16).expand(M, K)
+        return a, 0, a
+    if kind == "negative":
+        base = torch.randn(M, K, device=device, dtype=torch.float16)
+        return base[M - 1:], -K, base.flip(0).contiguous()
+    if kind == "past_24_bits":
+        lda = (1 << 23) + 16  # lda * 2 bytes > 2^24
+        storage = torch.empty((M - 1) * lda + K, device=device, dtype=torch.float16)
+        a = torch.as_strided(storage, (M, K), (lda, 1))
+        a.copy_(torch.randn(M, K, device=device, dtype=torch.float16))
+        return a, lda, a
+    if kind == "under_64_bytes":
+        # Overlapping rows 32 bytes apart.
+        storage = torch.randn(M * 16 + K, device=device, dtype=torch.float16)
+        a = torch.as_strided(storage, (M, K), (16, 1))
+        return a, 16, a.clone()
+    if kind == "under_row_width":
+        # Overlapping rows 64 bytes apart: a valid pitch by itself, but narrower than the 128-byte row of a
+        # 64-column tile, so the rightmost message's `base_width` would exceed it.
+        storage = torch.randn(M * 32 + K, device=device, dtype=torch.float16)
+        a = torch.as_strided(storage, (M, K), (32, 1))
+        return a, 32, a.clone()
+    raise ValueError(kind)
+
+
+@pytest.mark.parametrize("mask", [False, True])
+@pytest.mark.parametrize("kind", ["valid", "zero", "negative", "past_24_bits", "under_64_bytes", "under_row_width"])
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch(kind, mask, device):
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 256
+    BM, BN, BK = 16, 64, 64 if kind == "under_row_width" else 32
+    a, sam, a_ref = _make_a(kind, M, K, device)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
+    kernel = _gemm[grid](a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride(), BM=BM, BN=BN, BK=BK, MASK=mask,
+                         num_warps=4)
+    ref = (a_ref.float() @ b.float()).half()
+    torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-2)
+    # The row stride of A is a runtime value: its load is versioned on the pitch check, made once before
+    # the loop, so the only `scf.if` is the one around the two copies of the loop.
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" in ttgir
+    assert ttgir.count("scf.if") == 1
+    assert ttgir.count("scf.for") == 2
+
+
+@triton.jit
+def _dot(a_ptr, b_ptr, c_ptr, sam, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    a = tl.load(a_ptr + om[:, None] * sam + ok[None, :])
+    b = tl.load(b_ptr + ok[:, None] * BN + on[None, :])
+    tl.store(c_ptr + om[:, None] * BN + on[None, :], tl.dot(a, b).to(tl.float16))
+
+
+@pytest.mark.parametrize("kind", ["padded", "zero", "negative", "past_24_bits", "under_64_bytes"])
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_no_loop(kind, device):
+    """A load outside any loop is guarded by LowerTo2DBlockLoad: no loop to version."""
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 32
+    a, sam, a_ref = _make_a(kind, M, K, device)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = _dot[(1, )](a, b, c, sam, BM=M, BN=N, BK=K, num_warps=4)
+    torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    # A's load is stamped too (B's, with a constant pitch, always is): the pitch check guards it.
+    ttgir = kernel.asm["ttgir"]
+    stamped_loads = [line for line in ttgir.splitlines() if "tt.load" in line and 'ttig.block_io = "row_major"' in line]
+    assert len(stamped_loads) == 2
+    assert "ttig.block_io_checked_pitch_dim" not in ttgir
+
+
+@triton.jit
+def _grouped_gemm(a_ptr, b_ptr, c_ptr, lda_ptr, G, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for g in range(0, G):
+        # The row stride of A changes in the outer loop.
+        sam = tl.load(lda_ptr + g) * 16
+        a_ptrs = a_ptr + g * 4096 + om[:, None] * sam + ok[None, :]
+        b_ptrs = b_ptr + ok[:, None] * BN + on[None, :]
+        for k in range(0, tl.cdiv(K, BK)):
+            acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+            a_ptrs += BK
+            b_ptrs += BK * BN
+    tl.store(c_ptr + om[:, None] * BN + on[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.parametrize("ldas", [(16, 8), (16, 0), (1, 8)])
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_changes_in_outer_loop(ldas, device):
+    """A stride loaded in the outer loop is checked for every outer iteration before the nest: one invalid
+    value (0, or 16 elements = 32 bytes) sends the whole nest to the copy without block IO."""
+    torch.manual_seed(0)
+    M, N, K, G = 16, 64, 64, len(ldas)
+    storage = torch.randn(G * 4096, device=device, dtype=torch.float16)
+    lda = torch.tensor(ldas, device=device, dtype=torch.int32)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = _grouped_gemm[(1, )](storage, b, c, lda, G, K, BM=M, BN=N, BK=32, num_warps=4)
+    ref = torch.zeros(M, N, device=device, dtype=torch.float32)
+    for g, s in enumerate(ldas):
+        a = torch.as_strided(storage, (M, K), (s * 16, 1), g * 4096)
+        ref += a.float() @ b.float()
+    torch.testing.assert_close(c, ref.half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" in ttgir
+    # The inspector loop, and the two copies of the two-loop nest. No `scf.if` but the one around them.
+    assert ttgir.count("scf.if") == 1
+
+
+@triton.jit
+def _grouped_gemm_while(a_ptr, b_ptr, c_ptr, lda_ptr, G, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    g = 0
+    while g < G:
+        # As tutorial 08 reads each problem's strides: in a `while`, around the K loop.
+        sam = tl.load(lda_ptr + g) * 16
+        a_ptrs = a_ptr + g * 4096 + om[:, None] * sam + ok[None, :]
+        b_ptrs = b_ptr + ok[:, None] * BN + on[None, :]
+        for k in range(0, tl.cdiv(K, BK)):
+            acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+            a_ptrs += BK
+            b_ptrs += BK * BN
+        g += 1
+    tl.store(c_ptr + om[:, None] * BN + on[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.parametrize("ldas", [(16, 8), (16, 0), (1, 8)])
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_loaded_in_while(ldas, device):
+    """A stride loaded in a `while` body can't be checked before the `while`: the K loop inside is versioned
+    on a check in the body, so each problem takes the block loads or the fallback by its own stride."""
+    torch.manual_seed(0)
+    M, N, K, G = 16, 64, 64, len(ldas)
+    storage = torch.randn(G * 4096, device=device, dtype=torch.float16)
+    lda = torch.tensor(ldas, device=device, dtype=torch.int32)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = _grouped_gemm_while[(1, )](storage, b, c, lda, G, K, BM=M, BN=N, BK=32, num_warps=4)
+    ref = torch.zeros(M, N, device=device, dtype=torch.float32)
+    for g, s in enumerate(ldas):
+        a = torch.as_strided(storage, (M, K), (s * 16, 1), g * 4096)
+        ref += a.float() @ b.float()
+    torch.testing.assert_close(c, ref.half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" in ttgir
+    assert ttgir.count("scf.if") == 1
+
+
+@triton.jit
+def _grouped_gemm_store(a_ptr, b_ptr, c_ptr, lda_ptr, G, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    for g in range(0, G):
+        # Each problem's stride is loaded in the outer loop, and its result stored in it: the strides can't be
+        # read ahead of the nest, as the nest may overwrite them.
+        sam = tl.load(lda_ptr + g) * 16
+        a_ptrs = a_ptr + g * 4096 + om[:, None] * sam + ok[None, :]
+        b_ptrs = b_ptr + ok[:, None] * BN + on[None, :]
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        for k in range(0, tl.cdiv(K, BK)):
+            acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+            a_ptrs += BK
+            b_ptrs += BK * BN
+        tl.store(c_ptr + g * BM * BN + om[:, None] * BN + on[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.parametrize("ldas", [(16, 8), (16, 0), (1, 8)])
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_loaded_in_storing_nest(ldas, device):
+    """A stride loaded in the outer loop of a nest that stores can't be checked before the nest: as in a `while`,
+    the K loop is versioned on a check in the outer loop's body, so each problem takes the block loads or the
+    fallback by its own stride."""
+    torch.manual_seed(0)
+    M, N, K, G = 16, 64, 64, len(ldas)
+    storage = torch.randn(G * 4096, device=device, dtype=torch.float16)
+    lda = torch.tensor(ldas, device=device, dtype=torch.int32)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(G, M, N, device=device, dtype=torch.float16)
+    kernel = _grouped_gemm_store[(1, )](storage, b, c, lda, G, K, BM=M, BN=N, BK=32, num_warps=4)
+    for g, s in enumerate(ldas):
+        a = torch.as_strided(storage, (M, K), (s * 16, 1), g * 4096)
+        torch.testing.assert_close(c[g], (a.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" in ttgir
+    assert ttgir.count("scf.if") == 1
+
+
+@triton.jit
+def _grouped_gemm_store_assumed(a_ptr, b_ptr, c_ptr, lda_ptr, G, K, BM: tl.constexpr, BN: tl.constexpr,
+                                BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    for g in range(0, G):
+        sam = tl.load(lda_ptr + g) * 16
+        # Bounds that prove each problem's pitch valid, with the divisibility of the offsets: at least the tile row,
+        # within the 24-bit field.
+        tl.assume(sam >= BK)
+        tl.assume(sam <= 1 << 20)
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        for k in range(0, K, BK):
+            offa = tl.multiple_of(om[:, None] * sam + (k + ok)[None, :], [16, 16])
+            acc += tl.dot(tl.load(a_ptr + g * 4096 + offa), tl.load(b_ptr + (k + ok)[:, None] * BN + on[None, :]))
+        tl.store(c_ptr + g * BM * BN + om[:, None] * BN + on[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_loaded_in_storing_nest_assumed(device):
+    """`tl.assume` bounds on a stride loaded in the outer loop of a nest that stores, with `tl.multiple_of` on the
+    offsets, prove its pitch valid: block IO with no check and no copy of the nest."""
+    torch.manual_seed(0)
+    ldas = (16, 8)
+    M, N, K, G = 16, 64, 64, len(ldas)
+    storage = torch.randn(G * 4096, device=device, dtype=torch.float16)
+    lda = torch.tensor(ldas, device=device, dtype=torch.int32)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(G, M, N, device=device, dtype=torch.float16)
+    kernel = _grouped_gemm_store_assumed[(1, )](storage, b, c, lda, G, K, BM=M, BN=N, BK=32, num_warps=4)
+    for g, s in enumerate(ldas):
+        a = torch.as_strided(storage, (M, K), (s * 16, 1), g * 4096)
+        torch.testing.assert_close(c[g], (a.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" in ttgir
+    # The outer loop and the K loop, with no versioned copy.
+    assert ttgir.count("scf.for") == 2
+    assert "scf.if" not in ttgir
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_versioning_disabled(device, monkeypatch):
+    """TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING=1 keeps a single copy of the loop, without block IO for
+    the runtime-stride loads."""
+    monkeypatch.setenv("TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING", "1")
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 256
+    a, sam, a_ref = _make_a("valid", M, K, device)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    # A new JITFunction: the in-process kernel cache is not keyed on the environment, so `_gemm` would return
+    # the kernel an earlier test compiled with versioning on.
+    gemm = triton.jit(_gemm.fn)
+    kernel = gemm[(1, 1)](a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride(), BM=16, BN=64, BK=32, MASK=False,
+                          num_warps=4)
+    torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" not in ttgir
+    assert ttgir.count("scf.for") == 1
+
+
+@triton.jit(do_not_specialize=["sam"])
+def _gemm_assumed(a_ptr, b_ptr, c_ptr, K, sam, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    # Bounds that prove the pitch valid: at least the 64-byte row, within the 24-bit field.
+    tl.assume(sam >= 64)
+    tl.assume(sam <= 1 << 20)
+    om = tl.program_id(0) * BM + tl.arange(0, BM)
+    on = tl.program_id(1) * BN + tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, K, BK):
+        offa = tl.multiple_of(om[:, None] * sam + (k + ok)[None, :], [16, 16])
+        acc += tl.dot(tl.load(a_ptr + offa), tl.load(b_ptr + (k + ok)[:, None] * N + on[None, :]))
+    tl.store(c_ptr + om[:, None] * N + on[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_proven_by_assume(device):
+    """`tl.multiple_of` and `tl.assume` bounds prove the pitch valid: block IO with no check and no copy."""
+    torch.manual_seed(0)
+    M, N, K = 32, 64, 256
+    a = torch.randn(M, K, device=device, dtype=torch.float16)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = _gemm_assumed[(M // 16, 1)](a, b, c, K, a.stride(0), N=N, BM=16, BN=N, BK=32, num_warps=4)
+    torch.testing.assert_close(c, (a.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" in ttgir
+    # No versioned copy of the loop.
+    assert ttgir.count("scf.for") == 1
+
+
+@triton.jit
+def _gemm_wrapped_rows(a_ptr, b_ptr, c_ptr, M, K, sam, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                       BK: tl.constexpr):
+    om = tl.program_id(0) * BM + tl.arange(0, BM)
+    # The triton_kernels idiom: rows wrap in the last block, under a contiguity hint.
+    omw = tl.max_contiguous(tl.multiple_of(om % M, BM), BM)
+    on = tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, K, BK):
+        a = tl.load(a_ptr + omw[:, None] * sam + (k + ok)[None, :])
+        acc += tl.dot(a, tl.load(b_ptr + (k + ok)[:, None] * N + on[None, :]))
+    tl.store(c_ptr + om[:, None] * N + on[None, :], acc.to(tl.float16), mask=om[:, None] < M)
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_runtime_stride_pitch_wrapped_rows(device):
+    """A 2D block tile reads its rows from the first one, so wrapped rows would read past the tensor: no block IO."""
+    torch.manual_seed(0)
+    M, N, K, BM = 40, 64, 256, 32
+    a = torch.randn(M, K, device=device, dtype=torch.float16)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = _gemm_wrapped_rows[(triton.cdiv(M, BM), )](a, b, c, M, K, a.stride(0), N=N, BM=BM, BN=N, BK=32,
+                                                        num_warps=4)
+    torch.testing.assert_close(c, (a.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" not in ttgir
+    assert ttgir.count("scf.for") == 1
