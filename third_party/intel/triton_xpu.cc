@@ -266,6 +266,16 @@ py::object describeGluonLayout(mlir::Attribute attr) {
 }
 } // namespace
 
+// Sets the unit attribute `name` on the module, or removes it, so a stale
+// attribute is never kept.
+static void setOrClearUnitAttr(mlir::ModuleOp mod, llvm::StringRef name,
+                               bool set) {
+  if (set)
+    mod->setAttr(name, mlir::UnitAttr::get(mod.getContext()));
+  else
+    mod->removeAttr(name);
+}
+
 void init_triton_intel(py::module_ &m) {
   // Gluon: the DPAS layout from its parameters (IntelDPASLayout._to_ir), and
   // back (describeGluonLayout). The builder is taken as its TritonOpBuilder
@@ -509,61 +519,38 @@ void init_triton_intel(py::module_ &m) {
     return result.wasInterrupted();
   });
 
-  // Also clears the attribute, so a stale one is never kept.
   m.def("set_use_genisa_2d_block_io", [](mlir::ModuleOp &mod, bool useGenISA) {
     using namespace mlir::triton::gpu::intel;
-    constexpr llvm::StringRef name =
-        TritonIntelGPUDialect::getUseGenISA2DBlockIOAttrName();
-    if (!useGenISA)
-      mod->removeAttr(name);
-    else if (!mod->hasAttr(name))
-      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+    setOrClearUnitAttr(
+        mod, TritonIntelGPUDialect::getUseGenISA2DBlockIOAttrName(), useGenISA);
   });
 
   // Mirrors TRITON_INTEL_FAST_MATH, which set_fast_math applies to every
   // input, on the module: Gluon and `.ttgir` inputs bypass annotate_module.
   m.def("set_fast_math_attr", [](mlir::ModuleOp &mod, bool fastMath) {
     using namespace mlir::triton::gpu::intel;
-    constexpr llvm::StringRef name =
-        TritonIntelGPUDialect::getFastMathAttrName();
-    if (!fastMath)
-      mod->removeAttr(name);
-    else if (!mod->hasAttr(name))
-      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+    setOrClearUnitAttr(mod, TritonIntelGPUDialect::getFastMathAttrName(),
+                       fastMath);
   });
 
-  // Also clears the attribute, so a stale one is never kept.
   m.def("set_use_bf16_fpext", [](mlir::ModuleOp &mod, bool useFPExt) {
     using namespace mlir::triton::gpu::intel;
-    constexpr llvm::StringRef name =
-        TritonIntelGPUDialect::getUseBF16FPExtAttrName();
-    if (!useFPExt)
-      mod->removeAttr(name);
-    else if (!mod->hasAttr(name))
-      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+    setOrClearUnitAttr(mod, TritonIntelGPUDialect::getUseBF16FPExtAttrName(),
+                       useFPExt);
   });
 
-  // Also clears the attribute, so a stale one is never kept.
   m.def("set_use_dp4a_integer_fma", [](mlir::ModuleOp &mod, bool useDp4a) {
     using namespace mlir::triton::gpu::intel;
-    constexpr llvm::StringRef name =
-        TritonIntelGPUDialect::getUseDp4aIntegerFMAAttrName();
-    if (!useDp4a)
-      mod->removeAttr(name);
-    else if (!mod->hasAttr(name))
-      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+    setOrClearUnitAttr(
+        mod, TritonIntelGPUDialect::getUseDp4aIntegerFMAAttrName(), useDp4a);
   });
 
   // Mirrors the `dot_b_load_one_k_step` option, so it also reaches Gluon and
-  // `.ttgir` inputs. Also clears the attribute, so a stale one is never kept.
+  // `.ttgir` inputs.
   m.def("set_dot_b_load_one_k_step", [](mlir::ModuleOp &mod, bool enable) {
     using namespace mlir::triton::gpu::intel;
-    constexpr llvm::StringRef name =
-        TritonIntelGPUDialect::getDotBLoadOneKStepAttrName();
-    if (!enable)
-      mod->removeAttr(name);
-    else if (!mod->hasAttr(name))
-      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+    setOrClearUnitAttr(
+        mod, TritonIntelGPUDialect::getDotBLoadOneKStepAttrName(), enable);
   });
 
   // Overwrites: an `.ttgir` saved on one device must not keep that device's
