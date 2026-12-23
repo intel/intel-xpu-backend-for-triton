@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..4b23371 100644
+index 6a7bff0..d33dad8 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
@@ -288,7 +288,7 @@ index 6a7bff0..4b23371 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1461,464 @@ def extend_attention_fwd(
+@@ -1288,12 +1461,472 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -379,13 +379,13 @@ index 6a7bff0..4b23371 100644
 +    96: ((64, (256, 64, 16, 32)), (16, (128, 16, 8, 32))),
 +    256: ((32, (256, 32, 32, 64)), (16, (128, 16, 16, 64))),
 +}
-+# The same before Xe2, measured on a Max 1100: the first that fits the page, for every
-+# batch. With head dim 128, 16-key tiles took 1.4-1.7x the time of 32-key ones there,
-+# and 128-row programs 0.47-1.01x that of 256-row ones.
++# The same before Xe2, measured on a Max 1100 with an older and a newer driver: the
++# 256-row programs, the 128-row ones, and the tokens per sequence, prefix and new,
++# that the 256-row ones need. The 16-key programs above serve the smaller pages.
 +_XPU_PAGED_CONFIGS_BEFORE_XE2 = {
-+    128: ((32, (128, 32, 8, 32)), (16, (128, 16, 8, 32))),
-+    96: ((64, (256, 64, 16, 32)), (16, (128, 16, 8, 32))),
-+    256: ((32, (256, 32, 32, 64)), (16, (128, 16, 16, 64))),
++    128: ((32, (256, 32, 16, 32)), (32, (128, 32, 8, 32)), 1536),
++    96: ((64, (256, 64, 16, 32)), (32, (128, 32, 8, 32)), 0),
++    256: ((32, (256, 32, 32, 64)), (32, (128, 32, 16, 64)), 0),
 +}
 +
 +
@@ -416,7 +416,13 @@ index 6a7bff0..4b23371 100644
 +    if Lq not in _XPU_PAGED_CONFIGS:
 +        return None
 +    if before_xe2:
-+        configs = _XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
++        large, small, min_tokens = _XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
++        few_tokens = (
++            n_new_tokens < large[1][0] * n_seq
++            or n_prefix_tokens + n_new_tokens < min_tokens * n_seq
++        )
++        smallest = _XPU_PAGED_CONFIGS[Lq][1]
++        configs = (small, smallest) if few_tokens else (large, small, smallest)
 +    else:
 +        large, small = _XPU_PAGED_CONFIGS[Lq]
 +        rows = large[1][0] * n_seq
@@ -740,12 +746,14 @@ index 6a7bff0..4b23371 100644
 +        BLOCK_M=BLOCK_M,
 +        BLOCK_N=BLOCK_N,
 +        C=C,
-+        # On a Max 1100, ending each warp early made head dim 256 2-25% slower.
++        # On a Max 1100, ending each warp early made the 256-row programs of head dim
++        # 256 up to 2x slower.
 +        WARP_ROWS=0 if before_xe2 and D == 256 else BLOCK_M // num_warps,
 +        num_warps=num_warps,
 +        num_stages=2,
 +        # V loads of at most 16 rows, one DPAS K step: 2-5% faster with the 256-row
-+        # programs on a B580, 2-26% slower on a Max 1100, and no change for 16-key tiles.
++        # programs on a B580, no gain on a Max 1100 and up to 26% slower there, and no
++        # change for 16-key tiles.
 +        dot_b_load_one_k_step=not before_xe2,
 +    )
 +
@@ -801,7 +809,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..3af0329 100644
+index e260c39..46ee73a 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
@@ -854,7 +862,7 @@ index e260c39..3af0329 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +370,565 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +370,580 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -1223,19 +1231,22 @@ index e260c39..3af0329 100644
 +
 +    def test_extend_attention_xpu_paged_before_xe2(self):
 +        # The settings of the Data Center GPU Max series, which compute the same
-+        # result on any XPU: V loads as tall as the tile, 128-row programs with
-+        # 32-key tiles for head dim 128, and for head dim 256 no early end per warp.
-+        lens = [(0, 129), (1, 15), (15, 1), (64, 511), (135, 300), (1152, 512)]
-+        for dtype, (page_size, (H_Q, H_KV, D), launch) in itertools.product(
++        # result on any XPU: V loads as tall as the tile, 32-key tiles in the 128-row
++        # programs too, and for head dim 256 no early end per warp.
++        few = [(0, 129), (1, 15), (15, 1), (64, 511), (135, 300), (1152, 512)]
++        many = [(1152, 512), (700, 1024), (2000, 257)]
++        for dtype, (lens, page_size, (H_Q, H_KV, D), launch) in itertools.product(
 +            _XPU_PAGED_TEST_DTYPES,
 +            (
-+                (64, (12, 2, 128), (128, 32, 16, False)),
-+                (32, (32, 8, 128), (128, 32, 16, False)),
-+                (16, (12, 2, 128), (128, 16, 16, False)),
-+                (64, (8, 8, 96), (256, 64, 16, False)),
-+                (32, (8, 8, 96), (128, 16, 16, False)),
-+                (64, (16, 4, 256), (256, 32, 0, False)),
-+                (16, (16, 4, 256), (128, 16, 0, False)),
++                (few, 32, (32, 8, 128), (128, 32, 16, False)),
++                (few, 16, (12, 2, 128), (128, 16, 16, False)),
++                (few, 64, (8, 8, 96), (128, 32, 16, False)),
++                (few, 64, (16, 4, 256), (128, 32, 0, False)),
++                (few, 16, (16, 4, 256), (128, 16, 0, False)),
++                (many, 64, (12, 2, 128), (256, 32, 16, False)),
++                (many, 64, (8, 8, 96), (256, 64, 16, False)),
++                (many, 32, (8, 8, 96), (128, 32, 16, False)),
++                (many, 64, (16, 4, 256), (256, 32, 0, False)),
 +            ),
 +        ):
 +            self._run_extend_attention_xpu_paged(
@@ -1311,22 +1322,34 @@ index e260c39..3af0329 100644
 +                self.assertEqual(
 +                    ea._xpu_paged_config(**{**args, **change}), config, msg=(Lq, change)
 +                )
-+            # Before Xe2 only the page size counts.
-+            before = ea._XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
-+            for page_size, config in (
-+                (64, before[0][1]),
-+                (16, before[1][1]),
-+                (48, before[1][1]),
-+                (8, None),
++        # Before Xe2: 256 new tokens per sequence, and 1536 tokens for head dim 128.
++        for Lq, tokens in ((128, 1536), (96, 256), (256, 256)):
++            (multiple, large), (_, mid), _ = ea._XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
++            small = ea._XPU_PAGED_CONFIGS[Lq][1][1]
++            args = dict(
++                Lq=Lq,
++                page_size=multiple,
++                n_seq=4,
++                n_prefix_tokens=4 * tokens - 1024,
++                n_new_tokens=1024,
++                before_xe2=True,
++            )
++            for change, config in (
++                ({}, large),
++                (dict(page_size=2 * multiple), large),
++                (dict(page_size=32), large if multiple == 32 else mid),
++                (dict(page_size=16), small),
++                (dict(page_size=48), small),
++                (dict(page_size=8), None),
++                (dict(n_prefix_tokens=8192, n_new_tokens=1023), mid),
++                (dict(n_prefix_tokens=8192, n_new_tokens=1023, page_size=16), small),
++                (dict(n_seq=5), mid),
++                (dict(n_prefix_tokens=0, n_new_tokens=4 * tokens - 1), mid),
++                (dict(n_prefix_tokens=0, n_new_tokens=4 * tokens), large),
 +            ):
-+                for n_new_tokens in (4, 4096):
-+                    self.assertEqual(
-+                        ea._xpu_paged_config(
-+                            Lq, page_size, 4, 0, n_new_tokens, before_xe2=True
-+                        ),
-+                        config,
-+                        msg=(Lq, page_size, n_new_tokens),
-+                    )
++                self.assertEqual(
++                    ea._xpu_paged_config(**{**args, **change}), config, msg=(Lq, change)
++                )
 +        self.assertIsNone(
 +            ea._xpu_paged_config(
 +                64, 64, n_seq=4, n_prefix_tokens=2048, n_new_tokens=1024
