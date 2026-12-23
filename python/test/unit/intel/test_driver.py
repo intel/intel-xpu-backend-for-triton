@@ -1285,6 +1285,7 @@ def test_int8_fma_dot_lowering_follows_driver_version(device, fresh_knobs, versi
     ("has_bf16_fpext", True, None, "1.18.40196+8", False),
     ("has_bf16_fpext", True, None, "1.18.40627", True),
     ("has_dp4a_operand_order_fix", True, "26.35.39758.10", "1.17.40196+8", False),  # AOT: `ocloc`'s IGC 2.41.5
+    ("has_dp4a_operand_order_fix", True, "26.40.40196.8", "1.17.39758+10", True),  # AOT: `ocloc`'s IGC 2.42.6
     ("has_dp4a_operand_order_fix", False, "26.35.39758.10", "1.17.40196+8", True),  # JIT: the driver's IGC 2.42.6
     ("has_dp4a_operand_order_fix", True, None, "1.17.40196+8", False),  # no usable `ocloc`: keep dp4a
 ])
