@@ -1,10 +1,8 @@
-"""Temporary (#8803): time every program size of the XPU paged extend-attention kernel. Not for merging.
+"""Temporary (#8803): time the XPU paged extend-attention kernel on a Max 1100. Not for merging.
 
-old = the split kernel (bf2ad77b7c), rule = what the PR picks, MxNxW = forced (BLOCK_M, BLOCK_N, num_warps);
--k = without dot_b_load_one_k_step; -pw = loops end at the block's last row, not the warp's. ms per call, 8 calls back to back."""
+old = the split kernel (bf2ad77b7c), prev = bbc6d3307a, rule = the installed one. ms per call, 8 calls back to back."""
 import importlib.util
 import os
-import re
 import statistics
 import sys
 import tempfile
@@ -16,12 +14,6 @@ from triton_kernels_benchmark.sglang.extended_attention_benchmark import gen_arg
 from sglang.kernels.ops.attention import extend_attention as ea
 
 SYNC = torch.xpu.synchronize
-OFF = ["", "-k", "-pw", "-k-pw"]
-CONFIGS = {
-    128: [c + o for c in ("256x32x16", "128x32x8") for o in OFF],
-    96: ["256x64x16" + o for o in OFF] + ["128x32x8", "128x32x8-k-pw"],
-    256: [c + o for c in ("256x32x32", "128x32x16") for o in OFF],
-}
 SHAPES = [  # B, extend, prefix, H_Q, H_KV, D
     (1, 512, 1152, 32, 8, 128),
     (16, 512, 1152, 32, 8, 128),
@@ -42,6 +34,10 @@ SHAPES = [  # B, extend, prefix, H_Q, H_KV, D
     (16, 1024, 0, 16, 4, 256),
     (16, 512, 1152, 16, 4, 256),
     (1, 1024, 7168, 16, 4, 256),
+    (64, 512, 1152, 12, 2, 128),
+    (16, 1024, 7168, 32, 8, 128),
+    (64, 512, 1152, 32, 32, 96),
+    (32, 128, 1920, 16, 4, 256),
 ]
 
 
@@ -56,30 +52,12 @@ def load(name, src):
     return mod
 
 
-with open(ea.__file__, encoding="utf-8") as f:
-    BASE = f.read()
-with open(os.path.join(os.path.dirname(__file__), "pvc_ea_split.txt"), encoding="utf-8") as f:
-    OLD = load("ea_old", f.read())
+def load_file(name):
+    with open(os.path.join(os.path.dirname(__file__), f"pvc_{name}.txt"), encoding="utf-8") as f:
+        return load(name, f.read())
 
 
-def swap(src, old, new):
-    assert src.count(old) == 1, (src.count(old), old)
-    return src.replace(old, new)
-
-
-def variant(cfg, D):
-    size, *off = cfg.split("-")
-    src = BASE
-    if "k" in off:
-        src = swap(src, "        dot_b_load_one_k_step=True,\n", "")
-    if "pw" in off:
-        src = swap(src, "tl.minimum(ext_len, warp_start + WARP_ROWS)", "tl.minimum(ext_len, block_start + BLOCK_M)")
-        src = swap(src, "    if warp_start >= ext_len:\n        split = 0\n        n_end = 0\n", "")
-    mod = load("ea_" + re.sub(r"\W", "_", f"{cfg}_{D}"), src)
-    M, N, W = map(int, size.split("x"))
-    c = (16, (M, N, W, 64 if D == 256 else 32))
-    mod._XPU_PAGED_CONFIGS = {D: (c, c)}  # pylint: disable=protected-access
-    return mod
+MODS = {"old": load_file("ea_split"), "prev": load_file("ea_prev"), "rule": ea}
 
 
 def make_call(mod, args, o):
@@ -93,13 +71,12 @@ def make_call(mod, args, o):
 def main():
     p = torch.xpu.get_device_properties(0)
     print(p.name, "sub-slices", p.gpu_subslice_count, "driver", p.driver_version, flush=True)
-    mods = {D: {"old": OLD, "rule": ea, **{c: variant(c, D) for c in cs}} for D, cs in CONFIGS.items()}
     shapes = SHAPES[:int(os.environ.get("SWEEP_MAX", len(SHAPES)))]
     for B, E, P, hq, hkv, D in shapes:
         torch.manual_seed(0)
         args = gen_args(B, E, P, hq, hkv, D, torch.bfloat16, "xpu")
         fns, ref, err = {}, None, {}
-        for n, m in mods[D].items():
+        for n, m in MODS.items():
             o = torch.empty_like(args[0][0])
             fn = make_call(m, args, o)
             try:
@@ -113,8 +90,8 @@ def main():
             err[n] = (out - ref).abs().max().item()
             fns[n] = fn
         ts, names = {n: [] for n in fns}, list(fns)
-        for r in range(5):
-            k = r * 2 % len(names)
+        for r in range(9):
+            k = r % len(names)
             for n in names[k:] + names[:k]:
                 fns[n]()
                 SYNC()
