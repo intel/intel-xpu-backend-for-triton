@@ -238,7 +238,7 @@ def test_parse_target_wrapper_keeps_its_keys(monkeypatch):
         assert props["wrapper_key"] == props["device_arch"], name
 
 
-# Tests key the native paths on these kernel module attributes, so each must follow its property.
+# The compiler picks its native paths by these kernel module attributes, so each must follow its property.
 MODULE_ATTRS = {
     "has_16bit_atomics": "support_16bit_atomics",
     "has_256b_prefetch": "support_prefetch_256b",
