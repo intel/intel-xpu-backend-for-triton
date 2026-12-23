@@ -16,12 +16,7 @@ from triton_kernels_benchmark.sglang.extended_attention_benchmark import gen_arg
 from sglang.kernels.ops.attention import extend_attention as ea
 
 SYNC = torch.xpu.synchronize
-ONOFF = ["", "+k", "+w", "+k+w"]
-CONFIGS = {
-    128: [c + o for c in ("256x32x16", "128x32x8") for o in ONOFF] + ["128x16x8", "128x16x8+w"],
-    96: ["256x64x16" + o for o in ONOFF] + ["128x32x8", "128x32x8+w", "128x16x8+w"],
-    256: ["256x32x32" + o for o in ONOFF] + ["128x32x16", "128x32x16+w", "128x16x16", "128x16x16+w"],
-}
+CONFIGS = {128: ["256x32x16+w", "128x32x8+w"], 96: ["256x64x16+w", "128x32x8+w"], 256: ["256x32x32", "128x32x16"]}
 SHAPES = [  # B, extend, prefix, H_Q, H_KV, D
     (1, 512, 1152, 32, 8, 128),
     (16, 512, 1152, 32, 8, 128),
@@ -57,6 +52,23 @@ SHAPES = [  # B, extend, prefix, H_Q, H_KV, D
     (16, 256, 1792, 16, 4, 256),
     (4, 1024, 1024, 16, 4, 256),
     (1, 128, 1920, 16, 4, 256),
+    # Not used to choose the settings.
+    (16, 512, 512, 32, 8, 128),
+    (16, 768, 768, 32, 8, 128),
+    (16, 2048, 0, 32, 8, 128),
+    (8, 512, 0, 32, 8, 128),
+    (16, 512, 1536, 32, 8, 128),
+    (16, 256, 3840, 32, 8, 128),
+    (16, 1024, 512, 12, 2, 128),
+    (16, 512, 768, 12, 2, 128),
+    (16, 128, 1024, 12, 2, 128),
+    (4, 128, 1920, 12, 2, 128),
+    (32, 128, 1920, 12, 2, 128),
+    (16, 128, 1920, 28, 4, 128),
+    (16, 256, 1792, 32, 32, 96),
+    (16, 128, 1152, 32, 32, 96),
+    (16, 512, 0, 16, 4, 256),
+    (16, 128, 1152, 16, 4, 256),
 ]
 
 
@@ -94,7 +106,7 @@ def variant(cfg, D):
         src = src.replace(old, new)
     mod = load("ea_" + re.sub(r"\W", "_", f"{cfg}_{D}"), src)
     c = (16, (M, N, W, 64 if D == 256 else 32))
-    mod._XPU_PAGED_CONFIGS_BEFORE_XE2 = {D: (c, c)}  # pylint: disable=protected-access
+    mod._XPU_PAGED_CONFIGS_BEFORE_XE2 = {D: (c, c, 0)}  # pylint: disable=protected-access
     return mod
 
 
@@ -131,8 +143,8 @@ def main():
             err[n] = (out - ref).abs().max().item()
             fns[n] = fn
         ts, names = {n: [] for n in fns}, list(fns)
-        for r in range(7):
-            k = r * 2 % len(names)
+        for r in range(11):
+            k = r % len(names)
             for n in names[k:] + names[:k]:
                 fns[n]()
                 SYNC()
