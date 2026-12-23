@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..b051e70 100644
+index 6a7bff0..db4533a 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
@@ -274,7 +274,7 @@ index 6a7bff0..b051e70 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1447,913 @@ def extend_attention_fwd(
+@@ -1288,12 +1447,920 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -376,10 +376,12 @@ index 6a7bff0..b051e70 100644
 +
 +# Head dim -> (page_size multiple, (BLOCK_M, BLOCK_N, num_warps, C)) of
 +# _fwd_kernel_xpu_paged_split, whose 256-row programs read each key tile once
-+# for twice the rows of the 128-row config. Measured on a B580 against it: 4-8%
-+# faster at batch 64 and 2-3.5% at batch 16 when the prefixes hold at least as
-+# many tokens as the new tokens; 1-2% slower with no prefix, and up to 6%
-+# slower at batch 1 (3-5 programs per Xe-core).
++# for twice the rows of the 128-row config. The more keys per row, the more that
++# saves; a sequence with few new tokens leaves most of a program's rows empty.
++# Measured on a B580 against the 128-row config, batches 16 and 64: on the batches
++# _xpu_paged_split_config picks, 3-12% faster in most, 19% faster to 10% slower at
++# the extremes. It leaves out 64-128 new tokens after a long prefix (11-31% slower)
++# and 256-384 new tokens with no prefix (5-9% slower).
 +_XPU_PAGED_SPLIT_CONFIGS = {128: (32, (256, 32, 16, 32))}
 +# Programs per Xe-core below which the split kernel is not used: 4 waves of the
 +# 2 work-groups of 16 sub-groups an Xe2 Xe-core holds at 256 GRF.
@@ -399,7 +401,12 @@ index 6a7bff0..b051e70 100644
 +    """(BLOCK_M, BLOCK_N, num_warps, C) of _fwd_kernel_xpu_paged_split for this
 +    batch, or None."""
 +    multiple, config = _XPU_PAGED_SPLIT_CONFIGS.get(Lq, (1, None))
-+    if config is None or page_size % multiple or n_prefix_tokens < n_new_tokens:
++    if config is None or page_size % multiple:
++        return None
++    # Per sequence, on average: a full program of new tokens, and more keys than
++    # two programs have rows.
++    rows = config[0] * n_seq
++    if n_new_tokens < rows or n_prefix_tokens + n_new_tokens <= 2 * rows:
 +        return None
 +    n_programs = n_seq * n_head * triton.cdiv(max_len_extend, config[0])
 +    if n_programs < _XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE * xe_cores:
@@ -1236,7 +1243,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..2f2247b 100644
+index e260c39..1b8744a 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -1,3 +1,4 @@
@@ -1294,7 +1301,7 @@ index e260c39..2f2247b 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +371,453 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +371,470 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -1609,14 +1616,13 @@ index e260c39..2f2247b 100644
 +                )
 +
 +    def test_extend_attention_xpu_paged_split(self):
-+        # Batches with head dim 128 whose prefixes hold at least as many tokens as
-+        # their new tokens run 256-row programs in two halves, blocks ending at the
-+        # sequence's end, when the page size is a multiple of 32 and the grid is
-+        # large. The lengths give first blocks whose lower half is all before the
++        # Batches with head dim 128 that average at least 256 new tokens and more
++        # than 512 tokens per sequence run 256-row programs in two halves, blocks
++        # ending at the sequence's end, when the page size is a multiple of 32 and
++        # the grid is large. The lengths give first blocks whose lower half is all before the
 +        # sequence (1 to 128 new tokens) or starts before it, full blocks, prefixes
 +        # on and off a 32-key tile, and sequences right after others (the rows
-+        # before a sequence's start must not be stored). The last sequence makes
-+        # the prefix tokens outnumber the new tokens.
++        # before a sequence's start must not be stored).
 +        lens = [
 +            (37, 400),
 +            (0, 257),
@@ -1645,14 +1651,28 @@ index e260c39..2f2247b 100644
 +                expect_split=True,
 +                split_min_programs=0,
 +            )
++        # No prefix at all.
++        self._run_extend_attention_xpu_paged(
++            _XPU_PAGED_TEST_DTYPES[0],
++            64,
++            12,
++            2,
++            128,
++            [(0, 1024), (0, 257), (0, 385)],
++            True,
++            expect_split=True,
++            split_min_programs=0,
++        )
 +        # Each condition alone keeps the 128-row programs: a page size that is not
-+        # a multiple of 32, another head dim, more new tokens than prefix tokens,
-+        # and fewer programs than the floor (1 sequence, 2 heads, 1 block).
++        # a multiple of 32, another head dim, too few new tokens, too few tokens
++        # with the prefixes, and fewer programs than the floor (1 sequence, 2
++        # heads, 2 blocks).
 +        for page_size, (H_Q, H_KV, D), case_lens, min_programs in (
 +            (16, (12, 2, 128), lens, 0),
 +            (64, (8, 8, 96), lens, 0),
-+            (64, (12, 2, 128), lens[:-1], 0),
-+            (64, (2, 2, 128), lens[-1:], None),
++            (64, (12, 2, 128), [(1000, 255)], 0),
++            (64, (12, 2, 128), [(0, 512)], 0),
++            (64, (2, 2, 128), [(1000, 300)], None),
 +        ):
 +            self._run_extend_attention_xpu_paged(
 +                torch.bfloat16,
@@ -1671,7 +1691,8 @@ index e260c39..2f2247b 100644
 +
 +        multiple, config = ea._XPU_PAGED_SPLIT_CONFIGS[128]
 +        # On 20 Xe-cores the floor is 160 programs: 10 sequences x 8 heads x 2
-+        # blocks of 256 new tokens; as many prefix tokens as new tokens.
++        # blocks of 256 new tokens. The token counts are at their limits: 256 new
++        # tokens per sequence, and one token more than 512 per sequence in all.
 +        floor = ea._XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE * 20
 +        args = dict(
 +            Lq=128,
@@ -1679,20 +1700,23 @@ index e260c39..2f2247b 100644
 +            n_seq=floor // 16,
 +            n_head=8,
 +            max_len_extend=512,
-+            n_prefix_tokens=1000,
-+            n_new_tokens=1000,
++            n_prefix_tokens=2561,
++            n_new_tokens=2560,
 +            xe_cores=20,
 +        )
 +        self.assertEqual(ea._xpu_paged_split_config(**args), config)
 +        self.assertEqual(
 +            ea._xpu_paged_split_config(**{**args, "page_size": 2 * multiple}), config
 +        )
++        no_prefix = dict(n_prefix_tokens=0, n_new_tokens=5121)
++        self.assertEqual(ea._xpu_paged_split_config(**{**args, **no_prefix}), config)
 +        for change in (
 +            dict(Lq=96),
 +            dict(Lq=256),
 +            dict(page_size=multiple // 2),
 +            dict(page_size=multiple * 3 // 2),
-+            dict(n_prefix_tokens=999),
++            dict(n_prefix_tokens=2560),
++            dict(n_prefix_tokens=2562, n_new_tokens=2559),
 +            dict(n_seq=floor // 16 - 1),
 +            dict(max_len_extend=256),
 +            dict(xe_cores=21),

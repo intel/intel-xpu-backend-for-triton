@@ -19,11 +19,10 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   XPU) and the page size is a multiple of 16, a separate kernel
   (`_fwd_kernel_xpu_paged`) reads every key, prefix and extend, from the paged
   KV pool through tensor descriptors. With head dim 128, a page size that is a
-  multiple of 32, prefixes holding at least as many tokens as the new tokens,
-  and at least 8 programs per Xe-core, it runs 256-row programs in two halves
-  instead (`_fwd_kernel_xpu_paged_split`, compiled with
-  `dot_b_load_one_k_step`). Every other feature keeps the pointer
-  path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`. It adds
+  multiple of 32, at least 256 new tokens and more than 512 tokens in all per
+  sequence on average, and at least 8 programs per Xe-core, it runs 256-row
+  programs in two halves instead (`_fwd_kernel_xpu_paged_split`, compiled with
+  `dot_b_load_one_k_step`). Every other feature keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`. It adds
   `test_extend_attention_no_prefix`, `test_extend_attention_xpu_paged_pool`,
   `test_extend_attention_xpu_paged_split`, `test_xpu_paged_split_config`,
   `test_extend_attention_xpu_paged_fallback`, and in the dense backend tests
