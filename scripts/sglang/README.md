@@ -23,11 +23,16 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   its loops at its own last row, so none computes keys that the causal mask drops
   for all its rows. The kernel runs 256-row programs from 256 new tokens and 768
   tokens in all per sequence, on average, if the page size is a multiple of 32 (64
-  with head dim 96), else 128-row ones. Every other feature keeps the pointer path,
-  and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`. It adds
+  with head dim 96), else 128-row ones. Before Xe2 (Data Center GPU Max) it has its
+  own settings: 128-row programs for head dim 128, the largest that fit the page for
+  96 and 256, no early end per warp for 256, and no `dot_b_load_one_k_step`. Every
+  other feature keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`.
+  It adds
   `test_extend_attention_no_prefix`, `test_extend_attention_xpu_unpaged_prefix`,
   `test_extend_attention_xpu_paged_pool`,
-  `test_extend_attention_xpu_paged_256_rows`, `test_xpu_paged_config`,
+  `test_extend_attention_xpu_paged_256_rows`,
+  `test_extend_attention_xpu_paged_before_xe2`, `test_xpu_before_xe2`,
+  `test_xpu_paged_config`,
   `test_extend_attention_xpu_paged_fallback`, and in the dense backend tests
   `test_xpu_extend_reads_the_paged_pool` and
   `test_xpu_extend_without_saved_kv_keeps_today_path`.

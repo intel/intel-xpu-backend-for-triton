@@ -2,10 +2,18 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..052350f 100644
+index 6a7bff0..59a9457 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
-@@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+@@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
+ It supports page size = 1 and prefill with KV cache (i.e. extend).
+ """
+ 
++import functools
+ import logging
+ import math
+ from typing import Optional
+@@ -29,9 +30,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
  from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
  from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
  from sglang.srt.environ import envs
@@ -17,7 +25,7 @@ index 6a7bff0..052350f 100644
  _is_gfx95 = _is_hip and is_gfx95_supported()
  _is_gfx1250 = _is_hip and is_gfx1250_supported()
  
-@@ -393,6 +394,40 @@ def build_unified_kv_indices(
+@@ -393,6 +395,40 @@ def build_unified_kv_indices(
      return unified_kv_indptr, unified_kv_indices, prefix_lens
  
  
@@ -58,7 +66,7 @@ index 6a7bff0..052350f 100644
  @triton.jit
  def _fwd_kernel(
      Q_Extend,
-@@ -468,6 +503,7 @@ def _fwd_kernel(
+@@ -468,6 +504,7 @@ def _fwd_kernel(
      aux0_stride_t=0,
      aux0_stride_h=0,
      aux0_len=0,
@@ -66,7 +74,7 @@ index 6a7bff0..052350f 100644
  ):
      if USE_COMPACT_TILE_GRID:
          output_tile = tl.program_id(0)
-@@ -540,15 +576,27 @@ def _fwd_kernel(
+@@ -540,15 +577,27 @@ def _fwd_kernel(
              1.0,
          )
  
@@ -103,7 +111,7 @@ index 6a7bff0..052350f 100644
  
      if BLOCK_DPE > 0:
          offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
-@@ -761,7 +809,7 @@ def _fwd_kernel(
+@@ -761,7 +810,7 @@ def _fwd_kernel(
          cur_block_m_end = tl.where(
              block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
          )
@@ -112,7 +120,7 @@ index 6a7bff0..052350f 100644
      # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
      # so no tile under this floor holds an unmasked element -- tight for any
      # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-@@ -919,6 +967,39 @@ def _fwd_kernel(
+@@ -919,6 +968,39 @@ def _fwd_kernel(
  
              e_max = n_e_max
  
@@ -152,7 +160,7 @@ index 6a7bff0..052350f 100644
      if HAS_SINK:
          cur_sink = tl.load(sink_ptr + cur_head)
          if USE_EXP2:
-@@ -948,7 +1029,18 @@ def _fwd_kernel(
+@@ -948,7 +1030,18 @@ def _fwd_kernel(
          + offs_dv[None, :]
      )
      deno_safe = tl.where(no_kv, 1.0, deno)
@@ -172,7 +180,7 @@ index 6a7bff0..052350f 100644
          tl.store(
              O_Extend + offs_o.T,
              (acc / deno_safe[:, None]).T,
-@@ -995,6 +1087,7 @@ def extend_attention_fwd(
+@@ -995,6 +1088,7 @@ def extend_attention_fwd(
      identity_kv_indices: bool = False,
      bf16_dot: bool = False,
      block_boundaries=None,
@@ -180,7 +188,7 @@ index 6a7bff0..052350f 100644
  ):
      """
      q_extend, k_extend, v_extend, o_extend: contiguous tensors
-@@ -1014,6 +1107,9 @@ def extend_attention_fwd(
+@@ -1014,6 +1108,9 @@ def extend_attention_fwd(
      prefix or zero-prefix kernel). No effect on a BF16 cache.
      ``block_boundaries``: [num_seqs, 2] int32, absolute (state end, question end),
      (-1, -1) = causal; ignored with a custom mask or ``is_causal=False``.
@@ -190,7 +198,7 @@ index 6a7bff0..052350f 100644
      """
      Lq, Lk, Lv = (
          q_extend.shape[-1],
-@@ -1192,6 +1288,79 @@ def extend_attention_fwd(
+@@ -1192,6 +1289,80 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -223,6 +231,7 @@ index 6a7bff0..052350f 100644
 +            batch_size,
 +            kv_indices.numel(),
 +            q_extend.shape[0],
++            _xpu_before_xe2(q_extend.device.index),
 +        )
 +        if (
 +            paged_config is not None
@@ -270,7 +279,7 @@ index 6a7bff0..052350f 100644
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1368,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1370,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
@@ -279,7 +288,7 @@ index 6a7bff0..052350f 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1459,435 @@ def extend_attention_fwd(
+@@ -1288,12 +1461,463 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -362,14 +371,29 @@ index 6a7bff0..052350f 100644
 +
 +
 +# XPU paged-pool path: Lq -> (page_size multiple, (BLOCK_M, BLOCK_N, num_warps, C)) of
-+# its 256-row and of its 128-row programs, num_stages 2. Every BLOCK_N-key tile must
-+# be BLOCK_N consecutive slots of one page, and every warp own BLOCK_M // num_warps
-+# consecutive rows.
++# its 256-row and of its 128-row programs, num_stages 2, measured on a B580. Every
++# BLOCK_N-key tile must be BLOCK_N consecutive slots of one page, and every warp own
++# BLOCK_M // num_warps consecutive rows.
 +_XPU_PAGED_CONFIGS = {
 +    128: ((32, (256, 32, 16, 32)), (16, (128, 16, 8, 32))),
 +    96: ((64, (256, 64, 16, 32)), (16, (128, 16, 8, 32))),
 +    256: ((32, (256, 32, 32, 64)), (16, (128, 16, 16, 64))),
 +}
++# The same before Xe2, measured on a Max 1100: the first that fits the page, for every
++# batch. With head dim 128, 16-key tiles took 1.4-1.7x the time of 32-key ones there,
++# and 128-row programs 0.47-1.01x that of 256-row ones.
++_XPU_PAGED_CONFIGS_BEFORE_XE2 = {
++    128: ((32, (128, 32, 8, 32)), (16, (128, 16, 8, 32))),
++    96: ((64, (256, 64, 16, 32)), (16, (128, 16, 8, 32))),
++    256: ((32, (256, 32, 32, 64)), (16, (128, 16, 16, 64))),
++}
++
++
++@functools.lru_cache
++def _xpu_before_xe2(device_index):
++    """Whether this XPU is older than Xe2, as the Data Center GPU Max series is."""
++    # The architecture is a packed IP version: the major is bits 22 and up, 20 for Xe2.
++    return torch.xpu.get_device_properties(device_index).architecture >> 22 < 20
 +
 +
 +# The pool's slot count is the descriptors' height, a 24-bit field of the 2D
@@ -377,7 +401,9 @@ index 6a7bff0..052350f 100644
 +_XPU_PAGED_MAX_SLOTS = 1 << 24
 +
 +
-+def _xpu_paged_config(Lq, page_size, n_seq, n_prefix_tokens, n_new_tokens):
++def _xpu_paged_config(
++    Lq, page_size, n_seq, n_prefix_tokens, n_new_tokens, before_xe2=False
++):
 +    """(BLOCK_M, BLOCK_N, num_warps, C) of the XPU paged-pool path for this batch, or
 +    None.
 +
@@ -388,10 +414,14 @@ index 6a7bff0..052350f 100644
 +    prefix, 0.99-1.43x."""
 +    if Lq not in _XPU_PAGED_CONFIGS:
 +        return None
-+    large, small = _XPU_PAGED_CONFIGS[Lq]
-+    rows = large[1][0] * n_seq
-+    few_tokens = n_new_tokens < rows or n_prefix_tokens + n_new_tokens < 3 * rows
-+    for multiple, config in (small,) if few_tokens else (large, small):
++    if before_xe2:
++        configs = _XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
++    else:
++        large, small = _XPU_PAGED_CONFIGS[Lq]
++        rows = large[1][0] * n_seq
++        few_tokens = n_new_tokens < rows or n_prefix_tokens + n_new_tokens < 3 * rows
++        configs = (small,) if few_tokens else (large, small)
++    for multiple, config in configs:
 +        if page_size % multiple == 0:
 +            return config
 +    return None
@@ -514,7 +544,8 @@ index 6a7bff0..052350f 100644
 +    own last row, not at the block's: on the causal diagonal the keys after it are
 +    masked for every row the warp owns. Nothing in the loops may therefore
 +    communicate between warps, and the DPAS layout must keep those rows together;
-+    test_extend_attention_xpu_paged_pool fails if it does not."""
++    test_extend_attention_xpu_paged_pool fails if it does not. With WARP_ROWS 0 every
++    warp ends at the block's last row."""
 +    NCH: tl.constexpr = D // C
 +    LOG2E: tl.constexpr = 1.4426950408889634
 +    # Longest first: consecutive programs walk one head's query blocks from the last.
@@ -578,13 +609,16 @@ index 6a7bff0..052350f 100644
 +    n_limit = prefix_len + ext_len
 +    # Full tiles before this block's first query: no mask.
 +    split = (prefix_len + block_start) // BLOCK_N * BLOCK_N
-+    # This warp's rows: the keys end after its last one, and a warp whose rows all
-+    # lie past the sequence reads none.
-+    warp_start = block_start + _xpu_warp_id() * WARP_ROWS
-+    n_end = prefix_len + tl.minimum(ext_len, warp_start + WARP_ROWS)
-+    if warp_start >= ext_len:
-+        split = 0
-+        n_end = 0
++    if WARP_ROWS == 0:
++        n_end = prefix_len + tl.minimum(ext_len, block_start + BLOCK_M)
++    else:
++        # This warp's rows: the keys end after its last one, and a warp whose rows all
++        # lie past the sequence reads none.
++        warp_start = block_start + _xpu_warp_id() * WARP_ROWS
++        n_end = prefix_len + tl.minimum(ext_len, warp_start + WARP_ROWS)
++        if warp_start >= ext_len:
++            split = 0
++            n_end = 0
 +    for start_n in range(0, split, BLOCK_N):
 +        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
 +        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
@@ -678,6 +712,8 @@ index 6a7bff0..052350f 100644
 +        extend_kv_indices = extend_kv_indices.to(kv_indices.dtype)
 +    bs, head_num = qo_indptr.shape[0] - 1, q_extend.shape[1]
 +    BLOCK_M, BLOCK_N, num_warps, C = config
++    D = q_extend.shape[-1]
++    before_xe2 = _xpu_before_xe2(q_extend.device.index)
 +    grid = (bs, head_num, triton.cdiv(max_len_extend, BLOCK_M))
 +    _fwd_kernel_xpu_paged[grid](
 +        q_extend,
@@ -699,16 +735,17 @@ index 6a7bff0..052350f 100644
 +        SBK_H=k_buffer.stride(1),
 +        SBV_BS=v_buffer.stride(0),
 +        SBV_H=v_buffer.stride(1),
-+        D=q_extend.shape[-1],
++        D=D,
 +        BLOCK_M=BLOCK_M,
 +        BLOCK_N=BLOCK_N,
 +        C=C,
-+        WARP_ROWS=BLOCK_M // num_warps,
++        # On a Max 1100, ending each warp early made head dim 256 2-25% slower.
++        WARP_ROWS=0 if before_xe2 and D == 256 else BLOCK_M // num_warps,
 +        num_warps=num_warps,
 +        num_stages=2,
 +        # V loads of at most 16 rows, one DPAS K step: 2-5% faster with the 256-row
-+        # programs on a B580, and no change for 16-key tiles.
-+        dot_b_load_one_k_step=True,
++        # programs on a B580, 2-26% slower on a Max 1100, and no change for 16-key tiles.
++        dot_b_load_one_k_step=not before_xe2,
 +    )
 +
 +
@@ -763,7 +800,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..9aae08f 100644
+index e260c39..05b86f8 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
@@ -816,7 +853,7 @@ index e260c39..9aae08f 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +370,464 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +370,564 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -926,6 +963,8 @@ index e260c39..9aae08f 100644
 +        slot_limit=None,
 +        expect_rows=None,
 +        expect_desc=None,
++        before_xe2=None,
++        expect_launch=None,
 +        **call_kwargs,
 +    ):
 +        # Every key is read from a pool whose unused slots hold NaN, through the
@@ -1006,17 +1045,19 @@ index e260c39..9aae08f 100644
 +        max_slots = (
 +            ea._XPU_PAGED_MAX_SLOTS if slot_limit is None else num_slots + slot_limit
 +        )
-+        # The rows per program of each paged launch (expect_rows; None: either), and
++        # The rows per program of each paged launch (expect_rows; None: either), its
++        # (BLOCK_M, BLOCK_N, WARP_ROWS, dot_b_load_one_k_step) (expect_launch), and
 +        # whether each _fwd_kernel launch takes the descriptor path (expect_desc;
-+        # None: either).
-+        rows, tensor_desc = [], []
++        # None: either). before_xe2: the settings of that hardware, on any XPU.
++        launches, tensor_desc = [], []
++        launch_args = ("BLOCK_M", "BLOCK_N", "WARP_ROWS", "dot_b_load_one_k_step")
 +
-+        def record(kernel, name, values):
++        def record(kernel, names, values):
 +            recorder = unittest.mock.MagicMock()
 +
 +            def getitem(grid):
 +                def launch(*args, **kwargs):
-+                    values.append(kwargs[name])
++                    values.append(tuple(kwargs[name] for name in names))
 +                    return kernel[grid](*args, **kwargs)
 +
 +                return launch
@@ -1028,14 +1069,21 @@ index e260c39..9aae08f 100644
 +            unittest.mock.patch.object(
 +                ea,
 +                "_fwd_kernel",
-+                record(ea._fwd_kernel, "USE_TENSOR_DESC", tensor_desc),
++                record(ea._fwd_kernel, ("USE_TENSOR_DESC",), tensor_desc),
 +            ),
 +            unittest.mock.patch.object(
 +                ea,
 +                "_fwd_kernel_xpu_paged",
-+                record(ea._fwd_kernel_xpu_paged, "BLOCK_M", rows),
++                record(ea._fwd_kernel_xpu_paged, launch_args, launches),
 +            ),
 +            unittest.mock.patch.object(ea, "_XPU_PAGED_MAX_SLOTS", max_slots),
++            unittest.mock.patch.object(
++                ea,
++                "_xpu_before_xe2",
++                ea._xpu_before_xe2
++                if before_xe2 is None
++                else lambda device_index: before_xe2,
++            ),
 +            unittest.mock.patch.object(
 +                ea,
 +                "_extend_attention_fwd_xpu_paged",
@@ -1069,13 +1117,15 @@ index e260c39..9aae08f 100644
 +            f" strided_q={strided_q} sm_scale={sm_scale} int32_slots={int32_slots}"
 +            f" pass_slots={pass_slots} kv_dtype={kv_dtype} misaligned={misaligned}"
 +            f" skip_prefix={skip_prefix} k_scale={k_scale} v_scale={v_scale} lse={lse}"
-+            f" slot_limit={slot_limit} {call_kwargs.keys()}"
++            f" slot_limit={slot_limit} before_xe2={before_xe2} {call_kwargs.keys()}"
 +        )
 +        self.assertEqual(paged.call_count, int(expect_paged and ea._is_xpu), msg=msg)
 +        if expect_rows is not None and paged.call_count:
-+            self.assertEqual(rows, [expect_rows], msg=msg)
++            self.assertEqual([m for m, *_ in launches], [expect_rows], msg=msg)
++        if expect_launch is not None and paged.call_count:
++            self.assertEqual(launches, [expect_launch], msg=msg)
 +        if expect_desc is not None:
-+            self.assertEqual(tensor_desc, [expect_desc and ea._is_xpu], msg=msg)
++            self.assertEqual(tensor_desc, [(expect_desc and ea._is_xpu,)], msg=msg)
 +        torch.testing.assert_close(o.float(), o_ref, rtol=1e-2, atol=1e-2, msg=msg)
 +
 +    def test_extend_attention_xpu_paged_pool(self):
@@ -1143,7 +1193,15 @@ index e260c39..9aae08f 100644
 +            ),
 +        ):
 +            self._run_extend_attention_xpu_paged(
-+                dtype, page_size, H_Q, H_KV, D, lens, True, expect_rows=256
++                dtype,
++                page_size,
++                H_Q,
++                H_KV,
++                D,
++                lens,
++                True,
++                expect_rows=256,
++                before_xe2=False,
 +            )
 +        # No prefix at all; then the same batch on the 128-row programs, whose warps
 +        # end early too: the page is smaller than the 256-row programs' tile.
@@ -1159,6 +1217,69 @@ index e260c39..9aae08f 100644
 +                    no_prefix,
 +                    True,
 +                    expect_rows=rows,
++                    before_xe2=False,
++                )
++
++    def test_extend_attention_xpu_paged_before_xe2(self):
++        # The settings of the Data Center GPU Max series, which compute the same
++        # result on any XPU: V loads as tall as the tile, 128-row programs with
++        # 32-key tiles for head dim 128, and for head dim 256 no early end per warp.
++        lens = [(0, 129), (1, 15), (15, 1), (64, 511), (135, 300), (1152, 512)]
++        for dtype, (page_size, (H_Q, H_KV, D), launch) in itertools.product(
++            _XPU_PAGED_TEST_DTYPES,
++            (
++                (64, (12, 2, 128), (128, 32, 16, False)),
++                (32, (32, 8, 128), (128, 32, 16, False)),
++                (16, (12, 2, 128), (128, 16, 16, False)),
++                (64, (8, 8, 96), (256, 64, 16, False)),
++                (32, (8, 8, 96), (128, 16, 16, False)),
++                (64, (16, 4, 256), (256, 32, 0, False)),
++                (16, (16, 4, 256), (128, 16, 0, False)),
++            ),
++        ):
++            self._run_extend_attention_xpu_paged(
++                dtype,
++                page_size,
++                H_Q,
++                H_KV,
++                D,
++                lens,
++                True,
++                before_xe2=True,
++                expect_launch=launch,
++            )
++        # The same calls on Xe2.
++        for D, H_Q, H_KV, launch in (
++            (128, 12, 2, (128, 16, 16, True)),
++            (256, 16, 4, (128, 16, 8, True)),
++        ):
++            self._run_extend_attention_xpu_paged(
++                torch.float16,
++                64,
++                H_Q,
++                H_KV,
++                D,
++                [(0, 129), (135, 65)],
++                True,
++                before_xe2=False,
++                expect_launch=launch,
++            )
++
++    def test_xpu_before_xe2(self):
++        # A packed IP version: 12.60 is a Data Center GPU Max, 20.1 a B580.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        for architecture, expected in (
++            (0x030F0007, True),
++            (0x05004000, False),
++            (0x07800000, False),
++        ):
++            props = unittest.mock.MagicMock(architecture=architecture)
++            with unittest.mock.patch.object(
++                torch.xpu, "get_device_properties", return_value=props
++            ):
++                self.assertEqual(
++                    ea._xpu_before_xe2.__wrapped__(0), expected, msg=hex(architecture)
 +                )
 +
 +    def test_xpu_paged_config(self):
@@ -1188,6 +1309,22 @@ index e260c39..9aae08f 100644
 +                self.assertEqual(
 +                    ea._xpu_paged_config(**{**args, **change}), config, msg=(Lq, change)
 +                )
++            # Before Xe2 only the page size counts.
++            before = ea._XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
++            for page_size, config in (
++                (64, before[0][1]),
++                (16, before[1][1]),
++                (48, before[1][1]),
++                (8, None),
++            ):
++                for n_new_tokens in (4, 4096):
++                    self.assertEqual(
++                        ea._xpu_paged_config(
++                            Lq, page_size, 4, 0, n_new_tokens, before_xe2=True
++                        ),
++                        config,
++                        msg=(Lq, page_size, n_new_tokens),
++                    )
 +        self.assertIsNone(
 +            ea._xpu_paged_config(
 +                64, 64, n_seq=4, n_prefix_tokens=2048, n_new_tokens=1024
