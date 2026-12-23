@@ -88,7 +88,7 @@ class XPUOptions:
     # Whether bf16 -> f32 can be a plain `fpext`; see `has_bf16_fpext`.
     has_bf16_fpext: bool = False
     # Whether IGC folds integer mul/add chains into dp4a correctly (#7854); see `has_dp4a_operand_order_fix`.
-    has_dp4a_operand_order_fix: bool = True
+    has_dp4a_operand_order_fix: bool = False
     # Whether these SPIR-V extensions are allowed; overwritten with the
     # ground-truth probe result in `parse_options`.
     allow_long_vector: bool = True
