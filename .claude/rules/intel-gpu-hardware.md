@@ -27,12 +27,13 @@ paths:
 Each hardware thread has a private register file. **Do not guess** GRF register specs or mode details (128/256/512/auto flags) — read them from `.claude/reference/hardware-reference.md`.
 
 ### Auto-GRF Mode Selection (`grf_mode='default'`)
-1. Compile with default (small) GRF
+1. Compile with no GRF flag (IGC sizes it, up to 192 GRF on CRI without losing threads)
 2. Extract spill size from ZEBIN `.ze_info` section (AOT) or query Level Zero
    `spillMemSize` (JIT) — both are **bytes per hardware thread**
-3. If the spill reaches **1024 B per hardware thread** → recompile with the
+3. If the spill reaches **256 B per hardware thread** → recompile with the
    largest GRF mode this target auto-escalates to (256-GRF on every non-`cri`
-   target; 512-GRF on `cri` — see `get_max_grf_mode()` in `compiler.py`)
+   target; 512-GRF on `cri`; see the `GRF_MODES` table in `compiler.py`,
+   exposed as `properties['max_grf_mode']`)
 4. Normalize to **dword-equivalents per lane** (`bytes / (4 × sub-group size)`) for
    *reporting* `n_spills`, the unit CUDA/HIP use and external consumers threshold on
 
@@ -42,28 +43,16 @@ report: `REBUILD_SPILL_BYTES_PER_THREAD` in `compiler.py` and
 input to the gate — only to `n_spills`' presentation (`Spills::slotsPerLane` in
 `driver.c`, the only producer of `n_spills` on either path).
 
-1024 B is the largest threshold that keeps every *accepted* kernel strictly below
-PyTorch inductor's `spill_threshold` (16 dword-equivalents/lane by default off HIP) at
-every width the backend can compile at. SIMD16 is the binding case, being the narrowest
-(`warp_size` defaults to 32 and `setThreadsPerWarp` only ever lowers it to 16): 16
-slots/lane is 16 × 4 × 16 = 1024 B there, so 1025 would let a SIMD16 kernel reach
-inductor's threshold on the default-GRF build. Inductor prunes strictly above 16, so
-this leaves a slot of margin at SIMD16, and the threshold only prunes configs from
-inductor's timing contest — a spill below it is not one inductor has approved.
+256 B: spilling kernels ran faster at 256 GRF down to a 256 B spill (issue #7821). Keep
+it at most 1024 B (16 slots/lane at SIMD16, inductor's `spill_threshold`), and in bytes,
+not slots, so it does not move with the sub-group size (issue #8077).
 
-Bytes, not slots, is what makes that bound hold: 16 slots/lane is 2048 B at SIMD32, so
-comparing slots at the *compiled* width lets the byte budget float up with it. #7959 did
-exactly that and the gate went silent from 1024 B up to 2175 B at SIMD32 — the band
-issue #8077 reported as an inductor regression. Taking the minimum over widths means the
-wider width fires early (8 slots/lane at SIMD32), the safe direction.
-
-Rolling only. On LTS, `accepts_default_grf` rebuilds for **any** positive spill
-(issue #8106); `driver.c` takes no `is_lts` input at all, so the two gates are not
-symmetric there.
+On LTS, `accepts_default_grf` (AOT) rebuilds for **any** positive spill (issue #8106);
+`driver.c` (JIT) takes no `is_lts` input and applies 256 B on every driver line.
 
 ### Constraints
-- **256-GRF and 512-GRF require `num_warps ≤ 32`** (256-GRF halves, and 512-GRF quarters, the hardware threads available per subslice — see the occupancy column in `.claude/reference/hardware-reference.md`'s GRF mode table — capping the launchable work-group size below what `num_warps > 32` needs)
-- `grf_mode` options: `'default'`, `'auto'`, `'128'`, `'256'`; CRI also accepts `'160'`, `'192'` and `'512'` (`get_grf_modes()` in `compiler.py`)
+- **256-GRF and 512-GRF require `num_warps ≤ 32`** (256-GRF and, on CRI, 512-GRF halve the hardware threads available per subslice, capping the launchable work-group size below what `num_warps > 32` needs; see the occupancy column in `.claude/reference/hardware-reference.md`'s GRF mode table)
+- `grf_mode` options: `'default'`, `'auto'`, `'128'`, `'256'`; CRI also accepts `'160'`, `'192'` and `'512'` (`GRF_MODES` in `compiler.py`, exposed as `properties['grf_modes']`)
 
 ## Subgroups and SIMD Execution
 
@@ -102,30 +91,27 @@ When `is_lts=true`, certain lowering paths use GenISA intrinsics instead of SPIR
 
 ### ReduceVariableLiveness Pass
 Activated when `opt.reduce_variable_liveness = true`. Takes a `grf-mode` option
-(`'default'`, `'auto'`, `'128'`, `'256'`, `'512'`) that must match the `grf_mode`
+(`'default'`, `'auto'`, `'128'`, `'160'`, `'192'`, `'256'`, `'512'`) that must match the `grf_mode`
 the kernel is compiled with.
 
 Gate: a 2D operand load that is live-in to a loop is sunk into it (leaving a
 prefetch behind) when the loop body's **peak** register pressure, from
 `RegisterPressureAnalysis::peakPressure(loop)`, is at or above the **per-lane**
-GRF budget, `getPerLaneGRFBudgetInBytes(grfMode, mod, UnknownGRFSizeAssumption::Largest)`.
-At `threads-per-warp = 16` that is 256 B/lane for `'128'`, 512 for `'256'`, and
-1024 for `'512'`. The true GRF size for `'default'`/`'auto'` isn't known at
-this point in the pipeline, and this gate treats the budget as a threshold to
-sink rather than a ceiling, so the safe assumption under uncertainty is the
-*largest* mode reachable, per `RegisterPressureAnalysis`'s
-`UnknownGRFSizeAssumption` (see why `HoistLayoutConversions` correctly
-assumes the opposite, `Smallest`, for the same unknown modes).
-
-Both `'default'` and `'auto'` get a target-specific ceiling here: the
-`ttig.max_grf_mode` module attribute (512 B/lane on every non-`cri` target,
-1024 B/lane on `cri`, or 1024 B/lane if the attribute is absent, e.g.
-hand-written TTGIR that never went through `TritonAnnotateModule`).
-Both additionally cap at `Smallest` once `num_warps > 32`: a larger GRF mode
-is unlaunchable there regardless of which mechanism would have picked it (see
-the `num_warps ≤ 32` constraint above), so `ttig.max_grf_mode` never actually
-takes effect either way. There is no fixed tensor-size floor; sizes only
-matter through their contribution to the measured pressure.
+GRF budget, `getPerLaneGRFBudgetInBytes(grfMode, mod)`.
+The budget is the mode's register count times the target's register width
+(`ttig.grf_register_size`, stamped from `properties['grf_register_size']`:
+4 B times the smallest sub-group size, 64 B on
+PVC/BMG/LNL/PTL/NVL/CRI, 32 B on DG2/MTL/ARL, 32 B if the attribute is absent or
+not 32/64). At `threads-per-warp = 16` with 64 B registers that is 512 B/lane
+for `'128'`, 1024 for `'256'`, and 2048 for `'512'` (half that with 32 B
+registers). `'default'` and `'auto'` get the budget of `ttig.default_grf_count`
+(`properties['default_grf_count']`, 128 if absent): the largest GRF count with
+128 GRF's threads per XVE, 192 on CRI and 128 elsewhere. IGC grows a
+`'default'` kernel up to it for free; past it a mode costs threads, so sinking
+against a larger budget would leave the pressure that pushes it there.
+`HoistLayoutConversions` takes a hoist that raises a point only if the points it newly spans fit this
+budget. There is no fixed tensor-size floor; sizes only matter through their
+contribution to the measured pressure.
 
 Peak, not live-in, pressure is the gate: `liveInPressure` derives from
 `LivenessBlockInfo::in()`, which excludes block arguments and so never counts the
@@ -164,7 +150,7 @@ annotate_module
 convert_to_ttgpuir →
 coalesce → remove_layout_conversions →
 accelerate_matmul → materialize_block_pointer → remove_layout_conversions →
-optimize_dot_operands(intel) → pipeline(num_stages, use_barrier) →
+pipeline(num_stages, use_barrier) →
 [reduce_variable_liveness] → fuse_nested_loops →
 canonicializer → triton_licm → canonicalizer →
 combine_tensor_select_and_if → optimize_thread_locality →

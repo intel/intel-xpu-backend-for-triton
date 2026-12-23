@@ -588,7 +588,7 @@ For detailed instructions on how to debug Triton's frontend, please refer to thi
 
 **Configuration knobs**
 
-See [`python/triton/knobs.py`](../python/triton/knobs.py) for the full list of configuration knobs. You can set those knobs directly in python or use environment variables to control them. Below are some of the environment variables you can specify (see `knobs.py` for the full list):
+See [`python/triton/knobs.py`](../python/triton/knobs.py) (and [`third_party/intel/backend/knobs.py`](../third_party/intel/backend/knobs.py) for Intel/XPU knobs) for the full list of configuration knobs. You can set those knobs directly in python or use environment variables to control them. Below are some of the environment variables you can specify (see `knobs.py` for the full list):
 
 - `MLIR_ENABLE_DUMP=1` dumps the IR before every MLIR pass Triton runs, for all
    kernels. Use `MLIR_ENABLE_DUMP=kernelName` to dump for a specific kernel only.
@@ -658,6 +658,7 @@ See [`python/triton/knobs.py`](../python/triton/knobs.py) for the full list of c
   memory leak and out of bounds access detection. Currently only supported on the AMD
   backend. This must be run using the ASAN libraries documented [here](https://rocm.docs.amd.com/projects/llvm-project/en/latest/conceptual/using-gpu-sanitizer.html).
 - `PTXAS_OPTIONS` passes additional command-line options to the PTX assembler `ptxas` (only on NVIDIA).
+- `TRITON_INTEL_HOST_DESC_VARIANTS=0` (Intel XPU) disables launcher-side variant specialization for unkeyed host `TensorDescriptor` arguments (out-of-tree builds).
 
 > [!NOTE]
 > Some of these environment variables don't have a knob in `knobs.py`-- those are only relevant to the C++ layer(s), hence they don't exist in the python layer.

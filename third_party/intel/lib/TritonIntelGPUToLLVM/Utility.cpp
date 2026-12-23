@@ -15,6 +15,7 @@
 #include "mlir/Conversion/ArithCommon/AttrToLLVMConverter.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 
+#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Utils.h"
 
 #include <algorithm>
@@ -221,6 +222,13 @@ bool hasModuleAttr(Operation *op, StringRef attrName) {
   return mod && mod->hasAttr(attrName);
 }
 
+Value keepFPMath(Value v) {
+  Operation *op = v.getDefiningOp();
+  op->setAttr(triton::TritonGEN::TritonGENDialect::getKeepFPMathAttrName(),
+              UnitAttr::get(op->getContext()));
+  return v;
+}
+
 SmallVector<Value>
 vectorize(std::function<Value(TritonLLVMIRRewriter &, Value)> func,
           Location loc, ConversionPatternRewriter &rewriter,
@@ -268,7 +276,8 @@ namespace mlir::triton::intel {
 Value convertWithFunctionCall(TritonLLVMIRRewriter &rewriter, Value value,
                               StringRef baseName, Type inType, Type outType,
                               StringRef hasAttrName) {
-  auto op = value.getDefiningOp();
+  // `value` may be a block argument, which has no defining op.
+  Operation *op = rewriter.getInsertionBlock()->getParentOp();
   if (!gpu::intel::hasSpirvTargetArch(op))
     return {};
   if (!hasAttrName.empty() &&

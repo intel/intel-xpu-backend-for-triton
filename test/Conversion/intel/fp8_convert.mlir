@@ -102,3 +102,51 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return %dst : tensor<16xf8E5M2, #blocked>
   }
 }
+
+// -----
+
+// The cross-warp step reads partial results with a predicated load, whose
+// result is a block arg (#9250).
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64" } {
+  tt.func public @reduce_block_arg(%src: tensor<128xf8E5M2, #blocked>) -> f8E5M2 {
+    // CHECK-FP8-CONV-LABEL: llvm.func spir_kernelcc @reduce_block_arg
+    // CHECK-FP8-CONV: ^bb{{[0-9]+}}([[V:%[0-9]+]]: i8):
+    // CHECK-FP8-CONV: llvm.call spir_funccc @_Z36__builtin_spirv_ConvertE5M2ToFP16EXTc([[V]])
+    // CHECK-LABEL: llvm.func spir_kernelcc @reduce_block_arg
+    %min = "tt.reduce"(%src) <{axis = 0 : i32}> ({
+    ^bb0(%a: f8E5M2, %b: f8E5M2):
+      %a16 = tt.fp_to_fp %a : f8E5M2 -> f16
+      %b16 = tt.fp_to_fp %b : f8E5M2 -> f16
+      %lt = arith.cmpf olt, %a16, %b16 : f16
+      %r = arith.select %lt, %a, %b : f8E5M2
+      tt.reduce.return %r : f8E5M2
+    }) {allocation.offset = 0 : i32} : (tensor<128xf8E5M2, #blocked>) -> f8E5M2
+    tt.return %min : f8E5M2
+  }
+}
+
+// -----
+
+// The assert keeps the combiner in its own block, so fp_to_fp gets block args.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64" } {
+  tt.func public @scan_block_arg(%src: tensor<32xf8E5M2, #blocked>) -> tensor<32xf8E5M2, #blocked> {
+    // CHECK-FP8-CONV-LABEL: llvm.func spir_kernelcc @scan_block_arg
+    // CHECK-FP8-CONV: ^bb{{[0-9]+}}([[A:%[0-9]+]]: i8, [[B:%[0-9]+]]: i8):
+    // CHECK-FP8-CONV-DAG: llvm.call spir_funccc @_Z36__builtin_spirv_ConvertE5M2ToFP16EXTc([[A]])
+    // CHECK-FP8-CONV-DAG: llvm.call spir_funccc @_Z36__builtin_spirv_ConvertE5M2ToFP16EXTc([[B]])
+    // CHECK-LABEL: llvm.func spir_kernelcc @scan_block_arg
+    %cummin = "tt.scan"(%src) <{axis = 0 : i32, reverse = false}> ({
+    ^bb0(%a: f8E5M2, %b: f8E5M2):
+      %a16 = tt.fp_to_fp %a : f8E5M2 -> f16
+      %b16 = tt.fp_to_fp %b : f8E5M2 -> f16
+      %ordered = arith.cmpf ord, %a16, %b16 : f16
+      tt.assert %ordered, "unordered" : i1
+      %lt = arith.cmpf olt, %a16, %b16 : f16
+      %r = arith.select %lt, %a, %b : f8E5M2
+      tt.scan.return %r : f8E5M2
+    }) : (tensor<32xf8E5M2, #blocked>) -> tensor<32xf8E5M2, #blocked>
+    tt.return %cummin : tensor<32xf8E5M2, #blocked>
+  }
+}

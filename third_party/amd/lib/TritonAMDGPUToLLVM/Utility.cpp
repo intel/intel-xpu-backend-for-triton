@@ -240,6 +240,17 @@ Value shuffleCommon(Location loc, RewriterBase &rewriter, ISAFamily isaFamily,
 
 } // namespace
 
+std::optional<AtomicBinOp> matchAtomicOpForElemType(triton::RMWOp atomicOp,
+                                                    Type elemTy) {
+  if (isa<FloatType>(elemTy)) {
+    if (atomicOp == triton::RMWOp::MAX)
+      return AtomicBinOp::fmax;
+    if (atomicOp == triton::RMWOp::MIN)
+      return AtomicBinOp::fmin;
+  }
+  return matchAtomicOp(atomicOp);
+}
+
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                  ISAFamily isaFamily) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -271,7 +282,12 @@ Value permute(Location loc, RewriterBase &rewriter, Value x, Value y,
   prmt_mask =
       b.or_(b.and_(prmt_mask, b.i32_val(0x000f000f)),
             b.shl(b.and_(prmt_mask, b.i32_val(0x00f000f0)), b.i32_val(4)));
-  Value args[] = {x, y, prmt_mask};
+  return permuteBytes(loc, rewriter, x, y, prmt_mask);
+}
+
+Value permuteBytes(Location loc, RewriterBase &rewriter, Value x, Value y,
+                   Value selector) {
+  Value args[] = {x, y, selector};
   auto op = createLLVMIntrinsicCallOp(rewriter, loc, "llvm.amdgcn.perm", i32_ty,
                                       args);
   return op.getResult(0);
@@ -1170,7 +1186,7 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
 
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
                                     bool toFp16, Value packedVec,
-                                    ISAFamily isaFamily) {
+                                    const triton::AMD::TargetInfo &targetInfo) {
   assert((isa<triton::gpu::Fp4ToFpOp, triton::amdgpu::ScaledUpcastFp4Op>(op)) &&
          "Expected Fp4ToFpOp or ScaledUpcastFp4Op");
   Location loc = op->getLoc();
@@ -1184,8 +1200,8 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
   // | e7e6 | e5e4 | e3e2 | e1e0 |
   Value input = b.bitcast(packedVec, i32_ty);
 
-  // fp4 to bf16 for cdna3: fp4->fp8->fp32
-  if (isaFamily == ISAFamily::CDNA3 && !toFp16) {
+  // fp4 to bf16 with the FNUZ fp8 cvt: fp4->fp8->fp32
+  if (targetInfo.supportsCvtFp8Fnuz() && !toFp16) {
     // Step 1: extract EM bits for elements 0,2,4,6 and 1,3,5,7 respectively.
     // e2m1_6420_idx = | 0[0e6EM] | 0[0e4EM] | 0[0e2EM] | 0[0e0EM] |
     Value e2m1_6420_idx = b.and_(input, b.i32_val(0x07070707));

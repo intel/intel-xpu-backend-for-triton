@@ -232,6 +232,10 @@ See [`python/triton/knobs.py`](python/triton/knobs.py) for the full list of conf
 - `TRITON_ALLOW_FP_FUSION=1` allows kernels to control implicit fp fusion through
   `enable_fp_fusion`. Without this opt-in, implicit fusion is disabled. Explicit
   fused operations such as `tl.fma` are unchanged.
+- `TRITON_INTEL_DISABLE_DESCRIPTOR_GATHER_FAST_PATH=1` (Intel XPU) disables
+  address redistribution and bitcast shuffles for native descriptor gathers,
+  using default per-lane vectorized loads instead. Native descriptor gather
+  admission is unchanged. This setting invalidates the compilation cache.
 - `TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL=1` (Intel XPU) lets the software pipeliner
   drop the prefetch of a dot operand whose loads skip most of each fetched cache line
   (for example A in a split-K GEMM) when its cost model predicts a gain. Off by default:

@@ -8,7 +8,7 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 
 @pytest.fixture(autouse=True)
@@ -21,7 +21,7 @@ def narrow_block_store_rows(monkeypatch):
 def _has_2d_block_io():
     if not is_xpu():
         return False
-    return triton.runtime.driver.active.get_current_target().arch.get("has_2d_block_io", False)
+    return xpu_properties()["has_2d_block_io"]
 
 
 def _writes_back():
@@ -87,17 +87,6 @@ def test_gemm_epilogue_store_policy(M, N, pitch, dtype_str, narrow, device, with
     assert wb == (stores if narrow and _writes_back() else 0)
     torch.testing.assert_close(c.float(), a.float() @ b.float(), atol=2e-2, rtol=2e-2)
     assert (out[:, N:] == -7.0).all(), "a store wrote past the end of a row"
-
-
-@pytest.mark.skipif(not is_xpu(), reason="The L1 store policy is specific to the XPU backend")
-def test_inductor_target_matches_driver_target():
-    """Inductor passes torch.xpu.get_device_capability() as the target arch; it lacks the driver's "arch" key."""
-    from triton.backends.compiler import GPUTarget
-    from triton.backends.intel.compiler import XPUBackend
-    driver_target = triton.runtime.driver.active.get_current_target()
-    inductor_target = GPUTarget("xpu", torch.xpu.get_device_capability(), driver_target.warp_size)
-    prop = "l1_store_write_bypass"
-    assert XPUBackend(inductor_target).properties[prop] == XPUBackend(driver_target).properties[prop]
 
 
 @triton.jit

@@ -8,6 +8,7 @@ import torch
 
 import triton
 import triton.language as tl
+from triton._internal_testing import xpu_properties
 from triton.backends.intel.compiler import XPUBackend
 from triton.compiler.compiler import make_backend
 
@@ -55,8 +56,8 @@ def _dkdv_kernel(Q, K, V, DO, M, D, DK, DV, stride_tok, N_CTX, num_steps, BLOCK_
 
 
 def _has_dpas_and_2d_block_io():
-    arch = triton.runtime.driver.active.get_current_target().arch
-    return arch.get('has_2d_block_io', False) and arch.get('has_subgroup_matrix_multiply_accumulate', False)
+    props = xpu_properties()
+    return props['has_2d_block_io'] and props['has_subgroup_matrix_multiply_accumulate']
 
 
 @pytest.mark.skipif(not _has_dpas_and_2d_block_io(), reason="the fold targets DPAS dots on 2D block loads")

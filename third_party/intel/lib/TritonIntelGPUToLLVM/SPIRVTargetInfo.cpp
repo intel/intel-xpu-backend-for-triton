@@ -100,9 +100,9 @@ Value SPIRVTargetInfo::genWarpScan(RewriterBase &rewriter, Location loc,
               spirv::GroupOperation::InclusiveScan);
         });
   return TypeSwitch<mlir::Operation *, Value>(combineOp)
-      .Case<arith::AddFOp, arith::AddIOp, arith::MulFOp, arith::MulIOp,
-            arith::MaxSIOp, arith::MaxUIOp, arith::MinSIOp, arith::MinUIOp,
-            arith::AndIOp, arith::OrIOp, arith::XOrIOp>([&](auto groupOp) {
+      .Case<arith::AddIOp, arith::MulFOp, arith::MulIOp, arith::MaxSIOp,
+            arith::MaxUIOp, arith::MinSIOp, arith::MinUIOp, arith::AndIOp,
+            arith::OrIOp, arith::XOrIOp>([&](auto groupOp) {
         return createSPIRVGroupOp<SPIRVGroupOpTy<decltype(groupOp)>>(
             rewriter, loc, resultType, acc,
             spirv::GroupOperation::InclusiveScan);

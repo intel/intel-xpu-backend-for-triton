@@ -2,6 +2,14 @@
 // RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm | FileCheck %s --check-prefixes=GEN,SPV
 // RUN: sed 's/ttig.support_predicated_io}/ttig.support_predicated_io, ttig.use_genisa_2d_block_io}/' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm | FileCheck %s --check-prefixes=GEN,GENISA
 // RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=WIDE
+// RUN: triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer | FileCheck %s --check-prefix=STAMP4
+// RUN: sed 's/ttig.2d_block_io_pitch_alignment = 4 : i32/ttig.2d_block_io_pitch_alignment = 16 : i32/g' %s | triton-opt -split-input-file --tritonintelgpu-materialize-block-pointer | FileCheck %s --check-prefix=STAMP16
+// RUN: env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt %s -split-input-file --tritonintelgpu-materialize-block-pointer --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=LOWER4
+// RUN: sed 's/ttig.2d_block_io_pitch_alignment = 4 : i32/ttig.2d_block_io_pitch_alignment = 16 : i32/g' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --tritonintelgpu-materialize-block-pointer --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=LOWER16
+// RUN: sed 's/tt.store \(.*\) : tensor<64x128x!tt.ptr<f32>, #blocked>/tt.store \1 {ttig.block_io = "row_major"} : tensor<64x128x!tt.ptr<f32>, #blocked>/' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=LOWER4
+// RUN: sed -e 's/ttig.2d_block_io_pitch_alignment = 4 : i32/ttig.2d_block_io_pitch_alignment = 16 : i32/g' -e 's/tt.store \(.*\) : tensor<64x128x!tt.ptr<f32>, #blocked>/tt.store \1 {ttig.block_io = "row_major"} : tensor<64x128x!tt.ptr<f32>, #blocked>/' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=LOWER16
+// RUN: sed 's/ttig.support_2d_block_io, ttig.support_predicated_io}/ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 4 : i32}/' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=PACKED4
+// RUN: sed -e 's/ttig.support_2d_block_io, ttig.support_predicated_io}/ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_base_alignment = 4 : i32}/' -e 's/dense<120>/dense<26>/g' %s | env TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS=1 TRITON_INTEL_DISABLE_WIDE_BLOCK_STORE=1 triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=PACKED4
 
 // COM: A column bound that alone rejects a block store tile clamps the surface; other masks stay generic.
 
@@ -180,6 +188,11 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32
   // CHECK-NOT: triton_gen.2Dblockstore
   // CHECK-COUNT-8: triton_gen.predicated_store
   // CHECK-NOT: triton_gen.2Dblockstore
+  // PACKED4-LABEL: llvm.func spir_kernelcc @no_clamp_packed_64bit(
+  // PACKED4-NOT: triton_gen.2Dblockstore
+  // PACKED4: triton_gen.predicated_store
+  // PACKED4-NOT: triton_gen.2Dblockstore
+  // PACKED4: llvm.return
   tt.func @no_clamp_packed_64bit(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %v: tensor<64x128xf16, #bq>) {
     %ld = arith.constant dense<504> : tensor<64x1xi32, #bq>
     %nb = arith.constant dense<120> : tensor<1x128xi32, #bq>
@@ -535,6 +548,51 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32
     %ptr = tt.addptr %pb, %co : tensor<64x128x!tt.ptr<f32>, #mma>, tensor<64x128xi32, #mma>
     tt.store %ptr, %val, %m {ttig.block_io = "row_major"} : tensor<64x128x!tt.ptr<f32>, #mma>
     tt.store %ptr, %val, %br {ttig.block_io = "row_major"} : tensor<64x128x!tt.ptr<f32>, #mma>
+    tt.return
+  }
+}
+
+// -----
+
+// COM: A 5080-byte pitch requires CRI's four-byte rule for both annotation and
+// COM: clamp lowering. The runtime column bound forces the clamp path.
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [1, 16], warpsPerCTA = [8, 2], order = [1, 0]}>
+#row = #ttg.slice<{dim = 1, parent = #blocked}>
+#col = #ttg.slice<{dim = 0, parent = #blocked}>
+module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io, ttig.support_predicated_io, ttig.2d_block_io_pitch_alignment = 4 : i32, ttig.2d_block_io_base_alignment = 4 : i32} {
+  // STAMP4-LABEL: tt.func @masked_store_pitch_5080
+  // STAMP4: tt.store {{.*}} {ttig.block_io = "row_major"}
+  // STAMP16-LABEL: tt.func @masked_store_pitch_5080
+  // STAMP16: tt.store
+  // STAMP16-NOT: ttig.block_io
+  // STAMP16: tt.return
+  // LOWER4-LABEL: llvm.func spir_kernelcc @masked_store_pitch_5080
+  // LOWER4: %[[PITCH:.*]] = llvm.mlir.constant(5080 : i32) : i32
+  // LOWER4: llvm.intr.umin
+  // LOWER4: triton_gen.2Dblockstore %{{.*}}, %{{.*}}, %{{.*}}, %[[PITCH]],
+  // LOWER4-NOT: triton_gen.predicated_store
+  // LOWER4: llvm.return
+  // LOWER16-LABEL: llvm.func spir_kernelcc @masked_store_pitch_5080
+  // LOWER16-NOT: triton_gen.2Dblockstore
+  // LOWER16: triton_gen.predicated_store
+  // LOWER16-NOT: triton_gen.2Dblockstore
+  // LOWER16: llvm.return
+  tt.func @masked_store_pitch_5080(%p: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %v: tensor<64x128xf32, #blocked>, %n: i32) {
+    %ld = arith.constant dense<1270> : tensor<64x1xi32, #blocked>
+    %r = tt.make_range {start = 0 : i32, end = 64 : i32} : tensor<64xi32, #row>
+    %c = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32, #col>
+    %er = tt.expand_dims %r {axis = 1 : i32} : tensor<64xi32, #row> -> tensor<64x1xi32, #blocked>
+    %ec = tt.expand_dims %c {axis = 0 : i32} : tensor<128xi32, #col> -> tensor<1x128xi32, #blocked>
+    %bound = tt.splat %n : i32 -> tensor<1x128xi32, #blocked>
+    %mc = arith.cmpi slt, %ec, %bound : tensor<1x128xi32, #blocked>
+    %mask = tt.broadcast %mc : tensor<1x128xi1, #blocked> -> tensor<64x128xi1, #blocked>
+    %offset = arith.muli %er, %ld : tensor<64x1xi32, #blocked>
+    %base = tt.splat %p : !tt.ptr<f32> -> tensor<64x1x!tt.ptr<f32>, #blocked>
+    %pr = tt.addptr %base, %offset : tensor<64x1x!tt.ptr<f32>, #blocked>, tensor<64x1xi32, #blocked>
+    %pb = tt.broadcast %pr : tensor<64x1x!tt.ptr<f32>, #blocked> -> tensor<64x128x!tt.ptr<f32>, #blocked>
+    %cb = tt.broadcast %ec : tensor<1x128xi32, #blocked> -> tensor<64x128xi32, #blocked>
+    %ptr = tt.addptr %pb, %cb : tensor<64x128x!tt.ptr<f32>, #blocked>, tensor<64x128xi32, #blocked>
+    tt.store %ptr, %v, %mask : tensor<64x128x!tt.ptr<f32>, #blocked>
     tt.return
   }
 }

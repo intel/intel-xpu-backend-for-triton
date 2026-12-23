@@ -165,12 +165,10 @@ def is_xpu():
     return triton.runtime.driver.active.get_current_target().backend == "xpu"
 
 
-def is_xpu_cri():
-    return triton.runtime.driver.active.get_current_target().arch['arch'] == "cri"
-
-
 def get_xpu_autotune_config():
-    grf_mode = '512' if is_xpu_cri() else '256'
+    # The largest GRF mode the compiler would escalate to on this device.
+    grf_mode = triton.compiler.make_backend(
+        triton.runtime.driver.active.get_current_target()).properties['max_grf_mode']
     return [
         triton.Config(
             {'BLOCK_SIZE_M': 128, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 64, 'GROUP_SIZE_M': 4, 'grf_mode': grf_mode},

@@ -17,23 +17,19 @@ from triton_kernels_benchmark import gemm_benchmark
 
 
 def get_cri_matmul_autotune_configs() -> List[triton.Config]:
-    if not gemm_benchmark.is_xpu_cri():
-        return []
-    return [
+    return gemm_benchmark.accepted_grf_mode_configs([
         triton.Config(
             {'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 256, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '512'},
             num_stages=2, num_warps=32)
-    ]
+    ])
 
 
 def get_cri_matmul_batched_autotune_configs() -> List[triton.Config]:
-    if not gemm_benchmark.is_xpu_cri():
-        return []
-    return [
+    return gemm_benchmark.accepted_grf_mode_configs([
         triton.Config(
             {'BLOCK_SIZE_M': 256, 'BLOCK_SIZE_N': 128, 'BLOCK_SIZE_K': 32, 'GROUP_SIZE_M': 4, 'grf_mode': '512'},
             num_stages=2, num_warps=32)
-    ]
+    ])
 
 
 @triton.autotune(

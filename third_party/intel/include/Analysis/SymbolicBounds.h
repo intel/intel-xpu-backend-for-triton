@@ -11,7 +11,8 @@
 // wrap. Every traversed add/subtract/multiply therefore carries a *wrap
 // obligation*, discharged statically, folded into the runtime guard, or - when
 // neither is possible - degrading the query to `Unknown`. Nothing here assumes
-// absence of overflow silently.
+// absence of overflow silently: only a prover built with
+// `WrapHandling::AssumeNoSignedWrap` does, on its consumer's request.
 //
 // Coefficients, bounds and constants are `int64_t`, so integers wider than 64
 // bits are outside the domain: `prove` and `proveTrue` answer `Unknown`,
@@ -233,6 +234,15 @@ enum class CandidateResult { Accepted, Declined, Exhausted };
 /// is a per-element offset a consumer may choose to assume.
 enum class ScalarHandling { LookThrough, SplatLeaves };
 
+/// What a wrap obligation needs. `Check` discharges it statically or guards
+/// it. `AssumeNoSignedWrap` is for a caller that guarantees no traversed add,
+/// subtract or multiply wraps as signed, so the wrap obligations of those
+/// operations hold. `NonNegative` obligations are still proven, as is the wrap
+/// obligation of an unsigned loop's IV-stepping iter_arg, which no operation
+/// computes. Only such a prover reads divui/remui as divsi/remsi of a
+/// non-negative dividend; a checking one keeps them opaque leaves.
+enum class WrapHandling { Check, AssumeNoSignedWrap };
+
 class SymbolicBoundsProver {
 public:
   /// `solver` must already have `IntegerRangeAnalysis` loaded and run, as
@@ -244,7 +254,8 @@ public:
   /// `tripCountAtLeast` answer `Unknown`.
   SymbolicBoundsProver(const DataFlowSolver &solver, DominanceInfo &domInfo,
                        Operation *root,
-                       ScalarHandling scalars = ScalarHandling::LookThrough);
+                       ScalarHandling scalars = ScalarHandling::LookThrough,
+                       WrapHandling wraps = WrapHandling::Check);
 
   /// The only way to create a `Symbol`: fills `order` from the pre-order
   /// numbering built at construction. A value that numbering does not cover -
@@ -494,6 +505,7 @@ private:
   DominanceInfo &domInfo;
   Operation *root;
   const ScalarHandling scalars;
+  const WrapHandling wraps;
   /// The operation whose values are numbered: `root` if it is a function,
   /// else its enclosing function, else `root` (a module).
   Operation *scope;

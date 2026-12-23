@@ -16,13 +16,13 @@ import torch
 
 import triton
 import triton.language as tl
-from triton._internal_testing import is_xpu
+from triton._internal_testing import is_xpu, xpu_properties
 
 # What the native lowering of this kernel needs from the target: e4m3 x e4m3 on the block scaled DPAS,
 # with the A and B tiles read by 2D block loads (which is what gets prefetched).
 _NATIVE_PATH_CAPABILITIES = ("has_subgroup_matrix_multiply_accumulate",
                              "has_subgroup_matrix_multiply_accumulate_bfloat8",
-                             "has_subgroup_scaled_matrix_multiply_accumulate", "has_subgroup_2d_block_io")
+                             "has_subgroup_scaled_matrix_multiply_accumulate", "has_2d_block_io")
 
 
 @triton.jit
@@ -49,8 +49,8 @@ def _scaled_gemm(A, B, A_scale, B_scale, C, M, N, K, BM: tl.constexpr, BN: tl.co
 @pytest.mark.parametrize("BM, BN, BK, num_warps, num_stages", [(128, 128, 64, 16, 3), (128, 128, 128, 16, 2),
                                                                (256, 256, 64, 32, 3)])
 def test_dot_scaled_k_loop(BM, BN, BK, num_warps, num_stages, device):
-    arch = triton.runtime.driver.active.get_current_target().arch
-    missing = [capability for capability in _NATIVE_PATH_CAPABILITIES if not arch.get(capability, False)]
+    properties = xpu_properties()
+    missing = [capability for capability in _NATIVE_PATH_CAPABILITIES if not properties[capability]]
     if missing:
         pytest.skip(f"tt.dot_scaled is not lowered to the block scaled DPAS on this target: no {', '.join(missing)}")
 

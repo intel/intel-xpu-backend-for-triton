@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "triton/Analysis/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -20,6 +21,7 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/Utils/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Tools/Sys/GetEnv.h"
 
@@ -107,9 +109,10 @@ bool isDivisible(Value value, int64_t divisor) {
         return isDivisible(forOp.getTiedLoopInit(blockArg)->get(), divisor) &&
                isDivisible(step, divisor);
       }
-      // Nested loops aren't currently handled.
-      if (forOp->template getParentOfType<scf::ForOp>())
-        return false;
+      // The induction variable holds `lb + i * step` on iteration i, so it is
+      // divisible if both are. This holds whether or not the loop is nested:
+      // `lb` and `step` are defined outside this loop, so the recursion moves
+      // outward and checks an enclosing loop's variables by these same rules.
       if (!forOp.getSingleInductionVar())
         return false;
       return isDivisible(forOp.getLowerBound(), divisor) &&
@@ -575,7 +578,7 @@ LogicalResult getConvertBackwardSlice(
   DenseSet<std::pair<OpOperand *, Attribute>> seen;
   SmallVector<std::pair<OpOperand *, Attribute>> queue;
 
-  bool enableForLoopSupport = mlir::triton::tools::getBoolEnv(
+  bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
 
   auto enqueue = [&](OpOperand &operand, Attribute encoding) {
@@ -632,12 +635,17 @@ LogicalResult getConvertBackwardSlice(
         return failure();
     slice.insert(currentValue);
 
+    // If there is already an existing conversion to the target layout, we don't
+    // need to propagate to the operands. This is per-use rather than per-value,
+    // so if another use fails the check, we may still traverse the operands.
     Value existing;
     if (getExistingConversion &&
         (existing = getExistingConversion(*currentValueUse, encoding))) {
+      // Upstream dropped this check. Keep it so that a slice that also
+      // needs `existing` in another encoding fails.
       if (failed(updateLayout(existing, encoding)))
         return failure();
-      currentValue = existing;
+      continue;
     }
     if (auto forOp = currentValue.getDefiningOp<scf::ForOp>()) {
       if (stopPropagation && stopPropagation(forOp))
@@ -978,6 +986,18 @@ bool mayWriteMemory(Operation *op, bool ignoreSharedMemory) {
       return false;
     return !isa<L2Cache>(resource);
   });
+}
+
+std::optional<LinearLayout>
+getEmulatedMixedFp4OperandLayout(ArrayRef<int64_t> packedShape,
+                                 DotOperandEncodingAttr dotEnc) {
+  SmallVector<int64_t> shape(packedShape);
+  shape[0] *= 2;
+  LinearLayout ll = toLinearLayout(shape, dotEnc);
+  auto outDims = llvm::to_vector(ll.getOutDimNames());
+  LinearLayout split = LinearLayout::identity1D(
+      2, StringAttr::get(dotEnc.getContext(), "register"), outDims[0]);
+  return divideLeft(ll, split);
 }
 
 } // namespace mlir::triton::gpu::intel

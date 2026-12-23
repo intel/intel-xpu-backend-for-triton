@@ -75,29 +75,6 @@ index db2274c3c9..5e3abab8a6 100644
      with ensure_current_vllm_config():
          initialize_model_parallel(tensor_model_parallel_size=world_size)
  
-diff --git a/tests/kernels/mamba/test_mamba_ssm.py b/tests/kernels/mamba/test_mamba_ssm.py
-index 70d5e9d935..96d5669b7c 100644
---- a/tests/kernels/mamba/test_mamba_ssm.py
-+++ b/tests/kernels/mamba/test_mamba_ssm.py
-@@ -37,7 +37,7 @@ pytestmark = pytest.mark.skipif(
- # so tests exercising it must be skipped on XPU. selective_state_update is
- # pure Triton and runs on both CUDA-alike and XPU.
- skip_unless_cuda_alike = pytest.mark.skipif(
--    not current_platform.is_cuda_alike(),
-+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-     reason="selective_scan_fn uses CUDA-only custom op",
- )
- 
-@@ -142,6 +142,9 @@ def selective_scan_opcheck_fn(
-     """If return_last_state is True, returns (out, last_state)
-     last_state has shape (batch, dim, dstate).
-     """
-+    # XPU runs selective scan in Triton; there is no _C.selective_scan_fwd to opcheck.
-+    if current_platform.is_xpu():
-+        return
-     if u.stride(-1) != 1:
-         u = u.contiguous()
-     if delta.stride(-1) != 1:
 diff --git a/tests/kernels/mamba/test_replayssm_standard_decode_mamba2.py b/tests/kernels/mamba/test_replayssm_standard_decode_mamba2.py
 index 04601c98cd..210efddccd 100644
 --- a/tests/kernels/mamba/test_replayssm_standard_decode_mamba2.py
@@ -191,10 +168,10 @@ index 5f69b960c2..97fc1f25ff 100644
  
  vllm_config = VllmConfig()
 diff --git a/tests/kernels/moe/test_moe.py b/tests/kernels/moe/test_moe.py
-index 38e668c8a2..e1eb467408 100644
+index 61f9d7cc07..f456256662 100644
 --- a/tests/kernels/moe/test_moe.py
 +++ b/tests/kernels/moe/test_moe.py
-@@ -451,6 +451,20 @@ def test_fused_moe(
+@@ -559,6 +559,20 @@ def test_fused_moe(
  
      score = torch.randn((m, e), device=DEVICE_TYPE, dtype=dtype)
  
@@ -215,7 +192,7 @@ index 38e668c8a2..e1eb467408 100644
      if ep_size > 1:
          local_e = e // ep_size
          e_ids = torch.randint(0, e, (local_e,), device=DEVICE_TYPE, dtype=torch.int32)
-@@ -1366,7 +1380,10 @@ class MarlinMoEWeightData:
+@@ -1514,7 +1528,10 @@ class MarlinMoEWeightData:
      ("a_type, b_type, c_type, group_blocks,m, n, k, e, topk, ep_size"),
      marlin_moe_generate_valid_test_cases(),
  )
@@ -227,7 +204,7 @@ index 38e668c8a2..e1eb467408 100644
  @pytest.mark.usefixtures("default_vllm_config")
  def test_fused_marlin_moe(
      a_type: ScalarType,
-@@ -1474,7 +1491,10 @@ def test_fused_marlin_moe(
+@@ -1622,7 +1639,10 @@ def test_fused_marlin_moe(
  
  
  @pytest.mark.flaky(reruns=2)
@@ -239,7 +216,7 @@ index 38e668c8a2..e1eb467408 100644
  @pytest.mark.usefixtures("default_vllm_config")
  @pytest.mark.parametrize("m", [1, 256])
  def test_fused_marlin_moe_with_bias(m):
-@@ -1538,7 +1558,10 @@ def test_fused_marlin_moe_with_bias(m):
+@@ -1686,7 +1706,10 @@ def test_fused_marlin_moe_with_bias(m):
  
  
  @pytest.mark.flaky(reruns=2)
@@ -251,7 +228,7 @@ index 38e668c8a2..e1eb467408 100644
  @pytest.mark.usefixtures("default_vllm_config")
  @pytest.mark.parametrize("m", [1, 64, 256])
  @pytest.mark.parametrize("n,k", [(1024, 1024), (2048, 2048)])
-@@ -2575,7 +2598,10 @@ def _batched_fused_marlin_moe_cases() -> list[Any]:
+@@ -2723,7 +2746,10 @@ def _batched_fused_marlin_moe_cases() -> list[Any]:
      ("m,n,k,e,topk,max_tokens_per_batch,dtype,quant_dtype,atol"),
      _batched_fused_marlin_moe_cases(),
  )
@@ -305,7 +282,7 @@ index 93bb25ad6b..d132d9aa99 100644
  )
  @pytest.mark.parametrize("num_tokens", [1, 2, 4, 1024])
 diff --git a/tests/kernels/test_compressor_kv_cache.py b/tests/kernels/test_compressor_kv_cache.py
-index 47264cdc64..5a869f1972 100644
+index 7822a0a9bd..97a3bb8757 100644
 --- a/tests/kernels/test_compressor_kv_cache.py
 +++ b/tests/kernels/test_compressor_kv_cache.py
 @@ -1248,7 +1248,7 @@ def test_v41_rope_insert_plain_row(compress_ratio: int, store_fp8: bool):
@@ -357,10 +334,10 @@ index 562e760fd3..34f1f339da 100644
  def test_fused_sconv_negative_slots_skip_cache_writes():
      args = list(_make_inputs(is_local=True, tokens=9))
 diff --git a/tests/utils.py b/tests/utils.py
-index 0b8d5abcca..78dff302b2 100644
+index 836d2d6a00..83984ac525 100644
 --- a/tests/utils.py
 +++ b/tests/utils.py
-@@ -1985,7 +1985,12 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
+@@ -1993,7 +1993,12 @@ def spawn_new_process_for_each_test(f: Callable[_P, None]) -> Callable[_P, None]
  
              repo_root = str(VLLM_PATH.resolve())
              env = os.environ.copy()
@@ -375,7 +352,7 @@ index 0b8d5abcca..78dff302b2 100644
  
              result = subprocess.run(
 diff --git a/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py b/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
-index 267d39622e..f8430ca01f 100644
+index 3b5175fc1c..e8aab786f3 100644
 --- a/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
 +++ b/tests/v1/attention/test_indexer_deepseek_v4_slot_mapping.py
 @@ -303,7 +303,7 @@ def test_indexer_draft_decode_refresh_follows_new_batch(monkeypatch, compress_ra
@@ -388,10 +365,10 @@ index 267d39622e..f8430ca01f 100644
      "query_lens", [[1], [0, 257, 1, 0, 3], [6] * 64, [2, 6, 4, 0], [0, 0, 0]]
  )
 diff --git a/tests/v1/attention/test_mla_backends.py b/tests/v1/attention/test_mla_backends.py
-index 92f7ba64c2..03ce390e4f 100644
+index fb058ddbe7..7d1fb67937 100644
 --- a/tests/v1/attention/test_mla_backends.py
 +++ b/tests/v1/attention/test_mla_backends.py
-@@ -53,7 +53,7 @@ from vllm.v1.attention.backends.mla.prefill.selector import (
+@@ -54,7 +54,7 @@ from vllm.v1.attention.backends.mla.prefill.selector import (
  from vllm.v1.attention.backends.mla.prefill.trtllm_ragged import (
      is_cute_dsl_mla_prefill_supported,
  )
@@ -400,7 +377,7 @@ index 92f7ba64c2..03ce390e4f 100644
  from vllm.v1.attention.ops.flashmla import is_flashmla_dense_supported
  from vllm.v1.kv_cache_interface import (
      KVQuantMode,
-@@ -329,6 +329,14 @@ if not torch.cuda.is_available() or torch.cuda.get_device_properties(0).major <
+@@ -372,6 +372,14 @@ if not torch.cuda.is_available() or torch.cuda.get_device_properties(0).major <
  if not flash_attn_supports_mla():
      BACKENDS_TO_TEST.remove(AttentionBackendEnum.FLASH_ATTN_MLA)
  
@@ -416,10 +393,10 @@ index 92f7ba64c2..03ce390e4f 100644
  if not is_flashmla_dense_supported()[0]:
      BACKENDS_TO_TEST.remove(AttentionBackendEnum.FLASHMLA)
 diff --git a/tests/v1/kv_connector/unit/test_nixl_connector.py b/tests/v1/kv_connector/unit/test_nixl_connector.py
-index c035b76369..63bcb628c4 100644
+index bf3e5d1b80..3710542d37 100644
 --- a/tests/v1/kv_connector/unit/test_nixl_connector.py
 +++ b/tests/v1/kv_connector/unit/test_nixl_connector.py
-@@ -5305,6 +5305,12 @@ def test_pp_rejects_mamba_with_shared_error(
+@@ -5443,6 +5443,12 @@ def test_pp_rejects_mamba_with_shared_error(
  ):
      """Both transfer modes explain the shared Mamba PP restriction."""
      monkeypatch.setenv("VLLM_SSM_CONV_STATE_LAYOUT", "DS")
@@ -445,19 +422,6 @@ index 488a346dcd..bbc5b0ab39 100644
          pytest.skip("int32 row-offset overflow is a CUDA kernel issue")
      from vllm.v1.worker.gpu.sample.logprob import compute_token_logprobs
  
-diff --git a/tests/v1/spec_decode/test_rejection_sampler_utils.py b/tests/v1/spec_decode/test_rejection_sampler_utils.py
-index 3666e97bae..9a1bc6866b 100644
---- a/tests/v1/spec_decode/test_rejection_sampler_utils.py
-+++ b/tests/v1/spec_decode/test_rejection_sampler_utils.py
-@@ -27,7 +27,7 @@ VOCAB_SIZE = 4096
- 
- # Skip if no CUDA - Triton kernel requires GPU
- pytest.importorskip("triton")
--if not torch.cuda.is_available():
-+if not (torch.cuda.is_available() or torch.xpu.is_available()):
-     pytest.skip("CUDA required for rejection sampler tests", allow_module_level=True)
- 
- 
 diff --git a/tests/v1/spec_decode/test_speculators_eagle3.py b/tests/v1/spec_decode/test_speculators_eagle3.py
 index 66736cce87..25c2496e28 100644
 --- a/tests/v1/spec_decode/test_speculators_eagle3.py
@@ -477,7 +441,7 @@ index 66736cce87..25c2496e28 100644
      "model_path",
      [
 diff --git a/tests/v1/test_outputs.py b/tests/v1/test_outputs.py
-index 17627b3501..9d39297734 100644
+index 8bdbe8887c..02cd9d5275 100644
 --- a/tests/v1/test_outputs.py
 +++ b/tests/v1/test_outputs.py
 @@ -55,7 +55,9 @@ def test_logprobs_tensors_tolists_with_tensor_boundaries():
@@ -491,19 +455,6 @@ index 17627b3501..9d39297734 100644
  
      assert lists.cu_num_generated_tokens == [0, 2, 3]
      sliced = lists.slice_request(1, 1)
-diff --git a/tests/v1/worker/test_gpu_logits_processors.py b/tests/v1/worker/test_gpu_logits_processors.py
-index f0e5bd43a5..a58bf22402 100644
---- a/tests/v1/worker/test_gpu_logits_processors.py
-+++ b/tests/v1/worker/test_gpu_logits_processors.py
-@@ -9,7 +9,7 @@ import pytest
- import torch
- 
- pytest.importorskip("triton")
--if not torch.cuda.is_available():
-+if not (torch.cuda.is_available() or torch.xpu.is_available()):
-     pytest.skip(
-         "CUDA required for Model Runner V2 logits processor tests",
-         allow_module_level=True,
 diff --git a/tests/v1/worker/test_gpu_rejection_sampler_i64.py b/tests/v1/worker/test_gpu_rejection_sampler_i64.py
 index 800780edc0..be80ba27ba 100644
 --- a/tests/v1/worker/test_gpu_rejection_sampler_i64.py
@@ -518,10 +469,10 @@ index 800780edc0..be80ba27ba 100644
  @pytest.mark.parametrize(
      # Overflow triggers when roi_req * LOGITS_PER_REQ * VOCAB_SIZE (target
 diff --git a/tests/v1/worker/test_mamba_utils.py b/tests/v1/worker/test_mamba_utils.py
-index 32417f0b2e..f0b35dfd1f 100644
+index 0bfb21165a..7f6dd94adc 100644
 --- a/tests/v1/worker/test_mamba_utils.py
 +++ b/tests/v1/worker/test_mamba_utils.py
-@@ -1138,7 +1138,7 @@ def _run_gpu_postprocess(
+@@ -1141,7 +1141,7 @@ def _run_gpu_postprocess(
      return accepted_gpu
  
  
@@ -531,10 +482,10 @@ index 32417f0b2e..f0b35dfd1f 100644
      """Tests for postprocess_mamba_fused_kernel comparing GPU vs CPU paths."""
  
 diff --git a/tests/watermarking/test_watermarking.py b/tests/watermarking/test_watermarking.py
-index 43a8335a76..e314e1c399 100644
+index 3db6972c35..736a963f47 100644
 --- a/tests/watermarking/test_watermarking.py
 +++ b/tests/watermarking/test_watermarking.py
-@@ -755,7 +755,7 @@ def test_gpu_sampler_wires_request_history_scope():
+@@ -770,7 +770,7 @@ def test_gpu_sampler_wires_request_history_scope():
  
  
  @pytest.mark.skipif(
@@ -543,7 +494,7 @@ index 43a8335a76..e314e1c399 100644
  )
  @pytest.mark.parametrize("max_history", [5, 6])
  @pytest.mark.parametrize("include_prompt", [False, True])
-@@ -783,7 +783,7 @@ def test_repeated_context_mask_max_history_accelerator_parity(
+@@ -811,7 +811,7 @@ def _cuda_mask_inputs(
  
  
  @pytest.mark.skipif(
@@ -552,7 +503,7 @@ index 43a8335a76..e314e1c399 100644
  )
  def test_repeated_context_mask_partial_context_accelerator_parity():
      inputs = (
-@@ -824,7 +824,7 @@ def _unaligned_max_history_inputs() -> tuple[torch.Tensor, ...]:
+@@ -854,7 +854,7 @@ def _unaligned_max_history_inputs() -> tuple[
  
  
  @pytest.mark.skipif(
@@ -561,7 +512,7 @@ index 43a8335a76..e314e1c399 100644
  )
  @pytest.mark.parametrize(
      "max_history,expected", [(1200 - 680, True), (1200 - 680 - 1, False)]
-@@ -886,12 +886,12 @@ def test_repeated_context_mask(context_width: int):
+@@ -916,12 +916,12 @@ def test_repeated_context_mask(context_width: int):
  
  
  @pytest.mark.skipif(
@@ -576,7 +527,7 @@ index 43a8335a76..e314e1c399 100644
      contexts = accelerator_inputs[-1]
      storage = torch.empty(
          contexts.shape[0], contexts.shape[1] * 2, dtype=contexts.dtype, device="cuda"
-@@ -906,7 +906,7 @@ def test_repeated_context_mask_accelerator_parity(context_width: int):
+@@ -936,7 +936,7 @@ def test_repeated_context_mask_accelerator_parity(context_width: int):
  
  
  @pytest.mark.skipif(
@@ -585,7 +536,7 @@ index 43a8335a76..e314e1c399 100644
  )
  def test_repeated_context_mask_scans_multiple_blocks():
      context = [1, 2, 3, 4]
-@@ -933,7 +933,7 @@ def test_repeated_context_mask_scans_multiple_blocks():
+@@ -963,7 +963,7 @@ def test_repeated_context_mask_scans_multiple_blocks():
  
  
  @pytest.mark.skipif(
@@ -594,7 +545,7 @@ index 43a8335a76..e314e1c399 100644
  )
  def test_repeated_context_mask_last_request_at_capacity():
      max_model_len = 1024
-@@ -954,7 +954,7 @@ def test_repeated_context_mask_last_request_at_capacity():
+@@ -984,7 +984,7 @@ def test_repeated_context_mask_last_request_at_capacity():
  
  
  @pytest.mark.skipif(
@@ -603,7 +554,7 @@ index 43a8335a76..e314e1c399 100644
  )
  def test_gpu_sampler_uses_fused_gumbel_for_repeated_contexts():
      device = torch.device("cuda")
-@@ -1141,7 +1141,7 @@ def test_rejection_sampler_skips_only_partial_speculative_contexts(scope):
+@@ -1171,7 +1171,7 @@ def test_rejection_sampler_skips_only_partial_speculative_contexts(scope):
  
  
  @pytest.mark.skipif(
@@ -612,7 +563,7 @@ index 43a8335a76..e314e1c399 100644
  )
  @pytest.mark.parametrize("max_history,expected_last", [(None, True), (3, False)])
  def test_speculative_context_repetition_accelerator_parity(
-@@ -1184,7 +1184,7 @@ def test_speculative_context_repetition_accelerator_parity(
+@@ -1284,7 +1284,7 @@ def test_speculative_contexts_compare_prompt_tokens(
  
  
  @pytest.mark.skipif(
@@ -621,7 +572,7 @@ index 43a8335a76..e314e1c399 100644
  )
  @pytest.mark.parametrize("steps_layout", ["per_row", "broadcast"])
  @pytest.mark.parametrize("req_indices_layout", ["contiguous", "column_view"])
-@@ -1288,7 +1288,7 @@ def test_gpu_sampler_builds_chunked_multi_request_speculative_contexts():
+@@ -1388,7 +1388,7 @@ def test_gpu_sampler_builds_chunked_multi_request_speculative_contexts():
  
  
  @pytest.mark.skipif(
@@ -630,7 +581,7 @@ index 43a8335a76..e314e1c399 100644
  )
  def test_draft_context_deduplication_broadcasts_the_draft_step():
      """The draft step is one 0-d tensor broadcast over the batch.
-@@ -1498,7 +1498,7 @@ def test_draft_sampler_uses_ordinary_samples_for_repeated_contexts(monkeypatch):
+@@ -1598,7 +1598,7 @@ def test_draft_sampler_uses_ordinary_samples_for_repeated_contexts(monkeypatch):
  
  
  @pytest.mark.skipif(
@@ -639,7 +590,7 @@ index 43a8335a76..e314e1c399 100644
  )
  def test_draft_context_deduplication_reads_strided_request_indices():
      """DSpark samples a step at a time, so req_indices is an `idx_map[:, i]` column."""
-@@ -1591,7 +1591,7 @@ def test_draft_sampler_deduplicates_against_committed_history(monkeypatch):
+@@ -1691,7 +1691,7 @@ def test_draft_sampler_deduplicates_against_committed_history(monkeypatch):
  
  
  @pytest.mark.skipif(
@@ -648,7 +599,7 @@ index 43a8335a76..e314e1c399 100644
  )
  @pytest.mark.parametrize("idx_mapping_layout", ["contiguous", "column_view"])
  def test_draft_watermarker_deduplicates_across_a_block_on_cuda(
-@@ -1687,7 +1687,7 @@ def test_draft_watermarker_deduplicates_across_a_block_on_cuda(
+@@ -1787,7 +1787,7 @@ def test_draft_watermarker_deduplicates_across_a_block_on_cuda(
  
  
  @pytest.mark.skipif(
@@ -658,10 +609,10 @@ index 43a8335a76..e314e1c399 100644
  def test_draft_watermarker_cuda_graph_reads_current_prompt_lens():
      draft_watermarker = DraftWatermarker(
 diff --git a/vllm/model_executor/determinism/batch_invariant.py b/vllm/model_executor/determinism/batch_invariant.py
-index 1107cc9f4a..570254ab02 100644
+index 80e867ebe0..2936fe9bd4 100644
 --- a/vllm/model_executor/determinism/batch_invariant.py
 +++ b/vllm/model_executor/determinism/batch_invariant.py
-@@ -1445,24 +1445,25 @@ def enable_batch_invariant_mode():
+@@ -1444,24 +1444,25 @@ def enable_batch_invariant_mode():
      # Native mean can change reduction order with the row count on XPU too.
      _batch_invariant_LIB.impl("aten::mean.dim", mean_batch_invariant, key)
  
@@ -697,10 +648,10 @@ index 1107cc9f4a..570254ab02 100644
 +        "aten::bmm.out", bmm_out_batch_invariant, key, allow_override=True
 +    )
  
-     reduced_precision_val = (
-         (False, False) if is_torch_equal_or_newer("2.10.0") else False
+     reduced_precision_val = (False, False)
+     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = (
 diff --git a/vllm/model_executor/layers/fused_moe/fused_moe.py b/vllm/model_executor/layers/fused_moe/fused_moe.py
-index 7b729a1f1e..b31d5e8619 100644
+index 28642a016b..f4ae4b66ea 100644
 --- a/vllm/model_executor/layers/fused_moe/fused_moe.py
 +++ b/vllm/model_executor/layers/fused_moe/fused_moe.py
 @@ -785,6 +785,9 @@ def invoke_fused_moe_wna16_triton_kernel(
@@ -795,7 +746,7 @@ index afc551639e..6bacb6e5ca 100644
              )
  
 diff --git a/vllm/platforms/rocm.py b/vllm/platforms/rocm.py
-index 589f4fd94b..819bbdafda 100644
+index b4f98a3f99..6b6104660f 100644
 --- a/vllm/platforms/rocm.py
 +++ b/vllm/platforms/rocm.py
 @@ -208,7 +208,7 @@ def _get_gcn_arch() -> str:

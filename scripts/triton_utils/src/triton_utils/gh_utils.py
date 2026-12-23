@@ -426,7 +426,7 @@ class GHAWheelDownloader:  # pylint: disable=R0902
         "build-test": ".github/workflows/build-test-reusable.yml",
         "wheels": ".github/workflows/wheels.yml",
         "wheels-triton": ".github/workflows/wheels-triton.yml",
-        "wheels-pytorch": ".github/workflows/wheels-pytorch.yml",
+        "wheels-pytorch": ".github/workflows/wheels-pytorch-windows.yml",
     }
 
     download_dir: Path

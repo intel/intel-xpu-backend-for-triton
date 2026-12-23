@@ -12,7 +12,8 @@ constexpr unsigned invalidSize = -1;
 unsigned allocationAnalysisScratchSizeFn(gpu::ConvertLayoutOp convertLayout) {
   RankedTensorType srcTy = convertLayout.getSrc().getType();
   RankedTensorType dstTy = convertLayout.getResult().getType();
-  if (gpu::intel::cvtIsSubGroupShuffle(srcTy, dstTy))
+  if (gpu::intel::cvtIsSubGroupShuffle(srcTy, dstTy,
+                                       gpu::intel::isLTS(convertLayout)))
     return 0;
   // A forced warp shuffle is never lowered through SLM; leave its sizing to
   // the default analysis.
@@ -28,8 +29,7 @@ unsigned allocationAnalysisScratchSizeFn(gpu::ConvertLayoutOp convertLayout) {
     assert(numElements % subGroupSize == 0 &&
            "Sub-group transposable tensors have a number of elements multiple "
            "of the sub-group size");
-    // Rows are padded (bank conflicts, dword alignment); see
-    // getSubGroupTransposeRowLength.
+    // Rows are 16-byte aligned; see getSubGroupTransposeRowLength.
     unsigned numMatrixCells = (numElements / subGroupSize) *
                               gpu::intel::getSubGroupTransposeRowLength(
                                   subGroupSize, bytesPerElement);

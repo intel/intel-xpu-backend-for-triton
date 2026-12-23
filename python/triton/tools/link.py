@@ -4,25 +4,6 @@ from typing import Sequence, Union
 
 from dataclasses import dataclass
 
-# Backend named by the `tt-linker-backend` line of the headers ("intel", "cuda" or "hip"), set by `main()`.
-# This keeps the CLI from importing torch and initialising the driver (~1.7s) just to ask the device.
-# In-process callers that leave it unset get the current device's backend.
-_BACKEND = None
-
-
-def is_cuda():
-    if _BACKEND is not None:
-        return _BACKEND == "cuda"
-    from triton._internal_testing import is_cuda as device_is_cuda
-    return device_is_cuda()
-
-
-def is_xpu():
-    if _BACKEND is not None:
-        return _BACKEND == "intel"
-    from triton._internal_testing import is_xpu as device_is_xpu
-    return device_is_xpu()
-
 
 def _exists(x):
     return x is not None
@@ -54,8 +35,8 @@ class HeaderParser:
         self.linker_directives = re.compile("//[\\s]*tt-linker:[\\s]*([\\w]+):(.+):(.+)")
         # [name, hash, suffix]
         self.kernel_name = re.compile("^([\\w]+)_([\\w]+)_([\\w]*)$")
-        # [(type, name)], or [(type*, name)]
-        self.c_sig = re.compile("[\\s]*(\\w+\\*?)\\s(\\w+)[,]?")
+        # [(type, name)]
+        self.c_sig = re.compile("[\\s]*(\\w+)\\s(\\w+)[,]?")
         # [d|c]
         self.arg_suffix = re.compile("[c,d]")
         # [backend_name]
@@ -168,32 +149,22 @@ def make_algo_decls(name: str, metas: Sequence[KernelLinkerMeta]) -> str:
 TT_ResultTy {name}(TT_StreamTy stream, {gen_signature_with_full_args(metas[-1])});
 void load_{name}();
 void unload_{name}();
-        """
+    """
 
 
 # generate declarations of kernels with meta-parameter and constant values
 def make_global_decl(meta: KernelLinkerMeta) -> str:
-    if is_xpu():
-        return f"""
-EXPORT_FUNC TT_ResultTy {meta.orig_kernel_name}_default(TT_StreamTy stream, {gen_signature_with_full_args(meta)});
-EXPORT_FUNC TT_ResultTy {meta.orig_kernel_name}(TT_StreamTy stream, {gen_signature_with_full_args(meta)}, int algo_id);
-EXPORT_FUNC void load_{meta.orig_kernel_name}();
-EXPORT_FUNC void unload_{meta.orig_kernel_name}();
-        """
     return f"""
 TT_ResultTy {meta.orig_kernel_name}_default(TT_StreamTy stream, {gen_signature_with_full_args(meta)});
 TT_ResultTy {meta.orig_kernel_name}(TT_StreamTy stream, {gen_signature_with_full_args(meta)}, int algo_id);
 void load_{meta.orig_kernel_name}();
 void unload_{meta.orig_kernel_name}();
-        """
+    """
 
 
 # generate dispatcher function for kernels with different meta-parameter and constant values
 def make_default_algo_kernel(meta: KernelLinkerMeta) -> str:
-    if is_xpu():
-        src = f"EXPORT_FUNC TT_ResultTy {meta.orig_kernel_name}_default(TT_StreamTy &stream, {gen_signature_with_full_args(meta)}){{\n"
-    else:
-        src = f"TT_ResultTy {meta.orig_kernel_name}_default(TT_StreamTy stream, {gen_signature_with_full_args(meta)}){{\n"
+    src = f"TT_ResultTy {meta.orig_kernel_name}_default(TT_StreamTy stream, {gen_signature_with_full_args(meta)}){{\n"
     src += (f"  return {meta.orig_kernel_name}(stream, {', '.join(meta.arg_names)}, 0);\n")
     src += "}\n"
     return src
@@ -223,10 +194,7 @@ def make_kernel_hints_dispatcher(name: str, metas: Sequence[KernelLinkerMeta]) -
         src += (f"  if ({conds})\n" if any(meta.sizes) else "if (1)\n"
                 )  # Edge case where no specializations hence no dispatching required
         arg_names = [arg for arg, hint in zip(meta.arg_names, meta.sizes) if hint != 1]
-        if is_cuda():
-            src += f"    return {meta.orig_kernel_name}_{meta.sig_hash}_{meta.suffix}(stream, {', '.join(arg_names)});\n"
-        if is_xpu():
-            src += f"    return {meta.orig_kernel_name}_{meta.sig_hash}_{meta.suffix}(stream, {', '.join(arg_names)});\n"
+        src += f"    return {meta.orig_kernel_name}_{meta.sig_hash}_{meta.suffix}(stream, {', '.join(arg_names)});\n"
     src += "\n"
     src += "  return TT_ERROR_INVALID_VALUE;\n"
     src += "}\n"
@@ -245,17 +213,11 @@ def make_kernel_hints_dispatcher(name: str, metas: Sequence[KernelLinkerMeta]) -
 
 # generate dispatcher function for kernels with different meta-parameter and constant values
 def make_kernel_meta_const_dispatcher(meta: KernelLinkerMeta) -> str:
-    if is_xpu():
-        src = f"EXPORT_FUNC TT_ResultTy {meta.orig_kernel_name}(TT_StreamTy stream, {gen_signature_with_full_args(meta)}, int algo_id){{\n"
-    else:
-        src = f"TT_ResultTy {meta.orig_kernel_name}(TT_StreamTy stream, {gen_signature_with_full_args(meta)}, int algo_id){{\n"
+    src = f"TT_ResultTy {meta.orig_kernel_name}(TT_StreamTy stream, {gen_signature_with_full_args(meta)}, int algo_id){{\n"
     src += f"  int num_algos = (int)(sizeof({meta.orig_kernel_name}_kernels) / sizeof({meta.orig_kernel_name}_kernels[0]));\n"
     src += "  if (algo_id < 0 || algo_id >= num_algos)\n"
     src += "    return TT_ERROR_INVALID_VALUE;\n"
-    if is_cuda():
-        src += f"  return {meta.orig_kernel_name}_kernels[algo_id](stream, {', '.join(meta.arg_names)});\n"
-    if is_xpu():
-        src += f"  return {meta.orig_kernel_name}_kernels[algo_id](stream, {', '.join(meta.arg_names)});\n"
+    src += f"  return {meta.orig_kernel_name}_kernels[algo_id](stream, {', '.join(meta.arg_names)});\n"
     src += "}\n"
     return src
 
@@ -275,7 +237,7 @@ def make_func_pointers(names: str, meta: KernelLinkerMeta) -> str:
 def make_kernel_load_def(names: str, meta: KernelLinkerMeta) -> str:
     src = ""
     for mode in ["load", "unload"]:
-        src += f"EXPORT_FUNC void {mode}_{meta.orig_kernel_name}(void){{\n"
+        src += f"void {mode}_{meta.orig_kernel_name}(void){{\n"
         for name in names:
             src += f"  {mode}_{name}();\n"
         src += "}\n\n"
@@ -332,8 +294,6 @@ if __name__ == "__main__":
         includes.append(h_path.name)
         parser.extract_linker_meta(h_str)
 
-    _BACKEND = parser.backend_name
-
     # generate headers
     algo_decls = [make_algo_decls(name, meta) for name, meta in parser.kernels.items()]
     meta_lists = [meta for name, meta in parser.kernels.items()]
@@ -358,8 +318,7 @@ if __name__ == "__main__":
     load_unload_def = make_kernel_load_def(names, meta)
     get_num_algos_def = make_get_num_algos_def(meta)
     default_algo_kernel = make_default_algo_kernel(meta)
-    ext = ".cpp" if is_xpu() else ".c"
-    with args.out.with_suffix(ext).open("w") as fp:
+    with args.out.with_suffix(".c").open("w") as fp:
         out = backend_prelude
         out += "#include <stdint.h>\n"
         out += "\n"

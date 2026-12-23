@@ -26,6 +26,11 @@ struct ExpandSubByteBitReversePass
   static StringRef name() { return "ExpandSubByteBitReversePass"; }
 };
 
+struct ExpandSubByteCtpopPass : OptionalPassInfoMixin<ExpandSubByteCtpopPass> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);
+  static StringRef name() { return "ExpandSubByteCtpopPass"; }
+};
+
 struct ExpandSubByteBitwiseAndPass
     : OptionalPassInfoMixin<ExpandSubByteBitwiseAndPass> {
   PreservedAnalyses run(Module &M, ModuleAnalysisManager &AM);

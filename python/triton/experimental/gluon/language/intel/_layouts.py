@@ -1,14 +1,38 @@
 from __future__ import annotations
 
+import importlib
 from dataclasses import dataclass
 from typing import List, Optional
 from triton.language.core import _unwrap_if_constexpr
 
-from triton.experimental.gluon.language._layouts import DistributedLayout
+from triton.experimental.gluon.language._layouts import DistributedLayout, DotOperandLayout, SliceLayout
 
 __all__ = [
     "IntelDPASLayout",
 ]
+
+
+def _intel():
+    """The Intel backend's C++ module, wherever the backend is installed (inside triton, or as its own package)."""
+    from triton.backends import backends
+    return importlib.import_module(backends["intel"].compiler.__module__.rpartition(".")[0] + ".native").intel
+
+
+def layout_from_desc(desc):
+    """The Gluon layout `describe_gluon_layout` (the backend's C++ module) describes."""
+    kind = desc[0]
+    if kind == "dpas":
+        return IntelDPASLayout(*desc[1:])
+    if kind == "slice":
+        return SliceLayout(desc[1], layout_from_desc(desc[2]))
+    return DotOperandLayout(desc[1], layout_from_desc(desc[3]), desc[2])
+
+
+def layout_from_ir(attr_or_tensor):
+    """The Gluon layout of an Intel encoding, or of a slice or dot-operand layout of one (given the encoding, or a
+    tensor value that has it); None for any other."""
+    desc = _intel().describe_gluon_layout(attr_or_tensor)
+    return None if desc is None else layout_from_desc(desc)
 
 
 @dataclass(frozen=True)
@@ -49,8 +73,8 @@ class IntelDPASLayout(DistributedLayout):
         self.verify()
 
     def _to_ir(self, builder):
-        # TODO: Replace with actual Intel DPAS IR builder method
-        return builder.get_intel_dpas_layout(
+        return _intel().get_dpas_layout(
+            builder,
             self.repeatCount,
             self.systolic_depth,
             self.execution_size,

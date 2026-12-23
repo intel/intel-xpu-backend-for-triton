@@ -11,7 +11,6 @@ add_triton_library(TritonIntelAnalysis
     StrideInfo.cpp
     TemporalReuseAnalysis.cpp
     Membar.cpp
-    MembarAnalysis.cpp
     Utility.cpp
     Range.cpp
 

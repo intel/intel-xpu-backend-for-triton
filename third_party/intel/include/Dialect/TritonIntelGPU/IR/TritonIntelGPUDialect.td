@@ -125,6 +125,15 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.block_io_anchor";
     }
 
+    /// Get the name of the attribute holding the dim whose runtime stride is
+    /// the pitch of a `ttig.block_io` load that LowerTo2DBlockLoad need not
+    /// check: MaterializeBlockPointer checked it before the loop nest the load
+    /// is in (and versioned the nest on the check), or proved it valid at
+    /// compile time (`tl.multiple_of` and `tl.assume`).
+    static constexpr llvm::StringRef getBlockIOCheckedPitchDimAttrName() {
+      return "ttig.block_io_checked_pitch_dim";
+    }
+
     /// Get the name of the attribute marking a `ttig.2d_block_load_from_ptr`
     /// (or prefetch) whose `base_height` is a runtime row-limit bound, not a
     /// fixed per-message tile height (see ttgi::matchRowLimitMask).
@@ -203,6 +212,14 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.fast_math";
     }
 
+    /// Get the name of the attribute that marks a `tt.fp_to_fp` whose
+    /// fp8e4m3 -> fp16 upcast must keep its rebias multiply apart from the
+    /// multiplies of its result under fast math (set by
+    /// tritonintelgpu-mark-fast-math-reassoc-barriers).
+    static constexpr llvm::StringRef getFastMathReassocBarrierAttrName() {
+      return "ttig.fast_math_reassoc_barrier";
+    }
+
     /// Get the name of the attribute used to indicate whether rounded divide
     /// and sqrt operations are available.
     static constexpr llvm::StringRef getSupportRoundedDivideSqrtAttrName() {
@@ -224,10 +241,24 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.one_matrix_per_load";
     }
 
+    /// Get the name of the module attribute that makes a non-transposed 2D
+    /// block load of a DPAS B operand load one DPAS K step of rows at a time
+    /// (set by the `dot_b_load_one_k_step` kernel option).
+    static constexpr llvm::StringRef getDotBLoadOneKStepAttrName() {
+      return "ttig.dot_b_load_one_k_step";
+    }
+
     /// Get the name of the attribute used to record chained dot
     /// classification for warp-tiling decisions.
     static constexpr llvm::StringRef getChainedDotKindAttrName() {
       return "ttig.chained_dot_kind";
+    }
+
+    /// Get the name of the attribute AccelerateMatmul uses to mark the
+    /// tt.dot_scaled ops it lowers as emulated bf16/fp16 x mxfp4 dots, so that
+    /// whether to transpose them and whether to emulate them is decided once.
+    static constexpr llvm::StringRef getEmulatedMixedFp4AttrName() {
+      return "ttig.emulated_mixed_fp4";
     }
 
     /// Get the name of the attribute used to propagate the padding option
@@ -238,15 +269,35 @@ def TritonIntelGPU_Dialect : Dialect {
 
     /// Get the name of the attribute holding the largest GRF mode ("128",
     /// "256" or "512") the backend's automatic escalation paths target for
-    /// the device, i.e. the register-mode ceiling `ReduceVariableLiveness`'s
-    /// "default" and "auto" GRF budget resolution should assume. Mirrors the
-    /// same per-target policy compiler.py's `get_max_grf_mode()` computes
+    /// the device, i.e. the register-mode ceiling `AccelerateMatmul` assumes
+    /// for a "default" or "auto" kernel when sizing DPAS layouts. Mirrors the
+    /// same per-target policy compiler.py's `GRF_MODES` table holds
     /// (only "cri" gets 512-register mode; every other target caps at
-    /// 256). Absent
-    /// when unknown (e.g. a hand-written test module, or a
+    /// 256). Absent when unknown (e.g. a hand-written test module, or a
     /// `-triton-annotate-module` invocation that didn't set `max-grf-mode`).
     static constexpr llvm::StringRef getMaxGRFModeAttrName() {
       return "ttig.max_grf_mode";
+    }
+
+    /// Get the name of the attribute holding the width in bytes of one GRF
+    /// register on the device (32 or 64): the unit RegisterPressureAnalysis
+    /// multiplies a GRF mode's register count by to get its byte budget, and
+    /// what supportsSubGroupBlockIO reads to allow SIMD32 sub-group block IO.
+    /// Mirrors the backend's `properties['grf_register_size']`. Absent when
+    /// unknown (e.g. a hand-written test module, or a
+    /// `-triton-annotate-module` invocation that didn't set
+    /// `grf-register-size`).
+    static constexpr llvm::StringRef getGRFRegisterSizeAttrName() {
+      return "ttig.grf_register_size";
+    }
+
+    /// Get the name of the attribute holding the GRF count the register
+    /// pressure budget of a "default" or "auto" kernel assumes: the largest
+    /// count with as many hardware threads per EU as 128 GRF (192 on CRI, 128
+    /// elsewhere). Absent when unknown (e.g. a hand-written test module), in which case
+    /// 128 applies.
+    static constexpr llvm::StringRef getDefaultGRFCountAttrName() {
+      return "ttig.default_grf_count";
     }
 
     /// Get the name of the attribute conveying the HW base-address alignment
@@ -257,6 +308,11 @@ def TritonIntelGPU_Dialect : Dialect {
     /// on BMG) the base address is compensated.
     static constexpr llvm::StringRef get2DBlockIOBaseAlignmentAttrName() {
       return "ttig.2d_block_io_base_alignment";
+    }
+
+    /// Surface-pitch alignment in bytes: 4 on Xe3p, 16 on older targets.
+    static constexpr llvm::StringRef get2DBlockIOPitchAlignmentAttrName() {
+      return "ttig.2d_block_io_pitch_alignment";
     }
   }];
 

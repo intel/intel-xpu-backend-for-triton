@@ -134,7 +134,7 @@ tt.func @hoist_above_fptofp(%arg0: tensor<1024xf8E4M3FNUZ, #layout0>) -> tensor<
 // CHECK: tt.fp_to_fp %[[CVT]]
 // CHECK-NOT: ttg.convert_layout
 // CHECK: tt.return
-  %0 = tt.fp_to_fp %arg0, rounding = rtne : tensor<1024xf8E4M3FNUZ, #layout0> -> tensor<1024xf32, #layout0>
+  %0 = tt.fp_to_fp %arg0 : tensor<1024xf8E4M3FNUZ, #layout0> -> tensor<1024xf32, #layout0>
   %1 = ttg.convert_layout %0 : tensor<1024xf32, #layout0> -> tensor<1024xf32, #layout1>
   tt.return %1 : tensor<1024xf32, #layout1>
 }
@@ -3697,5 +3697,141 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32}
     %6 = tt.trans %5 {order = array<i32: 1, 0>} : tensor<1024x1xf16, #blocked2> -> tensor<1x1024xf16, #blocked>
     %7 = tt.broadcast %6 : tensor<1x1024xf16, #blocked> -> tensor<4x1024xf16, #blocked>
     tt.return %7 : tensor<4x1024xf16, #blocked>
+  }
+}
+
+// -----
+
+// A `16x1xi32` convert with fewer registers than lanes (sub-group size 32) is not a sub-group shuffle on an LTS
+// driver (the LTS IGC miscompiles it, #8970), so it is priced like a shared memory round trip and the producers are
+// rematerialized in the destination layout. Elsewhere it is a cheap shuffle, and the convert stays.
+
+#blocked_lts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1_lts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 8], order = [1, 0]}>
+#sliced_lts = #ttg.slice<{dim = 1, parent = #blocked_lts}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.is_lts} {
+  // CHECK-LABEL: @fewer_registers_than_lanes_lts
+  // CHECK-NOT:     ttg.convert_layout
+  // CHECK:         tt.return
+  tt.func @fewer_registers_than_lanes_lts(%out: !tt.ptr<i32> {tt.divisibility = 16 : i32}) {
+    %c3 = arith.constant dense<3> : tensor<16x1xi32, #blocked_lts>
+    %c8 = arith.constant dense<8> : tensor<16x1xi32, #blocked_lts>
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #sliced_lts>
+    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32, #sliced_lts> -> tensor<16x1xi32, #blocked_lts>
+    %a = arith.divsi %e, %c3 : tensor<16x1xi32, #blocked_lts>
+    %b = arith.remsi %a, %c8 : tensor<16x1xi32, #blocked_lts>
+    %c = arith.muli %b, %c3 : tensor<16x1xi32, #blocked_lts>
+    %d = arith.addi %c, %e : tensor<16x1xi32, #blocked_lts>
+    %f = arith.remsi %d, %c8 : tensor<16x1xi32, #blocked_lts>
+    %cv = ttg.convert_layout %f : tensor<16x1xi32, #blocked_lts> -> tensor<16x1xi32, #blocked1_lts>
+    %g = arith.muli %cv, %cv : tensor<16x1xi32, #blocked1_lts>
+    %h = tt.broadcast %g : tensor<16x1xi32, #blocked1_lts> -> tensor<16x16xi32, #blocked1_lts>
+    %p = tt.splat %out : !tt.ptr<i32> -> tensor<16x16x!tt.ptr<i32>, #blocked1_lts>
+    %q = tt.addptr %p, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_lts>, tensor<16x16xi32, #blocked1_lts>
+    tt.store %q, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_lts>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked_nolts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#blocked1_nolts = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 8], order = [1, 0]}>
+#sliced_nolts = #ttg.slice<{dim = 1, parent = #blocked_nolts}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @fewer_registers_than_lanes
+  // CHECK:         ttg.convert_layout
+  // CHECK:         tt.return
+  tt.func @fewer_registers_than_lanes(%out: !tt.ptr<i32> {tt.divisibility = 16 : i32}) {
+    %c3 = arith.constant dense<3> : tensor<16x1xi32, #blocked_nolts>
+    %c8 = arith.constant dense<8> : tensor<16x1xi32, #blocked_nolts>
+    %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #sliced_nolts>
+    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32, #sliced_nolts> -> tensor<16x1xi32, #blocked_nolts>
+    %a = arith.divsi %e, %c3 : tensor<16x1xi32, #blocked_nolts>
+    %b = arith.remsi %a, %c8 : tensor<16x1xi32, #blocked_nolts>
+    %c = arith.muli %b, %c3 : tensor<16x1xi32, #blocked_nolts>
+    %d = arith.addi %c, %e : tensor<16x1xi32, #blocked_nolts>
+    %f = arith.remsi %d, %c8 : tensor<16x1xi32, #blocked_nolts>
+    %cv = ttg.convert_layout %f : tensor<16x1xi32, #blocked_nolts> -> tensor<16x1xi32, #blocked1_nolts>
+    %g = arith.muli %cv, %cv : tensor<16x1xi32, #blocked1_nolts>
+    %h = tt.broadcast %g : tensor<16x1xi32, #blocked1_nolts> -> tensor<16x16xi32, #blocked1_nolts>
+    %p = tt.splat %out : !tt.ptr<i32> -> tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>
+    %q = tt.addptr %p, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>, tensor<16x16xi32, #blocked1_nolts>
+    tt.store %q, %h : tensor<16x16x!tt.ptr<i32>, #blocked1_nolts>
+    tt.return
+  }
+}
+
+// -----
+
+#linear = #ttg.linear<{register = [[0, 1], [8, 0], [0, 8]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [[0, 0], [0, 0]], block = []}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [4, 1, 8], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
+#dot = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>
+#rhs = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80"} {
+  // The reshapes request the shared input in a linear encoding. The direct
+  // yield needs the same input in the dot operand encoding.
+  // CHECK-LABEL: @hoist_into_cond_shared_operand
+  // CHECK: [[X:%.*]] = arith.sitofp {{.*}} to tensor<16x16xf16, #linear>
+  // CHECK: [[IF:%.*]] = scf.if {{.*}} -> (tensor<16x16xf16, #ttg.dot_op
+  // CHECK-NEXT: tt.reshape [[X]]
+  // CHECK: [[BACK:%.*]] = tt.reshape {{.*}} -> tensor<16x16xf16, #ttg.dot_op
+  // CHECK-NEXT: scf.yield [[BACK]]
+  // CHECK-NEXT: } else {
+  // CHECK-NEXT: [[CVT:%.*]] = ttg.convert_layout [[X]] : tensor<16x16xf16, #linear> -> tensor<16x16xf16, #ttg.dot_op
+  // CHECK-NEXT: scf.yield [[CVT]]
+  // CHECK: tt.dot [[IF]],
+  tt.func @hoist_into_cond_shared_operand(%cond: i1, %lb: i32, %ub: i32, %step: i32, %rhs: tensor<16x16xf16, #rhs>, %init: tensor<16x16xf32, #mma>) -> tensor<16x16xf32, #mma> {
+    %result = scf.for %i = %lb to %ub step %step iter_args(%acc = %init) -> tensor<16x16xf32, #mma> : i32 {
+      %indices = tt.splat %i : i32 -> tensor<16x16xi32, #blocked>
+      %x = arith.sitofp %indices : tensor<16x16xi32, #blocked> to tensor<16x16xf16, #blocked>
+      %selected = scf.if %cond -> tensor<16x16xf16, #blocked> {
+        %r = tt.reshape %x : tensor<16x16xf16, #blocked> -> tensor<16x2x8xf16, #blocked1>
+        %neg = arith.negf %r : tensor<16x2x8xf16, #blocked1>
+        %v = tt.reshape %neg : tensor<16x2x8xf16, #blocked1> -> tensor<16x16xf16, #blocked>
+        scf.yield %v : tensor<16x16xf16, #blocked>
+      } else {
+        scf.yield %x : tensor<16x16xf16, #blocked>
+      }
+      %lhs = ttg.convert_layout %selected : tensor<16x16xf16, #blocked> -> tensor<16x16xf16, #dot>
+      %sum = tt.dot %lhs, %rhs, %acc : tensor<16x16xf16, #dot> * tensor<16x16xf16, #rhs> -> tensor<16x16xf32, #mma>
+      scf.yield %sum : tensor<16x16xf32, #mma>
+    }
+    tt.return %result : tensor<16x16xf32, #mma>
+  }
+
+  // A conversion already available in then can feed its reshapes. The new
+  // else yield must convert the original argument, which dominates both arms.
+  // CHECK-LABEL: @hoist_into_cond_branch_local_remat(
+  // CHECK-SAME: [[X:%[^:]+]]:
+  // CHECK: [[IF:%.*]] = scf.if {{.*}} -> (tensor<16x16xf16, #ttg.dot_op
+  // CHECK-NEXT: [[LOCAL:%.*]] = ttg.convert_layout [[X]] : {{.*}} -> tensor<16x16xf16, #linear>
+  // CHECK: tt.reshape [[LOCAL]]
+  // CHECK: } else {
+  // CHECK-NEXT: [[CVT:%.*]] = ttg.convert_layout [[X]] : {{.*}} -> tensor<16x16xf16, #ttg.dot_op
+  // CHECK-NEXT: scf.yield [[CVT]]
+  // CHECK: tt.dot [[IF]],
+  tt.func @hoist_into_cond_branch_local_remat(%x: tensor<16x16xf16, #blocked>, %ptrs: tensor<16x16x!tt.ptr<f16>, #linear>, %cond: i1, %lb: i32, %ub: i32, %step: i32, %rhs: tensor<16x16xf16, #rhs>, %init: tensor<16x16xf32, #mma>) -> tensor<16x16xf32, #mma> {
+    %result = scf.for %i = %lb to %ub step %step iter_args(%acc = %init) -> tensor<16x16xf32, #mma> : i32 {
+      %selected = scf.if %cond -> tensor<16x16xf16, #blocked> {
+        %existing = ttg.convert_layout %x : tensor<16x16xf16, #blocked> -> tensor<16x16xf16, #linear>
+        tt.store %ptrs, %existing : tensor<16x16x!tt.ptr<f16>, #linear>
+        %r = tt.reshape %x : tensor<16x16xf16, #blocked> -> tensor<16x2x8xf16, #blocked1>
+        %neg = arith.negf %r : tensor<16x2x8xf16, #blocked1>
+        %v = tt.reshape %neg : tensor<16x2x8xf16, #blocked1> -> tensor<16x16xf16, #blocked>
+        scf.yield %v : tensor<16x16xf16, #blocked>
+      } else {
+        scf.yield %x : tensor<16x16xf16, #blocked>
+      }
+      %lhs = ttg.convert_layout %selected : tensor<16x16xf16, #blocked> -> tensor<16x16xf16, #dot>
+      %sum = tt.dot %lhs, %rhs, %acc : tensor<16x16xf16, #dot> * tensor<16x16xf16, #rhs> -> tensor<16x16xf32, #mma>
+      scf.yield %sum : tensor<16x16xf32, #mma>
+    }
+    tt.return %result : tensor<16x16xf32, #mma>
   }
 }

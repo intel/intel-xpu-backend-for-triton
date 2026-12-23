@@ -14,9 +14,11 @@ import functools
 import json
 
 import argparse
+import contextlib
 import datetime
 import os
 import time
+import traceback
 from pathlib import Path
 import warnings
 
@@ -272,6 +274,9 @@ def do_bench_upstream_pytorch_profiler(fn, n_warmup=25, n_repeat=100, grad_to_no
     return _summarize_statistics(times, quantiles, return_mode)
 
 
+_PROTON_SESSION_COUNTER = itertools.count()
+
+
 def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=None, return_mode="mean", device=DEVICE,
                     sync_submitting=True, time_warmup=True, benchmark_label=None, max_iters=1500):
     """
@@ -322,27 +327,39 @@ def do_bench_proton(fn, n_warmup=25, n_repeat=100, grad_to_none=None, quantiles=
 
     # Use a pid-suffixed profile name so parallel workers (e.g. pytest-xdist)
     # don't clobber each other's ./proton.hatchet output.
-    profile_name = f"proton-{os.getpid()}"
-    proton.start(profile_name)
-    # Benchmark
-    for idx in range(n_repeat):
-        # we don't want `fn` to accumulate gradient values
-        # if it contains a backward pass. So we clear the
-        # provided gradients
-        if grad_to_none is not None:
-            for x in grad_to_none:
-                x.grad = None
-        # we clear the L2 cache before each run
-        cache.zero_()
-        if sync_submitting:
-            synchronize()
-        # record time of `fn`
-        with proton.scope(f"__profile_kernel_of_func{idx}"):
-            fn()
-    # Record clocks
-    synchronize()
-    proton.finalize()
+    # The counter keeps a session left behind by a failed finalize from being reactivated by the next call.
+    profile_name = f"proton-{os.getpid()}-{next(_PROTON_SESSION_COUNTER)}"
+    # Finalizing by id keeps a leftover session of an earlier failed call from being finalized again here.
+    session = proton.start(profile_name)
     hatchet_path = f"./{profile_name}.hatchet"
+    try:
+        # Benchmark
+        for idx in range(n_repeat):
+            # we don't want `fn` to accumulate gradient values
+            # if it contains a backward pass. So we clear the
+            # provided gradients
+            if grad_to_none is not None:
+                for x in grad_to_none:
+                    x.grad = None
+            # we clear the L2 cache before each run
+            cache.zero_()
+            if sync_submitting:
+                synchronize()
+            # record time of `fn`
+            with proton.scope(f"__profile_kernel_of_func{idx}"):
+                fn()
+        # Record clocks
+        synchronize()
+    except BaseException:
+        # Close the session, but let a failing finalize not hide the error of `fn`
+        try:
+            proton.finalize(session)
+        except Exception:  # pylint: disable=broad-exception-caught
+            traceback.print_exc()
+        with contextlib.suppress(OSError):
+            os.remove(hatchet_path)
+        raise
+    proton.finalize(session)
     with open(hatchet_path, encoding="utf-8") as f:
         data = json.load(f)
     os.remove(hatchet_path)

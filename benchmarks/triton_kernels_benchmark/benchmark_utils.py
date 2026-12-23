@@ -7,9 +7,12 @@ import argparse
 import importlib.util
 import time
 import datetime
+import traceback
 
 import os
+import re
 import socket
+from xml.sax.saxutils import quoteattr
 
 import pandas as pd
 
@@ -23,6 +26,48 @@ from triton_kernels_benchmark.benchmark_testing import (
 from triton_kernels_benchmark.benchmark_shapes_parser import ShapePatternParser
 from triton_kernels_benchmark.configs.benchmark_config_templates import CONFIGS
 from triton_benchmarks_validate import validate_cpp_extensions
+
+# Characters outside the XML 1.0 character set (e.g. the ESC of a colored traceback) make the report unparsable.
+_XML_INVALID_CHARS = re.compile(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+
+def _describe_exception(error: BaseException) -> str:
+    """`Type: message` for the error and each exception it was raised from or during (a nested @triton.jit
+    failure reports only the call site in the outer error)."""
+    lines = []
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        lines.append(f"{type(error).__name__}: {error}")
+        if error.__cause__ is not None:
+            error = error.__cause__
+        else:
+            error = None if error.__suppress_context__ else error.__context__
+    return "\ncaused by ".join(lines)
+
+
+def _clear_frames(error: BaseException) -> None:
+    """Drop the locals (e.g. GPU tensors) of every frame kept alive by the error and its chain."""
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        pending.extend((current.__cause__, current.__context__))
+
+
+def _xml_attribute(value: object) -> str:
+    return quoteattr(_XML_INVALID_CHARS.sub("?", str(value)))
+
+
+@dataclass
+class _ConfigFailure:
+    key: str
+    run_time: float
+    error: str
 
 
 @dataclass
@@ -41,17 +86,23 @@ class BenchmarkConfigs(MarkArgs):
 
     def run(self):
 
-        def _junit_report(run_results: List[BenchmarkConfigRunResult]) -> str:
+        def _junit_report(run_results: List[BenchmarkConfigRunResult], failures: List[_ConfigFailure]) -> str:
             report_header = (
                 "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                 "<testsuites>\n"
-                f"  <testsuite name=\"triton-benchmarks\" errors=\"0\" failures=\"0\" skipped=\"0\" tests=\"{len(run_results)}\" "
+                f"  <testsuite name=\"triton-benchmarks\" errors=\"0\" failures=\"{len(failures)}\" skipped=\"0\" "
+                f"tests=\"{len(run_results) + len(failures)}\" "
                 f"time=\"1\" timestamp=\"{datetime.datetime.now().astimezone().isoformat()}\" hostname=\"{socket.gethostname()}\">\n"
             )
             test_items = []
             for run_result in run_results:
                 test_items.append(
-                    f"<testcase classname=\"\" name=\"{run_result.key}\" time=\"{run_result.run_time}\" />\n")
+                    f"<testcase classname=\"\" name={_xml_attribute(run_result.key)} time=\"{run_result.run_time}\" />\n"
+                )
+            for failure in failures:
+                test_items.append(f"<testcase classname=\"\" name={_xml_attribute(failure.key)} "
+                                  f"time=\"{failure.run_time}\">"
+                                  f"<failure message={_xml_attribute(failure.error)} /></testcase>\n")
             report_footer = ("  </testsuite>\n"
                              "</testsuites>\n")
             return report_header + "".join(test_items) + report_footer
@@ -68,8 +119,8 @@ class BenchmarkConfigs(MarkArgs):
                 print(obj)
 
         run_results = []
+        failures: List[_ConfigFailure] = []
         start_t = time.perf_counter()
-        run_results = []
         for config in self.configs:
             if self.collect_only and config.describe_metadata_only:
                 # Fall back to metadata only when the optional dependency (e.g. vLLM,
@@ -88,26 +139,39 @@ class BenchmarkConfigs(MarkArgs):
             if self.collect_only:
                 continue
             _json_print(f"Running {config.key}")
-            run_result = config.run(self)
-            # Pretty print run results table
-            pd.set_option("display.float_format", "{:.2f}".format)  # pylint: disable=consider-using-f-string
-            run_summaries_df_list = (run_result.run_summary_detailed_df_list
-                                     if self.detailed_output else run_result.run_summary_df_list)
-            _json_print(f"Total number of runs: {len(run_summaries_df_list)}")
-            for idx, summary_df in enumerate(run_summaries_df_list):
-                _json_print(f"Run: {idx}")
-                _json_print(summary_df)
-            _json_print(f"Run time: {round(run_result.run_time, 3)} seconds.")
+            config_start_t = time.perf_counter()
+            try:
+                run_result = config.run(self)
+                # Pretty print run results table
+                pd.set_option("display.float_format", "{:.2f}".format)  # pylint: disable=consider-using-f-string
+                run_summaries_df_list = (run_result.run_summary_detailed_df_list
+                                         if self.detailed_output else run_result.run_summary_df_list)
+                _json_print(f"Total number of runs: {len(run_summaries_df_list)}")
+                for idx, summary_df in enumerate(run_summaries_df_list):
+                    _json_print(f"Run: {idx}")
+                    _json_print(summary_df)
+                _json_print(f"Run time: {round(run_result.run_time, 3)} seconds.")
+                if self.reports:
+                    run_result.build_report(reports_folder=self.reports, tag=self.tag)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                traceback.print_exc()
+                description = _describe_exception(error)
+                # Drop the frames' locals (e.g. GPU tensors) so the next config does not run out of memory
+                _clear_frames(error)
+                failures.append(_ConfigFailure(config.key, time.perf_counter() - config_start_t, description))
+                continue
             run_results.append(run_result)
-            if self.reports:
-                run_result.build_report(reports_folder=self.reports, tag=self.tag)
         if self.collect_only:
             return
         if self.junit_report and self.reports:
+            os.makedirs(self.reports, exist_ok=True)
             with open(os.path.join(self.reports, "triton-benchmarks.xml"), "w", encoding="utf-8") as junit_rep_file:
-                junit_rep_file.write(_junit_report(run_results))
+                junit_rep_file.write(_junit_report(run_results, failures))
         end_t = time.perf_counter()
         _json_print(f"Total run time including overhead: {round(end_t-start_t, 3)} seconds.")
+        if failures:
+            failed_keys = ", ".join(failure.key for failure in failures)
+            raise RuntimeError(f"Benchmark configs failed: {failed_keys}")
 
     @classmethod
     def _get_all_configs(cls) -> Dict[str, BenchmarkConfig]:
@@ -200,7 +264,7 @@ class BenchmarkConfigs(MarkArgs):
             reporting_group.add_argument(
                 "--junit-report",
                 action="store_true",
-                help="Save run results report('triton_benchmark.xml') in junit format in the reports folder.",
+                help="Save run results report('triton-benchmarks.xml') in junit format in the reports folder.",
             )
             reporting_group.add_argument(
                 "--tag",

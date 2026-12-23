@@ -8,7 +8,8 @@ import torch
 
 import triton
 import triton.language as tl
-from triton.backends.intel.compiler import XPUBackend
+from triton._internal_testing import xpu_properties
+from triton.backends.intel.compiler import XPUBackend, XPUOptions
 from triton.compiler.compiler import make_backend
 
 
@@ -39,8 +40,7 @@ def _attn_like_kernel(Q, K, V, O, N_CTX: tl.constexpr, HEAD_DIM: tl.constexpr, B
     desc_o.store([start_m, 0], acc.to(tl.float16))
 
 
-@pytest.mark.skipif(not triton.runtime.driver.active.get_current_target().arch.get('has_2d_block_io', False),
-                    reason="RVL only runs with 2D block IO")
+@pytest.mark.skipif(not xpu_properties()['has_2d_block_io'], reason="RVL only runs with 2D block IO")
 @pytest.mark.parametrize("in_loop_sink", [True, False])
 def test_in_loop_sink_reaches_rvl(in_loop_sink, device):
     x = torch.empty((1024, 64), dtype=torch.float16, device=device)
@@ -79,3 +79,11 @@ def test_in_loop_sink_precedence(env, option, expected, monkeypatch):
     assert isinstance(backend, XPUBackend)
     opts = {} if option is None else {"in_loop_sink": option}
     assert backend.parse_options(opts).in_loop_sink is expected
+
+
+@pytest.mark.parametrize("reduce_variable_liveness", [True, False])
+@pytest.mark.parametrize("in_loop_sink", [True, False])
+def test_hlc_predicts_sinks_only_when_rvl_sinks(reduce_variable_liveness, in_loop_sink):
+    # HoistLayoutConversions' in-loop-sink option: RVL sinks in-loop loads only when it runs with its sink on.
+    opts = XPUOptions(reduce_variable_liveness=reduce_variable_liveness, in_loop_sink=in_loop_sink)
+    assert opts.sinks_in_loop_loads() is (reduce_variable_liveness and in_loop_sink)

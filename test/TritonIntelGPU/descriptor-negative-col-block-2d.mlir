@@ -180,6 +180,7 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
 // COM: so rounding it differently from a signed division does not matter.
 #mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot1 = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [], block = []}>
 module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io"} {
   // CHECK-LABEL: @packed_load_redirect_shift
   tt.func public @packed_load_redirect_shift(%arg0: !tt.ptr<f8E4M3FN>, %arg1: i32, %arg2: i32, %arg3: i64, %arg4: i32 {tt.divisibility = 64 : i32}) {
@@ -189,7 +190,8 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
     // CHECK-NOT: llvm.sdiv
     // CHECK: triton_gen.2Dblockload {{.*}} {elem_size_in_bits = 32, {{.*}} transpose = true
     // CHECK-NOT: llvm.sdiv
-    %load = tt.descriptor_load %desc[%c0_i32, %arg4] {ttig.block_io = "column_major"} : !tt.tensordesc<16x64xf8E4M3FN> -> tensor<64x16xf8E4M3FN, #dot1>
+    %bt1 = tt.descriptor_load %desc[%c0_i32, %arg4] {ttig.block_io = "row_major"} : !tt.tensordesc<16x64xf8E4M3FN> -> tensor<16x64xf8E4M3FN, #linear_t0>
+    %load = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<16x64xf8E4M3FN, #linear_t0> -> tensor<64x16xf8E4M3FN, #dot1>
     tt.return
   }
 }

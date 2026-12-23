@@ -110,6 +110,8 @@ function gpu_device {
         nvidia-smi -L | sed -e 's,\(.*\) (UUID.*),\1,'
     elif command -v sycl-ls &> /dev/null; then
         ONEAPI_DEVICE_SELECTOR=level_zero:gpu sycl-ls --verbose 2>/dev/null | grep Name | sed -n '2p' | sed -E 's/\s+Name\s+:\s+(.+)$/\1/'
+    elif [[ $OSTYPE = msys || $OSTYPE = cygwin ]]; then
+        powershell -Command '(Get-WmiObject Win32_VideoController | where {$_.VideoProcessor -like "*Intel*" } | Select-Object -First 1).Name'
     else
         echo "Not Installed"
     fi

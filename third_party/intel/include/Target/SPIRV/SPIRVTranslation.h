@@ -12,8 +12,8 @@ namespace triton {
 
 // Translate TritonGPU IR to SPIRV code. \p isLTS restricts the set of SPIR-V
 // extensions the translator is allowed to use. \p probedExtensions gives the
-// ground-truth probe result (see `compiler.py`'s
-// `has_spirv_capability`/`ocloc_accepts_*`) for extensions not covered by
+// ground-truth probe result (see `spirv_probes.py`'s
+// `accepts_*`/`ocloc_accepts_*`) for extensions not covered by
 // \p isLTS alone, keyed by name (e.g. `SPV_EXT_long_vector`); a missing key
 // is treated as `false`.
 std::string

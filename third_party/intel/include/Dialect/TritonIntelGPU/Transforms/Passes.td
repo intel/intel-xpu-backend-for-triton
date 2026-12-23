@@ -67,6 +67,33 @@ def TritonIntelGPUFoldFpToFp
   let dependentDialects = ["mlir::triton::TritonDialect"];
 }
 
+def TritonIntelGPUMarkFastMathReassocBarriers
+    : Pass<"tritonintelgpu-mark-fast-math-reassoc-barriers", "mlir::ModuleOp"> {
+  let summary = "Mark the fp8e4m3 -> fp16 upcasts that need a fast-math "
+                "reassociation barrier";
+
+  let description = [{
+    The software fp8e4m3 -> fp16 upcast rebiases with a multiply by 256.0.
+    Under TRITON_INTEL_FAST_MATH=1 (the `ttig.fast_math` module attribute)
+    every floating-point instruction gets `fast`, and LLVM and IGC would then
+    reassociate that multiply with a multiply of the converted value:
+    `x.to(f16) * s` becomes `x * (256 * s)`, which overflows fp16 for s >= 256.
+
+    In a `ttig.fast_math` module, this pass sets
+    `ttig.fast_math_reassoc_barrier` on each such `tt.fp_to_fp` whose result
+    reaches anything other than a DPAS dot, directly or through layout
+    conversions and shared memory; the lowering then passes the product through
+    an opaque copy. An upcast that only feeds DPAS dots feeds no such multiply
+    and keeps the faster sequence. The attribute is removed everywhere else.
+
+    It runs on TritonGPU IR right before the conversion to LLVM, so that the
+    lowering does not have to analyze other operations.
+  }];
+
+  let dependentDialects = ["mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
+}
+
 def TritonIntelGPUStageLargeFMADotsViaSLM
     : Pass<"tritonintelgpu-stage-large-fma-dots-via-slm", "mlir::ModuleOp"> {
   let summary =
@@ -116,19 +143,6 @@ def TritonIntelGPUStageLargeFMADotsViaSLM
   ];
 }
 
-def TritonIntelGPUOptimizeDotOperands
-    : Pass<"tritonintelgpu-optimize-dot-operands", "mlir::ModuleOp"> {
-  let summary = "Intel optimize dot operands";
-
-  let description = [{
-    Re-arranged layouts of tensors used as matrix multiplication operands to
-    promote the use of hardware-accelerated operations.
-  }];
-
-  let dependentDialects = ["mlir::triton::TritonDialect",
-                           "mlir::triton::gpu::TritonGPUDialect"];
-}
-
 def TritonIntelGPUHoistLayoutConversions
     : Pass<"tritonintelgpu-hoist-layout-conversions", "mlir::ModuleOp"> {
   let summary = "Hoist layout conversions out of loops";
@@ -136,49 +150,47 @@ def TritonIntelGPUHoistLayoutConversions
     Hoist `ttg.convert_layout` operations out of `scf.for` loops when the
     destination encoding is `DotOperandEncodingAttr` and the source is defined
     outside the loop, so a loop-invariant dot operand is converted once instead
-    of on every iteration. Two vetoes guard a hoist. A refusal that survives the
-    shared-source phase below stamps `tt.no_licm` so later generic LICM does not
-    hoist the conversion anyway.
+    of on every iteration. A refusal that survives the shared-source phase below
+    stamps `tt.no_licm` so later generic LICM does not hoist the conversion
+    anyway.
 
-    ### Loop-level live-in gate
+    ### Rule
 
-    Rejects a hoist that would raise the loop body's projected live-in pressure
-    past 80% of the per-lane GRF budget. The projection is a *substitution*, not
-    an addition: the result starts crossing the loop, and if nothing left inside
-    or below reads the source, the source stops crossing it and its bytes are
-    credited back (a rematerializable source contributed none, so earns none). A
-    source fatter per-lane than the dot operand it feeds therefore *lowers*
-    live-in pressure, which an additive-only estimate would reject. Only a hoist
-    that spends budget faces the budget: refusing a break-even one buys back no
-    register. On `_attn_bwd` at HEAD_DIM=128 all eight candidates are
-    break-even, and gating them on the unchanged live-in figure rejected six and
-    cost 21.7% geomean on flash-attn-bwd.
-
-    Credit is asked of the IR as it stands, so two orderings keep the result a
-    function of pressure rather than of syntax: candidates in one loop are
-    decided cheapest-first (a hoist can lower the projection), and loops
-    last-to-first (so no later hoist can add a use below a source under
-    consideration). A source shared by several conversions in one loop is
-    credited once, to the last of them to leave.
-
-    ### Whole-function peak gate
-
-    The live-in set cannot show what a hoist costs *outside* the loop: moving a
-    conversion up creates a point where source and result are both live. This
-    gate bounds a single hoist's post-hoist peak without mutating IR, as the
-    maximum of the current peak (kept even where the hoist would lower it), the
-    *corridor* and the *new program point*, where both are live. The corridor is
-    every operation the hoisted result newly spans: from the insertion point
-    through the loop, the loop-body operations above the conversion, and the
+    A hoist is a *substitution*: the result becomes live at every point it
+    newly spans, the *corridor*, and the source stops being live there once
+    nothing left reads it. The corridor runs from the insertion point through
+    the loop, then covers the loop-body operations above the conversion and the
     body operations after its last use (the back edge keeps a hoisted result
-    live through the whole body). Each is charged the arriving result and
-    credited the departing source only where it is provably dead. The
-    hoist is taken when that projection does not exceed
-    `max(current peak, threshold)`: below the threshold a rise costs nothing,
-    above it the rule is "do not make
-    the peak worse". The gate earns its keep on the eight `_attn_bwd` configs
-    with `BLOCK_N1=64` and `num_warps=16`, where the eighth hoist does raise the
-    peak.
+    live through the whole body). The hoist's *delta* is the result's per-lane
+    bytes, minus the source's if the source is provably dead after the move at
+    every corridor point (a rematerializable source counts zero).
+
+    * delta <= 0: the hoist is taken with no budget test. No point rises, so a
+      refusal buys back no register and only keeps the conversion in the loop.
+      This applies only to a source the allocation count (see Counting) charges
+      in full and with no view (`tt.splat`, `tt.broadcast`, `tt.expand_dims`)
+      still read at or after the point the conversion lands, through which
+      that count keeps charging the source; any other is decided as delta > 0.
+    * delta > 0: the hoist is taken iff the peak over the corridor and the
+      *new program point* (where source and result are both live) fits the
+      per-lane GRF budget. It is projected without mutating IR: each corridor
+      operation is charged the arriving result and credited the departing
+      source only where the source is provably dead. Points outside the
+      corridor do not change, so the peak elsewhere in the function is not
+      compared. A peak equal to the budget fits, while ReduceVariableLiveness
+      sinks at equality.
+
+    Counting. The delta uses the plain count, one copy per live value. The
+    corridor, new-point and group-trial figures use the allocation count
+    (`RegisterPressureOptions::modelAllocation`), which also charges an
+    in-loop descriptor load ReduceVariableLiveness is predicted to sink only
+    from the use it sinks to (from its load when `in-loop-sink` is false).
+
+    Candidates in one loop are decided cheapest delta first (a hoist can lower
+    the pressure a later one sees), and loops last-to-first (so no later hoist
+    can add a use below a source under consideration). A source shared by
+    several conversions in one loop is credited once, to the last of them to
+    leave.
 
     A region-holding operation on the corridor is priced at its internal peak
     plus the arriving result. When the conversion's last use is one level down
@@ -186,16 +198,16 @@ def TritonIntelGPUHoistLayoutConversions
     priced too; a deeper use, uses in several blocks, or a use that holds a
     region fall back to the operation's whole-region peak.
 
-    Where a term cannot be established (a corridor spanning two blocks or longer
-    than `corridor-op-cap`, or an insertion point at the end of its block) the
-    projection charges the arriving result on top of the current peak, and in the
-    whole-region fallback above on top of that region's peak. Either is still
-    accepted when that charge fits under the ceiling, as it can below the
-    threshold; an unread conversion is charged zero bytes and always fits.
-    Reaching `peak-rebuild-cap` refuses outright: each accepted hoist
-    invalidates the analysis, and a projection against a stale peak bounds
-    nothing. Conservative refusals are counted apart from measured
-    ones (`rejected_function_peak_fallback` versus
+    Where a term cannot be established (a corridor spanning two blocks or
+    longer than `corridor-op-cap`, or an insertion point at the end of its
+    block) the projection charges the arriving result on top of the function's
+    current peak, and in the whole-region fallback above on top of that
+    region's peak. Either charge only overstates the real one, so the hoist is
+    still taken when it fits the budget; an unread conversion is charged zero
+    bytes and always fits. Reaching `peak-rebuild-cap` refuses a delta > 0
+    hoist outright: each accepted hoist invalidates the analysis, and a
+    projection from a stale analysis bounds nothing. Conservative refusals are
+    counted apart from measured ones (`rejected_function_peak_fallback` versus
     `rejected_function_peak_exact`).
 
     The departing source's credit has its own fallbacks. It is withheld whenever
@@ -206,37 +218,39 @@ def TritonIntelGPUHoistLayoutConversions
     *above* the conversion (the source dies mid-corridor, so later corridor
     operations are overpriced), a CFG cycle around the conversion, a reader in
     an enclosing loop, and a source whose only blocking readers are refused
-    twins (see Twin credit), which this gate does not credit past.
+    twins (see Twins), which the projection does not credit past.
 
-    ### Twin credit
+    ### Twins
 
     A twin is a refused conversion of the same source to the same result type.
-    `remove_layout_conversions` replaces a twin the hoisted conversion
-    dominates with its result, so a hoist may take the source credit past a
-    twin reader. Excluded: a dot operand with a `BlockedEncodingAttr` parent
-    (never merged), and a block-argument source's twin in an earlier loop (not
-    dominated). The credit is withheld when the merge would fail the twin's own
-    loop-level gate. The merge is charged to the twin's loop once, at whichever
-    of the hoist and the refusal comes second, and the shared-source phase does
-    not price it again. A `tt.no_licm` stamp means only that this pass did not
-    move the conversion: a twin only the peak gate refused can still be merged,
-    past HLC's ceiling.
+    `remove_layout_conversions` later replaces a twin the hoisted conversion
+    dominates with its result, except a dot operand with a `BlockedEncodingAttr`
+    parent (never merged) and a block-argument source's twin in an earlier loop
+    (not dominated). The merge is not priced. A `tt.no_licm` stamp means only
+    that this pass did not move the conversion: a refused twin can still be
+    merged.
 
     ### Shared-source phase
 
     Priced one at a time, conversions sharing a source each see the others keep
     it live, so none earns the credit. After a function's loops are decided,
     the refusals of each source shared by two or more refusals, or by a refusal
-    and a hoist, are moved together and vetted: the loop-level gate per loop
-    they leave, and the peak gate by measuring the moved IR against the same
-    ceiling. A failing group is moved back exactly; subsets are not tried and
-    groups are not retried. Refusals are then stamped and counted once, under
-    the reason first given.
+    and a hoist, are moved together and measured on the moved IR by the same
+    rule: the group is kept if no point its results newly span rises, or if
+    every such point and each member's new position fits the budget. Identical
+    members (same source and type, non-blocked parent) are charged once, as
+    the loop-aware CSE after this pass merges them. A failing group is moved
+    back exactly; subsets are not tried and groups are not retried. Refusals
+    are then stamped and counted once, under the reason first given.
 
-    Cost. The analysis is built on the first candidate that reaches the peak
-    gate and rebuilt after each accepted hoist; its query caches live for one
-    build. Each group trial that passes the loop-level gate spends one
-    `peak-rebuild-cap` unit.
+    Cost. The analysis is built on the first candidate with delta > 0, the
+    first delta <= 0 candidate a live view sends to the projection, or the
+    first group trial, and rebuilt when a later one needs it after an accepted
+    hoist; its query caches live for one build. Each group trial spends one
+    `peak-rebuild-cap` unit. Unless `in-loop-sink` is false, a function with
+    candidates and a descriptor load read only as A or B by dots of its block
+    also builds one plain analysis up front, to predict
+    ReduceVariableLiveness's sinks.
 
     ### Non-goals, all deliberate
 
@@ -247,25 +261,24 @@ def TritonIntelGPUHoistLayoutConversions
     * Groups are formed per source and tried whole, once.
     * Neither trip count nor conversion cost is weighed against the pressure
       change.
-    * `liveInPressure` ignores a value merely spanning the loop to feed code
-      below it, so the loop-level baseline measures what a hoist adds, not
-      absolute occupancy. The peak gate does see such a value.
-    * A merge charged at a twin's refusal is not seen by candidates of that
-      loop decided before it.
   }];
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect"];
 
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
-           "GRF mode ('default', 'auto', '128', '256' or '512')">,
+           "GRF mode ('default', 'auto', '128', '160', '192', '256' or '512')">,
+    Option<"inLoopSink", "in-loop-sink", "bool", /*default*/"true",
+           "Whether ReduceVariableLiveness will sink in-loop dot operand "
+           "loads; when false, the count charges every load from its "
+           "definition.">,
     Option<"corridorOpCap", "corridor-op-cap", "unsigned", /*default*/"512",
            "Maximum corridor length (see the description) the peak projection "
            "prices op by op; past it the hoist is charged conservatively.">,
     Option<"peakRebuildCap", "peak-rebuild-cap", "unsigned", /*default*/"32",
            "Maximum analysis rebuilds per function: one per accepted hoist a "
-           "later candidate needs, and one per shared-source group that "
-           "passes the loop-level gate. Past the cap candidates are rejected "
-           "and groups are not tried.">,
+           "later candidate needs, and one per shared-source group trial. "
+           "Past the cap, candidates with delta > 0 are rejected and groups "
+           "are not tried.">,
   ];
 }
 
@@ -284,6 +297,10 @@ def TritonIntelGPUPipeline : Pass<"tritonintelgpu-pipeline", "mlir::ModuleOp"> {
     prefetch of one dot operand is dropped when the model predicts that demand-loading
     it is faster. The XPU backend passes those facts only when the `prefetch_cost_model`
     option (default `TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL`, off) is set.
+    A load whose address needs a load the loop may clobber, or an op with side effects,
+    gets no prefetch. A load after an op that may clobber it keeps its place and its
+    prefetch; a loop whose schedule would move a load ahead of such an op, or would
+    move another op with side effects, is not pipelined.
     With `tile-barrier`, a pipelined loop nested in a work-group-uniform `scf.for` puts a
     `ttg.barrier none` at the top of that loop's body, so the warps of a persistent kernel
     re-align at every tile instead of drifting apart.
@@ -387,6 +404,18 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
     This pass annotates load operations using a block pointer with information required to exploit 2D
     block HW instructions during lowering (e.g. whether the memory access pattern is row or column major).
 
+    A pointer load whose pitch stride is only known at run time is annotated only when it feeds a dot
+    operand. Its pitch is then checked when the kernel runs, once, before the loop nest the load is in:
+    one flag says whether every runtime pitch the nest uses is valid, and the outermost loop is versioned
+    on it, `scf.if (flag) { nest } else { copy of the nest without the annotation }`. A stride defined
+    in the nest is checked by a loop, built before the nest, that computes its values ahead of time. The
+    load is marked `ttig.block_io_checked_pitch_dim` with the dim that was checked. A load whose pitch
+    can't be checked before the nest is not annotated, nor is one whose offsets carry a contiguity hint
+    (`tl.max_contiguous`), since those may wrap. A pitch whose alignment the pointer divisibility proves
+    and whose range the stride's integer range (`tl.assume`) proves needs no check: the load is marked
+    with no versioning. `TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING=1` annotates none of these loads.
+    A load outside any loop is annotated as it is, and LowerTo2DBlockLoad guards it.
+
     With `enable-descriptor-relayout`, the pass may also re-encode a rank-2, row-major descriptor load
     whose blocked layout does not lower to 2D block reads, in a function without `tt.dot` or
     `tt.dot_scaled`. It does so only when the load's users are layout converts, elementwise ops or
@@ -418,6 +447,21 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
   ];
 }
 
+def TritonIntelGPUTailUnalignedWidthLoads : Pass<"tritonintelgpu-tail-unaligned-width-loads", "mlir::ModuleOp"> {
+  let summary = "load an unaligned-width descriptor through its granule-aligned prefix";
+
+  let description = [{
+    Load a zero-padded descriptor whose constant width is not whole 2D block granules through a descriptor of width
+    alignDown(W, granule); merge the dropped columns only in the iterations of an innermost scf.for split at runtime that reach
+    them, else under an scf.if.
+  }];
+
+  let dependentDialects = ["mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::scf::SCFDialect",
+                           "mlir::arith::ArithDialect"];
+}
+
 def TritonIntelGPUWidenLoadStoreEncoding : Pass<"tritonintelgpu-widen-load-store-encoding", "mlir::ModuleOp"> {
   let summary = "Widen a load/store's blocked encoding from 128b to 256b per thread";
 
@@ -436,6 +480,42 @@ def TritonIntelGPUWidenLoadStoreEncoding : Pass<"tritonintelgpu-widen-load-store
   let dependentDialects = ["mlir::triton::TritonDialect",
                            "mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::gpu::intel::TritonIntelGPUDialect"];
+}
+
+def TritonIntelGPUShareDescriptorVectorWidth
+    : Pass<"tritonintelgpu-share-descriptor-vector-width", "mlir::ModuleOp"> {
+  let summary = "Widen pointer loads to the vector width of related descriptor loads and stores";
+
+  let description = [{
+    Meant to run right after `tritongpu-coalesce`, which gives a pointer load the widest per-thread
+    width among its related pointer accesses but leaves descriptor ops out. This pass re-encodes a
+    `tt.load` of a tensor of pointers with a `BlockedEncodingAttr` to the widest
+    `sizePerThread[order[0]]` of its related `tt.descriptor_load` results and `tt.descriptor_store`
+    sources. A descriptor load is related if its result and the load's result reach a common value,
+    and a descriptor store, a sink, if the load's result reaches its source. Values reach forward
+    only, through `ttg.convert_layout` and elementwise ops without memory effects or regions whose
+    tensors are all blocked, with int or float elements, and share their shape, order, CGA layout,
+    warp count and lanes per warp. Every other op stops them, such as pointer arithmetic, memory
+    ops, `tt.dot` and `tt.broadcast`, and so does every block argument, including a loop-carried
+    value. As Coalesce does, the pass caps that width by the load's extent along `order[0]` and by
+    its elements per thread, and it rewrites the load only if the result is wider than the load's
+    own width.
+    A load whose pointer is a block argument (looking through the one `ttg.convert_layout` Coalesce
+    inserts) keeps its width, and stores are never rewritten. `tt.descriptor_gather`,
+    `tt.descriptor_scatter` and `tt.descriptor_reduce` do not contribute a width. The pass relies on
+    `tritonintelgpu-remove-layout-conversions` to fold the `ttg.convert_layout` ops it adds.
+  }];
+
+  let options = [
+    Option<"maxOrigins", "max-origins", "unsigned", /*default*/"16",
+           "Maximum number of candidate loads (narrower than a descriptor "
+           "load or store of the same shape and order) that may reach one "
+           "value; past it the function is left unchanged. The default, 16, "
+           "is a bound, not a tuned value">,
+  ];
+
+  let dependentDialects = ["mlir::triton::TritonDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
 }
 
 def TritonIntelGPUOptimizeReductionLocality
@@ -459,36 +539,36 @@ tt.func @test(%arg0: tensor<16x32xf32, #mma>) -> tensor<16xf32, #ttg.slice<{dim 
     ```
     Is converted to:
     ```mlir
-#blocked = #ttg.blocked<{sizePerThread = [1, 8, 2, 2, 1, 1, 1], threadsPerWarp = [16, 1, 1, 1, 1, 1, 1], warpsPerCTA = [1, 1, 1, 1, 1, 1, 1], order = [0, 1, 2, 3, 4, 5, 6]}>
-#blocked1 = #ttg.blocked<{sizePerThread = [16, 1, 1, 1, 1], threadsPerWarp = [1, 8, 2, 1, 1], warpsPerCTA = [1, 1, 1, 1, 1], order = [0, 1, 2, 3, 4]}>
-#blocked2 = #ttg.blocked<{sizePerThread = [16, 1, 1, 1], threadsPerWarp = [1, 16, 1, 1], warpsPerCTA = [1, 1, 1, 1], order = [0, 1, 2, 3]}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 2, 8, 1, 1, 2, 1], threadsPerWarp = [1, 1, 1, 1, 1, 1, 16], warpsPerCTA = [1, 1, 1, 1, 1, 1, 1], order = [6, 2, 5, 1, 3, 4, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 1, 1, 16], threadsPerWarp = [1, 2, 8, 1, 1], warpsPerCTA = [1, 1, 1, 1, 1], order = [4, 2, 1, 3, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1, 1, 16], threadsPerWarp = [1, 16, 1, 1], warpsPerCTA = [1, 1, 1, 1], order = [3, 1, 2, 0]}>
 #blocked3 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 1], order = [0, 1]}>
 #mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 1], repCluster = [2, 2], A = [16, 16], B = [16, 32], C = [16, 32]}>
 tt.func @test(%arg0: tensor<16x32xf32, #mma>) -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #mma}>> {
-  %0 = tt.reshape %arg0 efficient_layout : tensor<16x32xf32, #mma> -> tensor<16x8x2x2x1x1x1xf32, #blocked>
-  %1 = "tt.reduce"(%0) <{axis = 2 : i32}> ({
+  %0 = tt.reshape %arg0 efficient_layout : tensor<16x32xf32, #mma> -> tensor<1x2x8x1x1x2x16xf32, #blocked>
+  %1 = "tt.reduce"(%0) <{axis = 5 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x8x2x2x1x1x1xf32, #blocked>) -> tensor<16x8x2x1x1x1xf32, #ttg.slice<{dim = 2, parent = #blocked}>>
-  %2 = "tt.reduce"(%1) <{axis = 4 : i32}> ({
+  }) : (tensor<1x2x8x1x1x2x16xf32, #blocked>) -> tensor<1x2x8x1x1x16xf32, #ttg.slice<{dim = 5, parent = #blocked}>>
+  %2 = "tt.reduce"(%1) <{axis = 3 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x8x2x1x1x1xf32, #ttg.slice<{dim = 2, parent = #blocked}>>) -> tensor<16x8x2x1x1xf32, #ttg.slice<{dim = 4, parent = #ttg.slice<{dim = 2, parent = #blocked}>}>>
-  %3 = ttg.convert_layout %2 : tensor<16x8x2x1x1xf32, #ttg.slice<{dim = 4, parent = #ttg.slice<{dim = 2, parent = #blocked}>}>> -> tensor<16x8x2x1x1xf32, #blocked1>
-  %4 = tt.reshape %3 efficient_layout : tensor<16x8x2x1x1xf32, #blocked1> -> tensor<16x16x1x1xf32, #blocked2>
-  %5 = "tt.reduce"(%4) <{axis = 0 : i32}> ({
+  }) : (tensor<1x2x8x1x1x16xf32, #ttg.slice<{dim = 5, parent = #blocked}>>) -> tensor<1x2x8x1x16xf32, #ttg.slice<{dim = 3, parent = #ttg.slice<{dim = 5, parent = #blocked}>}>>
+  %3 = ttg.convert_layout %2 : tensor<1x2x8x1x16xf32, #ttg.slice<{dim = 3, parent = #ttg.slice<{dim = 5, parent = #blocked}>}>> -> tensor<1x2x8x1x16xf32, #blocked1>
+  %4 = tt.reshape %3 efficient_layout : tensor<1x2x8x1x16xf32, #blocked1> -> tensor<1x16x1x16xf32, #blocked2>
+  %5 = "tt.reduce"(%4) <{axis = 3 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x16x1x1xf32, #blocked2>) -> tensor<16x1x1xf32, #ttg.slice<{dim = 0, parent = #blocked2}>>
-  %6 = "tt.reduce"(%5) <{axis = 1 : i32}> ({
+  }) : (tensor<1x16x1x16xf32, #blocked2>) -> tensor<1x16x1xf32, #ttg.slice<{dim = 3, parent = #blocked2}>>
+  %6 = "tt.reduce"(%5) <{axis = 2 : i32}> ({
   ^bb0(%arg1: f32, %arg2: f32):
     %9 = arith.addf %arg1, %arg2 : f32
     tt.reduce.return %9 : f32
-  }) : (tensor<16x1x1xf32, #ttg.slice<{dim = 0, parent = #blocked2}>>) -> tensor<16x1xf32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 0, parent = #blocked2}>}>>
-  %7 = tt.reshape %6 efficient_layout : tensor<16x1xf32, #ttg.slice<{dim = 1, parent = #ttg.slice<{dim = 0, parent = #blocked2}>}>> -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked3}>>
+  }) : (tensor<1x16x1xf32, #ttg.slice<{dim = 3, parent = #blocked2}>>) -> tensor<1x16xf32, #ttg.slice<{dim = 2, parent = #ttg.slice<{dim = 3, parent = #blocked2}>}>>
+  %7 = tt.reshape %6 efficient_layout : tensor<1x16xf32, #ttg.slice<{dim = 2, parent = #ttg.slice<{dim = 3, parent = #blocked2}>}>> -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked3}>>
   %8 = ttg.convert_layout %7 : tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked3}>> -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #mma}>>
   tt.return %8 : tensor<16xf32, #ttg.slice<{dim = 1, parent = #mma}>>
 }
@@ -569,7 +649,7 @@ def TritonIntelGPUReduceVariableLiveness
 
   let options = [
     Option<"grfMode", "grf-mode", "std::string", /*default*/"\"default\"",
-           "GRF mode ('default', 'auto', '128', '256' or '512')">,
+           "GRF mode ('default', 'auto', '128', '160', '192', '256' or '512')">,
     Option<"disableInLoopSink", "disable-in-loop-sink", "bool",
            /*default*/"false",
            "Leave dot operand loads already inside a loop in place">,
@@ -653,6 +733,12 @@ def TritonIntelGPUAnnotateCacheControl
          load is skipped even if its own pointer is read-only. This is a
          defensive filter that may be redundant.
 
+    A load is also skipped when a peer from
+    `AliasAnalysis::getCacheHintPeersAssumingDistinctArgs` writes memory. A
+    `tt.call` counts as a write through its pointer-like operands, so it is a
+    peer of the ops sharing a root with them. A volatile `tt.load` is skipped:
+    its lowering ignores the cache hint.
+
     Stores are intentionally left untouched: unlike loads, annotating stores
     with `.cg` on cross-kernel producer/consumer buffers (e.g. layer-norm
     backward partial-sum scratch) introduces data races — a true coherence
@@ -678,10 +764,18 @@ def TritonIntelGPULowerTo2DBlockLoad
     After this pass every load is a 2D block load or a `tt.load`.
     `TRITON_INTEL_DISABLE_DESCRIPTOR_LOAD_TO_LOAD=1` leaves those descriptor
     loads unchanged for the LLVM lowering instead.
+
+    A runtime pitch is checked when the kernel runs. For a load in a loop,
+    MaterializeBlockPointer checks it before the loop nest and marks the load
+    `ttig.block_io_checked_pitch_dim`; a load in a loop without that mark, or
+    whose tile takes its pitch from another dim, stays a `tt.load`. A load
+    outside any loop is guarded here:
+    `scf.if (pitch valid) { 2D block load } else { tt.load }`.
   }];
 
   let dependentDialects = [
     "mlir::arith::ArithDialect",
+    "mlir::scf::SCFDialect",
     "mlir::triton::TritonDialect",
     "mlir::triton::gpu::intel::TritonIntelGPUDialect"
   ];

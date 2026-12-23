@@ -17,6 +17,7 @@ from ..blackwell import (
     bulk,
     clc,
     cluster,
+    fence_async_global,
     fence_async_shared,
     fma2,
     gdc,
@@ -29,13 +30,13 @@ from ..blackwell import (
     tensor_memory_descriptor_type,
     tcgen05_commit,
     tcgen05_copy,
+    tcgen05_fence,
     tcgen05_mma,
     tcgen05_mma_barrier_count,
     tcgen05_mma_scaled,
-    tma,
 )
 from ..blackwell import TensorMemoryScalesLayout as _BlackwellTensorMemoryScalesLayout
-from . import mbarrier
+from . import mbarrier, tma
 
 __all__ = [
     "CachePolicy",
@@ -48,6 +49,7 @@ __all__ = [
     "bulk",
     "clc",
     "cluster",
+    "fence_async_global",
     "fence_async_shared",
     "fma2",
     "fma4",
@@ -64,6 +66,7 @@ __all__ = [
     "tensor_memory_descriptor_type",
     "tcgen05_commit",
     "tcgen05_copy",
+    "tcgen05_fence",
     "tcgen05_mma",
     "tcgen05_mma_barrier_count",
     "tcgen05_mma_scaled",

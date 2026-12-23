@@ -19,8 +19,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %12 = tt.load %6 {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_normal>} : tensor<256x!tt.ptr<f32>, #blocked0>
     %14 = tt.load %6 {cachePolicy = #tt.cache_policy<cache_modifier = cs, eviction_policy = evict_normal>} : tensor<256x!tt.ptr<f32>, #blocked0>
     %16 = tt.load %6 {cachePolicy = #tt.cache_policy<cache_modifier = cv, eviction_policy = evict_normal>} : tensor<256x!tt.ptr<f32>, #blocked0>
-    // COM: isVolatile
-    // CHECK-COUNT-2: llvm.load volatile {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xi32>
+    // COM: isVolatile -> L1UC_L3C.
+    // CHECK-COUNT-2: llvm.load volatile {{.*}} <alignment = 16> {triton_gen.DecorationCacheControlINTEL = #triton_gen.decoration_cache_control<#triton_gen.load_cache_control<0, Uncached, 0>, #triton_gen.load_cache_control<1, Cached, 0>>} : !llvm.ptr<1> -> vector<4xi32>
     // COM: `ca` -> L1C_L3C, the hardware default, so no annotation.
     // CHECK-COUNT-2: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xi32>
     // COM: `cg` -> L1UC_L3C, and `cs` -> L1S_L3C, both keep L3 cached. Neither is

@@ -60,3 +60,4 @@ jobs:
           ref: ${{ inputs.pytorch_ref }}
           lts: ${{ inputs.runner_label == 'lts' }}
           upload_artifact: ${{ steps.artifact.outputs.name }}
+          upload_retention_days: 10

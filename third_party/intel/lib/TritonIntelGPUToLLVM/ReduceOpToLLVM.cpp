@@ -1,3 +1,7 @@
+// clang-format off
+// copied-from: lib/Conversion/TritonGPUToLLVM/ReduceOpToLLVM.cpp
+// copied-from-sha256: 4489941170cf7b7015449a69e5710b28d01319444e4c5a536e64efbc5648115e
+// clang-format on
 #include "Utility.h"
 #include "lib/Conversion/TritonGPUToLLVM/ReduceScanCommon.h"
 
@@ -299,6 +303,13 @@ private:
     // degenerates to the left fold #6667/#6914 need when the arity is at least
     // the number of values combined. See TargetInfo.cpp for the predicate.
     unsigned arity = targetInfo.getReductionTreeArity(&combinerOp);
+    bool sequential =
+        op.getInThreadReduction() == InThreadReduction::SEQUENTIAL;
+    // Keep the narrow-origin operand on the left for mixed-precision op
+    // folding when possible. When lower-precision values are cast to higher
+    // precision and then reduced, an LLVM backend may optimize cast -> binary
+    // op into an optimized instruction.
+    bool swapSequentialOperands = sequential && op.isCommutative();
 
     unsigned numOperands = accs.size();
     SmallVector<SmallVector<Value>> reduced(numOperands);
@@ -314,8 +325,20 @@ private:
         vals.push_back(std::move(cur));
       }
 
-      SmallVector<Value> acc =
-          treeReduce(loc, rewriter, combineRegion, std::move(vals), arity);
+      SmallVector<Value> acc;
+      if (sequential) {
+        acc = std::move(vals.front());
+        for (unsigned i = 1; i < vals.size(); ++i) {
+          if (swapSequentialOperands) {
+            accumulate(loc, rewriter, combineRegion, vals[i], acc);
+            acc = std::move(vals[i]);
+          } else {
+            accumulate(loc, rewriter, combineRegion, acc, vals[i]);
+          }
+        }
+      } else {
+        acc = treeReduce(loc, rewriter, combineRegion, std::move(vals), arity);
+      }
       for (unsigned opIdx = 0; opIdx < numOperands; ++opIdx) {
         reduced[opIdx].push_back(acc[opIdx]);
       }
@@ -355,12 +378,12 @@ private:
         broadcastLaneIdMask |= 1u << bit;
       }
     }
-    if (reduceLaneIdMask == 0) {
-      return {std::move(layout), std::move(accs)};
-    }
+    if (reduceLaneIdMask != 0)
+      warpReduce(op, reduceLaneIdMask, broadcastLaneIdMask, accs, rewriter);
 
-    warpReduce(op, reduceLaneIdMask, broadcastLaneIdMask, accs, rewriter);
-
+    // Reorder even when the reduction-axis coordinate is broadcast across
+    // lanes, so the warp and block bases along it are renumbered as in
+    // reducedRegLaneLayout.
     layout = ReduceOpHelper::zeroBasesAlongDimAndReorder(layout, op.getAxis(),
                                                          kLane);
     return {std::move(layout), std::move(accs)};

@@ -96,9 +96,10 @@ inline bool getModuleTwoCTAs(Operation *op) {
   return getModuleTwoCTAs(op->getParentOfType<ModuleOp>());
 }
 
-// Whether an async-proxy shared payload can access another CTA's memory.
-// Completion mbarriers have their own routing.
-bool hasCrossCTAAsyncSharedAccess(Operation *op);
+// Module attribute holding the offset of the shared memory slot that
+// tcgen05.alloc writes the tensor memory base address to.
+inline constexpr llvm::StringLiteral kTensorMemoryBaseSmemOffsetAttrName =
+    "ttg.tensor_memory_base_smem_offset";
 
 // Return the declared MMA N, restricted to a true N subview.
 unsigned getMMAv5InstructionN(gpu::MemDescType type);
@@ -158,6 +159,11 @@ LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
                            bool withWarp);
 
 TMemAllocation getTmemAllocSizes(gpu::MemDescType memDescType);
+
+constexpr unsigned kMaxTMemBlockN = 512;
+
+// Check the relative TMEM rows of A and D across MMA tiles.
+bool areTMemRowsAligned(gpu::MemDescType lhs, gpu::MemDescType acc);
 
 uint32_t getTMemSubSliceOffset(gpu::MemDescType memDescType, int32_t offset,
                                int32_t dim);

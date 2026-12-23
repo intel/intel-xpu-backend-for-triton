@@ -28,6 +28,7 @@ jobs:
     permissions:
       contents: read
       id-token: write   # for Sigstore signing in the reusable wheel-build workflow
+      actions: read     # for the PyTorch wheel from wheels-pytorch-linux.yml in the reusable wheel-build workflow
     uses: ./.github/workflows/build-benchmarks-wheel.yml
     with:
       python-version: "3.11"

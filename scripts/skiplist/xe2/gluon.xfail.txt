@@ -2,6 +2,8 @@
 python/test/gluon/test_lowerings.py::test_convert_mma2mma_layouts
 # regression is specific to NVPTX fabs lowering
 python/test/gluon/test_fpsan.py::test_f32_loop_preserves_snan_payload
+# NVIDIA packed payload lowering
+python/test/gluon/test_fpsan.py::test_fpsan_payload_lanes
 # requires Ampere or newer
 python/test/gluon/test_core.py::test_thread_regions_async_wait_scalar_store
 python/test/gluon/test_core.py::test_thread_regions_map_elementwise_callees

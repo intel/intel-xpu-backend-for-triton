@@ -4,7 +4,8 @@ autopep8
 cloudpickle
 isort
 numpy
-pytest
+# run_proton_tests needs -o faulthandler_exit_on_timeout (pytest 9.0)
+pytest>=9.0
 pytest-instafail
 pytest-xdist
 scipy>=1.7.1

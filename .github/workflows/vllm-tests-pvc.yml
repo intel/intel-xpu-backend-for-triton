@@ -10,6 +10,7 @@ on:
       - .github/workflows/vllm-tests*.yml
       - .github/actions/install-vllm/**
       - scripts/vllm/**
+      - scripts/skiplist/default/vllm_*.txt
       - .github/pins/pytorch.txt
       - scripts/patch-pytorch.sh
       - scripts/patch/**

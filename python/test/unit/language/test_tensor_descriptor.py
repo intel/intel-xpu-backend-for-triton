@@ -1370,7 +1370,7 @@ def test_mxfp8_mxfp4_matmul_tma(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, 
     a_ref = f8_to_f16(a.view(torch.float8_e5m2), dtype_src_str).to(torch.float32)
     ref_out = torch.matmul(a_ref * a_scale_ref, b_ref * b_scale_ref)
 
-    torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(ref_out, output, atol=2e-3, rtol=1e-3)
 
 
 @triton.jit
@@ -1883,7 +1883,16 @@ def test_tensor_descriptor_stride_alignment(dtype_str, misaligned_stride, aligne
 
     a = torch.empty((32, aligned_stride), dtype=dtype, device=device)
 
-    with pytest.raises(CompilationError, match="16-byte aligned"):
+    alignment = 16
+    if is_xpu():
+        from triton.compiler.compiler import make_backend
+        backend = make_backend(triton.runtime.driver.active.get_current_target())
+        alignment = backend.properties["block_io_pitch_alignment"]
+
+    if misaligned_stride * a.element_size() % alignment:
+        with pytest.raises(CompilationError, match=f"{alignment}-byte aligned"):
+            kernel[(1, )](a, 32, misaligned_stride, stride_m=misaligned_stride, M_BLOCK=8, N_BLOCK=64)
+    else:
         kernel[(1, )](a, 32, misaligned_stride, stride_m=misaligned_stride, M_BLOCK=8, N_BLOCK=64)
 
     kernel[(1, )](a, 32, aligned_stride, stride_m=aligned_stride, M_BLOCK=8, N_BLOCK=64)

@@ -307,6 +307,83 @@ tt.func @passthrough_ext_trunc() {
 
 // -----
 
+// COM: Below 32 bits, offsets wrap at values a real tensor reaches, so a
+// COM: narrow integer has no stride, whether it comes from a trunci or from
+// COM: arithmetic in the narrow type, and neither does its extension.
+// CHECK-LABEL: @narrow_int_no_stride
+tt.func @narrow_int_no_stride() {
+  // CHECK: tt.make_range {{.*}} => stride = [1]
+  %0 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32>
+  // CHECK: arith.trunci {{.*}} => stride = [-1]
+  %1 = arith.trunci %0 : tensor<128xi32> to tensor<128xi16>
+  // CHECK: arith.extsi {{.*}} => stride = [-1]
+  %2 = arith.extsi %1 : tensor<128xi16> to tensor<128xi32>
+  %c = arith.constant dense<4> : tensor<128xi16>
+  // CHECK: arith.muli {{.*}} => stride = [-1]
+  %3 = arith.muli %1, %c : tensor<128xi16>
+  tt.return
+}
+
+// -----
+
+// COM: `index * splat(s)` names `s` as the stride only when the splat side
+// COM: keeps stride 0: through a `trunci` to i16 and an `extsi` back, the rows
+// COM: are `sext(trunc(s))` elements apart, not `s`.
+// CHECK-LABEL: @mul_splat_stride_value_through_casts
+tt.func @mul_splat_stride_value_through_casts(%s: i32, %l: i32) {
+  %row = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %sv = tt.splat %s : i32 -> tensor<64xi32>
+  %t = arith.trunci %sv : tensor<64xi32> to tensor<64xi16>
+  %e = arith.extsi %t : tensor<64xi16> to tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off = arith.muli %row, %e : tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off2 = arith.muli %e, %row : tensor<64xi32>
+  // COM: A widening cast keeps the value: `s` is named.
+  %lv = tt.splat %l : i32 -> tensor<64xi32>
+  %row64 = arith.extsi %row : tensor<64xi32> to tensor<64xi64>
+  %lw = arith.extsi %lv : tensor<64xi32> to tensor<64xi64>
+  // CHECK: arith.muli {{.*}} : tensor<64xi64> => stride = [-1], stride_values = {0: <block argument> of type 'i32' at index: 1}
+  %off3 = arith.muli %row64, %lw : tensor<64xi64>
+  // COM: Through a `trunci` to i1 the rows are `s & 1` elements apart: `s`
+  // COM: is not named either.
+  %b = arith.trunci %sv : tensor<64xi32> to tensor<64xi1>
+  %bz = arith.extui %b : tensor<64xi1> to tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off4 = arith.muli %row, %bz : tensor<64xi32>
+  tt.return
+}
+
+// -----
+
+// COM: An `index_cast` may narrow too: through `index` to i1 on the splat
+// COM: side the rows are `s & 1` elements apart, so `s` is not named, while
+// COM: a widening `index_cast` still names it. A narrowing cast of named
+// COM: offsets drops the stride value: `trunc(row * s)` to i1 is not `s`
+// COM: apart, though i1 keeps its integer strides (masks).
+// CHECK-LABEL: @stride_value_through_narrowing_casts
+tt.func @stride_value_through_narrowing_casts(%s: i32) {
+  %row = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32>
+  %sv = tt.splat %s : i32 -> tensor<64xi32>
+  %ix = arith.index_cast %sv : tensor<64xi32> to tensor<64xindex>
+  %b = arith.index_cast %ix : tensor<64xindex> to tensor<64xi1>
+  %bz = arith.extui %b : tensor<64xi1> to tensor<64xi32>
+  // CHECK: arith.muli {{.*}} => stride = [-1]{{$}}
+  %off = arith.muli %row, %bz : tensor<64xi32>
+  %rowi = arith.index_cast %row : tensor<64xi32> to tensor<64xindex>
+  // CHECK: arith.muli {{.*}} : tensor<64xindex> => stride = [-1], stride_values = {0: <block argument> of type 'i32' at index: 0}
+  %offi = arith.muli %rowi, %ix : tensor<64xindex>
+  // CHECK: arith.muli {{.*}} : tensor<64xi32> => stride = [-1], stride_values = {0: <block argument> of type 'i32' at index: 0}
+  %ro = arith.muli %row, %sv : tensor<64xi32>
+  // CHECK: arith.trunci {{.*}} => stride = [-1]{{$}}
+  %t = arith.trunci %ro : tensor<64xi32> to tensor<64xi1>
+  // CHECK: arith.extui {{.*}} => stride = [-1]{{$}}
+  %e = arith.extui %t : tensor<64xi1> to tensor<64xi32>
+  tt.return
+}
+
+// -----
+
 // CHECK-LABEL: @passthrough_bitcast
 tt.func @passthrough_bitcast() {
   // CHECK: tt.make_range {{.*}} => stride = [1]
@@ -602,5 +679,214 @@ tt.func @contiguity_hint_partial() {
   // Hint (16) < dim size (32) => not fully contiguous, stride stays unknown.
   // CHECK: arith.remsi {{.*}} => stride = [-1]
   %0 = arith.remsi %range, %c8 {tt.contiguity = dense<16> : tensor<1xi32>} : tensor<32xi32>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @poison_init
+// Loop fusion seeds a loop-carried pointer with ub.poison and rebuilds it on
+// the first iteration (scf.if, or arith.select after canonicalize). The poison
+// is never read, so the iter_args take the stride of the rebuilt pointer. The
+// loop starts at 1, so a guard on `%iv == 0` does not hold on the first
+// iteration (%r). A carried pointer of unknown stride is read on later
+// iterations (%s).
+tt.func @poison_init(%arg0: !tt.ptr<f16>, %n: i32, %u: tensor<16x16x!tt.ptr<f16>>) {
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %cst = arith.constant dense<64> : tensor<16x1xi32>
+  %poison = ub.poison : tensor<16x16x!tt.ptr<f16>>
+  %0 = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+  %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+  %2 = arith.muli %1, %cst : tensor<16x1xi32>
+  %3 = tt.broadcast %2 : tensor<16x1xi32> -> tensor<16x16xi32>
+  %4 = tt.expand_dims %0 {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+  %5 = tt.broadcast %4 : tensor<1x16xi32> -> tensor<16x16xi32>
+  %6 = arith.addi %3, %5 : tensor<16x16xi32>
+  %7 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %8 = tt.addptr %7, %6 : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %9:4 = scf.for %iv = %c1_i32 to %n step %c1_i32 iter_args(%p = %poison, %q = %poison, %r = %poison, %s = %poison) -> (tensor<16x16x!tt.ptr<f16>>, tensor<16x16x!tt.ptr<f16>>, tensor<16x16x!tt.ptr<f16>>, tensor<16x16x!tt.ptr<f16>>) : i32 {
+    %first = arith.cmpi eq, %iv, %c1_i32 : i32
+    %zeroth = arith.cmpi eq, %iv, %c0_i32 : i32
+    // CHECK: } => stride = [64, 1]
+    %pn = scf.if %first -> (tensor<16x16x!tt.ptr<f16>>) {
+      scf.yield %8 : tensor<16x16x!tt.ptr<f16>>
+    } else {
+      scf.yield %p : tensor<16x16x!tt.ptr<f16>>
+    }
+    // CHECK: arith.select {{.*}} => stride = [64, 1]
+    %qn = arith.select %first, %8, %q : tensor<16x16x!tt.ptr<f16>>
+    // CHECK: arith.select {{.*}} => stride = [-1, -1]
+    %rn = arith.select %zeroth, %8, %r : tensor<16x16x!tt.ptr<f16>>
+    // CHECK: arith.select {{.*}} => stride = [-1, -1]
+    %sn = arith.select %first, %8, %s : tensor<16x16x!tt.ptr<f16>>
+    scf.yield %pn, %qn, %rn, %u : tensor<16x16x!tt.ptr<f16>>, tensor<16x16x!tt.ptr<f16>>, tensor<16x16x!tt.ptr<f16>>, tensor<16x16x!tt.ptr<f16>>
+  }
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @select_contiguity_hint
+// tl.max_contiguous(tl.where(...)): a tt.contiguity hint names the stride of a
+// tensor-condition select.
+tt.func @select_contiguity_hint(%m: i32) {
+  %range = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
+  %zero = arith.constant dense<0> : tensor<32xi32>
+  %bound = tt.splat %m : i32 -> tensor<32xi32>
+  %mask = arith.cmpi slt, %range, %bound : tensor<32xi32>
+  // CHECK: arith.select {{.*}} => stride = [-1]
+  %0 = arith.select %mask, %range, %zero : tensor<32xi1>, tensor<32xi32>
+  // CHECK: arith.select {{.*}} => stride = [1]
+  %1 = arith.select %mask, %range, %zero {tt.contiguity = dense<32> : tensor<1xi32>} : tensor<32xi1>, tensor<32xi32>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @select_tensor_cond
+// Both arms have stride [0, 1]; a tensor condition keeps it only along a dim
+// on which the condition is constant over the whole dim.
+tt.func @select_tensor_cond(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %m: i32, %c: i1, %lda: i32) {
+  %0 = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+  %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+  %2 = tt.broadcast %1 : tensor<1x16xi32> -> tensor<16x16xi32>
+  %3 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %a = tt.addptr %3, %2 : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %4 = tt.splat %arg1 : !tt.ptr<f16> -> tensor<16x16x!tt.ptr<f16>>
+  %b = tt.addptr %4, %2 : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %5 = tt.expand_dims %0 {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+  %6 = tt.broadcast %5 : tensor<16x1xi32> -> tensor<16x16xi32>
+  %any = arith.cmpi slt, %2, %6 : tensor<16x16xi32>
+  %7 = tt.splat %m : i32 -> tensor<16x1xi32>
+  %8 = arith.cmpi slt, %5, %7 : tensor<16x1xi32>
+  %rows = tt.broadcast %8 : tensor<16x1xi1> -> tensor<16x16xi1>
+  %all = tt.splat %c : i1 -> tensor<16x16xi1>
+  // CHECK: arith.select {{.*}} => stride = [-1, -1]
+  %s0 = arith.select %any, %a, %b : tensor<16x16xi1>, tensor<16x16x!tt.ptr<f16>>
+  // CHECK: arith.select {{.*}} => stride = [-1, 1]
+  %s1 = arith.select %rows, %a, %b : tensor<16x16xi1>, tensor<16x16x!tt.ptr<f16>>
+  // CHECK: arith.select {{.*}} => stride = [0, 1]
+  %s2 = arith.select %all, %a, %b : tensor<16x16xi1>, tensor<16x16x!tt.ptr<f16>>
+  %c8 = arith.constant dense<8> : tensor<16x16xi32>
+  %half = arith.cmpi slt, %2, %c8 : tensor<16x16xi32>
+  // CHECK: arith.select {{.*}} => stride = [0, -1]
+  %s5 = arith.select %half, %a, %b : tensor<16x16xi1>, tensor<16x16x!tt.ptr<f16>>
+  // Arms with runtime pitch %lda: a tensor condition also drops the stride
+  // value, a scalar one keeps it.
+  %9 = tt.splat %lda : i32 -> tensor<16x1xi32>
+  %10 = arith.muli %5, %9 : tensor<16x1xi32>
+  %11 = tt.broadcast %10 : tensor<16x1xi32> -> tensor<16x16xi32>
+  %12 = arith.addi %11, %2 : tensor<16x16xi32>
+  %ra = tt.addptr %3, %12 : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  %rb = tt.addptr %4, %12 : tensor<16x16x!tt.ptr<f16>>, tensor<16x16xi32>
+  // CHECK: arith.select {{.*}} => stride = [-1, 1]{{$}}
+  %s3 = arith.select %rows, %ra, %rb : tensor<16x16xi1>, tensor<16x16x!tt.ptr<f16>>
+  // CHECK: arith.select {{.*}} => stride = [-1, 1], stride_values = {0: {{.*}}}
+  %s4 = arith.select %c, %ra, %rb : tensor<16x16x!tt.ptr<f16>>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @select_iv_cond
+// Both arms advance by 16 per iteration, one tile apart. A condition that
+// changes between iterations switches arms (the selected offsets go 0, 0, 32,
+// 32, ...), so the select's IV stride is unknown in that loop, also for arms
+// that do not depend on it (%s2); an invariant condition keeps it (%s1, and
+// the inner loop for %s3).
+tt.func @select_iv_cond(%n: i32, %c: i1, %x: tensor<16xi32>) {
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %c2_i32 = arith.constant 2 : i32
+  %c16_i32 = arith.constant 16 : i32
+  %r = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+  scf.for %iv = %c0_i32 to %n step %c1_i32 : i32 {
+    %0 = arith.muli %iv, %c16_i32 : i32
+    %1 = arith.subi %0, %c16_i32 : i32
+    %2 = tt.splat %0 : i32 -> tensor<16xi32>
+    %3 = tt.splat %1 : i32 -> tensor<16xi32>
+    %t = arith.addi %2, %r : tensor<16xi32>
+    %f = arith.addi %3, %r : tensor<16xi32>
+    %4 = arith.remsi %iv, %c2_i32 : i32
+    %even = arith.cmpi eq, %4, %c0_i32 : i32
+    // CHECK: arith.select {{.*}} => stride = [1], iv_strides = {scf.for@{{.*}}: [-1]}
+    %s0 = arith.select %even, %t, %f : tensor<16xi32>
+    // CHECK: arith.select {{.*}} => stride = [1], iv_strides = {scf.for@{{.*}}: [16]}
+    %s1 = arith.select %c, %t, %f : tensor<16xi32>
+    // CHECK: arith.select {{.*}} => stride = [-1], iv_strides = {scf.for@{{.*}}: [-1]}
+    %s2 = arith.select %even, %r, %x : tensor<16xi32>
+    scf.for %j = %c0_i32 to %n step %c1_i32 : i32 {
+      // CHECK: arith.select {{.*}} => stride = [1], iv_strides = {scf.for@{{[^,]*}}: [-1]}{{$}}
+      %s3 = arith.select %even, %t, %f : tensor<16xi32>
+    }
+  }
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @select_struct_arms
+// At LLVM-lowering time a noinline function's tensor argument is a struct of
+// another rank: the select gets the unknown stride of its own rank.
+tt.func @select_struct_arms(%sa: !llvm.struct<(ptr<1>, ptr<1>)>, %base: !tt.ptr<f16>, %c: i1) {
+  %a = builtin.unrealized_conversion_cast %sa : !llvm.struct<(ptr<1>, ptr<1>)> to tensor<2x16x!tt.ptr<f16>>
+  %0 = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+  %1 = tt.expand_dims %0 {axis = 0 : i32} : tensor<16xi32> -> tensor<1x16xi32>
+  %2 = tt.broadcast %1 : tensor<1x16xi32> -> tensor<2x16xi32>
+  %3 = tt.splat %base : !tt.ptr<f16> -> tensor<2x16x!tt.ptr<f16>>
+  %4 = tt.addptr %3, %2 : tensor<2x16x!tt.ptr<f16>>, tensor<2x16xi32>
+  // CHECK: arith.select {{.*}} => stride = [-1, -1]
+  %5 = arith.select %c, %4, %a : tensor<2x16x!tt.ptr<f16>>
+  tt.return
+}
+
+// -----
+
+// CHECK-LABEL: @dead_zero_init
+// Loop fusion also seeds a fused iter_arg with a zero it never reads: the
+// guard is an inner counter that starts at 0. The zero's stride is ignored,
+// unless a use can read it (%rd, %th, %live) or the guard does not hold on the
+// first iteration (%late, %ne).
+tt.func @dead_zero_init(%n: i32) {
+  %c0_i32 = arith.constant 0 : i32
+  %c1_i32 = arith.constant 1 : i32
+  %zero = arith.constant dense<0> : tensor<16x16xi32>
+  %cst = arith.constant dense<64> : tensor<16x1xi32>
+  %0 = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32>
+  %1 = tt.expand_dims %0 {axis = 1 : i32} : tensor<16xi32> -> tensor<16x1xi32>
+  %2 = arith.muli %1, %cst : tensor<16x1xi32>
+  %3 = tt.broadcast %2 : tensor<16x1xi32> -> tensor<16x16xi32>
+  %4:7 = scf.for %iv = %c0_i32 to %n step %c1_i32 iter_args(%k = %c0_i32, %dif = %zero, %rd = %zero, %late = %zero, %ne = %zero, %th = %zero, %live = %zero) -> (i32, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>) : i32 {
+    %first = arith.cmpi eq, %k, %c0_i32 : i32
+    %second = arith.cmpi eq, %k, %c1_i32 : i32
+    %notfirst = arith.cmpi ne, %k, %c0_i32 : i32
+    // CHECK: } => stride = [64, 0]
+    %qif = scf.if %first -> (tensor<16x16xi32>) {
+      scf.yield %3 : tensor<16x16xi32>
+    } else {
+      scf.yield %dif : tensor<16x16xi32>
+    }
+    // CHECK: arith.select {{.*}} => stride = [-1, 0]
+    %qrd = arith.select %first, %rd, %3 : tensor<16x16xi32>
+    // CHECK: arith.select {{.*}} => stride = [-1, 0]
+    %qlate = arith.select %second, %3, %late : tensor<16x16xi32>
+    // CHECK: arith.select {{.*}} => stride = [-1, 0]
+    %qne = arith.select %notfirst, %3, %ne : tensor<16x16xi32>
+    // CHECK: } => stride = [-1, 0]
+    %qth = scf.if %first -> (tensor<16x16xi32>) {
+      scf.yield %th : tensor<16x16xi32>
+    } else {
+      scf.yield %3 : tensor<16x16xi32>
+    }
+    // CHECK: arith.addi {{.*}} => stride = [-1, 0]
+    %r = arith.addi %live, %3 : tensor<16x16xi32>
+    // CHECK: arith.select {{.*}} => stride = [-1, 0]
+    %qlv = arith.select %first, %3, %live : tensor<16x16xi32>
+    %kn = arith.addi %k, %c1_i32 : i32
+    scf.yield %kn, %qif, %qrd, %qlate, %qne, %qth, %r : i32, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>, tensor<16x16xi32>
+  }
+  // A zero-trip loop returns the zero inits, so the loop results join them.
+  // CHECK-COUNT-6: } => stride = [-1, 0]{{($|, iv_strides)}}
   tt.return
 }

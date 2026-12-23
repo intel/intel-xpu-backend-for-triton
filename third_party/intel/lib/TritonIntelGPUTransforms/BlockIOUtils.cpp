@@ -1,8 +1,10 @@
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Analysis/AxisInfoExt.h"
 #include "intel/include/Analysis/StrideInfo.h"
+#include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
+#include "intel/include/Utils/GetEnv.h"
 #include "intel/include/Utils/Utility.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -32,14 +34,104 @@ Value getRuntimeStrideValue(triton::intel::ModuleStrideAnalysis &strideAnalysis,
 }
 
 bool isBlockPitchSupported(std::optional<int64_t> constPitchBytes,
-                           bool hasRuntimeStride, int64_t fullRowBytes) {
-  constexpr int64_t minPitch = 64;
-  // The pitch field is 24 bits (see the `triton_gen.2Dblockload` verifier).
-  constexpr int64_t maxPitch = int64_t(1) << 24;
+                           bool hasRuntimeStride, int64_t fullRowBytes,
+                           unsigned pitchAlignment) {
   if (constPitchBytes)
-    return *constPitchBytes >= minPitch && *constPitchBytes % 16 == 0 &&
-           *constPitchBytes <= maxPitch;
-  return hasRuntimeStride && fullRowBytes >= minPitch;
+    return *constPitchBytes >= kMinBlockPitchBytes &&
+           *constPitchBytes % pitchAlignment == 0 &&
+           *constPitchBytes <= kMaxBlockPitchBytes;
+  return hasRuntimeStride && fullRowBytes >= kMinBlockPitchBytes;
+}
+
+// Check a descriptor's load/store-time index in the stride-one dimension.
+// Unlike isDescriptorAligned (base pointer / pitch), an unknown divisibility
+// must refuse here: make_tensor_descriptor makes no alignment promise about the
+// indices, so there is no contract to fall back on. isDivisible alone was
+// once unsound because triton::intel::getFinalValue resolved an scf.for
+// iteration argument to its init operand without looking at the yielded update,
+// so an index initialized to zero and advanced by an odd step was proved from
+// the zero and an odd offsetX reached the 2D block message (issue #7990).
+// getFinalValue now stops at such an argument, and the dataflow analysis -
+// which trusts tt.divisibility hints - must still agree; being a conjunction it
+// can only refuse more. isDivisible is kept rather than replaced because
+// it also refuses forms the analysis would admit (an arith.shli, for one), so
+// dropping it would widen the gate; it is not kept for soundness.
+bool isDescriptorIndexAligned(triton::intel::ModuleAxisInfoAnalysis &axisInfo,
+                              Value v, unsigned divisor) {
+  // Note for future callers: an unknown divisibility is reported as 1, so
+  // calling this with divisor == 1 degrades it to a no-op. That is the correct
+  // answer at that divisor - everything is 1-aligned - but it is not a check.
+  const AxisInfo *info = axisInfo.getAxisInfo(v);
+  int64_t div = info ? info->getDivisibility(0) : 1;
+  if (div % divisor != 0) {
+    LDBG("Index " << v << " has divisibility " << div << ", need " << divisor);
+    return false;
+  }
+  return isDivisible(triton::intel::getFinalValue(v), divisor);
+}
+
+/// Check the descriptor base and non-surface index/stride contributions.
+/// Retained dimensions can also contribute layout offsets; leading descriptor
+/// dimensions absent from resultTy still contribute through their indices.
+/// Column X and row pitch are checked separately.
+static bool isDescriptorBaseAlignedToPacking(
+    triton::MakeTensorDescOp desc, ValueRange indices,
+    RankedTensorType resultTy, unsigned packedVals, unsigned rowDim,
+    unsigned colDim, triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+  unsigned descRank = desc.getStrides().size();
+  unsigned rank = resultTy.getRank();
+  unsigned elemBits = resultTy.getElementTypeBitWidth();
+  if (!packedVals || elemBits < 8 || elemBits % 8 || descRank < 2 || rank < 2 ||
+      rank > descRank || indices.size() != descRank || rowDim >= descRank ||
+      colDim >= descRank || rowDim == colDim)
+    return false;
+
+  unsigned packedBytes = elemBits / 8 * packedVals;
+  const AxisInfo *baseInfo = axisInfo.getAxisInfo(desc.getBase());
+  // Pointer divisibility is in bytes; this checks the original base.
+  if (!baseInfo || baseInfo->getDivisibility(0) % packedBytes)
+    return false;
+  for (unsigned dim = 0; dim < descRank; ++dim) {
+    if (dim == rowDim || dim == colDim)
+      continue;
+    // Batch indices are folded into the base before compensation.
+    // isDescriptorIndexAligned checks these integer strides/indices,
+    // not the pointer itself: proving either factor a packedVals
+    // multiple makes index * stride * elementBytes packed-aligned.
+    bool strideAligned =
+        isDescriptorIndexAligned(axisInfo, desc.getStrides()[dim], packedVals);
+    // Retained dimensions may also move the base by a layout offset.
+    bool retained = dim >= descRank - rank;
+    if (!strideAligned &&
+        ((retained && resultTy.getDimSize(dim - (descRank - rank)) > 1) ||
+         !isDescriptorIndexAligned(axisInfo, indices[dim], packedVals)))
+      return false;
+  }
+  return true;
+}
+
+PackedDescriptorStoreAlignmentAnalysis::PackedDescriptorStoreAlignmentAnalysis(
+    ModuleOp module, triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+  module.walk([&](triton::DescriptorStoreOp op) {
+    auto tensorType = cast<RankedTensorType>(op.getSrc().getType());
+    unsigned elemBits = tensorType.getElementTypeBitWidth();
+    unsigned descRank = op.getIndices().size();
+    if (tensorType.getRank() != 2 || descRank < 2 || elemBits < 8 ||
+        elemBits > 64 || 64 % elemBits)
+      return;
+    auto defs = triton::intel::findDescriptorDefinitions(op.getDesc());
+    if (defs.allSatisfy([&](triton::MakeTensorDescOp desc) {
+          return isDescriptorBaseAlignedToPacking(
+              desc, op.getIndices(), tensorType, 64 / elemBits, descRank - 2,
+              descRank - 1, axisInfo);
+        }))
+      alignedStores.insert(op);
+  });
+}
+
+bool PackedDescriptorStoreAlignmentAnalysis::isAligned(
+    triton::DescriptorStoreOp op) const {
+  return alignedStores.contains(op);
 }
 
 Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
@@ -59,6 +151,50 @@ Value materializePitchBytes(OpBuilder &builder, Location loc, Value stride,
   Value elemSizeV = arith::ConstantOp::create(
       builder, loc, builder.getI32IntegerAttr(elemSizeInBytes));
   return arith::MulIOp::create(builder, loc, strideI32, elemSizeV);
+}
+
+Value materializeRuntimePitchCheck(OpBuilder &builder, Location loc,
+                                   Value stride, unsigned elemSizeInBytes,
+                                   int64_t fullRowBytes,
+                                   unsigned pitchAlignment) {
+  assert(llvm::isPowerOf2_32(pitchAlignment) &&
+         "pitch alignment must be a power of 2");
+  Type i64Ty = builder.getI64Type();
+  Value strideI64 = stride;
+  if (stride.getType().isIndex()) {
+    strideI64 = arith::IndexCastOp::create(builder, loc, i64Ty, stride);
+  } else if (auto intTy = dyn_cast<IntegerType>(stride.getType())) {
+    if (intTy.getWidth() < 64)
+      strideI64 = arith::ExtSIOp::create(builder, loc, i64Ty, stride);
+    else if (intTy.getWidth() > 64)
+      return {};
+  } else {
+    return {};
+  }
+  auto cst = [&](int64_t v) {
+    return arith::ConstantOp::create(builder, loc,
+                                     builder.getI64IntegerAttr(v));
+  };
+  Value pitch =
+      arith::MulIOp::create(builder, loc, strideI64, cst(elemSizeInBytes));
+  // The lowering puts each message's surface origin at the tile's first
+  // column, so the widest `base_width` is the whole tile row, and the pitch
+  // must cover it. Aligning the base down to 64 bytes then adds up to
+  // `kMaxBlockBaseAlignBytes` to the width, not to the pitch. No slack is
+  // asked for that: the pitch only steps from one row to the next, so the
+  // rows are read at the same addresses (a contiguous matrix one tile wide
+  // has no slack to give, and its hinted loads are block-loaded on main).
+  Value geMin =
+      arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sge, pitch,
+                            cst(std::max(kMinBlockPitchBytes, fullRowBytes)));
+  Value leMax = arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::sle,
+                                      pitch, cst(kMaxBlockPitchBytes));
+  Value aligned = arith::CmpIOp::create(
+      builder, loc, arith::CmpIPredicate::eq,
+      arith::AndIOp::create(builder, loc, pitch, cst(pitchAlignment - 1)),
+      cst(0));
+  return arith::AndIOp::create(
+      builder, loc, arith::AndIOp::create(builder, loc, geMin, leMax), aligned);
 }
 
 template <typename T> static T product(const std::vector<T> &vec) {
@@ -87,7 +223,8 @@ template <unsigned MAX_TILE_HEIGHT, unsigned MAX_BITS_WIDTH_TRANSPOSE>
 BlockIOTileSizeInfo
 getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                    unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
-                   bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
+                   bool oneMatrixPerLoadForBT, bool innerRowDimOnly,
+                   unsigned maxRowGrowthHeight = 0) {
   if (elemSizeInBits > 64)
     return BlockIOTileSizeInfo::unknown();
 
@@ -225,10 +362,20 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   // We already get the basic tile shape in packing values.
   // To increase the tile shape along each lane dimension.
   bool vnni = false;
+  bool lanesSpanRows = false;
   for (const std::vector<int> &base : basesOfLane) {
     if (!validateBase(base))
       break; // break if the lane bases are not trivial.
     int dim = getFirstNonZeroDim(base);
+    // Only non-interleaved lane tile growth is supported: grow the entire
+    // fast-changing dimension first, then grow the row dimension without
+    // returning to the first dimension. For example, column-row-column lane
+    // bits can describe a dense tile, but do not match block IO's delivery
+    // order. The per-dimension stride and density checks below do not reject
+    // that interleaving, so check the dimension order explicitly here.
+    if (dim == fastChangeDim && lanesSpanRows)
+      return BlockIOTileSizeInfo::unknown();
+    lanesSpanRows |= dim != fastChangeDim;
     if (tileShape[dim] != base[dim]) {
       if (numElemPerPackedVal == 1) {
         // There is no register packing yet.
@@ -421,10 +568,15 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
     }
   }
   if (rowDim >= 0) {
+    // `maxRowGrowthHeight` only stops a non-transposed tile from growing its
+    // rows from registers, so it never rejects a tile.
+    unsigned rowGrowthLimit = maxRowGrowthHeight
+                                  ? std::min(maxTileHeight, maxRowGrowthHeight)
+                                  : maxTileHeight;
     while (std::optional<unsigned> regBaseIter =
                findRegBase(rowDim, tileShape[rowDim])) {
       if (!transpose) {
-        if ((tileShape[rowDim] << 1) > maxTileHeight)
+        if ((tileShape[rowDim] << 1) > rowGrowthLimit)
           break; // If the tile height is limited, we stop here.
       } else {
         if (((tileShape[rowDim] << 1) * elemSizeInBits) > MAX_BITS_WIDTH)
@@ -495,30 +647,24 @@ getBlockIOTileSize(const LinearLayout &ll, unsigned memContiguousDim,
 BlockIOTileSizeInfo
 getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
                        unsigned elemSizeInBits, AxisInfo *maskAxisInfo,
-                       bool oneMatrixPerLoadForBT, bool innerRowDimOnly) {
+                       bool oneMatrixPerLoadForBT, bool innerRowDimOnly,
+                       unsigned maxRowGrowthHeight) {
   constexpr unsigned MAX_TILE_HEIGHT_LOAD = 32;
   constexpr unsigned MAX_BITS_WIDTH_TRANSPOSE = 8 * 4 * 8; // 8xd32. (and 4xd64)
   auto sizeInfo =
       getBlockIOTileSize<MAX_TILE_HEIGHT_LOAD, MAX_BITS_WIDTH_TRANSPOSE>(
           ll, memContiguousDim, elemSizeInBits, maskAxisInfo,
-          oneMatrixPerLoadForBT, innerRowDimOnly);
+          oneMatrixPerLoadForBT, innerRowDimOnly, maxRowGrowthHeight);
 
   // Cap vBlocks for loads based on HW constraints.
   unsigned vBlocks = sizeInfo.vBlocks;
   if (sizeInfo.transpose) {
     vBlocks = 1;
   } else {
-    constexpr int MAX_WIDTH_BYTES = 64;
     unsigned packedElemSizeInBits =
         elemSizeInBits * sizeInfo.numElemPerPackedVal;
-    unsigned totalBytesPerRowPerMatrix =
-        sizeInfo.tileWidth * packedElemSizeInBits / 8;
-    if (totalBytesPerRowPerMatrix > 0) {
-      vBlocks =
-          std::min(vBlocks, static_cast<unsigned>(MAX_WIDTH_BYTES /
-                                                  totalBytesPerRowPerMatrix));
-    }
-    vBlocks = std::min(vBlocks, 4u);
+    vBlocks = std::min(vBlocks, TritonGEN::getMax2DBlockLoadVBlocks(
+                                    packedElemSizeInBits, sizeInfo.tileWidth));
     constexpr unsigned GRF_SIZE = 64;
     if (sizeInfo.tileHeight * sizeInfo.tileWidth * packedElemSizeInBits / 8 <
         GRF_SIZE)
@@ -526,6 +672,19 @@ getBlockIOLoadTileSize(const LinearLayout &ll, unsigned memContiguousDim,
   }
   sizeInfo.vBlocks = vBlocks;
   return sizeInfo;
+}
+
+unsigned getBlockIOLoadMaxRowGrowthHeight(Operation *op,
+                                          RankedTensorType type) {
+  auto mod = op->getParentOfType<ModuleOp>();
+  if (!mod ||
+      !mod->hasAttr(TritonIntelGPUDialect::getDotBLoadOneKStepAttrName()))
+    return 0;
+  if (!hasDotDpasEncoding(type) ||
+      getOpIdx(type) != DpasEncodingAttr::OpIdx::OperandB)
+    return 0;
+  // Rows of B are its K dim, so one DPAS K step is the instruction's K depth.
+  return getDpasLayout(type).getDPASInstShapeB()[0];
 }
 
 BlockIOTileSizeInfo getBlockIOStoreTileSize(const LinearLayout &ll,
@@ -998,6 +1157,17 @@ bool isMemoryRowMajor(Operation *op) {
   return !mode || *mode == BlockIOMode::RowMajor;
 }
 
+bool isInnerDimsTranspose(ArrayRef<int32_t> order) {
+  unsigned rank = order.size();
+  if (rank < 2)
+    return false;
+  for (unsigned i = 0; i + 2 < rank; ++i)
+    if (order[i] != static_cast<int32_t>(i))
+      return false;
+  return order[rank - 2] == static_cast<int32_t>(rank - 1) &&
+         order[rank - 1] == static_cast<int32_t>(rank - 2);
+}
+
 bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
   if (!loadOp->hasAttr(TritonIntelGPUDialect::getBlockIOAttrName()))
     return false;
@@ -1007,8 +1177,9 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 
   bool hasDpas = hasDpasEncoding(tensorTy) || hasDotDpasEncoding(tensorTy);
 
-  std::optional<bool> enableBlockIOForAllLayout = triton::tools::isEnvValueBool(
-      triton::tools::getStrEnv("TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
+  std::optional<bool> enableBlockIOForAllLayout =
+      triton::tools::isEnvValueBool(mlir::triton::intel_env::getStrEnv(
+          "TRITON_INTEL_ENABLE_BLOCK_IO_ALL_LAYOUTS"));
   if (enableBlockIOForAllLayout.has_value() &&
       !enableBlockIOForAllLayout.value() && !hasDpas)
     return false;
@@ -1018,7 +1189,9 @@ bool isBlockIOEligible(Operation *loadOp, RankedTensorType tensorTy) {
 
 bool isDescriptorLoadLowerableTo2DBlock(
     triton::DescriptorLoadOp op, RankedTensorType tensorTy,
-    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+    triton::intel::ModuleAxisInfoAnalysis &axisInfoAnalysis, bool transposed) {
+  // Loads choose block I/O in transforms before LLVM conversion, so their
+  // descriptor and alignment checks can be performed here directly.
   if (!isBlockIOEligible(op, tensorTy))
     return false;
 
@@ -1043,13 +1216,11 @@ bool isDescriptorLoadLowerableTo2DBlock(
   unsigned descRank = descType.getBlockType().getRank();
   assert(descRank >= rank && "descriptor rank must be >= result tensor rank");
 
-  bool memoryRowMajor = isMemoryRowMajor(op);
-
   // Validate that tile computation will succeed during LLVM lowering.
   bool oneMatrixPerLoadForBT =
       op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
 
-  unsigned contiguousDim = memoryRowMajor ? rank - 1 : rank - 2;
+  unsigned contiguousDim = transposed ? rank - 2 : rank - 1;
   auto encoding = dyn_cast_if_present<triton::gpu::DistributedEncodingTrait>(
       tensorTy.getEncoding());
   if (!encoding) {
@@ -1080,14 +1251,39 @@ bool isDescriptorLoadLowerableTo2DBlock(
     }
   }
 
-  AxisInfo *colInfo =
+  unsigned packedVals = sizeInfo.numElemPerPackedVal;
+  // X is encoded in packed instruction elements, not bytes. Lowering divides
+  // the logical column by packedVals, so an unaligned column loses its
+  // remainder and reads earlier elements. AxisInfo also handles runtime and
+  // loop-carried indices, including values with frontend alignment hints.
+  const AxisInfo *colInfo =
       axisInfoAnalysis.getAxisInfo(op.getIndices()[descRank - 1]);
-  if (elemSizeInBits * sizeInfo.numElemPerPackedVal > 32 &&
-      (!colInfo ||
-       colInfo->getDivisibility(0) % sizeInfo.numElemPerPackedVal)) {
-    LDBG(
-        "Column not divisible by the d64 packing for descriptor load: " << *op);
+  if (packedVals > 1 &&
+      (!colInfo || colInfo->getDivisibility(0) % packedVals)) {
+    LDBG("Column not divisible by the packing for descriptor load: " << *op);
     return false;
+  }
+
+  unsigned packedBits = elemSizeInBits * packedVals;
+  // Base-alignment compensation adds the base's byte remainder to X. For d64,
+  // the logical 4-byte base alignment is insufficient: the base and every
+  // batch contribution must preserve 8-byte alignment to keep packed X exact.
+  // Checking the descriptor column alone is therefore insufficient, even when
+  // it is zero: a 4-byte base remainder cannot be represented in d64 X units.
+  if (needs2DBlockIOAlignmentCompensation(op) && packedBits > 32) {
+    if (!defs.allSatisfy([&](triton::MakeTensorDescOp d) {
+          // Tile dimensions index the result layout. Rank reduction drops
+          // leading descriptor dimensions, so shift to descriptor coordinates
+          // before excluding the surface dims from the batch-stride checks.
+          return isDescriptorBaseAlignedToPacking(
+              d, op.getIndices(), tensorTy, packedVals,
+              sizeInfo.rowDim + (descRank - rank),
+              sizeInfo.colDim + (descRank - rank), axisInfoAnalysis);
+        })) {
+      LDBG("Compensated descriptor base is not aligned to packed elements: "
+           << *op);
+      return false;
+    }
   }
 
   // The 2D block message encodes base_width (bytes), base_height (rows) and
@@ -1102,15 +1298,15 @@ bool isDescriptorLoadLowerableTo2DBlock(
   //
   // Not checked here:
   //  - Non-foldable (runtime) values are trusted to be in range.
-  //  - Alignment (base 4B, width multiple of 4B):
+  //  - General alignment (base 4B, width multiple of 4B), beyond the
+  //    compensated packed-base check above:
   //    in the normal pipeline MaterializeBlockPointer checks it before it
   //    tags the load (runtime values rely on the tt.make_tensor_descriptor
-  //    16-byte contract); hand-tagged IR is not re-checked here.
+  //    target alignment contract); hand-tagged IR is not re-checked here.
   //  - The HW 64-byte minimum for width/pitch is deliberately not enforced;
   //    it would move narrow descriptors off 2D block I/O.
   //  - pitch >= width (a TritonGEN verifier rule) is not a range check and
   //    is not enforced here either.
-  constexpr int64_t kMax2DBlockField = int64_t(1) << 24;
   int64_t maxBaseWidth = needs2DBlockIOAlignmentCompensation(op)
                              ? kMax2DBlockField - 63
                              : kMax2DBlockField;
@@ -1176,7 +1372,11 @@ unsigned estimateLoadHWCost(RankedTensorType type, Operation *loadOp) {
   bool oneMatrixPerLoadForBT =
       loadOp->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
   // Size the tile the way the lowering will: a descriptor load can only tile
-  // its inner two dims.
+  // its inner two dims. The one exception is
+  // getBlockIOLoadMaxRowGrowthHeight's limit, left out here:
+  // `ttig.dot_b_load_one_k_step` trades messages for smaller loads on purpose,
+  // and costing that would make a DPAS B layout look worse than the layout it
+  // replaces, so the option would also change which layout a load gets.
   bool innerRowDimOnly = isa<triton::DescriptorLoadOp>(loadOp);
 
   if (!validate2DBlockLoadTile(ll, contiguousDim, elemSizeInBits, type,
@@ -1534,12 +1734,11 @@ std::optional<RowLimitMaskInfo> matchRowLimitMask(Value mask, Value other,
 
 /// Whether \p v is a multiple of \p divisor: a constant by its value, a null
 /// one being a bare `arange`'s zero base. A scalar needs both checks, as in
-/// `isDescriptorIndexAligned`: the dataflow analysis trusts `tt.divisibility`
-/// hints, and `isDivisible` refuses some induction variables the analysis
-/// admits, so the conjunction only refuses more than either alone.
-static bool
-isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
-                     triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
+/// `isDescriptorIndexAligned`: `isDivisible` refuses some forms the analysis
+/// admits (an `arith.shli`, for one), so the conjunction only refuses more
+/// than either alone.
+bool isProvablyMultipleOf(OpFoldResult v, int64_t divisor,
+                          triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
   if (!v)
     return true;
   if (auto attr = dyn_cast<Attribute>(v))
@@ -1570,7 +1769,8 @@ matchStoreBoundaryClamp(triton::StoreOp op, unsigned contiguousDim,
                         std::optional<int64_t> pitchBytes,
                         triton::intel::ModuleAxisInfoAnalysis &axisInfo) {
   // Read on every call: a cached value would outlive a change to it.
-  if (triton::tools::getBoolEnv("TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
+  if (mlir::triton::intel_env::getBoolEnv(
+          "TRITON_INTEL_DISABLE_STORE_BOUNDARY_CLAMP"))
     return {};
   auto tensorTy = dyn_cast<RankedTensorType>(op.getValue().getType());
   if (!tensorTy || !pitchBytes)

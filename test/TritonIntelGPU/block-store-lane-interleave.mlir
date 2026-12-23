@@ -294,11 +294,22 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
     tt.return
   }
 
-  // tt.store checks its value too; ttig.block_io_stride stands in for the pitch.
+  // tt.store checks its value too.
   // CHECK-LABEL: llvm.func spir_kernelcc @no_fold_mul_ptr
   // CHECK-NOT:     triton_gen.sub_group_bitcast_shuffle
   // CHECK-COUNT-8: triton_gen.2Dblockstore {{.*}} tile_width = 16, tile_height = 8
-  tt.func public @no_fold_mul_ptr(%ptrs: tensor<32x32x!tt.ptr<f16>, #dpas>, %x: tensor<32x32xf16, #dpas>) {
+  tt.func public @no_fold_mul_ptr(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %x: tensor<32x32xf16, #dpas>) {
+    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #dpas}>>
+    %r2 = tt.expand_dims %r {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #dpas}>> -> tensor<32x1xi32, #dpas>
+    %pitch = arith.constant dense<32> : tensor<32x1xi32, #dpas>
+    %row = arith.muli %r2, %pitch : tensor<32x1xi32, #dpas>
+    %c = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dpas}>>
+    %c2 = tt.expand_dims %c {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dpas}>> -> tensor<1x32xi32, #dpas>
+    %rows = tt.broadcast %row : tensor<32x1xi32, #dpas> -> tensor<32x32xi32, #dpas>
+    %cols = tt.broadcast %c2 : tensor<1x32xi32, #dpas> -> tensor<32x32xi32, #dpas>
+    %offset = arith.addi %rows, %cols : tensor<32x32xi32, #dpas>
+    %bases = tt.splat %base : !tt.ptr<f16> -> tensor<32x32x!tt.ptr<f16>, #dpas>
+    %ptrs = tt.addptr %bases, %offset : tensor<32x32x!tt.ptr<f16>, #dpas>, tensor<32x32xi32, #dpas>
     %v = arith.mulf %x, %x : tensor<32x32xf16, #dpas>
     tt.store %ptrs, %v {ttig.block_io = "row_major", ttig.block_io_stride = 32 : i64} : tensor<32x32x!tt.ptr<f16>, #dpas>
     tt.return
@@ -353,12 +364,23 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32,
     tt.return
   }
 
-  // tt.store picks the same policy; ttig.block_io_stride stands in for the pitch.
+  // tt.store picks the same policy.
   // CHECK-LABEL: llvm.func spir_kernelcc @fold_l1wb_ptr
   // CHECK:         triton_gen.2Dblockstore {{.*}} tile_width = 32, {{.*}} cache_control = Default
   // OFF-LABEL:     llvm.func spir_kernelcc @fold_l1wb_ptr
   // OFF:           triton_gen.2Dblockstore {{.*}} tile_width = 16, {{.*}} cache_control = L1WB_L3WB
-  tt.func public @fold_l1wb_ptr(%ptrs: tensor<32x32x!tt.ptr<f16>, #dpas>, %val: tensor<32x32xf16, #dpas>) {
+  tt.func public @fold_l1wb_ptr(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %val: tensor<32x32xf16, #dpas>) {
+    %r = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #dpas}>>
+    %r2 = tt.expand_dims %r {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #dpas}>> -> tensor<32x1xi32, #dpas>
+    %pitch = arith.constant dense<32> : tensor<32x1xi32, #dpas>
+    %row = arith.muli %r2, %pitch : tensor<32x1xi32, #dpas>
+    %c = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dpas}>>
+    %c2 = tt.expand_dims %c {axis = 0 : i32} : tensor<32xi32, #ttg.slice<{dim = 0, parent = #dpas}>> -> tensor<1x32xi32, #dpas>
+    %rows = tt.broadcast %row : tensor<32x1xi32, #dpas> -> tensor<32x32xi32, #dpas>
+    %cols = tt.broadcast %c2 : tensor<1x32xi32, #dpas> -> tensor<32x32xi32, #dpas>
+    %offset = arith.addi %rows, %cols : tensor<32x32xi32, #dpas>
+    %bases = tt.splat %base : !tt.ptr<f16> -> tensor<32x32x!tt.ptr<f16>, #dpas>
+    %ptrs = tt.addptr %bases, %offset : tensor<32x32x!tt.ptr<f16>, #dpas>, tensor<32x32xi32, #dpas>
     tt.store %ptrs, %val {ttig.block_io = "row_major", ttig.block_io_stride = 32 : i64} : tensor<32x32x!tt.ptr<f16>, #dpas>
     tt.return
   }

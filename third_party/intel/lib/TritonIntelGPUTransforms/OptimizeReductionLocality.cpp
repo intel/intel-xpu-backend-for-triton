@@ -45,6 +45,10 @@ namespace {
   /// (2 in this case). After step 1, each thread will hold a single element
   /// across the reduction axis dimension, so step 2 will be cheaper.
   ///
+  /// Every reshape below is an exact row-major reshape. Each one leaves every
+  /// element in the thread and register that held it, so it costs nothing, and
+  /// its encoding is the one the reshape verifier infers.
+  ///
   /// For step 1, we first go from a DPAS layout to an equivalent blocked layout
   /// as follows:
   ///
@@ -67,64 +71,63 @@ namespace {
   ///                  |                t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   ///                  v                t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   /// ```
-  /// - Shape: [executionSize,
-  ///           repeatCount,
-  ///           repCluster[1],
+  /// - Shape: [warpsPerCTA[0],
   ///           repCluster[0],
-  ///           warpsPerCTA[1],
+  ///           repeatCount,
   ///           oldShape[1] / (executionSize * repCluster[1] * warpsPerCTA[1]),
-  ///           warpsPerCTA[0]]
+  ///           warpsPerCTA[1],
+  ///           repCluster[1],
+  ///           executionSize]
   /// - Encoding: `#ttg.blocked<{
-  ///                 sizePerThread = [1, repeatCount, repCluster[1], repCluster[0], 1, oldShape[1] / (executionSize * repCluster[1] * warpsPerCTA[1]), 1],
-  ///                 threadsPerWarp = [executionSize, 1, 1, 1, 1, 1, 1],
-  ///                 warpsPerCTA = [1, 1, 1, 1, warpsPerCTA[1], 1, warpsPerCTA[0]],
-  ///                 order = [0, 1, 2, 3, 4, 5, 6]}>`.
+  ///                 sizePerThread = [1, repCluster[0], repeatCount, oldShape[1] / (executionSize * repCluster[1] * warpsPerCTA[1]), 1, repCluster[1], 1],
+  ///                 threadsPerWarp = [1, 1, 1, 1, 1, 1, executionSize],
+  ///                 warpsPerCTA = [warpsPerCTA[0], 1, 1, 1, warpsPerCTA[1], 1, 1],
+  ///                 order = [6, 2, 5, 1, 3, 4, 0]}>`.
   ///
   /// Notes:
-  /// - The implicit [1, 0] order translates to taking elements from the
-  ///   original encoding referring to X and Y dimension alternatively when
-  ///   building the block layout.
-  /// - Dimensions 1, 3 and 6 refer to the original dimension 0
-  /// - Dimensions 0, 2, 4 and 5 refer to the original dimension 1
-  /// - Order is preserved
+  /// - The shape splits each original dimension row-major, slowest part first
+  /// - Dimensions 0, 1 and 2 refer to the original dimension 0
+  /// - Dimensions 3, 4, 5 and 6 refer to the original dimension 1
+  /// - The order lists the registers as the DPAS layout does (repeatCount,
+  ///   repCluster[1], repCluster[0], then the repetitions along dimension 1),
+  ///   and warpsPerCTA[1] before warpsPerCTA[0]
   /// - We enforce repeatCount * repCluster[0] * warpsPerCTA[0] = oldShape[0]
   /// ```
-  ///                                                                     sizePerThread[5]
+  ///                                                                     sizePerThread[3]
   ///                                       <----------------------------------------------------------------------------------
   ///                                                                     warpsPerCTA[4]
   ///                                       <------------------------------------------------------------------------------->
-  ///                                                 sizePerThread[2]
+  ///                                                 sizePerThread[5]
   ///                                       <---------------------------------->
-  ///                                        threadsPerWarp[0]
+  ///                                        threadsPerWarp[6]
   ///                                       <---------------->
   ///                  ^                  ^ t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn ^
   ///                  |                  | t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
-  ///                  | sizePerThread[1] | t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
+  ///                  | sizePerThread[2] | t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   ///                  |                  | t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   ///                  |                  v t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   ///                  |                    ..................................................................................|
-  ///                  |                    t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn | warpsPerCTA[6]
+  ///                  |                    t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn | warpsPerCTA[0]
   ///                  |                    t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
-  /// sizePerThread[3] |                    t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
+  /// sizePerThread[1] |                    t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   ///                  |                    t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   ///                  v                    t0 t1 t2 t3 ... tn t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn tn1 tn2 tn3 tn4 ... tnn |
   /// ```
-  /// So we can reduce on dimensions 2 and 4 (5 - 1 as we have already squashed
-  /// dimension 2) to get to:
+  /// So we can reduce on dimensions 5 and 3 (both held in registers) to get to:
   /// ```
   ///                                                    warpsPerCTA[3]
   ///                                       <------------------------------------->
-  ///                                        threadsPerWarp[0]
+  ///                                        threadsPerWarp[4]
   ///                                       <---------------->
   ///                  ^                  ^ t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn ^
   ///                  |                  | t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
-  ///                  | sizePerThread[1] | t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
+  ///                  | sizePerThread[2] | t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
   ///                  |                  | t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
   ///                  |                  v t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
   ///                  |                    .......................................|
-  ///                  |                    t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn | warpsPerCTA[4]
+  ///                  |                    t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn | warpsPerCTA[0]
   ///                  |                    t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
-  /// sizePerThread[2] |                    t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
+  /// sizePerThread[1] |                    t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
   ///                  |                    t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
   ///                  v                    t0 t1 t2 t3 ... tn tn1 tn2 tn3 ... tnn |
   /// ```
@@ -132,48 +135,47 @@ namespace {
   /// Now on with step 2: After reshaping and layout conversion, we can get to
   /// the actual layout optimization we wanted to achieve by a simple layout
   /// conversion to:
-  /// - Shape (unchanged): [executionSize,
-  ///                       repeatCount,
+  /// - Shape (unchanged): [warpsPerCTA[0],
   ///                       repCluster[0],
+  ///                       repeatCount,
   ///                       warpsPerCTA[1],
-  ///                       warpsPerCTA[0]]
+  ///                       executionSize]
   /// - Encoding: `#ttg.blocked<{
-  ///                 sizePerThread = [executionSize, repeatCount * repCluster[0] / executionSize, 1, 1, 1],
-  ///                 threadsPerWarp = [1, executionSize / repCluster[0], repCluster[0], 1, 1],
-  ///                 warpsPerCTA = [1, 1, 1, warpsPerCTA[1], warpsPerCTA[0]],
-  ///                 order = [0, 1, 2, 3, 4]}>`.
+  ///                 sizePerThread = [1, 1, repeatCount * repCluster[0] / executionSize, 1, executionSize],
+  ///                 threadsPerWarp = [1, repCluster[0], executionSize / repCluster[0], 1, 1],
+  ///                 warpsPerCTA = [warpsPerCTA[0], 1, 1, warpsPerCTA[1], 1],
+  ///                 order = [4, 2, 1, 3, 0]}>`.
   /// Notes:
   /// - The layout conversion performs a sub-group transpose by setting
-  ///   sizePerThread[0] to executionSize
-  /// - sizePerThread[2] = 1 as we know
+  ///   sizePerThread[4] to executionSize
+  /// - sizePerThread[1] = 1 as we know
   ///   executionSize <= repeatCount * repCluster[0] (pattern application
   ///   condition: repeatCount * repCluster[0] % executionSize == 0).
-  ///   We could say elements in dimension 2 are moved to dimension 1 to
+  ///   We could say elements in dimension 1 are moved to dimension 2 to
   ///   simplify handling.
-  /// - sizePerThread[1] value is set to keep size per thread
-  /// - Dimensions 1, 2 and 4 refer to the original dimension 0
-  /// - Dimensions 0, and 3 refer to the original dimension 1
-  /// - Order is preserved
+  /// - sizePerThread[2] value is set to keep size per thread
+  /// - Dimensions 0, 1 and 2 refer to the original dimension 0
+  /// - Dimensions 3 and 4 refer to the original dimension 1
   ///
   /// Note at this point the transpose has already taken place. We just need a
   /// reshape to be an anchor for this (see layout conversion elimination pass):
-  /// - Shape (unchanged): [executionSize,
-  ///                       repeatCount * repCluster[0],
-  ///                       warpsPerCTA[1],
-  ///                       warpsPerCTA[0]]
+  /// - Shape: [warpsPerCTA[0],
+  ///           repCluster[0] * repeatCount,
+  ///           warpsPerCTA[1],
+  ///           executionSize]
   /// - Encoding: `#ttg.blocked<{
-  ///                 sizePerThread = [executionSize, repeatCount * repCluster[0] / executionSize, 1, 1],
+  ///                 sizePerThread = [1, repeatCount * repCluster[0] / executionSize, 1, executionSize],
   ///                 threadsPerWarp = [1, executionSize, 1, 1],
-  ///                 warpsPerCTA = [1, 1, warpsPerCTA[1], warpsPerCTA[0]],
-  ///                 order = [0, 1, 2, 3]}>`.
+  ///                 warpsPerCTA = [warpsPerCTA[0], 1, warpsPerCTA[1], 1],
+  ///                 order = [3, 1, 2, 0]}>`.
   /// ```
-  ///                               warpsPerCTA[3]
+  ///                               warpsPerCTA[2]
   ///                    <------------------------------------>
   ///                     sizePerThread[3]
   ///                    <------------------>
   ///                   ^ t0 t0 t0 t0 ... t0 tn1 tn1 tn1 ... tn1 ^
   ///                   | t1 t1 t1 t1 ... t1 tn2 tn2 tn2 ... tn2 |
-  /// threadsPerWarp[0] | t2 t2 t2 t2 ... t2 tn3 tn3 tn3 ... tn3 | warpsPerCTA[2]
+  /// threadsPerWarp[1] | t2 t2 t2 t2 ... t2 tn3 tn3 tn3 ... tn3 | warpsPerCTA[0]
   ///                   | t3 t3 t3 t3 ... t3 tn4 tn4 tn4 ... tn4 |
   /// ```
   /// Notes:
@@ -181,15 +183,13 @@ namespace {
   /// - We can get shape, sizePerThread, threadsPerWarp and warpsPerCTA for
   ///   dimension 1 by multiplying such values from dimensions 1 and 2 in the
   ///   old tensor.
-  /// - Dimensions 1 and 3 refer to the original dimension 0
-  /// - Dimensions 0, and 2 refer to the original dimension 1
-  /// - Order is preserved
-  /// And on with step 3, after reducing on dimensions 0 and 1 (2 - 1 as 0 is
-  /// squashed), we'd get:
+  /// - Dimensions 0 and 1 refer to the original dimension 0
+  /// - Dimensions 2 and 3 refer to the original dimension 1
+  /// And on with step 3, after reducing on dimensions 3 and 2, we'd get:
   /// ```
   ///                   ^ t0 ^
   ///                   | t1 |
-  /// threadsPerWarp[0] | t2 | warpsPerCTA[1]
+  /// threadsPerWarp[1] | t2 | warpsPerCTA[0]
   ///                   | t3 |
   /// ```
   /// Now we can reshape to provide an anchor and go back to the original
@@ -210,10 +210,10 @@ struct DpasOperandPattern final : OpRewritePattern<ReduceOp> {
   static constexpr int preferredReductionAxis = 1;
 
   // Intermediate reductions
-  static constexpr int finalElementwiseReductionAxis = 0;
-  static constexpr int finalWarpsReductionAxis = 1;
-  static constexpr int innerElementwiseReductionAxis = 2;
-  static constexpr int outerElementwiseReductionAxis = 4;
+  static constexpr int finalElementwiseReductionAxis = 3;
+  static constexpr int finalWarpsReductionAxis = 2;
+  static constexpr int innerElementwiseReductionAxis = 5;
+  static constexpr int outerElementwiseReductionAxis = 3;
 
   LogicalResult matchAndRewrite(ReduceOp op,
                                 PatternRewriter &rewriter) const final {
@@ -320,35 +320,31 @@ private:
 
     constexpr size_t rank = 7;
     std::array<int64_t, rank> shape{
-        dpasEncoding.getExecutionSize(),
-        dpasEncoding.getRepeatCount(),
-        dpasEncoding.getRepCluster()[1],
+        dpasEncoding.getWarpsPerCTA()[0],
         dpasEncoding.getRepCluster()[0],
-        dpasEncoding.getWarpsPerCTA()[1],
+        dpasEncoding.getRepeatCount(),
         oldShape[1] /
             (dpasEncoding.getExecutionSize() * dpasEncoding.getRepCluster()[1] *
              dpasEncoding.getWarpsPerCTA()[1]),
-        dpasEncoding.getWarpsPerCTA()[0]};
+        dpasEncoding.getWarpsPerCTA()[1],
+        dpasEncoding.getRepCluster()[1],
+        dpasEncoding.getExecutionSize()};
     std::array<unsigned, rank> sizePerThread{
         1,
-        dpasEncoding.getRepeatCount(),
-        dpasEncoding.getRepCluster()[1],
         dpasEncoding.getRepCluster()[0],
-        1,
+        dpasEncoding.getRepeatCount(),
         static_cast<unsigned>(oldShape[1]) /
             (dpasEncoding.getExecutionSize() * dpasEncoding.getRepCluster()[1] *
              dpasEncoding.getWarpsPerCTA()[1]),
+        1,
+        dpasEncoding.getRepCluster()[1],
         1};
     std::array<unsigned, rank> threadsPerWarp{
-        dpasEncoding.getExecutionSize(), 1, 1, 1, 1, 1, 1};
-    std::array<unsigned, rank> warpsPerCTA{1,
-                                           1,
-                                           1,
-                                           1,
-                                           dpasEncoding.getWarpsPerCTA()[1],
-                                           1,
-                                           dpasEncoding.getWarpsPerCTA()[0]};
-    constexpr std::array<unsigned, rank> order{0, 1, 2, 3, 4, 5, 6};
+        1, 1, 1, 1, 1, 1, dpasEncoding.getExecutionSize()};
+    std::array<unsigned, rank> warpsPerCTA{
+        dpasEncoding.getWarpsPerCTA()[0], 1, 1, 1,
+        dpasEncoding.getWarpsPerCTA()[1], 1, 1};
+    constexpr std::array<unsigned, rank> order{6, 2, 5, 1, 3, 4, 0};
     CGAEncodingAttr ctaLayout =
         CGAEncodingAttr::get1CTALayout(getContext(), rank);
 
@@ -394,17 +390,18 @@ private:
 
     constexpr size_t rank = 5;
     std::array<unsigned, rank> sizePerThread{
-        dpasEncoding.getExecutionSize(),
+        1, 1,
         dpasEncoding.getRepeatCount() * dpasEncoding.getRepCluster()[0] /
             dpasEncoding.getExecutionSize(),
-        1, 1, 1};
+        1, dpasEncoding.getExecutionSize()};
     std::array<unsigned, rank> threadsPerWarp{
-        1, dpasEncoding.getExecutionSize() / dpasEncoding.getRepCluster()[0],
-        dpasEncoding.getRepCluster()[0], 1, 1};
-    std::array<unsigned, rank> warpsPerCTA{1, 1, 1,
-                                           dpasEncoding.getWarpsPerCTA()[1],
-                                           dpasEncoding.getWarpsPerCTA()[0]};
-    constexpr std::array<unsigned, rank> order{0, 1, 2, 3, 4};
+        1, dpasEncoding.getRepCluster()[0],
+        dpasEncoding.getExecutionSize() / dpasEncoding.getRepCluster()[0], 1,
+        1};
+    std::array<unsigned, rank> warpsPerCTA{dpasEncoding.getWarpsPerCTA()[0], 1,
+                                           1, dpasEncoding.getWarpsPerCTA()[1],
+                                           1};
+    constexpr std::array<unsigned, rank> order{4, 2, 1, 3, 0};
     CGAEncodingAttr ctaLayout =
         CGAEncodingAttr::get1CTALayout(getContext(), rank);
 
@@ -425,20 +422,19 @@ private:
 
     constexpr size_t rank = 4;
     std::array<int64_t, rank> shape{
-        dpasEncoding.getExecutionSize(),
-        dpasEncoding.getRepeatCount() * dpasEncoding.getRepCluster()[0],
-        dpasEncoding.getWarpsPerCTA()[1], dpasEncoding.getWarpsPerCTA()[0]};
+        dpasEncoding.getWarpsPerCTA()[0],
+        dpasEncoding.getRepCluster()[0] * dpasEncoding.getRepeatCount(),
+        dpasEncoding.getWarpsPerCTA()[1], dpasEncoding.getExecutionSize()};
     std::array<unsigned, rank> sizePerThread{
-        dpasEncoding.getExecutionSize(),
+        1,
         dpasEncoding.getRepeatCount() * dpasEncoding.getRepCluster()[0] /
             dpasEncoding.getExecutionSize(),
-        1, 1};
+        1, dpasEncoding.getExecutionSize()};
     std::array<unsigned, rank> threadsPerWarp{
         1, dpasEncoding.getExecutionSize(), 1, 1};
-    std::array<unsigned, rank> warpsPerCTA{1, 1,
-                                           dpasEncoding.getWarpsPerCTA()[1],
-                                           dpasEncoding.getWarpsPerCTA()[0]};
-    constexpr std::array<unsigned, rank> order{0, 1, 2, 3};
+    std::array<unsigned, rank> warpsPerCTA{dpasEncoding.getWarpsPerCTA()[0], 1,
+                                           dpasEncoding.getWarpsPerCTA()[1], 1};
+    constexpr std::array<unsigned, rank> order{3, 1, 2, 0};
     CGAEncodingAttr ctaLayout =
         CGAEncodingAttr::get1CTALayout(getContext(), rank);
 

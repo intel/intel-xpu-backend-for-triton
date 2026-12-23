@@ -17,13 +17,15 @@
 #include "intel/include/Analysis/StrideInfo.h"
 #include "intel/include/Dialect/TritonGEN/IR/TritonGENDialect.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
+#include "intel/include/Dialect/TritonIntelGPU/Transforms/BlockIOUtils.h"
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/GPUToTritonGEN/GPUToTritonGENPass.h"
 #include "intel/include/TritonGENToLLVM/TritonGENToLLVMPass.h"
 
 #include "intel/include/Analysis/Allocation.h"
 #include "intel/include/Analysis/Membar.h"
-#include "intel/include/Analysis/MembarAnalysis.h"
+#include "triton/Analysis/BufferRegion.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -114,9 +116,15 @@ struct ConvertTritonGPUToLLVM
     // Allocate shared memory and set barrier
     ModuleAllocation allocation(
         mod, ::mlir::triton::intel::allocationAnalysisScratchSizeFn);
-    mlir::triton::intel::ModuleMembarAnalysis(allocation,
-                                              ::mlir::intel::membarFilter)
-        .run();
+    auto solver = createDataFlowSolver();
+    auto *regions = solver->load<triton::BufferRegionAnalysis>(
+        triton::BufferRegionAnalysis::Mode::AllMemory, &allocation);
+    if (failed(solver->initializeAndRun(mod))) {
+      mod.emitError("failed to analyze shared memory buffer regions");
+      return signalPassFailure();
+    }
+    if (failed(::mlir::intel::placeBarriers(allocation, *regions)))
+      return signalPassFailure();
 
     // A gpu-scope release does not evict L1 lines that a store wrote back on
     // request, because IGC derives the evict from the default store policy
@@ -148,6 +156,17 @@ struct ConvertTritonGPUToLLVM
            })
             .wasInterrupted())
       mod->removeAttr(l1WriteBackAttr);
+
+    // Unlike loads, whose block I/O eligibility is decided by earlier
+    // transforms, descriptor stores select the block I/O path during LLVM
+    // conversion. Analyze their descriptor definitions separately so the
+    // lowering only consumes the proof. Run before function conversion, which
+    // can obscure argument divisibility information needed for that proof.
+    auto packedAlignment = [&] {
+      mlir::triton::intel::ModuleAxisInfoAnalysis axisInfo(mod);
+      return mlir::triton::gpu::intel::PackedDescriptorStoreAlignmentAnalysis(
+          mod, axisInfo);
+    }();
 
     // Lower functions
     {
@@ -188,14 +207,29 @@ struct ConvertTritonGPUToLLVM
 
     RewritePatternSet patterns(context);
     int benefit = patternBenefitPrioritizeOverLLVMConversions;
-    pipelineManager.populateConversionPatterns(patterns, axisInfoAnalysis,
-                                               strideAnalysis, typeConverter,
-                                               *targetInfo, benefit);
+    pipelineManager.populateConversionPatterns(
+        patterns, axisInfoAnalysis, strideAnalysis, packedAlignment,
+        typeConverter, *targetInfo, benefit);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns))))
       return signalPassFailure();
 
     fixUpLoopAnnotation(mod);
+
+    // `tl.assume` facts are consumed by the Triton passes, e.g. TTIR
+    // `SimplifySignedArithmetic` uses `tl.assume(pid_n >= 0)` to turn a signed
+    // remainder into an unsigned one. They are of no further use here, and once
+    // they reach LLVM they let O3 fold the epilogue mask `idx_n < N` of the
+    // Inductor bmm template into `icmp eq i32 %pid_n, 0`. That collapses the
+    // kernel into a single basic block, which IGC on Xe2 schedules incorrectly
+    // (the kernel hangs, issue #9084).
+    //
+    // This runs for every target: keeping the assumes in LLVM has no known
+    // performance benefit, and their use in the Triton passes is not affected.
+    //
+    // FIXME: workaround for an IGC (Xe2 SWSB) scheduling bug, see #9084. Remove
+    // once IGC is fixed.
+    mod.walk([](LLVM::AssumeOp assumeOp) { assumeOp.erase(); });
 
     mod.walk([&](LLVM::LLVMFuncOp funcOp) {
       for (unsigned i = 0; i < funcOp.getNumArguments(); ++i) {

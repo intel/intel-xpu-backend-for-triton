@@ -1,10 +1,13 @@
 // RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s
+// RUN: sed 's/ttig.2d_block_io_base_alignment = 64/ttig.2d_block_io_base_alignment = 4/g' %s | triton-opt -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm | FileCheck %s --check-prefix=NO-COMPENSATION
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.2d_block_io_base_alignment = 64 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: llvm.func spir_kernelcc @i8_d64_ptr_store_base_plus_4
   // CHECK-NOT: triton_gen.2Dblockstore
   // CHECK: llvm.return
+  // NO-COMPENSATION-LABEL: llvm.func spir_kernelcc @i8_d64_ptr_store_base_plus_4
+  // NO-COMPENSATION: triton_gen.2Dblockstore {{.*}} {elem_size_in_bits = 64
   tt.func public @i8_d64_ptr_store_base_plus_4(%dst: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
     %val = arith.constant dense<1> : tensor<32x32xi8, #blocked>
     %cst = arith.constant dense<64> : tensor<32x1xi32, #blocked>
@@ -26,6 +29,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
   // CHECK-LABEL: llvm.func spir_kernelcc @i8_d64_ptr_store_base_plus_8
   // CHECK: triton_gen.2Dblockstore {{.*}} {elem_size_in_bits = 64
+  // NO-COMPENSATION-LABEL: llvm.func spir_kernelcc @i8_d64_ptr_store_base_plus_8
+  // NO-COMPENSATION: triton_gen.2Dblockstore {{.*}} {elem_size_in_bits = 64
   tt.func public @i8_d64_ptr_store_base_plus_8(%dst: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
     %val = arith.constant dense<1> : tensor<32x32xi8, #blocked>
     %cst = arith.constant dense<64> : tensor<32x1xi32, #blocked>
@@ -52,6 +57,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.2d_block_io_base_alignment = 64 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: llvm.func spir_kernelcc @i8_d32_ptr_store_base_plus_4
   // CHECK: triton_gen.2Dblockstore {{.*}} {elem_size_in_bits = 32
+  // NO-COMPENSATION-LABEL: llvm.func spir_kernelcc @i8_d32_ptr_store_base_plus_4
+  // NO-COMPENSATION: triton_gen.2Dblockstore {{.*}} {elem_size_in_bits = 32
   tt.func public @i8_d32_ptr_store_base_plus_4(%dst: !tt.ptr<i8> {tt.divisibility = 16 : i32}) {
     %val = arith.constant dense<1> : tensor<32x16xi8, #blocked>
     %cst = arith.constant dense<64> : tensor<32x1xi32, #blocked>

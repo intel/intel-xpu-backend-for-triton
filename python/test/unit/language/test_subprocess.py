@@ -6,11 +6,9 @@ import numpy as np
 import print_helper
 
 import triton
-from triton._internal_testing import is_interpreter
+from triton._internal_testing import is_interpreter, xpu_properties
 
 import pytest
-
-import triton.runtime as tr
 
 torch_types = ["int8", "uint8", "int16", "int32", "long", "float16", "float32", "float64"]
 FP32_HEX_CANONICAL = (
@@ -58,7 +56,7 @@ def _hex_float_values(output: bytes) -> Counter:
                                                       ("device_print", "bool"),
                                                   ])
 def test_print(func_type: str, data_type: str, device: str, capfd):
-    if device == "xpu" and data_type == "float64" and not tr.driver.active.get_current_target().arch['has_fp64']:
+    if device == "xpu" and data_type == "float64" and not xpu_properties()['has_fp64']:
         pytest.xfail("float64 not supported on current xpu hardware")
     print_helper.test_print(func_type, data_type, device)
     output = capfd.readouterr()

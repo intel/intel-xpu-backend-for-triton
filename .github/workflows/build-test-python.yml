@@ -29,7 +29,7 @@ on:
         type: string
         default: "Build and test"
       enable_unskip:
-        description: Ignore pytest.skip
+        description: Ignore pytest.skip, skip and xfail lists, pytest and lit errors
         type: boolean
         default: false
       use_pyenv_python:

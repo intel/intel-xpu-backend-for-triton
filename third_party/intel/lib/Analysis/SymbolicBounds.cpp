@@ -653,9 +653,10 @@ static Operation *numberingScope(Operation *root) {
 SymbolicBoundsProver::SymbolicBoundsProver(const DataFlowSolver &solver,
                                            DominanceInfo &domInfo,
                                            Operation *root,
-                                           ScalarHandling scalars)
+                                           ScalarHandling scalars,
+                                           WrapHandling wraps)
     : solver(solver), domInfo(domInfo), root(root), scalars(scalars),
-      scope(numberingScope(root)) {
+      wraps(wraps), scope(numberingScope(root)) {
   // Number every value in pre-order, from 1, so the symbol sort is total over
   // distinct values and reproducible across processes: a block's arguments as
   // the walk enters it, then each operation's results in result order. 0 is
@@ -936,7 +937,16 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
         obligations.push_back({Obligation::NonNegative, def, in, 0});
         return in;
       })
-      .Case<arith::DivSIOp>([&](auto op) {
+      .Case<arith::DivSIOp, arith::DivUIOp>([&](auto op) {
+        constexpr bool isUnsigned =
+            std::is_same_v<decltype(op), arith::DivUIOp>;
+        // Read as a divsi, a divui needs its dividend non-negative as signed:
+        // for `(K + 63) / 64` that is `K + 63` not wrapping, while as an opaque
+        // leaf its range is >= 1 for any positive K. Only a prover that assumes
+        // no signed wrap - as SimplifySignedArithmetic does when it makes such
+        // a divui - gains from the divsi form; a checking one keeps the leaf.
+        if (isUnsigned && wraps == WrapHandling::Check)
+          return giveUp();
         std::optional<int64_t> c = getFoldedConstant(op.getRhs());
         if (!c || *c <= 0)
           return giveUp(); // non-positive or non-constant divisor
@@ -966,16 +976,23 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
         if (info.dividend.overflowed())
           return giveUp();
         info.dividendObligations.assign(divObls.begin(), divObls.end());
+        AffineForm num = info.dividend;
         if (info.isCdiv) {
           // The `X + c - 1` addition is not traversed - the facts are stated
           // about X - so its wrap obligation would otherwise be lost, yet
           // using those facts depends on it.
-          AffineForm num = info.dividend.add(AffineForm::constant(*c - 1));
+          num = info.dividend.add(AffineForm::constant(*c - 1));
           if (num.overflowed())
             return giveUp();
           info.dividendObligations.push_back({Obligation::Wrap,
                                               dividend.getDefiningOp(), num,
                                               bitWidth(dividend.getType())});
+        }
+        if constexpr (isUnsigned) {
+          // Equal to divsi exactly when the dividend is non-negative.
+          obligations.append(info.dividendObligations.begin(),
+                             info.dividendObligations.end());
+          obligations.push_back({Obligation::NonNegative, def, num, 0});
         }
         // A dividend cut off by the depth cap is opaque, and the entry would
         // outlive this query: a later, shallower one would then use it.
@@ -983,7 +1000,12 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
           quotientInfo[{q, varyingLoopKey(dividend)}] = std::move(info);
         return AffineForm::symbol(q);
       })
-      .Case<arith::RemSIOp>([&](auto op) {
+      .Case<arith::RemSIOp, arith::RemUIOp>([&](auto op) {
+        constexpr bool isUnsigned =
+            std::is_same_v<decltype(op), arith::RemUIOp>;
+        // An opaque leaf for a checking prover, as for divui.
+        if (isUnsigned && wraps == WrapHandling::Check)
+          return giveUp();
         std::optional<int64_t> c = getFoldedConstant(op.getRhs());
         if (!c || *c <= 0)
           return giveUp();
@@ -996,6 +1018,10 @@ AffineForm SymbolicBoundsProver::normalizeUncached(
             normalizeImpl(dividend, ctx, obligations, placement, depth + 1);
         if (x.overflowed())
           return giveUp();
+        if constexpr (isUnsigned) {
+          // Equal to remsi exactly when the dividend is non-negative.
+          obligations.push_back({Obligation::NonNegative, def, x, 0});
+        }
         Symbol q = symbolFor(SymbolKind::Quotient, dividend, *c, placement);
         // Not stored when cut off by the depth cap, as for divsi.
         if (!exhausted && !quotientInfo.count({q, varyingLoopKey(dividend)})) {
@@ -1737,6 +1763,14 @@ bool SymbolicBoundsProver::isLoopIvPlusSmallConstant(arith::AddIOp add,
 
 bool SymbolicBoundsProver::dischargeTier1(const Obligation &o, QueryContext ctx,
                                           CandidateSet &cs) {
+  // The exception is an iter_arg's `IV + c` (owned by its loop), which is not
+  // an addition the program performs. In a signed loop it can only leave its
+  // range if the yield's addi wraps.
+  if (o.kind == Obligation::Wrap && wraps == WrapHandling::AssumeNoSignedWrap) {
+    auto loop = dyn_cast_or_null<scf::ForOp>(o.op);
+    if (!loop || !loop.getUnsignedCmp())
+      return true;
+  }
   Bounds b = bound(o.expr, ctx, cs);
   mergePreconditions(cs, b);
   if (b.exhausted) {

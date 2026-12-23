@@ -12,6 +12,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
+#include "triton/Tools/LinearLayout.h"
 
 #include "intel/include/Dialect/TritonIntelGPU/IR/Attributes.h"
 
@@ -19,7 +20,13 @@ namespace mlir {
 class ConversionPatternRewriter;
 }
 
+namespace mlir::triton {
+class DescriptorLoadOp;
+}
+
 namespace mlir::triton::gpu::intel {
+
+class RegisterPressureAnalysis;
 
 // If the given type is a pointer of tensors, return the pointee type.
 // Otherwise, attempt to cast the given type to a ranked tensor and return the
@@ -83,7 +90,8 @@ std::optional<DotOperandEncodingAttr>
 getDotEncoding(RankedTensorType tensorType);
 
 // Get backward slice of tensor values starting from the root node along with
-// encoding propagation.
+// encoding propagation. The traversal stops at an operand for which
+// `getExistingConversion` returns an existing converted value.
 LogicalResult getConvertBackwardSlice(
     OpOperand &root, SetVector<Value> &slice, Attribute rootEncoding,
     DenseMap<Value, Attribute> &layout,
@@ -148,6 +156,22 @@ calculateDPASRepetitions(ArrayRef<int64_t> shape, DpasEncodingAttr::OpIdx opIdx,
 // writes are ignored: prefetches declare them only to survive CSE/DCE. Shared
 // memory writes are ignored if `ignoreSharedMemory`.
 bool mayWriteMemory(Operation *op, bool ignoreSharedMemory = false);
+
+/// The operation ReduceVariableLiveness's in-loop sink moves \p loadOp before,
+/// or null when that pass keeps \p loadOp in place, as it decides from
+/// \p analysis (defined in ReduceVariableLiveness.cpp).
+Operation *getInLoopSinkTarget(triton::DescriptorLoadOp loadOp,
+                               const RegisterPressureAnalysis &analysis,
+                               unsigned perLaneGRFBudget);
+
+// The layout of the packed mxfp4 B operand of a bf16 or fp16 x mxfp4
+// tt.dot_scaled emulated with DPAS of the 16-bit type: that of the 16-bit B
+// operand \p dotEnc of the unpacked shape, whose two values of a byte
+// (consecutive along K) are consecutive registers of a lane, with that register
+// bit divided out. \p packedShape: the shape of the packed operand, [K / 2, N].
+std::optional<LinearLayout>
+getEmulatedMixedFp4OperandLayout(ArrayRef<int64_t> packedShape,
+                                 DotOperandEncodingAttr dotEnc);
 
 } // namespace mlir::triton::gpu::intel
 

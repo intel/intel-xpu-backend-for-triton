@@ -61,7 +61,8 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
-          rm -rf /c/gh*
+          # /c/pytorch: the PyTorch tree of the flow before setup-pytorch, unused now
+          rm -rf /c/gh* /c/pytorch
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -136,8 +137,15 @@ jobs:
     runs-on:
       - windows
       - ${{ inputs.runner_label }}
-    # Building PyTorch can take up to 4 hours on certain machines, increasing the timeout to 8 hours.
-    timeout-minutes: 720
+    timeout-minutes: 900
+    env:
+      # Warmup and the real run must both use native code generation: it is part of the compile cache key.
+      TRITON_XPU_GEN_NATIVE_CODE: 1
+      # Part of the cache key. test-triton.sh sets it for the intel, language, scaled_dot and tutorials runs but not
+      # for gluon and triton_kernels, so for them this job-level value is what makes the warmup keys match.
+      TRITON_DISABLE_LINE_INFO: 1
+      # `fresh_knobs` drops TRITON_XPU_GEN_NATIVE_CODE; the plugin restores it for warmed tests, as on Linux.
+      PYTEST_ADDOPTS: "-p triton._compile_warmup"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -150,7 +158,8 @@ jobs:
       - name: Clean up old workspaces
         shell: bash
         run: |
-          rm -rf /c/gh*
+          # /c/pytorch: the PyTorch tree of the flow before setup-pytorch, unused now
+          rm -rf /c/gh* /c/pytorch
 
       # Copy workspace to a temporary location with a shorter name.
       - name: Copy workspace
@@ -161,23 +170,10 @@ jobs:
         run:
           python -m venv .venv
 
-      - name: Install PyTorch (source)
-        run: |
-          .venv\Scripts\activate.ps1
-          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-          # Required to build on Windows
-          $env:CMAKE_SHARED_LINKER_FLAGS = "/FORCE:MULTIPLE"
-          $env:CMAKE_MODULE_LINKER_FLAGS = "/FORCE:MULTIPLE"
-          $env:CMAKE_EXE_LINKER_FLAGS = "/FORCE:MULTIPLE"
-          $env:TORCH_XPU_ARCH_LIST = "bmg,dg2,arl-h,mtl-h"
-          bash -c "PYTORCH_PROJ=/c/pytorch ./scripts/install-pytorch.sh --source --check-wheel"
-
-      - name: PyTorch version
-        run: |
-          .venv\Scripts\activate.ps1
-          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
-          python -c 'import torch; print(torch.__version__)' | Tee-Object -Variable PYTORCH_VERSION
-          echo "PYTORCH_VERSION=$PYTORCH_VERSION" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Setup PyTorch
+        uses: ./.github/actions/setup-pytorch
+        with:
+          workspace: /c/gh${{ github.run_id }}
 
       - name: Identify GPU
         timeout-minutes: 1
@@ -249,6 +245,39 @@ jobs:
           pip install -r scripts\requirements-test.txt
           pip uninstall pytest_forked -y
 
+      # Same suites, directories and filters as the real runs in scripts/test-triton.sh, so the cache keys match.
+      # Keep the two in sync: a filter changed only there brings back the slow path without any error.
+      - name: Warm compile cache
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          .venv\Scripts\activate.ps1
+          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          $ws = "${{ env.NEW_WORKSPACE }}".Replace('\', '/')
+          $sl = "$ws/scripts/skiplist/${{ inputs.skip_list }}"
+          $workers = [int][math]::Floor([int]$env:NUMBER_OF_PROCESSORS * 0.6)
+          $global:failed = @()
+          function Warm($dir, $name, $targets) {
+            $skip = @()
+            if (Test-Path "$sl/$name.txt") { $skip += "--skip-from-file=$sl/$name.txt" }
+            if (Test-Path "$sl/$name.xfail.txt") { $skip += "--xfail-norun-from-file=$sl/$name.xfail.txt" }
+            if ($skip) { $skip += "--select-fail-on-missing" }
+            Push-Location "$ws/$dir"
+            pytest -p triton._compile_warmup -s --tb=line --warmup-only --warmup-workers $workers --device xpu @skip @targets
+            if ($LASTEXITCODE) { $global:failed += $name }
+            Pop-Location
+          }
+          Warm python/test/unit intel @('intel/')
+          Warm python/test/regression regression @('.', '--ignore=test_performance.py')
+          Warm python/test/unit language @('language/', '--ignore=language/test_line_info.py', '--ignore=language/test_matmul.py', '--ignore=language/test_subprocess.py', '--ignore=language/test_warp_specialization.py', '-k', 'not test_mxfp and not test_scaled_dot')
+          Warm python/test/unit matmul @('language/test_matmul.py', '-k', 'not test_mxfp or test_mxfp8_mxfp4_matmul')
+          Warm python/test/unit scaled_dot @('language/test_core.py', '-k', 'test_scaled_dot')
+          Warm python/test/gluon gluon @('.')
+          Warm python/triton_kernels triton_kernels @('tests', '-k', 'not test_mxfp')
+          Warm python/test/tutorials tutorials @('test_tutorials.py', '--tutorial06-mode', 'fa_only')
+          # continue-on-error keeps the job going, but the step must not look green when a warmup failed.
+          if ($global:failed) { Write-Host "::error::Warmup failed for: $($global:failed -join ', ')"; exit 1 }
+
       - name: Run core tests
         if: ${{ !cancelled() }}
         run: |
@@ -288,8 +317,21 @@ jobs:
           Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
           # Disable interactive plot window
           $env:MPLBACKEND = "Agg"
+          # Compile the configs of @triton.autotune kernels in parallel before benchmarking them
+          $env:TRITON_AUTOTUNE_WARMUP_WORKERS = [int][math]::Floor([int]$env:NUMBER_OF_PROCESSORS * 0.6)
           cd ${{ env.NEW_WORKSPACE }}
-          ${{ env.TRITON_TEST_CMD }} --tutorial
+          ${{ env.TRITON_TEST_CMD }} --tutorial --tutorial06-run-mode skip
+
+      # Flash Attention (tutorial 06) runs on its own, without the autotune worker pool, as on Linux.
+      - name: Run Flash Attention tutorials
+        if: ${{ !cancelled() }}
+        run: |
+          .venv\Scripts\activate.ps1
+          Invoke-BatchFile "C:\Program Files (x86)\Intel\oneAPI\setvars.bat"
+          # Disable interactive plot window
+          $env:MPLBACKEND = "Agg"
+          cd ${{ env.NEW_WORKSPACE }}
+          ${{ env.TRITON_TEST_CMD }} --tutorial06-run-mode fa_only
 
       - name: Run instrumentation tests
         if: ${{ !cancelled() }}
@@ -330,19 +372,13 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: true
           path: |
-            ${{ env.NEW_WORKSPACE }}\reports\*\*.csv
+            ${{ env.NEW_WORKSPACE }}\reports\**\*.csv
             ${{ env.NEW_WORKSPACE }}\reports\.env
 
       - name: Clean up workspace
         if: ${{ always() }}
         run: |
           Remove-Item -LiteralPath ${{ env.NEW_WORKSPACE }} -Force -Recurse -ErrorAction Ignore
-
-      - name: Clear previous PyTorch build
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          rm -rf /c/pytorch/build
 
       - name: Clean up temporary files
         if: ${{ always() }}

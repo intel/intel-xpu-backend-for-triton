@@ -160,18 +160,6 @@ def TritonAMDGPUCanonicalizePointers : Pass<"tritonamdgpu-canonicalize-pointers"
   ];
 }
 
-def TritonAMDGPUMoveUpPrologueLoads
-    : Pass<"tritonamdgpu-move-up-prologue-loads", "mlir::triton::FuncOp"> {
-  let summary = "Move up global loads in prologue for better GEMM performance";
-
-  let description =
-      "This pass moves global load ops early to prefetch in the prologue. "
-      "This may increase register pressure but it enables issuing global loads "
-      "early.";
-
-  let dependentDialects = [];
-}
-
 def TritonAMDGPUConvertToBufferOps : Pass<"tritonamdgpu-convert-buffer-ops", "mlir::ModuleOp"> {
   let summary = "Convert memory operations to buffer operations";
 
@@ -305,12 +293,11 @@ def TritonAMDGPUUpdateAsyncWaitCount: Pass<"tritonamdgpu-update-async-wait-count
     token dependencies or outstanding operation counts. On asyncmark targets,
     preserve ordinary commit-group counts for LLVM lowering.
 
-    Annotate waits with amdg.completion_scope for AMD Membar. Targets without
-    async stores use Shared directly. Otherwise, track pending async global
-    writes separately for ordinary and TDM queues through control flow. Full
-    hardware waits clear their queue's state after classifying the wait;
-    partial waits retain it. Unknown producers and unsupported control flow
-    retain All scope.
+    Set may_complete_global_writes on each wait for Membar. On targets with
+    async stores, track pending global writes separately for ordinary and TDM
+    queues through control flow. Full waits clear their queue's state after
+    classification. Partial waits retain it. Unknown producers and unsupported
+    control flow may have pending global writes.
   }];
 
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
@@ -361,6 +348,21 @@ def TritonAMDGPUOptimizeDescriptorEncoding
                            "mlir::triton::TritonDialect"];
 }
 
+def TritonAMDGPUExpandTDMReduce : Pass<"tritonamdgpu-expand-tdm-reduce", "mlir::ModuleOp"> {
+  let constructor = "mlir::createTritonAMDGPUExpandTDMReduce()";
+  let summary = "Expand CDNA5 descriptor reductions into global reductions";
+  let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::arith::ArithDialect"];
+}
+
+def TritonAMDGPULowerGlobalReduce : Pass<"tritonamdgpu-lower-global-reduce", "mlir::ModuleOp"> {
+  let constructor = "mlir::createTritonAMDGPULowerGlobalReduce()";
+  let summary = "Lower global reductions to ordered atomics";
+  let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
+}
+
 def TritonAMDGPUConvertToTensorOps : Pass<"tritonamdgpu-convert-tensor-ops", "mlir::ModuleOp"> {
   let summary = "Lower descriptor load/store to TDM load/stores";
 
@@ -393,6 +395,25 @@ def TritonAMDGPUFpSanitizer : Pass<"tritonamdgpu-fp-sanitizer", "mlir::ModuleOp"
     Extends the main FP sanitizer with patterns for AMD-specific ops.
   }];
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
+}
+
+def TritonAMDGPUGSanInstrument : Pass<"tritonamdgpu-gsan-instrument", "mlir::ModuleOp"> {
+  let summary = "Reject AMD operations that the global sanitizer (GSan) cannot check";
+  let description = [{
+    GSan instruments `tt.load`, `tt.store`, and the `tt.atomic_*` operations
+    (in the shared GSan pass).
+    Any other operation that reads or writes global memory (such as AMD
+    buffer ops, async copies, TDM copies, or `tt.descriptor_load`) would
+    silently escape race checking, so it is an error.
+    Warp specialization, explicit warp pipelining, and local named,
+    completion, conditional, and cluster barriers are not supported yet, so
+    they are errors too.
+    The HIP backend options reject unsupported targets and `num_ctas` values
+    before this pass runs.
+    Operations with unspecified memory effects (non-pure inline assembly or
+    external calls) get a warning, since their accesses are not checked.
+  }];
+  let dependentDialects = ["mlir::triton::instrument::TritonInstrumentDialect"];
 }
 
 #endif

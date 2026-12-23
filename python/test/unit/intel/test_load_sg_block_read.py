@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from triton._internal_testing import is_xpu
 
+from .sg_block_io import supports_sg_block_io
+
 pytestmark = pytest.mark.skipif(not is_xpu(), reason="Sub-group block reads are specific to the XPU backend")
 
 DISABLE_ENV = "TRITON_INTEL_DISABLE_DESCRIPTOR_SG_BLOCK_READ"
@@ -46,11 +48,15 @@ def _block_reads(k):
 @pytest.mark.parametrize("N, warp_size", [(128, 32), (64, 16)])
 def test_row_copy(N, warp_size, monkeypatch, tmp_path, device):
     k, out, ref = _row_copy(N, warp_size, monkeypatch, tmp_path, device)
-    assert _block_reads(k) > 0
+    assert (_block_reads(k) > 0) == supports_sg_block_io(warp_size)
     torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
-def test_disabled(monkeypatch, tmp_path, device):
-    k, out, ref = _row_copy(128, 32, monkeypatch, tmp_path, device, disable=True)
-    assert _block_reads(k) == 0
-    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+@pytest.mark.parametrize("N, warp_size", [(128, 32), (64, 16)])
+def test_disabled(N, warp_size, monkeypatch, tmp_path, device):
+    k_on, out_on, ref = _row_copy(N, warp_size, monkeypatch, tmp_path, device)
+    k_off, out_off, ref_off = _row_copy(N, warp_size, monkeypatch, tmp_path, device, disable=True)
+    assert (_block_reads(k_on) > 0) == supports_sg_block_io(warp_size)
+    assert _block_reads(k_off) == 0
+    torch.testing.assert_close(out_on, ref, rtol=0, atol=0)
+    torch.testing.assert_close(out_off, ref_off, rtol=0, atol=0)

@@ -12,7 +12,8 @@
 //
 // An scf.for iteration argument advanced by a loop-invariant amount,
 // `x = init; x += c`, is divisible when both `init` and `c` are, in a nested
-// loop too (#8060).
+// loop too (#8060). So is an induction variable when its lower bound and step
+// are, nested or not (#8993).
 
 #include "intel/include/Dialect/TritonIntelGPU/Transforms/Utility.h"
 #include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
@@ -138,8 +139,8 @@ TEST_F(IsDivisibleTest, LoopCarriedAddRequiresInitAndIncrement) {
 }
 
 TEST_F(IsDivisibleTest, LoopCarriedAddInNestedLoop) {
-  // A K loop in a persistent or stream-K tile loop. The nested-loop refusal
-  // applies to the inner induction variable, not to its iteration arguments.
+  // A K loop in a persistent or stream-K tile loop: its iteration argument and
+  // its induction variable (0 step 32) are both divisible.
   auto outer =
       scf::ForOp::create(builder, UnknownLoc::get(&ctx), constant(0, 32),
                          constant(128, 32), constant(64, 32));
@@ -147,7 +148,29 @@ TEST_F(IsDivisibleTest, LoopCarriedAddInNestedLoop) {
   BlockArgument x = iterArgAdvancedBy(constant(0, 32), constant(32, 32));
   EXPECT_TRUE(isDivisible(x, 16));
   auto inner = cast<scf::ForOp>(x.getOwner()->getParentOp());
-  EXPECT_FALSE(isDivisible(inner.getInductionVar(), 16));
+  EXPECT_TRUE(isDivisible(inner.getInductionVar(), 16));
+  EXPECT_FALSE(isDivisible(inner.getInductionVar(), 64));
+}
+
+TEST_F(IsDivisibleTest, NestedInductionVariableChecksEnclosingLoop) {
+  // The induction variable of
+  //   scf.for %i = 0 to 128 step outerStep {
+  //     scf.for %k = %i to 128 step 32 {}
+  //   }
+  auto innerIV = [&](int64_t outerStep) -> Value {
+    OpBuilder::InsertionGuard guard(builder);
+    auto outer =
+        scf::ForOp::create(builder, UnknownLoc::get(&ctx), constant(0, 32),
+                           constant(128, 32), constant(outerStep, 32));
+    builder.setInsertionPointToStart(outer.getBody());
+    auto inner = scf::ForOp::create(builder, UnknownLoc::get(&ctx),
+                                    outer.getInductionVar(), constant(128, 32),
+                                    constant(32, 32));
+    return inner.getInductionVar();
+  };
+  EXPECT_TRUE(isDivisible(innerIV(64), 16));
+  // %i is odd on every other outer iteration, and %k starts at it.
+  EXPECT_FALSE(isDivisible(innerIV(3), 16));
 }
 
 // getScatterBlockWriteRuns (#8868): one fixture per rule of its contract.

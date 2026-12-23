@@ -22,9 +22,15 @@ std::optional<SubGroupReinterpretPackInfo>
 getSubGroupReinterpretPackInfo(MLIRContext *ctx,
                                const LinearLayout &conversion);
 
+/// Return whether the module enclosing `op` (or `op` itself, if it is a module)
+/// is compiled for an LTS driver.
+bool isLTS(Operation *op);
 /// Return whether the layout conversion from `srcTy` to `dstTy` can be
-/// performed as a sub-group shuffle.
-bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy);
+/// performed as a sub-group shuffle. `targetsLTS` is whether the module targets
+/// an LTS driver (see `isLTS`); every caller of one conversion must pass the
+/// same value, so that allocation, cost model and lowering agree.
+bool cvtIsSubGroupShuffle(RankedTensorType srcTy, RankedTensorType dstTy,
+                          bool targetsLTS);
 /// Return whether the layout conversion from `srcTy` to `dstTy` can be
 /// performed as a sub-group transpose through local memory.
 bool cvtIsSubGroupTranspose(RankedTensorType srcTy, RankedTensorType dstTy);
@@ -34,13 +40,27 @@ bool cvtIsSubGroupReinterpret(ConvertLayoutOp op);
 /// Return whether `type` is a valid element type for a fast sub-group
 /// transpose.
 bool isValidElementTypeForSubGroupTranspose(Type type);
+/// Alignment in bytes of every row of the local-memory matrix a sub-group
+/// transpose goes through. The lowering's block writes and per-lane row loads
+/// rely on it.
+constexpr unsigned subGroupTransposeRowAlignment = 16;
 /// Return the number of elements per row of the local-memory matrix a sub-group
 /// transpose goes through, for a sub-group of `threadsPerWarp` work-items and
-/// `bytesPerElement`-byte elements. Rows hold one element per work-item plus
-/// padding; the padding keeps lanes reading a column on different banks and,
-/// for elements narrower than a dword, keeps every row dword-aligned.
+/// `bytesPerElement`-byte elements. Rows hold one element per work-item,
+/// padded only if needed to keep every row `subGroupTransposeRowAlignment`-byte
+/// aligned.
 unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
                                        unsigned bytesPerElement);
+
+/// Return the width in bytes of one GRF register on the device, read from
+/// `mod`'s `ttig.grf_register_size` attribute (stamped from the backend's
+/// `properties['grf_register_size']`), or 32 if the attribute is missing or
+/// invalid (e.g. a hand-written test module that never went through
+/// TritonAnnotateModule).
+unsigned getGRFRegisterSizeBytes(ModuleOp mod);
+/// Return whether sub-group block reads and writes can be emitted for `mod`.
+/// IGC rejects them in SIMD32 unless the GRF register is 64 bytes wide.
+bool supportsSubGroupBlockIO(ModuleOp mod);
 
 // The following four queries used to live on core's `ReduceOpHelper`, but the
 // Intel backend is their only consumer: core's own reduction lowering computes

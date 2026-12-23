@@ -23,3 +23,15 @@ tests/distributed/test_dcp_a2a.py::TestPackedA2AKernels::test_pack_unpack_combin
 tests/distributed/test_dcp_a2a.py::TestPackedA2AKernels::test_pack_unpack_combine_matches_reference[False-True-float16]
 tests/distributed/test_dcp_a2a.py::TestPackedA2AKernels::test_pack_unpack_combine_matches_reference[True-True-bfloat16]
 tests/distributed/test_dcp_a2a.py::TestPackedA2AKernels::test_pack_unpack_combine_matches_reference[True-True-float16]
+
+# BMG decode attention failures on IGC 2.42.6.
+# https://github.com/intel/intel-xpu-backend-for-triton/actions/runs/50230498088/job/154935351917
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[1-16384-128-576-8-32-1027-3]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[1-16384-128-576-8-32-1027-5]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[1-16384-128-576-8-32-1025-3]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[1-16384-128-576-8-32-1025-5]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[16-16384-128-576-8-32-1027-3]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[16-16384-128-576-8-32-1027-5]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[16-16384-128-576-8-32-1025-3]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention[16-16384-128-576-8-32-1025-5]
+tests/kernels/attention/test_triton_decode_attention.py::test_decode_attention_fp8[1-16384-128-576-8-32-1025-3]

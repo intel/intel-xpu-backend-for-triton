@@ -80,12 +80,6 @@ static void initializeDevicesIfNeeded() {
     }
   }
 
-  if (!has_opencl && !has_ocloc_in_path()) {
-    throw std::runtime_error(
-        "OpenCL backend not found and ocloc is not in PATH. At least one of "
-        "these is required for extension checking.");
-  }
-
   // Get all GPU devices and organize them by platform/backend
   // Only consider OpenCL and Level Zero (ext_oneapi) platforms
   for (const auto &platform : sycl::platform::get_platforms()) {
@@ -97,6 +91,10 @@ static void initializeDevicesIfNeeded() {
     }
     auto devices = platform.get_devices(sycl::info::device_type::gpu);
     for (const auto &device : devices) {
+      // Reading `device_id` throws on a GPU without it (e.g. a non-Intel
+      // OpenCL device); skip it so the other GPUs stay queryable.
+      if (!device.has(sycl::aspect::ext_intel_device_id))
+        continue;
       int device_id =
           device.get_info<sycl::ext::intel::info::device::device_id>();
       // Organize devices by backend
@@ -134,6 +132,12 @@ extern "C" EXPORT_FUNC PyObject *check_extension(int device_id,
       Py_RETURN_NONE;
     }
 
+    // Without OpenCL the Level Zero query below needs `ocloc` in PATH; with
+    // neither, report the extension as unsupported.
+    if (!has_opencl && !has_ocloc_in_path()) {
+      Py_RETURN_FALSE;
+    }
+
     const sycl::device target_device = (*devices)[device_idx];
 
     // Try OpenCL backend if available
@@ -153,6 +157,29 @@ extern "C" EXPORT_FUNC PyObject *check_extension(int device_id,
 
   } catch (const std::exception &e) {
     Py_RETURN_FALSE;
+  }
+}
+
+// Max clock frequency in MHz of the GPU with `device_id`: from its Level Zero
+// device (the source of driver.c's `sm_clock_rate`), else its OpenCL device.
+// None if no visible GPU has `device_id` or the query throws.
+extern "C" EXPORT_FUNC PyObject *get_max_clock_frequency(int device_id) {
+  try {
+    initializeDevicesIfNeeded();
+
+    const std::pair<const std::vector<sycl::device> *, const std::vector<int> *>
+        lists[] = {{&g_levelzero_devices, &g_levelzero_device_ids},
+                   {&g_opencl_devices, &g_opencl_device_ids}};
+    for (const auto &[devices, device_ids] : lists) {
+      int device_idx = findDeviceIndex(*device_ids, device_id);
+      if (device_idx != -1)
+        return PyLong_FromUnsignedLong(
+            (*devices)[device_idx]
+                .get_info<sycl::info::device::max_clock_frequency>());
+    }
+    Py_RETURN_NONE;
+  } catch (const std::exception &e) {
+    Py_RETURN_NONE;
   }
 }
 

@@ -1,0 +1,75 @@
+name: PyTorch wheels (Windows)
+
+# Builds the PyTorch wheel at the pin on main for the Windows CI Python version.
+# setup-pytorch installs it from the latest successful run when its cache key matches the runner's,
+# else it builds as before. Keep it to main: setup-pytorch trusts the runs of this workflow on main
+# of this repository.
+# A run carries the wheel of the previous successful run forward when the key matches and builds otherwise.
+# A run counts only when it succeeds; after a failure, re-run its failed jobs.
+# After a oneAPI update on the runners, dispatch this workflow so the wheel's key matches again.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/pins/pytorch.txt
+      - scripts/patch-pytorch.sh
+      - scripts/patch/**
+      - .github/actions/setup-pytorch/**
+      - .github/workflows/wheels-pytorch-windows.yml
+
+permissions: read-all
+
+# One build at a time; a newer queued run replaces an older queued one
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build PyTorch
+    # The default runner of e2e-windows and inductor-tests-windows; jobs on other runners install the wheel only when their oneAPI matches
+    runs-on:
+      - windows
+      - b580
+    timeout-minutes: 720
+    strategy:
+      matrix:
+        python:
+          # Keep in sync with the Python version of the Windows CI jobs that build PyTorch
+          - "3.11"
+      fail-fast: false
+    env:
+      PYTHON_VERSION: ${{ matrix.python }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Clean up old workspaces
+        shell: bash
+        run: |
+          rm -rf /c/gh*
+
+      - name: Create venv
+        run:
+          python -m venv .venv
+
+      - name: Setup PyTorch
+        uses: ./.github/actions/setup-pytorch
+        with:
+          workspace: /c/gh${{ github.run_id }}
+          # setup-pytorch finds the wheel by this name
+          upload_artifact: pytorch-windows-py${{ matrix.python }}
+
+      - name: Clean up workspace
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          rm -rf /c/gh${{ github.run_id }} || true

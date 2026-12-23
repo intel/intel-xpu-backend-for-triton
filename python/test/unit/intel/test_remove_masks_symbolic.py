@@ -102,7 +102,7 @@ _REM_GUARD = re.compile(r"arith\.rem[su]i")
 @pytest.mark.parametrize("K", [0, 64, 768, 770, 800, 1000])
 @pytest.mark.parametrize("symbolic", ["0", "1"])
 def test_masked_k_sum_no_oob(K, symbolic, monkeypatch, device):
-    # The switch is cache-invalidating (Tools/Sys/GetEnv.h), so it is part of the
+    # The switch is cache-invalidating (third_party/intel/include/Utils/GetEnv.h), so it is part of the
     # on-disk cache key too.
     monkeypatch.setenv("TRITON_INTEL_SYMBOLIC_MASKS", symbolic)
     BLOCK_K = 64

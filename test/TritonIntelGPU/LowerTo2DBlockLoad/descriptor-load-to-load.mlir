@@ -5,6 +5,7 @@
 
 // CHECK: #[[$BLOCKED:.+]] = #ttg.blocked
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked_t0 = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 2], warpsPerCTA = [1, 4], order = [0, 1]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
 // COM: Shapes not divisible by the block: per-element bounds on each dim, NaN fill.
   // CHECK-LABEL: tt.func @per_element_pad_nan(
@@ -103,20 +104,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #blocked>
     tt.return %0 : tensor<64x32xf16, #blocked>
   }
-// COM: column_major: result dim 0 walks descriptor dim 1 (stride 1, bound K),
-// COM: result dim 1 walks descriptor dim 0 (runtime stride, bound N).
-  // CHECK-LABEL: tt.func @column_major(
+// COM: A transposed load reads the block in its shape and keeps the tt.trans.
+  // CHECK-LABEL: tt.func @transposed(
   // CHECK-SAME: %[[BASE:[^:]+]]: !tt.ptr<f16>, %[[N:[^:]+]]: i32, %[[K:[^:]+]]: i32, %[[STRIDE:[^:]+]]: i64, %{{[^:]+}}: i32, %[[J:[^:]+]]: i32
-  // CHECK: tt.splat %[[J]] : i32 -> tensor<64x1xi32
-  // CHECK: tt.addptr {{.*}}, tensor<64x32xi32
-  // CHECK: tt.splat %[[K]] : i32 -> tensor<64x1xi32
-  // CHECK: tt.splat %[[STRIDE]] : i64 -> tensor<1x32xi64
-  // CHECK: tt.splat %[[N]] : i32 -> tensor<1x32xi32
-  // CHECK: tt.load
-  tt.func @column_major(%base: !tt.ptr<f16>, %n: i32, %k: i32, %stride: i64, %i: i32, %j: i32) -> tensor<64x32xf16, #blocked> {
+  // CHECK: tt.splat %[[STRIDE]] : i64 -> tensor<32x1xi64
+  // CHECK: tt.splat %[[N]] : i32 -> tensor<32x1xi32
+  // CHECK: tt.splat %[[J]] : i32 -> tensor<1x64xi32
+  // CHECK: tt.addptr {{.*}}, tensor<32x64xi32
+  // CHECK: tt.splat %[[K]] : i32 -> tensor<1x64xi32
+  // CHECK: %[[LOAD:.*]] = tt.load
+  // CHECK: tt.trans %[[LOAD]] {order = array<i32: 1, 0>}
+  tt.func @transposed(%base: !tt.ptr<f16>, %n: i32, %k: i32, %stride: i64, %i: i32, %j: i32) -> tensor<64x32xf16, #blocked> {
     %c1_i64 = arith.constant 1 : i64
     %desc = tt.make_tensor_descriptor %base, [%n, %k], [%stride, %c1_i64] : <f16>, <32x64xf16>
-    %0 = tt.descriptor_load %desc[%i, %j] {ttig.desc_padding = 1 : i32, ttig.block_io = "column_major"} : !tt.tensordesc<32x64xf16> -> tensor<64x32xf16, #blocked>
+    %bt1 = tt.descriptor_load %desc[%i, %j] {ttig.desc_padding = 1 : i32, ttig.block_io = "row_major"} : !tt.tensordesc<32x64xf16> -> tensor<32x64xf16, #blocked_t0>
+    %0 = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<32x64xf16, #blocked_t0> -> tensor<64x32xf16, #blocked>
     tt.return %0 : tensor<64x32xf16, #blocked>
   }
 // COM: Rank-reducing: the dropped dim's index is checked once for the whole tile.
@@ -214,6 +216,58 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     }
     tt.return %r : tensor<64x32xf16, #blocked>
   }
+// COM: So does the index of a loop nested in one stepping by the block size and
+// COM: started at its induction variable (issue #8993).
+  // CHECK-LABEL: tt.func @nested_loop_iv_uniform(
+  // CHECK: scf.for
+  // CHECK: scf.for
+  // CHECK-NOT: arith.cmpi {{.*}} : tensor<
+  // CHECK: %[[PRED:.*]] = tt.splat {{.*}} : i1 -> tensor<64x32xi1
+  // CHECK: tt.load {{.*}}, %[[PRED]],
+  tt.func @nested_loop_iv_uniform(%base: !tt.ptr<f16>, %stride: i64, %ub: i32) -> tensor<64x32xf16, #blocked> {
+    %c0_i32 = arith.constant 0 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %zero = arith.constant dense<0.0> : tensor<64x32xf16, #blocked>
+    %desc = tt.make_tensor_descriptor %base, [%c128_i32, %c128_i32], [%stride, %c1_i64] : <f16>, <64x32xf16>
+    %o = scf.for %i = %c0_i32 to %ub step %c64_i32 iter_args(%oacc = %zero) -> (tensor<64x32xf16, #blocked>) : i32 {
+      %r = scf.for %iv = %i to %ub step %c64_i32 iter_args(%acc = %oacc) -> (tensor<64x32xf16, #blocked>) : i32 {
+        %v = tt.descriptor_load %desc[%iv, %c0_i32] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #blocked>
+        %s = arith.addf %acc, %v : tensor<64x32xf16, #blocked>
+        scf.yield %s : tensor<64x32xf16, #blocked>
+      }
+      scf.yield %r : tensor<64x32xf16, #blocked>
+    }
+    tt.return %o : tensor<64x32xf16, #blocked>
+  }
+// COM: An outer step of 3 starts the inner index on the block grid only when %i is a
+// COM: multiple of 64, so off it on most outer iterations, and the tile can straddle the
+// COM: bound: it is checked per element.
+  // CHECK-LABEL: tt.func @nested_loop_iv_outer_step_indivisible(
+  // CHECK: scf.for
+  // CHECK: scf.for
+  // CHECK: arith.cmpi sge, {{.*}} : tensor<64x1xi32
+  // CHECK: arith.cmpi slt, {{.*}} : tensor<64x1xi32
+  // CHECK: tt.load
+  tt.func @nested_loop_iv_outer_step_indivisible(%base: !tt.ptr<f16>, %stride: i64, %ub: i32) -> tensor<64x32xf16, #blocked> {
+    %c0_i32 = arith.constant 0 : i32
+    %c3_i32 = arith.constant 3 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %zero = arith.constant dense<0.0> : tensor<64x32xf16, #blocked>
+    %desc = tt.make_tensor_descriptor %base, [%c128_i32, %c128_i32], [%stride, %c1_i64] : <f16>, <64x32xf16>
+    %o = scf.for %i = %c0_i32 to %ub step %c3_i32 iter_args(%oacc = %zero) -> (tensor<64x32xf16, #blocked>) : i32 {
+      %r = scf.for %iv = %i to %ub step %c64_i32 iter_args(%acc = %oacc) -> (tensor<64x32xf16, #blocked>) : i32 {
+        %v = tt.descriptor_load %desc[%iv, %c0_i32] {ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #blocked>
+        %s = arith.addf %acc, %v : tensor<64x32xf16, #blocked>
+        scf.yield %s : tensor<64x32xf16, #blocked>
+      }
+      scf.yield %r : tensor<64x32xf16, #blocked>
+    }
+    tt.return %o : tensor<64x32xf16, #blocked>
+  }
 // COM: Definitions that disagree on an operand ([%a, %b, %b] here) do not share
 // COM: it, even when the last two agree: the base is read from the descriptor.
   // CHECK-LABEL: tt.func @three_defs_one_differs(
@@ -261,36 +315,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
       scf.yield %sum : tensor<64x32xf16, #blocked>
     }
     tt.return %r : tensor<64x32xf16, #blocked>
-  }
-}
-
-// -----
-
-// COM: column_major with mixed divisibility: result dim 0 walks descriptor dim 1
-// COM: (shape 16, index 8: one check), result dim 1 walks descriptor dim 0
-// COM: (shape 17: per element).
-#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [1, 1], order = [1, 0]}>
-module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32} {
-  // CHECK-LABEL: tt.func public @colmaj_mixed_inner_div(
-  // CHECK-DAG: %[[C17:.*]] = arith.constant 17 : i32
-  // CHECK-DAG: %[[C16:.*]] = arith.constant 16 : i32
-  // CHECK-DAG: %[[C8:.*]] = arith.constant 8 : i32
-  // CHECK: arith.cmpi sge, %[[C8]], %{{.*}} : i32
-  // CHECK: arith.cmpi slt, %[[C8]], %[[C16]] : i32
-  // CHECK: arith.cmpi sge, {{.*}} : tensor<1x16xi32
-  // CHECK: %[[S17:.*]] = tt.splat %[[C17]] : i32 -> tensor<1x16xi32
-  // CHECK: arith.cmpi slt, %{{.*}}, %[[S17]] : tensor<1x16xi32
-  // CHECK: tt.load
-  tt.func public @colmaj_mixed_inner_div(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) -> tensor<8x16xf32, #blocked> {
-    %c1_i64 = arith.constant 1 : i64
-    %c16_i64 = arith.constant 16 : i64
-    %c17_i32 = arith.constant 17 : i32
-    %c16_i32 = arith.constant 16 : i32
-    %c8_i32 = arith.constant 8 : i32
-    %c0_i32 = arith.constant 0 : i32
-    %desc = tt.make_tensor_descriptor %arg0, [%c17_i32, %c16_i32], [%c16_i64, %c1_i64] : <f32>, <16x8xf32>
-    %0 = tt.descriptor_load %desc[%c0_i32, %c8_i32] {ttig.block_io = "column_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<16x8xf32> -> tensor<8x16xf32, #blocked>
-    tt.return %0 : tensor<8x16xf32, #blocked>
   }
 }
 

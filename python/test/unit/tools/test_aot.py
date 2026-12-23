@@ -452,13 +452,21 @@ def write_triton_kernels(dir, src, util_src):
     return kernel_path
 
 
+def _aot_tool(name):
+    """The AOT tool to test: the XPU backend ships its own compile.py and link.py."""
+    if is_xpu():
+        import triton.backends.intel.tools as intel_tools
+        return os.path.join(intel_tools.__path__[0], name)
+    return os.path.join(triton.tools.__path__[0], name)
+
+
 def _compile_kernel(dir, signature, kernel_name, out_name, out_path, num_warps, grid, generate_native_code, kernel_path,
                     target=None):
-    compiler_path = os.path.join(triton.tools.__path__[0], "compile.py")
+    compiler_path = _aot_tool("compile.py")
     cmd_args = [
         sys.executable, compiler_path, "-n", kernel_name, "--signature", signature, "--out-name", out_name, "-o",
         out_path, "-w",
-        str(num_warps), "-g", grid, *(["-gnc"] if generate_native_code else [])
+        str(num_warps), "-g", grid, *(["-gnc"] if generate_native_code and is_xpu() else [])
     ]
     if target:
         cmd_args.extend(["-t", "%s:%s:%i" % (target.backend, target.arch, target.warp_size)])
@@ -507,7 +515,7 @@ def compile_aot_kernels(dir, kernel_path, dtype, BM, BN, BK, generate_native_cod
 
 
 def link_aot_kernels(dir):
-    linker_path = os.path.join(triton.tools.__path__[0], "link.py")
+    linker_path = _aot_tool("link.py")
 
     # link all desired configs
     h_files = glob.glob(os.path.join(dir, "*.h"))
@@ -540,12 +548,20 @@ def check_hasco_binary_str(tmp_dir: str, dtype: str):
 
 
 def test_linker_rejects_invalid_algo_id():
-    from triton.tools.link import (
-        KernelLinkerMeta,
-        make_func_pointers,
-        make_get_num_algos_def,
-        make_kernel_meta_const_dispatcher,
-    )
+    if is_xpu():
+        from triton.backends.intel.tools.link import (
+            KernelLinkerMeta,
+            make_func_pointers,
+            make_get_num_algos_def,
+            make_kernel_meta_const_dispatcher,
+        )
+    else:
+        from triton.tools.link import (
+            KernelLinkerMeta,
+            make_func_pointers,
+            make_get_num_algos_def,
+            make_kernel_meta_const_dispatcher,
+        )
 
     meta = KernelLinkerMeta(
         orig_kernel_name="kernel",

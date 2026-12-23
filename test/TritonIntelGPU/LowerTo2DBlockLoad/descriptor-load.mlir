@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load | FileCheck %s --implicit-check-not=tt.descriptor_load
+// RUN: triton-opt %s -split-input-file --tritonintelgpu-lower-to-2d-block-load | FileCheck %s --implicit-check-not=tt.descriptor_load --implicit-check-not=tt.trans
 
 // COM: Descriptor-based load with block_io attribute should be converted to
 // COM: ttig.2d_block_load with surface params from make_tensor_descriptor.
@@ -25,12 +25,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// COM: Column-major descriptor load. The memory_layout attribute is set to
-// COM: column_major, which tells the LLVM lowering to use transposed block
+// COM: A descriptor load transposed by tt.trans folds into a column_major
+// COM: ttig.2d_block_load, which tells the LLVM lowering to use transposed block
 // COM: reads. Surface params are the same as row_major (they describe physical
 // COM: memory layout).
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[16, 0], [0, 0], [0, 0]], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: tt.func @descriptor_load_column_major
   tt.func @descriptor_load_column_major(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i64) -> tensor<32x64xf16, #dot1> {
@@ -45,7 +46,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK: %[[STRIDE:.*]] = arith.trunci %{{.*}} : i64 to i32
     // CHECK: %[[BP:.*]] = arith.muli %[[STRIDE]], %[[ELEM_BYTES]]
     // CHECK: ttig.2d_block_load %{{.*}}, %[[BW]], %[[HEIGHT]], %[[BP]][%{{.*}}, %{{.*}}] {column_major}
-    %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<64x32xf16> -> tensor<32x64xf16, #dot1>
+    %bt1 = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #linear_t0>
+    %0 = tt.trans %bt1 {order = array<i32: 1, 0>} : tensor<64x32xf16, #linear_t0> -> tensor<32x64xf16, #dot1>
     tt.return %0 : tensor<32x64xf16, #dot1>
   }
 }
@@ -107,12 +109,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// COM: 3D column-major descriptor load. A column_major load declares the descriptor's
-// COM: inner two dims swapped relative to the result (<2x64x32> -> <2x32x64>), so the
+// COM: 3D descriptor load transposed by tt.trans. The fold swaps only the inner
+// COM: two dims (<2x64x32> -> <2x32x64>), so the
 // COM: batch dim is still leading and still needs its own stride, plus its own
 // COM: `batch_offsets`/`batch_shapes` entry (issue #7922).
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4, 2], repCluster = [1, 1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 32, 0], [1, 0, 0]], lane = [[0, 1, 0], [0, 2, 0], [0, 4, 0], [0, 8, 0]], warp = [[0, 16, 0], [0, 0, 0], [0, 0, 0]], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: tt.func @descriptor_load_batch_column_major
   tt.func @descriptor_load_batch_column_major(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i32, %arg4: i64, %arg5: i64, %batch_idx: i32) -> tensor<2x32x64xf16, #dot1> {
@@ -130,7 +133,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK-SAME: batch_offsets{{\[}}%arg6{{\]}}
     // CHECK-SAME: batch_shapes{{\[}}%[[SHAPE0_I32]]{{\]}}
     // CHECK-SAME: {column_major}
-    %0 = tt.descriptor_load %desc[%batch_idx, %c0_i32, %c0_i32] {ttig.block_io = "column_major"} : !tt.tensordesc<2x64x32xf16> -> tensor<2x32x64xf16, #dot1>
+    %bt2 = tt.descriptor_load %desc[%batch_idx, %c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<2x64x32xf16> -> tensor<2x64x32xf16, #linear_t0>
+    %0 = tt.trans %bt2 {order = array<i32: 0, 2, 1>} : tensor<2x64x32xf16, #linear_t0> -> tensor<2x32x64xf16, #dot1>
     tt.return %0 : tensor<2x32x64xf16, #dot1>
   }
 }
@@ -207,6 +211,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 // COM: read and propagate this attribute to the resulting ttig.2d_block_load op.
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[16, 0], [0, 0], [0, 0]], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: tt.func @descriptor_load_one_matrix_per_load
   tt.func @descriptor_load_one_matrix_per_load(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i64) -> tensor<32x64xf16, #dot1> {
@@ -216,16 +221,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK: ttig.2d_block_load
     // CHECK-SAME: {column_major}
     // CHECK-SAME: ttig.one_matrix_per_load
-    %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.block_io = "column_major", ttig.one_matrix_per_load} : !tt.tensordesc<64x32xf16> -> tensor<32x64xf16, #dot1>
+    %bt3 = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.block_io = "row_major", ttig.one_matrix_per_load} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #linear_t0>
+    %0 = tt.trans %bt3 {order = array<i32: 1, 0>} : tensor<64x32xf16, #linear_t0> -> tensor<32x64xf16, #dot1>
     tt.return %0 : tensor<32x64xf16, #dot1>
   }
 }
 
 // -----
 
-// COM: Test case for regression where column_major of tt.descriptor_load with dot_op A encoding was not
+// COM: Test case for regression where a transposed tt.descriptor_load with dot_op A encoding was not
 // COM: generating the correct triton_gen.2Dblockload instruction.
 #mma = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 1], repCluster = [2, 1]}>
+#linear_t0 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[0, 16], [0, 32]], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
   // CHECK-LABEL: tt.func @descriptor_load_column_major_dota
   tt.func @descriptor_load_column_major_dota(%k: !tt.ptr<bf16>, %T_3: i32) {
@@ -243,7 +250,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %k_desc = tt.make_tensor_descriptor %k, [%T_3, %c128_i32], [%c4096_i64, %c1_i64] : <bf16>, <64x64xbf16>
     // CHECK: ttig.2d_block_load
     // CHECK-SAME: {column_major}
-    %b_k = tt.descriptor_load %k_desc[%c0_i32, %c0_i32] {ttig.block_io = "column_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
+    %bt4 = tt.descriptor_load %k_desc[%c0_i32, %c0_i32] {ttig.block_io = "row_major", ttig.desc_padding = 1 : i32} : !tt.tensordesc<64x64xbf16> -> tensor<64x64xbf16, #linear_t0>
+    %b_k = tt.trans %bt4 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_t0> -> tensor<64x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
 
     tt.return
   }
@@ -325,5 +333,47 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     // CHECK-NOT: tt.descriptor_load
     %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #dot0>
     tt.return %0 : tensor<64x32xf16, #dot0>
+  }
+}
+
+// -----
+
+// COM: A load with another user keeps its tt.trans.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [4, 2], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0]], warp = [[16, 0], [0, 0], [0, 0]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: tt.func @descriptor_load_trans_other_use
+  tt.func @descriptor_load_trans_other_use(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i64) -> (tensor<32x64xf16, #dot1>, tensor<64x32xf16, #linear>) {
+    %c1_i64 = arith.constant 1 : i64
+    %c0_i32 = arith.constant 0 : i32
+    %desc = tt.make_tensor_descriptor %arg0, [%arg1, %arg2], [%arg3, %c1_i64] : <f16>, <64x32xf16>
+    // CHECK: %[[LOAD:.*]] = ttig.2d_block_load {{.*}} {row_major}
+    // CHECK: tt.trans %[[LOAD]]
+    %0 = tt.descriptor_load %desc[%c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<64x32xf16> -> tensor<64x32xf16, #linear>
+    %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<64x32xf16, #linear> -> tensor<32x64xf16, #dot1>
+    tt.return %1, %0 : tensor<32x64xf16, #dot1>, tensor<64x32xf16, #linear>
+  }
+}
+
+// -----
+
+// COM: A tt.trans that is not an inner-dims transpose is kept, even when its
+// COM: result type could be loaded transposed: the 2D block load can only
+// COM: transpose the inner two dims.
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4, 2], repCluster = [1, 1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth = 2}>
+#linear_o = #ttg.linear<{register = [[1, 0, 0], [2, 0, 0], [4, 0, 0], [8, 0, 0], [16, 0, 0], [0, 0, 32], [0, 1, 0]], lane = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8]], warp = [[0, 0, 16], [0, 0, 0], [0, 0, 0]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: tt.func @descriptor_load_trans_outer_dims
+  tt.func @descriptor_load_trans_outer_dims(%arg0: !tt.ptr<f16>, %arg1: i32, %arg2: i32, %arg3: i32, %arg4: i64, %arg5: i64, %batch_idx: i32) -> tensor<2x32x64xf16, #dot1> {
+    %c1_i64 = arith.constant 1 : i64
+    %c0_i32 = arith.constant 0 : i32
+    %desc = tt.make_tensor_descriptor %arg0, [%arg1, %arg2, %arg3], [%arg4, %arg5, %c1_i64] : <f16>, <32x2x64xf16>
+    // CHECK: %[[LOAD:.*]] = ttig.2d_block_load {{.*}} {row_major}
+    // CHECK: tt.trans %[[LOAD]] {order = array<i32: 1, 0, 2>}
+    %0 = tt.descriptor_load %desc[%batch_idx, %c0_i32, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<32x2x64xf16> -> tensor<32x2x64xf16, #linear_o>
+    %1 = tt.trans %0 {order = array<i32: 1, 0, 2>} : tensor<32x2x64xf16, #linear_o> -> tensor<2x32x64xf16, #dot1>
+    tt.return %1 : tensor<2x32x64xf16, #dot1>
   }
 }
