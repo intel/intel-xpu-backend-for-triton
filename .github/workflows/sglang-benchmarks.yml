@@ -127,47 +127,13 @@ jobs:
         run: |
           ./scripts/test-triton.sh --install-sglang --skip-pip-install --skip-pytorch-install
 
-      - name: Run sglang prefill attention benchmark
+      - name: Run the extend-attention program size sweep (temporary, #8803)
         if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
-          triton-benchmarks run sglang-prefill-attn --reports $REPORTS --tag $TAG
-
-      - name: Run sglang decode attention benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
-        run: |
-          source ./scripts/capture-hw-details.sh
-
-          triton-benchmarks run sglang-decode-attn --reports $REPORTS --tag $TAG
-
-      - name: Run sglang extended attention benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
-        run: |
-          source ./scripts/capture-hw-details.sh
-
-          triton-benchmarks run sglang-extended-attn --reports $REPORTS --tag $TAG
-
-      - name: Run sglang block fp8 gemm benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
-        run: |
-          source ./scripts/capture-hw-details.sh
-
-          triton-benchmarks run sglang-block-fp8-gemm --reports $REPORTS --tag $TAG
-
-      - name: Run sglang scaled_mm int8 benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
-        run: |
-          source ./scripts/capture-hw-details.sh
-
-          triton-benchmarks run sglang-scaled-mm-int8 --reports $REPORTS --tag $TAG
-
-      - name: Run sglang scaled_mm fp8 benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
-        run: |
-          source ./scripts/capture-hw-details.sh
-
-          triton-benchmarks run sglang-scaled-mm-fp8 --reports $REPORTS --tag $TAG
+          set -o pipefail
+          PYTHONPATH=$PWD/benchmarks python benchmarks/triton_kernels_benchmark/sglang/pvc_config_sweep.py 2>&1 | tee $REPORTS/sweep.log
 
       - name: Upload benchmark reports
         if: ${{ steps.install.outcome == 'success' && !cancelled() }}
