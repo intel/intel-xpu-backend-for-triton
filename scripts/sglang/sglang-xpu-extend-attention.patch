@@ -2,18 +2,10 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..c4e1f7c 100644
+index 6a7bff0..052350f 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
-@@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
- It supports page size = 1 and prefill with KV cache (i.e. extend).
- """
- 
-+import functools
- import logging
- import math
- from typing import Optional
-@@ -29,9 +30,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+@@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
  from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
  from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
  from sglang.srt.environ import envs
@@ -25,7 +17,7 @@ index 6a7bff0..c4e1f7c 100644
  _is_gfx95 = _is_hip and is_gfx95_supported()
  _is_gfx1250 = _is_hip and is_gfx1250_supported()
  
-@@ -393,6 +395,40 @@ def build_unified_kv_indices(
+@@ -393,6 +394,40 @@ def build_unified_kv_indices(
      return unified_kv_indptr, unified_kv_indices, prefix_lens
  
  
@@ -66,7 +58,7 @@ index 6a7bff0..c4e1f7c 100644
  @triton.jit
  def _fwd_kernel(
      Q_Extend,
-@@ -468,6 +504,7 @@ def _fwd_kernel(
+@@ -468,6 +503,7 @@ def _fwd_kernel(
      aux0_stride_t=0,
      aux0_stride_h=0,
      aux0_len=0,
@@ -74,7 +66,7 @@ index 6a7bff0..c4e1f7c 100644
  ):
      if USE_COMPACT_TILE_GRID:
          output_tile = tl.program_id(0)
-@@ -540,15 +577,27 @@ def _fwd_kernel(
+@@ -540,15 +576,27 @@ def _fwd_kernel(
              1.0,
          )
  
@@ -111,7 +103,7 @@ index 6a7bff0..c4e1f7c 100644
  
      if BLOCK_DPE > 0:
          offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
-@@ -761,7 +810,7 @@ def _fwd_kernel(
+@@ -761,7 +809,7 @@ def _fwd_kernel(
          cur_block_m_end = tl.where(
              block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
          )
@@ -120,7 +112,7 @@ index 6a7bff0..c4e1f7c 100644
      # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
      # so no tile under this floor holds an unmasked element -- tight for any
      # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-@@ -919,6 +968,39 @@ def _fwd_kernel(
+@@ -919,6 +967,39 @@ def _fwd_kernel(
  
              e_max = n_e_max
  
@@ -160,7 +152,7 @@ index 6a7bff0..c4e1f7c 100644
      if HAS_SINK:
          cur_sink = tl.load(sink_ptr + cur_head)
          if USE_EXP2:
-@@ -948,7 +1030,18 @@ def _fwd_kernel(
+@@ -948,7 +1029,18 @@ def _fwd_kernel(
          + offs_dv[None, :]
      )
      deno_safe = tl.where(no_kv, 1.0, deno)
@@ -180,7 +172,7 @@ index 6a7bff0..c4e1f7c 100644
          tl.store(
              O_Extend + offs_o.T,
              (acc / deno_safe[:, None]).T,
-@@ -995,6 +1088,7 @@ def extend_attention_fwd(
+@@ -995,6 +1087,7 @@ def extend_attention_fwd(
      identity_kv_indices: bool = False,
      bf16_dot: bool = False,
      block_boundaries=None,
@@ -188,7 +180,7 @@ index 6a7bff0..c4e1f7c 100644
  ):
      """
      q_extend, k_extend, v_extend, o_extend: contiguous tensors
-@@ -1014,6 +1108,9 @@ def extend_attention_fwd(
+@@ -1014,6 +1107,9 @@ def extend_attention_fwd(
      prefix or zero-prefix kernel). No effect on a BF16 cache.
      ``block_boundaries``: [num_seqs, 2] int32, absolute (state end, question end),
      (-1, -1) = causal; ignored with a custom mask or ``is_causal=False``.
@@ -198,7 +190,7 @@ index 6a7bff0..c4e1f7c 100644
      """
      Lq, Lk, Lv = (
          q_extend.shape[-1],
-@@ -1192,6 +1289,74 @@ def extend_attention_fwd(
+@@ -1192,6 +1288,79 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -225,7 +217,13 @@ index 6a7bff0..c4e1f7c 100644
 +        use_compact_tile_grid=use_compact_tile_grid,
 +    )
 +    if use_tensor_desc and extend_kv_indices is not None:
-+        paged_config = _xpu_paged_config(Lq, page_size)
++        paged_config = _xpu_paged_config(
++            Lq,
++            page_size,
++            batch_size,
++            kv_indices.numel(),
++            q_extend.shape[0],
++        )
 +        if (
 +            paged_config is not None
 +            and lse_extend is None
@@ -252,7 +250,6 @@ index 6a7bff0..c4e1f7c 100644
 +                max_len_extend,
 +                sm_scale,
 +                paged_config,
-+                page_size,
 +            )
 +            return
 +    if use_tensor_desc:
@@ -273,7 +270,7 @@ index 6a7bff0..c4e1f7c 100644
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1364,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1368,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
@@ -282,7 +279,7 @@ index 6a7bff0..c4e1f7c 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1455,927 @@ def extend_attention_fwd(
+@@ -1288,12 +1459,435 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -364,11 +361,12 @@ index 6a7bff0..c4e1f7c 100644
 +    )
 +
 +
-+# XPU paged-pool path, measured on a B580: Lq -> ((page_size multiple,
-+# (BLOCK_M, BLOCK_N, num_warps, C)), ...), first match wins, num_stages 2.
-+# Every BLOCK_N-key tile must be BLOCK_N consecutive slots of one page.
++# XPU paged-pool path: Lq -> (page_size multiple, (BLOCK_M, BLOCK_N, num_warps, C)) of
++# its 256-row and of its 128-row programs, num_stages 2. Every BLOCK_N-key tile must
++# be BLOCK_N consecutive slots of one page, and every warp own BLOCK_M // num_warps
++# consecutive rows.
 +_XPU_PAGED_CONFIGS = {
-+    128: ((16, (128, 16, 8, 32)),),
++    128: ((32, (256, 32, 16, 32)), (16, (128, 16, 8, 32))),
 +    96: ((64, (256, 64, 16, 32)), (16, (128, 16, 8, 32))),
 +    256: ((32, (256, 32, 32, 64)), (16, (128, 16, 16, 64))),
 +}
@@ -379,57 +377,24 @@ index 6a7bff0..c4e1f7c 100644
 +_XPU_PAGED_MAX_SLOTS = 1 << 24
 +
 +
-+def _xpu_paged_config(Lq, page_size):
-+    """(BLOCK_M, BLOCK_N, num_warps, C) of the XPU paged-pool path, or None."""
-+    for multiple, config in _XPU_PAGED_CONFIGS.get(Lq, ()):
++def _xpu_paged_config(Lq, page_size, n_seq, n_prefix_tokens, n_new_tokens):
++    """(BLOCK_M, BLOCK_N, num_warps, C) of the XPU paged-pool path for this batch, or
++    None.
++
++    256-row programs read each key tile once for twice the rows, but a sequence with
++    few new tokens leaves most of their rows empty. Measured on a B580 at batches 16
++    and 64: from 256 new tokens and 768 tokens in all per sequence, on average, they
++    took 0.78-1.03x the time of the 128-row ones; with 128 new tokens, or 256 and no
++    prefix, 0.99-1.43x."""
++    if Lq not in _XPU_PAGED_CONFIGS:
++        return None
++    large, small = _XPU_PAGED_CONFIGS[Lq]
++    rows = large[1][0] * n_seq
++    few_tokens = n_new_tokens < rows or n_prefix_tokens + n_new_tokens < 3 * rows
++    for multiple, config in (small,) if few_tokens else (large, small):
 +        if page_size % multiple == 0:
 +            return config
 +    return None
-+
-+
-+# Head dim -> (page_size multiple, (BLOCK_M, BLOCK_N, num_warps, C)) of
-+# _fwd_kernel_xpu_paged_split, whose 256-row programs read each key tile once
-+# for twice the rows of the 128-row config. The more keys per row, the more that
-+# saves; a sequence with few new tokens leaves most of a program's rows empty.
-+# Measured on a B580 against the 128-row config, batches 16 and 64: on the batches
-+# _xpu_paged_split_config picks, 3-12% faster in most, 19% faster to 10% slower at
-+# the extremes. It leaves out 64-128 new tokens after a long prefix (11-31% slower)
-+# and 256-384 new tokens with no prefix (5-9% slower).
-+_XPU_PAGED_SPLIT_CONFIGS = {128: (32, (256, 32, 16, 32))}
-+# Programs per Xe-core below which the split kernel is not used: 4 waves of the
-+# 2 work-groups of 16 sub-groups an Xe2 Xe-core holds at 256 GRF.
-+_XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE = 8
-+
-+
-+def _xpu_paged_split_config(
-+    Lq,
-+    page_size,
-+    n_seq,
-+    n_head,
-+    max_len_extend,
-+    n_prefix_tokens,
-+    n_new_tokens,
-+    xe_cores,
-+):
-+    """(BLOCK_M, BLOCK_N, num_warps, C) of _fwd_kernel_xpu_paged_split for this
-+    batch, or None."""
-+    multiple, config = _XPU_PAGED_SPLIT_CONFIGS.get(Lq, (1, None))
-+    if config is None or page_size % multiple:
-+        return None
-+    # Per sequence, on average: a full program of new tokens, and more keys than
-+    # two programs have rows.
-+    rows = config[0] * n_seq
-+    if n_new_tokens < rows or n_prefix_tokens + n_new_tokens <= 2 * rows:
-+        return None
-+    n_programs = n_seq * n_head * triton.cdiv(max_len_extend, config[0])
-+    if n_programs < _XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE * xe_cores:
-+        return None
-+    return config
-+
-+
-+@functools.lru_cache
-+def _xpu_xe_cores(device_index):
-+    return torch.xpu.get_device_properties(device_index).gpu_subslice_count
 +
 +
 +@triton.jit
@@ -496,232 +461,17 @@ index 6a7bff0..c4e1f7c 100644
 +    return a0, a1, a2, a3, deno, e_max
 +
 +
-+@triton.jit
-+def _fwd_xpu_paged_block2(
-+    q0,
-+    q1,
-+    q2,
-+    q3,
-+    r0,
-+    r1,
-+    r2,
-+    r3,
-+    k_desc,
-+    v_desc,
-+    slot0,
-+    start_n,
-+    offs_qm,
-+    offs_rm,
-+    offs_n,
-+    a0,
-+    a1,
-+    a2,
-+    a3,
-+    b0,
-+    b1,
-+    b2,
-+    b3,
-+    deno,
-+    e_max,
-+    deno_r,
-+    e_max_r,
-+    qk_scale,
-+    C: tl.constexpr,
-+    NCH: tl.constexpr,
-+    CAUSAL: tl.constexpr,
-+):
-+    """_fwd_xpu_paged_block on the two halves of a split program (q, a: the lower
-+    rows; r, b: the upper rows), each K and V chunk loaded once for both."""
-+    k = k_desc.load([slot0, 0]).T
-+    qk = tl.dot(q0, k)
-+    rk = tl.dot(r0, k)
-+    k = k_desc.load([slot0, C]).T
-+    qk = tl.dot(q1, k, qk)
-+    rk = tl.dot(r1, k, rk)
-+    k = k_desc.load([slot0, 2 * C]).T
-+    qk = tl.dot(q2, k, qk)
-+    rk = tl.dot(r2, k, rk)
-+    if NCH == 4:
-+        k = k_desc.load([slot0, 3 * C]).T
-+        qk = tl.dot(q3, k, qk)
-+        rk = tl.dot(r3, k, rk)
-+    p, s, deno, e_max = _xpu_paged_softmax(
-+        qk, offs_qm, start_n, offs_n, deno, e_max, qk_scale, CAUSAL
++@tl.core.extern
++def _xpu_warp_id(_semantic=None):
++    """Index of the calling warp in its program: a scalar that differs between warps."""
++    return tl.core.extern_elementwise(
++        "",
++        "",
++        [],
++        {(): ("_Z16get_sub_group_id", tl.int32)},
++        is_pure=True,
++        _semantic=_semantic,
 +    )
-+    pr, sr, deno_r, e_max_r = _xpu_paged_softmax(
-+        rk, offs_rm, start_n, offs_n, deno_r, e_max_r, qk_scale, CAUSAL
-+    )
-+    p = p.to(q0.dtype)
-+    pr = pr.to(q0.dtype)
-+    v = v_desc.load([slot0, 0])
-+    a0 = tl.dot(p, v, a0 * s[:, None])
-+    b0 = tl.dot(pr, v, b0 * sr[:, None])
-+    v = v_desc.load([slot0, C])
-+    a1 = tl.dot(p, v, a1 * s[:, None])
-+    b1 = tl.dot(pr, v, b1 * sr[:, None])
-+    v = v_desc.load([slot0, 2 * C])
-+    a2 = tl.dot(p, v, a2 * s[:, None])
-+    b2 = tl.dot(pr, v, b2 * sr[:, None])
-+    if NCH == 4:
-+        v = v_desc.load([slot0, 3 * C])
-+        a3 = tl.dot(p, v, a3 * s[:, None])
-+        b3 = tl.dot(pr, v, b3 * sr[:, None])
-+    return a0, a1, a2, a3, b0, b1, b2, b3, deno, e_max, deno_r, e_max_r
-+
-+
-+@triton.jit
-+def _xpu_paged_v_tile(
-+    V_head,
-+    slot0,
-+    start_n,
-+    n_limit,
-+    SBV_BS: tl.constexpr,
-+    D: tl.constexpr,
-+    BLOCK_N: tl.constexpr,
-+    C: tl.constexpr,
-+):
-+    """The V descriptor of the tile at position start_n, ending at the sequence's
-+    last key: the last tile can run past the sequence, and while the causal mask
-+    drops those keys (later than every query), 0 * NaN is NaN, so their V rows
-+    must read as zeros, which the 2D block read gives past a descriptor's end."""
-+    return tl.make_tensor_descriptor(
-+        V_head,
-+        shape=[slot0 + tl.minimum(n_limit - start_n, BLOCK_N).to(tl.int32), D],
-+        strides=[SBV_BS, 1],
-+        block_shape=[BLOCK_N, C],
-+    )
-+
-+
-+@triton.jit
-+def _xpu_paged_store(
-+    O_seq,
-+    ext_len,
-+    row0,
-+    a0,
-+    a1,
-+    a2,
-+    a3,
-+    deno,
-+    SO_BS: tl.constexpr,
-+    D: tl.constexpr,
-+    ROWS: tl.constexpr,
-+    C: tl.constexpr,
-+):
-+    """The normalized accumulators into a sequence's rows row0 .. row0 + ROWS of
-+    O (those outside it are not stored)."""
-+    NCH: tl.constexpr = D // C
-+    o_desc = tl.make_tensor_descriptor(
-+        O_seq, shape=[ext_len, D], strides=[SO_BS, 1], block_shape=[ROWS, C]
-+    )
-+    inv = 1.0 / deno[:, None]
-+    dtype = o_desc.dtype
-+    o_desc.store([row0, 0], (a0 * inv).to(dtype))
-+    o_desc.store([row0, C], (a1 * inv).to(dtype))
-+    o_desc.store([row0, 2 * C], (a2 * inv).to(dtype))
-+    if NCH == 4:
-+        o_desc.store([row0, 3 * C], (a3 * inv).to(dtype))
-+
-+
-+@triton.jit
-+def _fwd_xpu_paged_rows(
-+    q_desc,
-+    k_desc,
-+    v_desc,
-+    O_seq,
-+    V_head,
-+    pre,
-+    ext,
-+    prefix_len,
-+    ext_len,
-+    row0,
-+    split,
-+    qk_scale,
-+    SO_BS: tl.constexpr,
-+    SBV_BS: tl.constexpr,
-+    D: tl.constexpr,
-+    ROWS: tl.constexpr,
-+    BLOCK_N: tl.constexpr,
-+    C: tl.constexpr,
-+):
-+    """Rows row0 .. row0 + ROWS of a sequence (those outside it read as zeros and
-+    are not stored): every key they reach, without the causal mask below split
-+    (a multiple of BLOCK_N at or below the first row's position)."""
-+    NCH: tl.constexpr = D // C
-+    q0 = q_desc.load([row0, 0])
-+    q1 = q_desc.load([row0, C])
-+    q2 = q_desc.load([row0, 2 * C])
-+    q3 = q0
-+    if NCH == 4:
-+        q3 = q_desc.load([row0, 3 * C])
-+    a0 = tl.zeros([ROWS, C], dtype=tl.float32)
-+    a1 = tl.zeros([ROWS, C], dtype=tl.float32)
-+    a2 = tl.zeros([ROWS, C], dtype=tl.float32)
-+    a3 = tl.zeros([ROWS, C], dtype=tl.float32)
-+    deno = tl.zeros([ROWS], dtype=tl.float32)
-+    e_max = tl.zeros([ROWS], dtype=tl.float32) - float("inf")
-+    offs_qm = prefix_len + row0 + tl.arange(0, ROWS)  # query positions
-+    offs_n = tl.arange(0, BLOCK_N)
-+    n_limit = prefix_len + ext_len
-+    for start_n in range(0, split, BLOCK_N):
-+        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
-+        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
-+            q0,
-+            q1,
-+            q2,
-+            q3,
-+            k_desc,
-+            v_desc,
-+            slot0,
-+            start_n,
-+            offs_qm,
-+            offs_n,
-+            a0,
-+            a1,
-+            a2,
-+            a3,
-+            deno,
-+            e_max,
-+            qk_scale,
-+            C,
-+            NCH,
-+            False,
-+        )
-+    for start_n in range(split, prefix_len + tl.minimum(ext_len, row0 + ROWS), BLOCK_N):
-+        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
-+        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
-+            q0,
-+            q1,
-+            q2,
-+            q3,
-+            k_desc,
-+            _xpu_paged_v_tile(V_head, slot0, start_n, n_limit, SBV_BS, D, BLOCK_N, C),
-+            slot0,
-+            start_n,
-+            offs_qm,
-+            offs_n,
-+            a0,
-+            a1,
-+            a2,
-+            a3,
-+            deno,
-+            e_max,
-+            qk_scale,
-+            C,
-+            NCH,
-+            True,
-+        )
-+    _xpu_paged_store(O_seq, ext_len, row0, a0, a1, a2, a3, deno, SO_BS, D, ROWS, C)
-+
-+
-+@triton.jit
-+def _xpu_paged_program():
-+    """(m, head, seq) of this program, longest first: consecutive programs walk one
-+    head's query blocks from the last (m = 0)."""
-+    n_seq = tl.num_programs(0)
-+    n_head = tl.num_programs(1)
-+    n_m = tl.num_programs(2)
-+    pid = tl.program_id(0) + n_seq * (tl.program_id(1) + n_head * tl.program_id(2))
-+    return pid % n_m, (pid // n_m) % n_head, pid // (n_m * n_head)
 +
 +
 +@triton.jit
@@ -749,6 +499,7 @@ index 6a7bff0..c4e1f7c 100644
 +    BLOCK_M: tl.constexpr,
 +    BLOCK_N: tl.constexpr,
 +    C: tl.constexpr,
++    WARP_ROWS: tl.constexpr,
 +):
 +    """XPU: causal extend attention with every key, prefix and extend, read from
 +    the paged pool through tensor descriptors. kv_indptr / kv_indices list each
@@ -757,9 +508,13 @@ index 6a7bff0..c4e1f7c 100644
 +    (page_size % BLOCK_N == 0, and the new tokens continue the last prefix page).
 +
 +    Strides, GQA ratio and scale are constexpr: as runtime arguments they push
-+    IGC into a slower register allocator (#9306). The body repeats
-+    _fwd_xpu_paged_rows: calling it instead was 3-6% slower with head dim 128 on a
-+    B580 (batch 16)."""
++    IGC into a slower register allocator (#9306).
++
++    Each warp owns WARP_ROWS consecutive rows of the block and ends its loops at its
++    own last row, not at the block's: on the causal diagonal the keys after it are
++    masked for every row the warp owns. Nothing in the loops may therefore
++    communicate between warps, and the DPAS layout must keep those rows together;
++    test_extend_attention_xpu_paged_pool fails if it does not."""
 +    NCH: tl.constexpr = D // C
 +    LOG2E: tl.constexpr = 1.4426950408889634
 +    # Longest first: consecutive programs walk one head's query blocks from the last.
@@ -823,6 +578,13 @@ index 6a7bff0..c4e1f7c 100644
 +    n_limit = prefix_len + ext_len
 +    # Full tiles before this block's first query: no mask.
 +    split = (prefix_len + block_start) // BLOCK_N * BLOCK_N
++    # This warp's rows: the keys end after its last one, and a warp whose rows all
++    # lie past the sequence reads none.
++    warp_start = block_start + _xpu_warp_id() * WARP_ROWS
++    n_end = prefix_len + tl.minimum(ext_len, warp_start + WARP_ROWS)
++    if warp_start >= ext_len:
++        split = 0
++        n_end = 0
 +    for start_n in range(0, split, BLOCK_N):
 +        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
 +        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
@@ -852,9 +614,7 @@ index 6a7bff0..c4e1f7c 100644
 +    # query, but 0 * NaN is NaN, so their V rows must read as zeros: each tile's
 +    # V descriptor ends at the sequence's last key, and the 2D block read
 +    # zero-fills the rows past it.
-+    for start_n in range(
-+        split, prefix_len + tl.minimum(ext_len, block_start + BLOCK_M), BLOCK_N
-+    ):
++    for start_n in range(split, n_end, BLOCK_N):
 +        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
 +        v_tile = tl.make_tensor_descriptor(
 +            V_Buffer + kv_head * SBV_H,
@@ -898,246 +658,6 @@ index 6a7bff0..c4e1f7c 100644
 +        o_desc.store([block_start, 3 * C], (a3 * inv).to(O.dtype.element_ty))
 +
 +
-+@triton.jit
-+def _fwd_kernel_xpu_paged_split(
-+    Q,
-+    O,
-+    K_Buffer,
-+    V_Buffer,
-+    qo_indptr,
-+    kv_indptr,
-+    kv_indices,
-+    extend_kv_indices,
-+    num_kv_slots,
-+    SM_SCALE: tl.constexpr,
-+    KV_GROUP: tl.constexpr,
-+    SQ_BS: tl.constexpr,
-+    SQ_H: tl.constexpr,
-+    SO_BS: tl.constexpr,
-+    SO_H: tl.constexpr,
-+    SBK_BS: tl.constexpr,
-+    SBK_H: tl.constexpr,
-+    SBV_BS: tl.constexpr,
-+    SBV_H: tl.constexpr,
-+    D: tl.constexpr,
-+    BLOCK_M: tl.constexpr,
-+    BLOCK_N: tl.constexpr,
-+    C: tl.constexpr,
-+):
-+    """_fwd_kernel_xpu_paged with each program's BLOCK_M rows as two halves, which
-+    read every key tile once for both: only the upper half computes the keys past
-+    the lower half's last query. Blocks end at the sequence's end, so a partial
-+    block is the first, the one with the fewest keys; its rows before the
-+    sequence's start read as zeros and are not stored, and when its whole lower
-+    half is such rows, the upper half runs alone."""
-+    NCH: tl.constexpr = D // C
-+    HALF: tl.constexpr = BLOCK_M // 2
-+    LOG2E: tl.constexpr = 1.4426950408889634
-+    from_end, cur_head, cur_seq = _xpu_paged_program()
-+    cur_kv_head = cur_head // KV_GROUP
-+    ext_start = tl.load(qo_indptr + cur_seq)
-+    ext_len = (tl.load(qo_indptr + cur_seq + 1) - ext_start).to(tl.int32)
-+    block_start = ext_len - (from_end + 1) * BLOCK_M
-+    if block_start + BLOCK_M <= 0:
-+        return
-+    kv_start = tl.load(kv_indptr + cur_seq)
-+    prefix_len = (tl.load(kv_indptr + cur_seq + 1) - kv_start).to(tl.int32)
-+    seq_start = ext_start.to(tl.int64)
-+    head = cur_head.to(tl.int64)
-+    kv_head = cur_kv_head.to(tl.int64)
-+    q_desc = tl.make_tensor_descriptor(
-+        Q + seq_start * SQ_BS + head * SQ_H,
-+        shape=[ext_len, D],
-+        strides=[SQ_BS, 1],
-+        block_shape=[HALF, C],
-+    )
-+    k_desc = tl.make_tensor_descriptor(
-+        K_Buffer + kv_head * SBK_H,
-+        shape=[num_kv_slots, D],
-+        strides=[SBK_BS, 1],
-+        block_shape=[BLOCK_N, C],
-+    )
-+    v_desc = tl.make_tensor_descriptor(
-+        V_Buffer + kv_head * SBV_H,
-+        shape=[num_kv_slots, D],
-+        strides=[SBV_BS, 1],
-+        block_shape=[BLOCK_N, C],
-+    )
-+    O_seq = O + seq_start * SO_BS + head * SO_H
-+    V_head = V_Buffer + kv_head * SBV_H
-+    pre = kv_indices + kv_start
-+    ext = extend_kv_indices + ext_start - prefix_len
-+    qk_scale = SM_SCALE * LOG2E
-+    if block_start + HALF <= 0:
-+        row0 = block_start + HALF
-+        _fwd_xpu_paged_rows(
-+            q_desc,
-+            k_desc,
-+            v_desc,
-+            O_seq,
-+            V_head,
-+            pre,
-+            ext,
-+            prefix_len,
-+            ext_len,
-+            row0,
-+            tl.maximum(prefix_len + row0, 0) // BLOCK_N * BLOCK_N,
-+            qk_scale,
-+            SO_BS,
-+            SBV_BS,
-+            D,
-+            HALF,
-+            BLOCK_N,
-+            C,
-+        )
-+        return
-+    q0 = q_desc.load([block_start, 0])
-+    q1 = q_desc.load([block_start, C])
-+    q2 = q_desc.load([block_start, 2 * C])
-+    q3 = q0
-+    if NCH == 4:
-+        q3 = q_desc.load([block_start, 3 * C])
-+    r0 = q_desc.load([block_start + HALF, 0])
-+    r1 = q_desc.load([block_start + HALF, C])
-+    r2 = q_desc.load([block_start + HALF, 2 * C])
-+    r3 = r0
-+    if NCH == 4:
-+        r3 = q_desc.load([block_start + HALF, 3 * C])
-+    a0 = tl.zeros([HALF, C], dtype=tl.float32)
-+    a1 = tl.zeros([HALF, C], dtype=tl.float32)
-+    a2 = tl.zeros([HALF, C], dtype=tl.float32)
-+    a3 = tl.zeros([HALF, C], dtype=tl.float32)
-+    b0 = tl.zeros([HALF, C], dtype=tl.float32)
-+    b1 = tl.zeros([HALF, C], dtype=tl.float32)
-+    b2 = tl.zeros([HALF, C], dtype=tl.float32)
-+    b3 = tl.zeros([HALF, C], dtype=tl.float32)
-+    deno = tl.zeros([HALF], dtype=tl.float32)
-+    e_max = tl.zeros([HALF], dtype=tl.float32) - float("inf")
-+    deno_r = tl.zeros([HALF], dtype=tl.float32)
-+    e_max_r = tl.zeros([HALF], dtype=tl.float32) - float("inf")
-+    offs_qm = (
-+        prefix_len + block_start + tl.arange(0, HALF)
-+    )  # the lower half's positions
-+    offs_rm = offs_qm + HALF  # the upper half's
-+    offs_n = tl.arange(0, BLOCK_N)
-+    # Both halves: no mask below the first query (the lower half may start before
-+    # the sequence), then the mask up to the lower half's last query, whose keys
-+    # are all in the sequence.
-+    split = tl.maximum(prefix_len + block_start, 0) // BLOCK_N * BLOCK_N
-+    for start_n in range(0, split, BLOCK_N):
-+        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
-+        a0, a1, a2, a3, b0, b1, b2, b3, deno, e_max, deno_r, e_max_r = (
-+            _fwd_xpu_paged_block2(
-+                q0,
-+                q1,
-+                q2,
-+                q3,
-+                r0,
-+                r1,
-+                r2,
-+                r3,
-+                k_desc,
-+                v_desc,
-+                slot0,
-+                start_n,
-+                offs_qm,
-+                offs_rm,
-+                offs_n,
-+                a0,
-+                a1,
-+                a2,
-+                a3,
-+                b0,
-+                b1,
-+                b2,
-+                b3,
-+                deno,
-+                e_max,
-+                deno_r,
-+                e_max_r,
-+                qk_scale,
-+                C,
-+                NCH,
-+                False,
-+            )
-+        )
-+    lo_end = prefix_len + block_start + HALF
-+    for start_n in range(split, lo_end, BLOCK_N):
-+        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
-+        a0, a1, a2, a3, b0, b1, b2, b3, deno, e_max, deno_r, e_max_r = (
-+            _fwd_xpu_paged_block2(
-+                q0,
-+                q1,
-+                q2,
-+                q3,
-+                r0,
-+                r1,
-+                r2,
-+                r3,
-+                k_desc,
-+                v_desc,
-+                slot0,
-+                start_n,
-+                offs_qm,
-+                offs_rm,
-+                offs_n,
-+                a0,
-+                a1,
-+                a2,
-+                a3,
-+                b0,
-+                b1,
-+                b2,
-+                b3,
-+                deno,
-+                e_max,
-+                deno_r,
-+                e_max_r,
-+                qk_scale,
-+                C,
-+                NCH,
-+                True,
-+            )
-+        )
-+    # The rest of the diagonal: the upper half alone, whose last tile can run past
-+    # the sequence.
-+    n_limit = prefix_len + ext_len
-+    for start_n in range(
-+        split + tl.cdiv(lo_end - split, BLOCK_N) * BLOCK_N,
-+        lo_end + HALF,
-+        BLOCK_N,
-+    ):
-+        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
-+        b0, b1, b2, b3, deno_r, e_max_r = _fwd_xpu_paged_block(
-+            r0,
-+            r1,
-+            r2,
-+            r3,
-+            k_desc,
-+            _xpu_paged_v_tile(V_head, slot0, start_n, n_limit, SBV_BS, D, BLOCK_N, C),
-+            slot0,
-+            start_n,
-+            offs_rm,
-+            offs_n,
-+            b0,
-+            b1,
-+            b2,
-+            b3,
-+            deno_r,
-+            e_max_r,
-+            qk_scale,
-+            C,
-+            NCH,
-+            True,
-+        )
-+    _xpu_paged_store(
-+        O_seq, ext_len, block_start, a0, a1, a2, a3, deno, SO_BS, D, HALF, C
-+    )
-+    _xpu_paged_store(
-+        O_seq, ext_len, block_start + HALF, b0, b1, b2, b3, deno_r, SO_BS, D, HALF, C
-+    )
-+
-+
 +def _extend_attention_fwd_xpu_paged(
 +    q_extend,
 +    o_extend,
@@ -1150,34 +670,16 @@ index 6a7bff0..c4e1f7c 100644
 +    max_len_extend,
 +    sm_scale,
 +    config,
-+    page_size,
 +):
-+    """Launch the XPU paged-pool kernel on each sequence's prefix and extend slots:
-+    _fwd_kernel_xpu_paged_split if _xpu_paged_split_config picks it, else
-+    _fwd_kernel_xpu_paged with config."""
++    """Launch _fwd_kernel_xpu_paged with config, one of _XPU_PAGED_CONFIGS, on each
++    sequence's prefix and extend slots."""
 +    if extend_kv_indices.dtype != kv_indices.dtype:
 +        # The kernel picks each tile's slot list with one select.
 +        extend_kv_indices = extend_kv_indices.to(kv_indices.dtype)
 +    bs, head_num = qo_indptr.shape[0] - 1, q_extend.shape[1]
-+    kernel = _fwd_kernel_xpu_paged
-+    split_config = _xpu_paged_split_config(
-+        q_extend.shape[-1],
-+        page_size,
-+        bs,
-+        head_num,
-+        max_len_extend,
-+        kv_indices.numel(),
-+        q_extend.shape[0],
-+        _xpu_xe_cores(q_extend.device.index),
-+    )
-+    extra_kargs = {}
-+    if split_config is not None:
-+        config, kernel = split_config, _fwd_kernel_xpu_paged_split
-+        # V loads of 16 rows, one DPAS K step, instead of 32: 4% faster on a B580.
-+        extra_kargs["dot_b_load_one_k_step"] = True
 +    BLOCK_M, BLOCK_N, num_warps, C = config
 +    grid = (bs, head_num, triton.cdiv(max_len_extend, BLOCK_M))
-+    kernel[grid](
++    _fwd_kernel_xpu_paged[grid](
 +        q_extend,
 +        o_extend,
 +        k_buffer,
@@ -1201,9 +703,12 @@ index 6a7bff0..c4e1f7c 100644
 +        BLOCK_M=BLOCK_M,
 +        BLOCK_N=BLOCK_N,
 +        C=C,
++        WARP_ROWS=BLOCK_M // num_warps,
 +        num_warps=num_warps,
 +        num_stages=2,
-+        **extra_kargs,
++        # V loads of at most 16 rows, one DPAS K step: 2-5% faster with the 256-row
++        # programs on a B580, and no change for 16-key tiles.
++        dot_b_load_one_k_step=True,
 +    )
 +
 +
@@ -1258,15 +763,10 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..bb9e61a 100644
+index e260c39..9aae08f 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
-@@ -1,3 +1,4 @@
-+import functools
- import itertools
- import random
- import unittest
-@@ -37,6 +38,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
+@@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
  register_cuda_ci(est_time=55, stage="base-b", runner_config="1-gpu-large")
  register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
  
@@ -1276,7 +776,7 @@ index e260c39..bb9e61a 100644
  
  def extend_attention_fwd_torch(
      q: torch.Tensor,  # [extend_tokens, H_Q, D]
-@@ -165,6 +169,39 @@ def decode_attention_fwd_torch(
+@@ -165,6 +168,39 @@ def decode_attention_fwd_torch(
      return o_ref
  
  
@@ -1316,7 +816,7 @@ index e260c39..bb9e61a 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +371,519 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +370,464 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -1424,8 +924,7 @@ index e260c39..bb9e61a 100644
 +        v_scale=1.0,
 +        lse=False,
 +        slot_limit=None,
-+        expect_split=None,
-+        split_min_programs=None,
++        expect_rows=None,
 +        expect_desc=None,
 +        **call_kwargs,
 +    ):
@@ -1507,58 +1006,36 @@ index e260c39..bb9e61a 100644
 +        max_slots = (
 +            ea._XPU_PAGED_MAX_SLOTS if slot_limit is None else num_slots + slot_limit
 +        )
-+        # expect_split: whether the paged path runs the split kernel (None: either);
-+        # split_min_programs: its programs-per-Xe-core floor for this call.
-+        min_programs = (
-+            ea._XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE
-+            if split_min_programs is None
-+            else split_min_programs
-+        )
-+        split_configs = []
-+        pick_split = ea._xpu_paged_split_config
++        # The rows per program of each paged launch (expect_rows; None: either), and
++        # whether each _fwd_kernel launch takes the descriptor path (expect_desc;
++        # None: either).
++        rows, tensor_desc = [], []
 +
-+        def record_split(*args):
-+            split_configs.append(pick_split(*args))
-+            return split_configs[-1]
-+
-+        # Whether each launch loads V one DPAS K step at a time, and whether each
-+        # _fwd_kernel launch takes the descriptor path (expect_desc; None: either).
-+        one_k_step, tensor_desc = [], []
-+
-+        def record_option(kernel):
-+            def launch(grid, *args, **kwargs):
-+                one_k_step.append(kwargs.get("dot_b_load_one_k_step", False))
-+                if "USE_TENSOR_DESC" in kwargs:
-+                    tensor_desc.append(kwargs["USE_TENSOR_DESC"])
-+                return kernel[grid](*args, **kwargs)
-+
++        def record(kernel, name, values):
 +            recorder = unittest.mock.MagicMock()
-+            recorder.__getitem__.side_effect = lambda grid: functools.partial(
-+                launch, grid
-+            )
++
++            def getitem(grid):
++                def launch(*args, **kwargs):
++                    values.append(kwargs[name])
++                    return kernel[grid](*args, **kwargs)
++
++                return launch
++
++            recorder.__getitem__.side_effect = getitem
 +            return recorder
 +
 +        with (
 +            unittest.mock.patch.object(
-+                ea, "_fwd_kernel", record_option(ea._fwd_kernel)
++                ea,
++                "_fwd_kernel",
++                record(ea._fwd_kernel, "USE_TENSOR_DESC", tensor_desc),
 +            ),
 +            unittest.mock.patch.object(
 +                ea,
 +                "_fwd_kernel_xpu_paged",
-+                record_option(ea._fwd_kernel_xpu_paged),
-+            ),
-+            unittest.mock.patch.object(
-+                ea,
-+                "_fwd_kernel_xpu_paged_split",
-+                record_option(ea._fwd_kernel_xpu_paged_split),
++                record(ea._fwd_kernel_xpu_paged, "BLOCK_M", rows),
 +            ),
 +            unittest.mock.patch.object(ea, "_XPU_PAGED_MAX_SLOTS", max_slots),
-+            unittest.mock.patch.object(
-+                ea, "_XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE", min_programs
-+            ),
-+            unittest.mock.patch.object(
-+                ea, "_xpu_paged_split_config", side_effect=record_split
-+            ),
 +            unittest.mock.patch.object(
 +                ea,
 +                "_extend_attention_fwd_xpu_paged",
@@ -1595,11 +1072,8 @@ index e260c39..bb9e61a 100644
 +            f" slot_limit={slot_limit} {call_kwargs.keys()}"
 +        )
 +        self.assertEqual(paged.call_count, int(expect_paged and ea._is_xpu), msg=msg)
-+        if expect_split is not None and paged.call_count:
-+            self.assertEqual(
-+                [c is not None for c in split_configs], [expect_split], msg=msg
-+            )
-+            self.assertEqual(one_k_step, [expect_split], msg=msg)
++        if expect_rows is not None and paged.call_count:
++            self.assertEqual(rows, [expect_rows], msg=msg)
 +        if expect_desc is not None:
 +            self.assertEqual(tensor_desc, [expect_desc and ea._is_xpu], msg=msg)
 +        torch.testing.assert_close(o.float(), o_ref, rtol=1e-2, atol=1e-2, msg=msg)
@@ -1639,14 +1113,12 @@ index e260c39..bb9e61a 100644
 +                    dtype, 64, 32, 8, 128, case_lens, True, **kwargs
 +                )
 +
-+    def test_extend_attention_xpu_paged_split(self):
-+        # Batches with head dim 128 that average at least 256 new tokens and more
-+        # than 512 tokens per sequence run 256-row programs in two halves, blocks
-+        # ending at the sequence's end, when the page size is a multiple of 32 and
-+        # the grid is large. The lengths give first blocks whose lower half is all
-+        # before the sequence (1 to 128 new tokens) or starts before it, full
-+        # blocks, prefixes on and off a 32-key tile, and sequences right after
-+        # others (the rows before a sequence's start must not be stored).
++    def test_extend_attention_xpu_paged_256_rows(self):
++        # Batches that average at least 256 new tokens and 768 tokens in all per
++        # sequence run 256-row programs, if a tile of keys fits a page. Every warp
++        # ends at its own last row: the lengths give full and partial blocks, blocks
++        # with a single row, warps whose rows are partly or all past the sequence,
++        # prefixes on and off a tile, and sequences right after others.
 +        lens = [
 +            (37, 400),
 +            (0, 257),
@@ -1661,93 +1133,66 @@ index e260c39..bb9e61a 100644
 +            (15, 1),
 +            (4000, 60),
 +        ]
-+        for dtype, page_size, (H_Q, H_KV) in itertools.product(
-+            _XPU_PAGED_TEST_DTYPES, (32, 64), ((12, 2), (32, 8))
++        for dtype, (page_size, (H_Q, H_KV, D)) in itertools.product(
++            _XPU_PAGED_TEST_DTYPES,
++            (
++                (32, (12, 2, 128)),
++                (64, (32, 8, 128)),
++                (64, (8, 8, 96)),
++                (32, (16, 4, 256)),
++            ),
 +        ):
 +            self._run_extend_attention_xpu_paged(
-+                dtype,
-+                page_size,
-+                H_Q,
-+                H_KV,
-+                128,
-+                lens,
-+                True,
-+                expect_split=True,
-+                split_min_programs=0,
++                dtype, page_size, H_Q, H_KV, D, lens, True, expect_rows=256
 +            )
-+        # No prefix at all.
-+        self._run_extend_attention_xpu_paged(
-+            _XPU_PAGED_TEST_DTYPES[0],
-+            64,
-+            12,
-+            2,
-+            128,
-+            [(0, 1024), (0, 257), (0, 385)],
-+            True,
-+            expect_split=True,
-+            split_min_programs=0,
-+        )
-+        # Each condition alone keeps the 128-row programs: a page size that is not
-+        # a multiple of 32, another head dim, too few new tokens, too few tokens
-+        # with the prefixes, and fewer programs than the floor (1 sequence, 2
-+        # heads, 2 blocks).
-+        for page_size, (H_Q, H_KV, D), case_lens, min_programs in (
-+            (16, (12, 2, 128), lens, 0),
-+            (64, (8, 8, 96), lens, 0),
-+            (64, (12, 2, 128), [(1000, 255)], 0),
-+            (64, (12, 2, 128), [(0, 512)], 0),
-+            (64, (2, 2, 128), [(1000, 300)], None),
-+        ):
-+            self._run_extend_attention_xpu_paged(
-+                torch.bfloat16,
-+                page_size,
-+                H_Q,
-+                H_KV,
-+                D,
-+                case_lens,
-+                True,
-+                expect_split=False,
-+                split_min_programs=min_programs,
-+            )
++        # No prefix at all; then the same batch on the 128-row programs, whose warps
++        # end early too: the page is smaller than the 256-row programs' tile.
++        no_prefix = [(0, 1024), (0, 897), (0, 385)]
++        for H_Q, H_KV, D in ((12, 2, 128), (8, 8, 96), (16, 4, 256)):
++            for page_size, rows in ((64, 256), (16, 128)):
++                self._run_extend_attention_xpu_paged(
++                    torch.bfloat16,
++                    page_size,
++                    H_Q,
++                    H_KV,
++                    D,
++                    no_prefix,
++                    True,
++                    expect_rows=rows,
++                )
 +
-+    def test_xpu_paged_split_config(self):
++    def test_xpu_paged_config(self):
 +        from sglang.kernels.ops.attention import extend_attention as ea
 +
-+        multiple, config = ea._XPU_PAGED_SPLIT_CONFIGS[128]
-+        # On 20 Xe-cores the floor is 160 programs: 10 sequences x 8 heads x 2
-+        # blocks of 256 new tokens. The token counts are at their limits: 256 new
-+        # tokens per sequence, and one token more than 512 per sequence in all.
-+        floor = ea._XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE * 20
-+        args = dict(
-+            Lq=128,
-+            page_size=multiple,
-+            n_seq=floor // 16,
-+            n_head=8,
-+            max_len_extend=512,
-+            n_prefix_tokens=2561,
-+            n_new_tokens=2560,
-+            xe_cores=20,
-+        )
-+        self.assertEqual(ea._xpu_paged_split_config(**args), config)
-+        self.assertEqual(
-+            ea._xpu_paged_split_config(**{**args, "page_size": 2 * multiple}), config
-+        )
-+        no_prefix = dict(n_prefix_tokens=0, n_new_tokens=5121)
-+        self.assertEqual(ea._xpu_paged_split_config(**{**args, **no_prefix}), config)
-+        for change in (
-+            dict(Lq=96),
-+            dict(Lq=256),
-+            dict(page_size=multiple // 2),
-+            dict(page_size=multiple * 3 // 2),
-+            dict(n_prefix_tokens=2560),
-+            dict(n_prefix_tokens=2562, n_new_tokens=2559),
-+            dict(n_seq=floor // 16 - 1),
-+            dict(max_len_extend=256),
-+            dict(xe_cores=21),
-+        ):
-+            self.assertIsNone(
-+                ea._xpu_paged_split_config(**{**args, **change}), msg=change
++        for Lq, ((multiple, large), (_, small)) in ea._XPU_PAGED_CONFIGS.items():
++            # 4 sequences at both limits: 256 new tokens and 768 tokens each.
++            args = dict(
++                Lq=Lq,
++                page_size=multiple,
++                n_seq=4,
++                n_prefix_tokens=2048,
++                n_new_tokens=1024,
 +            )
++            for change, config in (
++                ({}, large),
++                (dict(page_size=2 * multiple), large),
++                (dict(n_prefix_tokens=0, n_new_tokens=3072), large),
++                (dict(page_size=multiple // 2), small),
++                (dict(page_size=multiple * 3 // 2), small),
++                (dict(n_prefix_tokens=2049, n_new_tokens=1023), small),
++                (dict(n_prefix_tokens=2047), small),
++                (dict(n_seq=5), small),
++                (dict(page_size=8), None),
++                (dict(page_size=1), None),
++            ):
++                self.assertEqual(
++                    ea._xpu_paged_config(**{**args, **change}), config, msg=(Lq, change)
++                )
++        self.assertIsNone(
++            ea._xpu_paged_config(
++                64, 64, n_seq=4, n_prefix_tokens=2048, n_new_tokens=1024
++            )
++        )
 +
 +    def test_extend_attention_xpu_paged_fallback(self):
 +        # Page sizes that are not a multiple of 16, head dims without a paged tile,
