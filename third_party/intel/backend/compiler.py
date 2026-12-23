@@ -999,7 +999,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                         if accepts_default_grf(spill_size, options.is_lts):
                             break
                         # IGC can pick the retry's GRF mode by itself (512 on CRI, issue #9377). The rebuild would
-                        # only repeat this build, so skip it and report the flags it would have settled on.
+                        # use the same GRF mode, so skip it and report the flags it would have settled on.
                         if extract_grf_count_from_zebin(fbin) == int(metadata['max_grf_mode']):
                             metadata["zebin_build_flags"] = " ".join(flags for flags in (build_flags,
                                                                                          retry_grf_mode_list[-1])

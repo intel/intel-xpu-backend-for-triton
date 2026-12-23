@@ -678,7 +678,7 @@ extern "C" EXPORT_FUNC PyObject *load_binary(PyObject *args) {
       (firstBuildFailed || n_spills.getBytes() >= kRebuildSpillBytesPerThread);
   if (needsRebuild && !firstBuildFailed) {
     // IGC can pick the retry's GRF mode by itself (512 on CRI, issue #9377).
-    // The rebuild would only repeat this build, so skip it and report the flags
+    // The rebuild would use the same GRF mode, so skip it and report the flags
     // it would have settled on.
     BuildFlags large_grf_flags = build_flags;
     large_grf_flags.addGRFSizeFlag(resolvedMaxGRFMode);
