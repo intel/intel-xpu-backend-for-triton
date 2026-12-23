@@ -1,7 +1,7 @@
 """Temporary (#8803): time every program size of the XPU paged extend-attention kernel. Not for merging.
 
 old = the split kernel (bf2ad77b7c), rule = what the PR picks, MxNxW = forced (BLOCK_M, BLOCK_N, num_warps);
-+kc / +qc = the K,V / Q block reads marked L1C_L3C in the LLVM IR. ms per call, 8 calls back to back."""
+-k = without dot_b_load_one_k_step; -pw = loops end at the block's last row, not the warp's. ms per call, 8 calls back to back."""
 import importlib.util
 import os
 import re
@@ -11,19 +11,16 @@ import tempfile
 import time
 
 import torch
-from triton.backends.intel import compiler as xc
 
 from triton_kernels_benchmark.sglang.extended_attention_benchmark import gen_args, PAGE_SIZE
 from sglang.kernels.ops.attention import extend_attention as ea
 
 SYNC = torch.xpu.synchronize
+OFF = ["", "-k", "-pw", "-k-pw"]
 CONFIGS = {
-    128: [
-        "256x32x16", "256x32x16+kc", "256x32x16+qc", "256x16x16", "128x16x8", "128x16x8+kc", "128x32x8", "128x16x16",
-        "64x16x4"
-    ],
-    96: ["256x64x16", "256x64x16+kc", "256x32x16", "128x16x8", "128x16x8+kc", "128x32x8", "128x16x16"],
-    256: ["256x32x32", "256x32x32+kc", "256x16x32", "128x16x16", "128x16x16+kc", "128x32x16"],
+    128: [c + o for c in ("256x32x16", "128x32x8") for o in OFF],
+    96: ["256x64x16" + o for o in OFF] + ["128x32x8", "128x32x8-k-pw"],
+    256: [c + o for c in ("256x32x32", "128x32x16") for o in OFF],
 }
 SHAPES = [  # B, extend, prefix, H_Q, H_KV, D
     (1, 512, 1152, 32, 8, 128),
@@ -47,20 +44,6 @@ SHAPES = [  # B, extend, prefix, H_Q, H_KV, D
     (1, 1024, 7168, 16, 4, 256),
 ]
 
-real_make_spv = xc.XPUBackend.make_spv.__func__
-
-
-def make_spv(cls, src, metadata, options):
-    m = re.search(r"@_fwd_kernel_xpu_paged_([kq]c)\(", src)
-    if m:
-        kinds = r"v8i32|v16i32" if m[1] == "kc" else r"v32i16"
-        src, n = re.subn(rf"(call [^\n]*BlockRead\.(?:{kinds})\([^\n]*), i32 0\) #", r"\1, i32 4) #", src)
-        print(f"    {m[1]}: {n} reads marked", flush=True)
-    return real_make_spv(cls, src, metadata, options)
-
-
-xc.XPUBackend.make_spv = classmethod(make_spv)
-
 
 def load(name, src):
     path = os.path.join(tempfile.mkdtemp(), f"{name}.py")
@@ -79,13 +62,19 @@ with open(os.path.join(os.path.dirname(__file__), "pvc_ea_split.txt"), encoding=
     OLD = load("ea_old", f.read())
 
 
+def swap(src, old, new):
+    assert src.count(old) == 1, (src.count(old), old)
+    return src.replace(old, new)
+
+
 def variant(cfg, D):
-    size, _, mark = cfg.partition("+")
+    size, *off = cfg.split("-")
     src = BASE
-    if mark:
-        src = src.replace("_fwd_kernel_xpu_paged(",
-                          f"_fwd_kernel_xpu_paged_{mark}(").replace("_fwd_kernel_xpu_paged[",
-                                                                    f"_fwd_kernel_xpu_paged_{mark}[")
+    if "k" in off:
+        src = swap(src, "        dot_b_load_one_k_step=True,\n", "")
+    if "pw" in off:
+        src = swap(src, "tl.minimum(ext_len, warp_start + WARP_ROWS)", "tl.minimum(ext_len, block_start + BLOCK_M)")
+        src = swap(src, "    if warp_start >= ext_len:\n        split = 0\n        n_end = 0\n", "")
     mod = load("ea_" + re.sub(r"\W", "_", f"{cfg}_{D}"), src)
     M, N, W = map(int, size.split("x"))
     c = (16, (M, N, W, 64 if D == 256 else 32))
