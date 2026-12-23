@@ -7,6 +7,10 @@ on:
         description: Runner label, keep empty for default
         type: string
         default: ""
+      driver:
+        description: Temporary (#8803), driver label of the runner, rolling or lts
+        type: string
+        default: "gpu"
       tag:
         description: Tag for benchmark results
         type: string
@@ -43,7 +47,7 @@ jobs:
     name: SGLang benchmarks
     runs-on:
       - linux
-      - gpu
+      - ${{ inputs.driver || 'gpu' }}
       - ${{ inputs.runner_label || 'b580' }}
     timeout-minutes: 720
     defaults:
