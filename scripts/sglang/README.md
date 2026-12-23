@@ -21,7 +21,8 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   KV pool through tensor descriptors. With head dim 128, a page size that is a
   multiple of 32, prefixes holding at least as many tokens as the new tokens,
   and at least 8 programs per Xe-core, it runs 256-row programs in two halves
-  instead (`_fwd_kernel_xpu_paged_split`). Every other feature keeps the pointer
+  instead (`_fwd_kernel_xpu_paged_split`, compiled with
+  `dot_b_load_one_k_step`). Every other feature keeps the pointer
   path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`. It adds
   `test_extend_attention_no_prefix`, `test_extend_attention_xpu_paged_pool`,
   `test_extend_attention_xpu_paged_split`, `test_xpu_paged_split_config`,

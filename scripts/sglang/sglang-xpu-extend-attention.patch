@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..634efbd 100644
+index 6a7bff0..b051e70 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
@@ -274,7 +274,7 @@ index 6a7bff0..634efbd 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1447,909 @@ def extend_attention_fwd(
+@@ -1288,12 +1447,913 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -1148,8 +1148,11 @@ index 6a7bff0..634efbd 100644
 +        q_extend.shape[0],
 +        _xpu_xe_cores(q_extend.device.index),
 +    )
++    extra_kargs = {}
 +    if split_config is not None:
 +        config, kernel = split_config, _fwd_kernel_xpu_paged_split
++        # V loads of 16 rows, one DPAS K step, instead of 32: 4% faster on a B580.
++        extra_kargs["dot_b_load_one_k_step"] = True
 +    BLOCK_M, BLOCK_N, num_warps, C = config
 +    grid = (bs, head_num, triton.cdiv(max_len_extend, BLOCK_M))
 +    kernel[grid](
@@ -1178,6 +1181,7 @@ index 6a7bff0..634efbd 100644
 +        C=C,
 +        num_warps=num_warps,
 +        num_stages=2,
++        **extra_kargs,
 +    )
 +
 +
@@ -1232,10 +1236,15 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..08cb3ac 100644
+index e260c39..2f2247b 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
-@@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
+@@ -1,3 +1,4 @@
++import functools
+ import itertools
+ import random
+ import unittest
+@@ -37,6 +38,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
  register_cuda_ci(est_time=55, stage="base-b", runner_config="1-gpu-large")
  register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
  
@@ -1245,7 +1254,7 @@ index e260c39..08cb3ac 100644
  
  def extend_attention_fwd_torch(
      q: torch.Tensor,  # [extend_tokens, H_Q, D]
-@@ -165,6 +168,39 @@ def decode_attention_fwd_torch(
+@@ -165,6 +169,39 @@ def decode_attention_fwd_torch(
      return o_ref
  
  
@@ -1285,7 +1294,7 @@ index e260c39..08cb3ac 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +370,428 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +371,453 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -1489,7 +1498,31 @@ index e260c39..08cb3ac 100644
 +            split_configs.append(pick_split(*args))
 +            return split_configs[-1]
 +
++        # Whether each launch loads V one DPAS K step at a time.
++        one_k_step = []
++
++        def record_option(kernel):
++            def launch(grid, *args, **kwargs):
++                one_k_step.append(kwargs.get("dot_b_load_one_k_step", False))
++                return kernel[grid](*args, **kwargs)
++
++            recorder = unittest.mock.MagicMock()
++            recorder.__getitem__.side_effect = lambda grid: functools.partial(
++                launch, grid
++            )
++            return recorder
++
 +        with (
++            unittest.mock.patch.object(
++                ea,
++                "_fwd_kernel_xpu_paged",
++                record_option(ea._fwd_kernel_xpu_paged),
++            ),
++            unittest.mock.patch.object(
++                ea,
++                "_fwd_kernel_xpu_paged_split",
++                record_option(ea._fwd_kernel_xpu_paged_split),
++            ),
 +            unittest.mock.patch.object(ea, "_XPU_PAGED_MAX_SLOTS", max_slots),
 +            unittest.mock.patch.object(
 +                ea, "_XPU_PAGED_SPLIT_MIN_PROGRAMS_PER_XE_CORE", min_programs
@@ -1537,6 +1570,7 @@ index e260c39..08cb3ac 100644
 +            self.assertEqual(
 +                [c is not None for c in split_configs], [expect_split], msg=msg
 +            )
++            self.assertEqual(one_k_step, [expect_split], msg=msg)
 +        torch.testing.assert_close(o.float(), o_ref, rtol=1e-2, atol=1e-2, msg=msg)
 +
 +    def test_extend_attention_xpu_paged_pool(self):
