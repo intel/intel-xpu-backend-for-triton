@@ -5955,11 +5955,13 @@ struct Subgroup2DBlockLoadOpConversion
     bool oneMatrixPerLoadForBT =
         op->hasAttr(TritonIntelGPUDialect::getOneMatrixPerLoadAttrName());
     // Same tile as isDescriptorLoadLowerableTo2DBlock, which only accepts
-    // one in the inner two dims.
+    // one in the inner two dims. The row-growth limit can make it shorter, but
+    // leaves its row and column dims as they are.
     BlockIOTileSizeInfo sizeInfo = getBlockIOLoadTileSize(
         llEncoding.value(), contiguousDim, elemSizeInBits,
         /*maskAxisInfo=*/nullptr, oneMatrixPerLoadForBT,
-        /*innerRowDimOnly=*/true);
+        /*innerRowDimOnly=*/true,
+        getBlockIOLoadMaxRowGrowthHeight(op, tensorType));
     assert(sizeInfo.isValid() && "expected valid tile size");
 
     Location loc = op.getLoc();
@@ -6204,9 +6206,10 @@ struct Subgroup2DBlockLoadFromPtrOpConversion
           const_cast<triton::intel::ModuleAxisInfoAnalysis &>(axisAnalysisPass)
               .getAxisInfo(op.getMask());
 
-    BlockIOTileSizeInfo sizeInfo =
-        getBlockIOLoadTileSize(*llEncoding, contiguousDim, elemSizeInBits,
-                               maskAxisInfo, oneMatrixPerLoadForBT);
+    BlockIOTileSizeInfo sizeInfo = getBlockIOLoadTileSize(
+        *llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
+        oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false,
+        getBlockIOLoadMaxRowGrowthHeight(op, tensorType));
     if (!sizeInfo.isValid())
       return failure();
 

@@ -62,6 +62,7 @@ inline const std::set<std::string> CACHE_INVALIDATING_ENV_VARS = {
     // warm-up pool's IR path, which see only these env vars, not resolved
     // options.
     "TRITON_INTEL_DISABLE_OPTIMIZE_LOAD_MASKS",
+    "TRITON_INTEL_DOT_B_LOAD_ONE_K_STEP",
     "TRITON_INTEL_DYNAMIC_SHARED_MEMORY",
     "TRITON_INTEL_ENABLE_CODE_SINKING",
     "TRITON_INTEL_ENABLE_DPAS_FOR_WARP_SIZE_32",

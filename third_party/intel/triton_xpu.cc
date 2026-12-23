@@ -558,6 +558,18 @@ void init_triton_intel(py::module_ &m) {
       mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
   });
 
+  // Mirrors the `dot_b_load_one_k_step` option, so it also reaches Gluon and
+  // `.ttgir` inputs. Also clears the attribute, so a stale one is never kept.
+  m.def("set_dot_b_load_one_k_step", [](mlir::ModuleOp &mod, bool enable) {
+    using namespace mlir::triton::gpu::intel;
+    constexpr llvm::StringRef name =
+        TritonIntelGPUDialect::getDotBLoadOneKStepAttrName();
+    if (!enable)
+      mod->removeAttr(name);
+    else if (!mod->hasAttr(name))
+      mod->setAttr(name, mlir::Builder(mod.getContext()).getUnitAttr());
+  });
+
   // Overwrites: an `.ttgir` saved on one device must not keep that device's
   // size.
   m.def("set_grf_register_size", [](mlir::ModuleOp &mod, int size) {

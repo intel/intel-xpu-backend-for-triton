@@ -1361,6 +1361,9 @@ void LayoutRematerialization::updateRematMapping(
   }
 }
 
+static SetVector<Value> getNonSliceOnlyValues(const SetVector<Value> &slice,
+                                              ttg::ConvertLayoutOp convertOp);
+
 void LayoutRematerialization::rewriteSlice(
     SetVector<Value> &slice, DenseMap<Value, Attribute> &layout,
     const DenseMap<std::pair<Value, Attribute>, Value> &existingRemats,
@@ -1368,6 +1371,8 @@ void LayoutRematerialization::rewriteSlice(
     const DenseMap<OpOperand *, Attribute> &yieldConversions) {
   bool enableForLoopSupport = mlir::triton::intel_env::getBoolEnv(
       "TRITON_INTEL_REMOVELAYOUTCONVERSION_SUPPORT_FOR_LOOP");
+  // Slice values that are used outside the slice and so keep their old form.
+  SetVector<Value> nonSliceOnlyValues = getNonSliceOnlyValues(slice, convertOp);
 
   SetVector<Operation *> opsToRewrite;
   // Keep track of yield operands that need to be duplicated.
@@ -1425,6 +1430,9 @@ void LayoutRematerialization::rewriteSlice(
   SmallVector<std::tuple<Value, Value>> replacements;
 
   SmallVector<Operation *> deadOps;
+  // Loop results whose iter_arg is used in the loop only by the slice being
+  // rewritten, paired with the result of the new slot that replaces them.
+  SmallVector<std::pair<Value, Value>> supersededSlots;
   // Hoisting or remat reuse can legitimately leave the slice empty.
   IRRewriter builder(convertOp.getContext());
   for (Operation *op : opsToRewrite) {
@@ -1464,6 +1472,12 @@ void LayoutRematerialization::rewriteSlice(
         addRematValue(newForOp.getResult(i), enc, newForOp.getResult(newIdx));
         if (argInSlice)
           addRematValue(oldArg, enc, newArg);
+        // The old slot carries the same value as the new one. If nothing in the
+        // loop uses the old argument outside the slice, only users after the
+        // loop still need it.
+        if (argInSlice && !nonSliceOnlyValues.contains(oldArg))
+          supersededSlots.emplace_back(newForOp.getResult(i),
+                                       newForOp.getResult(newIdx));
       }
       continue;
     }
@@ -1557,6 +1571,19 @@ void LayoutRematerialization::rewriteSlice(
          "rewritten conversion remains in rematerialization maps");
   for (auto &kv : replacements) {
     builder.replaceAllUsesWith(std::get<0>(kv), std::get<1>(kv));
+  }
+
+  // Do not carry the same value twice, in two layouts: serve the users after
+  // the loop from the new slot through one convert, which leaves the old slot
+  // dead for the loop cleanup. Carrying both made the conversion to LLVM
+  // leave a tensor -> tensor cast chain it could not fold.
+  for (auto [oldResult, newResult] : supersededSlots) {
+    if (oldResult.use_empty())
+      continue;
+    builder.setInsertionPointAfter(newResult.getDefiningOp());
+    auto cvt = ttg::ConvertLayoutOp::create(builder, oldResult.getLoc(),
+                                            oldResult.getType(), newResult);
+    builder.replaceAllUsesWith(oldResult, cvt);
   }
 
   for (Operation *op : deadOps)

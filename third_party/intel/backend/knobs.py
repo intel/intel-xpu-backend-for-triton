@@ -96,6 +96,10 @@ class intel_knobs(base_knobs):
     # in-register step, a sub-group transpose and a cross-warp step (issue #9305). Off by default, since it wins
     # for some attention kernels and loses for others.
     opt_reduction_locality: env_bool = env_bool("TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY", False)
+    # Default for the `dot_b_load_one_k_step` option: load a DPAS B operand one DPAS K step of rows per 2D block load
+    # (issue #8803). Off by default: it trades more load messages for smaller load destinations, which only pays off
+    # in some register-bound kernels.
+    dot_b_load_one_k_step: env_bool = env_bool("TRITON_INTEL_DOT_B_LOAD_ONE_K_STEP", False)
     descriptor_block_io_relayout: env_bool = env_bool("TRITON_INTEL_DESCRIPTOR_BLOCK_IO_RELAYOUT", True)
     disable_igc_opt: env_bool = env_bool("TRITON_INTEL_DISABLE_IGC_OPT", False)
     # Disabled on Windows after the regressions tracked in issue #7495. The harmful
