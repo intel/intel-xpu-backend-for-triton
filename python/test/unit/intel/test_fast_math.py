@@ -248,8 +248,8 @@ def fp16_e4m3_dot_scaled_kernel(a_ptr, b_ptr, b_scale_ptr, c_ptr, M: tl.constexp
 @pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
 @pytest.mark.parametrize("scale_exp", [8, 15])
 def test_fp16_e4m3_dot_scaled_fast_math(scale_exp, device, monkeypatch):
-    # tl.dot_scaled of fp16 x e4m3 upcasts the e4m3 operand to fp16 and multiplies it by its scale in fp16. Every
-    # product and sum here is exact in f32.
+    # tl.dot_scaled of fp16 x e4m3 upcasts the e4m3 operand to fp16, multiplies it by its scale in f32 and rounds the
+    # product to fp16 (see DecomposeScaledBlockedIntel::scaleArg). Every product and sum here is exact in f32.
     monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "1")
     M, N, K = 32, 32, 64
     torch.manual_seed(0)

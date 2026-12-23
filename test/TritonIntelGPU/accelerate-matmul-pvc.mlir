@@ -862,8 +862,8 @@ module attributes {ttg.target = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps"
 // -----
 
 // COM: E8M0 scale byte 0 encodes 2^-127. In software decomposition, bf16 compute must clamp the shifted scale bits
-// COM: to the bf16 subnormal 0x0040 instead of producing +0.0. fp16 compute keeps the scale in f32, where byte 0 is
-// COM: +0.0: the products with 2^-127 round to zero in fp16 as well, so it must not clamp.
+// COM: to the bf16 subnormal 0x0040 instead of producing +0.0. fp16 compute keeps the scale in f32 and clamps it to
+// COM: 2^-126 (1 << 23, #9275), so that an infinite value times it stays infinite instead of NaN.
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
@@ -883,12 +883,14 @@ module attributes {ttg.target = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps"
 
   // CHECK-LABEL: tt.func @dot_scaled_e8m0_min_scale_fp16
   tt.func @dot_scaled_e8m0_min_scale_fp16(%a: tensor<128x64xf8E4M3FN, #blocked2>, %scale: tensor<128x2xi8, #blocked1>, %b: tensor<64x128xf16, #blocked>) -> tensor<128x128xf32, #blocked> {
-    // CHECK: [[SHL:%.*]] = arith.shli {{.*}} : tensor<128x2xi32, {{.*}}>
-    // CHECK-NOT: arith.maxui
-    // CHECK: [[BITCAST:%.*]] = tt.bitcast [[SHL]] : tensor<128x2xi32, {{.*}}> -> tensor<128x2xf32, {{.*}}>
+    // CHECK-DAG: [[SHIFT:%.*]] = arith.constant dense<23> : tensor<128x2xi32, {{.*}}>
+    // CHECK-DAG: [[MIN_SCALE:%.*]] = arith.constant dense<8388608> : tensor<128x2xi32, {{.*}}>
+    // CHECK: [[SHL:%.*]] = arith.shli {{.*}}, [[SHIFT]] : tensor<128x2xi32, {{.*}}>
+    // CHECK: [[MAX:%.*]] = arith.maxui [[SHL]], [[MIN_SCALE]] : tensor<128x2xi32, {{.*}}>
+    // CHECK: [[BITCAST:%.*]] = tt.bitcast [[MAX]] : tensor<128x2xi32, {{.*}}> -> tensor<128x2xf32, {{.*}}>
     // COM: fastMath = false: the NaN handling fma runs in f32. The scale is not rounded to f16; A is multiplied by it
     // COM: in f32 and the product is rounded once to f16 (#9275).
-    // CHECK: [[FMA:%.*]] = math.fma [[BITCAST]], {{.*}}, [[BITCAST]] : tensor<128x2xf32, {{.*}}>
+    // CHECK: math.fma [[BITCAST]], {{.*}}, [[BITCAST]] : tensor<128x2xf32, {{.*}}>
     // CHECK-NOT: arith.truncf
     // CHECK: [[MUL:%.*]] = arith.mulf {{.*}} : tensor<128x64xf32, {{.*}}>
     // CHECK: arith.truncf [[MUL]] : tensor<128x64xf32, {{.*}}> to tensor<128x64xf16, {{.*}}>

@@ -58,10 +58,13 @@ protected:
   // below 2^-24 become 0 and scales from 2^16 infinite, so the product is
   // wrong even when it is an fp16 value (0.5 * 2^16 = 32768 becomes inf, and
   // 0 * inf NaN), see #9275. Every e2m1, e4m3 and e5m2 value is exact in fp16
-  // and its product with a power of two from 2^-126 to 2^127 is exact in f32,
-  // so the value is upcast to fp16, multiplied by the f32 scale and rounded
-  // once to fp16. bf16 covers the range of the E8M0 scales, and fp16 the
-  // range of the e4m3 (float) scales, so these keep upstream's path.
+  // and its product with an E8M0 scale is exact in f32, or overflows f32 and
+  // fp16 alike, so the value is upcast to fp16, multiplied by the f32 scale
+  // and rounded once to fp16. bf16 covers the range of the E8M0 scales, and
+  // fp16 the range of the e4m3 (float) scales, so these keep upstream's path.
+  // TODO: upstream's DecomposeScaledBlocked::scaleArg rounds the same way;
+  // once it is fixed there, drop this override, which repeats its upcast,
+  // scale transpose and E8M0 decode.
   TypedValue<RankedTensorType> scaleArg(PatternRewriter &rewriter,
                                         DotScaledOp op, int opIdx,
                                         FloatType computeType) const override {
@@ -104,16 +107,22 @@ protected:
     }
     assert(scaleTy.getElementType().isInteger(8) && "expected E8M0 scales");
 
-    // The E8M0 byte is the f32 exponent field. Byte 0 (2^-127) becomes 0,
-    // whose products round to the same fp16 values as with 2^-127.
+    // The E8M0 byte is the f32 exponent field. Byte 0 (2^-127) would become 0,
+    // so it is clamped to 2^-126, the smallest normal f32 (1 << 23): an
+    // infinite value times it stays infinite instead of NaN, and the finite
+    // products still round to 0 in fp16. A normal value is not flushed by
+    // denormal-flushing multiplies. Upstream clamps byte 0 for bf16 as well.
     Type i32Ty = rewriter.getI32Type();
+    auto i32Const = [&](int32_t value) {
+      return arith::ConstantOp::create(
+          rewriter, loc,
+          DenseElementsAttr::get(scaleTy.clone(i32Ty),
+                                 rewriter.getI32IntegerAttr(value)));
+    };
     Value bits =
         arith::ExtUIOp::create(rewriter, loc, scaleTy.clone(i32Ty), scale);
-    Value shift = arith::ConstantOp::create(
-        rewriter, loc,
-        DenseElementsAttr::get(scaleTy.clone(i32Ty),
-                               rewriter.getI32IntegerAttr(23)));
-    bits = arith::ShLIOp::create(rewriter, loc, bits, shift);
+    bits = arith::ShLIOp::create(rewriter, loc, bits, i32Const(23));
+    bits = arith::MaxUIOp::create(rewriter, loc, bits, i32Const(1 << 23));
     auto scale32 = cast<TypedValue<RankedTensorType>>(
         BitcastOp::create(rewriter, loc, scaleTy.clone(f32Ty), bits)
             .getResult());
