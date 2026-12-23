@@ -70,7 +70,9 @@ def make_call(mod, args, o):
 
 def main():
     p = torch.xpu.get_device_properties(0)
-    print(p.name, "sub-slices", p.gpu_subslice_count, "driver", p.driver_version, flush=True)
+    print(p.name, "sub-slices", p.gpu_subslice_count, "driver", p.driver_version, "architecture", hex(p.architecture),
+          flush=True)
+    assert ea._xpu_before_xe2(0), "the settings for GPUs before Xe2 are not used"  # pylint: disable=protected-access
     shapes = SHAPES[:int(os.environ.get("SWEEP_MAX", len(SHAPES)))]
     for B, E, P, hq, hkv, D in shapes:
         torch.manual_seed(0)
