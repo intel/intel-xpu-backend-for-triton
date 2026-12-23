@@ -73,6 +73,7 @@ SGLANG_PATCHES=(
   "$SGLANG_SCRIPTS_DIR/sglang-test-fix.patch"
   "$SGLANG_SCRIPTS_DIR/sglang-xpu-extend-attention.patch"
   "$SGLANG_SCRIPTS_DIR/sglang-xpu-extend-attention-paged.patch"
+  "$SGLANG_SCRIPTS_DIR/sglang-xpu-extend-attention-max.patch"
 )
 
 # Use SGLANG_PIN environment variable if set, otherwise read from file.

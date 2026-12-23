@@ -38,6 +38,12 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   `test_extend_attention_xpu_paged_fallback`, and in the dense backend tests
   `test_xpu_extend_reads_the_paged_pool` and
   `test_xpu_extend_without_saved_kv_keeps_today_path`.
+- `sglang-xpu-extend-attention-max.patch` - applied after it: settings of that
+  kernel for GPUs before Xe2 (Data Center GPU Max, #8803). It runs 256-row
+  programs from 256 new tokens (and 1536 tokens in all with head dim 128) per
+  sequence, else 128-row ones that keep 32-key tiles if the page fits them. Head
+  dim 256 has no early end per warp, and nothing uses `dot_b_load_one_k_step`. It
+  adds `test_extend_attention_xpu_paged_before_xe2`.
 - `install-sgl-kernel-xpu.sh` - builds `sgl-kernel-xpu` at
   `sgl-kernel-xpu-pin.txt` and installs the wheel, providing the `sgl_kernel`
   module. **BMG/Xe2 only**; see `sgl_kernel` below.
@@ -285,7 +291,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 46 passed, 3 skipped upstream | 318s |
+| `--sglang-attention` | 47 passed, 3 skipped upstream | 318s |
 | `--sglang-quant` | 4 passed, 173 subtests | 59s |
 | `--sglang-moe` | 10 passed, 408 subtests | 150s |
 | `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |
