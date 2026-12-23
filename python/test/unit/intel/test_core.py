@@ -1199,7 +1199,7 @@ def test_sigmoid_fp64_native_fallback(operation, device, monkeypatch):
     x_cpu = torch.linspace(-15, 15, 1024, dtype=torch.float64)
     x_gpu = x_cpu.to(device)
     y_gpu = torch.empty_like(x_gpu)
-    compiled = kernel[(2,)](x_gpu, y_gpu, x_cpu.numel(), 512, operation)
+    compiled = kernel[(2, )](x_gpu, y_gpu, x_cpu.numel(), 512, operation)
     torch.xpu.synchronize()
     llir = compiled.asm["llir"]
     assert "__spirv_FSigmoidINTEL" not in llir
