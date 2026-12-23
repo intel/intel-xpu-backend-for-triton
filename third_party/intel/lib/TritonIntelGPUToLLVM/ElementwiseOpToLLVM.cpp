@@ -2534,12 +2534,16 @@ struct SigmoidConversion : public ConvertOpToLLVMPattern<arith::DivFOp> {
                     getSupportSigmoidAttrName()))
       return failure();
 
+    // FSigmoidINTEL accepts only 16-bit and 32-bit floating-point types.
+    Type srcElemTy = getElementTypeOrSelf(op.getType());
+    if (!srcElemTy.isF16() && !srcElemTy.isF32())
+      return failure();
+
     // Match a / (1 + exp(b)); expArg = b.
     Value expArg;
     if (!matchSigmoidDenom(op.getRhs(), expArg))
       return failure();
 
-    Type srcElemTy = getElementTypeOrSelf(op.getType());
     Type elemTy = getTypeConverter()->convertType(srcElemTy);
 
     // Remap both the exp argument (b) and the dividend (a).

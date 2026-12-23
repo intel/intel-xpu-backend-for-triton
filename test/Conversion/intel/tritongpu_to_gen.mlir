@@ -1,6 +1,39 @@
 // RUN: env TRITON_INTEL_PREDICATED_LOAD=0 TRITON_INTEL_PREDICATED_STORE=0 triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --dump-input-context=20 --check-prefixes=CHECK,NO-PREDICATED
 // RUN: env TRITON_INTEL_PREDICATED_LOAD=1 TRITON_INTEL_PREDICATED_STORE=1 triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm | FileCheck %s --implicit-check-not=llvm.inline_asm --dump-input-context=20 --check-prefixes=CHECK,PREDICATED
 
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttig.support_sigmoid} {
+  // CHECK-LABEL: @sigmoid_f32
+  // CHECK: llvm.call spir_funccc @_Z21__spirv_FSigmoidINTELf
+  tt.func @sigmoid_f32(%x: tensor<128xf32, #blocked>, %out: tensor<128x!tt.ptr<f32>, #blocked>) {
+    %one = arith.constant dense<1.0> : tensor<128xf32, #blocked>
+    %neg = arith.negf %x : tensor<128xf32, #blocked>
+    %exp = math.exp %neg : tensor<128xf32, #blocked>
+    %sum = arith.addf %one, %exp : tensor<128xf32, #blocked>
+    %result = arith.divf %one, %sum : tensor<128xf32, #blocked>
+    tt.store %out, %result : tensor<128x!tt.ptr<f32>, #blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: @sigmoid_f64
+  // CHECK-NOT: __spirv_FSigmoidINTEL
+  // CHECK: llvm.call spir_funccc @_Z15__spirv_ocl_expd
+  // CHECK: llvm.fdiv
+  // CHECK-NOT: __spirv_FSigmoidINTEL
+  // CHECK: llvm.return
+  tt.func @sigmoid_f64(%x: tensor<128xf64, #blocked>, %out: tensor<128x!tt.ptr<f64>, #blocked>) {
+    %one = arith.constant dense<1.0> : tensor<128xf64, #blocked>
+    %neg = arith.negf %x : tensor<128xf64, #blocked>
+    %exp = math.exp %neg : tensor<128xf64, #blocked>
+    %sum = arith.addf %one, %exp : tensor<128xf64, #blocked>
+    %result = arith.divf %one, %sum : tensor<128xf64, #blocked>
+    tt.store %out, %result : tensor<128x!tt.ptr<f64>, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK: llvm.func spir_kernelcc @test_empty_kernel(%arg0: i64, %arg1: !llvm.ptr<1> {tt.pointee_type = f16}, %arg2: !llvm.ptr<1>, %arg3: !llvm.ptr<1>)
   // Here the 128 comes from the 4 in module attribute multiples 32
