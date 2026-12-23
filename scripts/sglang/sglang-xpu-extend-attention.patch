@@ -2,7 +2,7 @@ XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_ke
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..db4533a 100644
+index 6a7bff0..c4e1f7c 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
 @@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
@@ -198,7 +198,7 @@ index 6a7bff0..db4533a 100644
      """
      Lq, Lk, Lv = (
          q_extend.shape[-1],
-@@ -1192,6 +1289,66 @@ def extend_attention_fwd(
+@@ -1192,6 +1289,74 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -259,13 +259,21 @@ index 6a7bff0..db4533a 100644
 +        # No request has a prefix: leave the prefix loop out of the kernel.
 +        if kv_indices.numel() == 0 and not identity_kv_indices:
 +            skip_prefix = True
++        # The prefix keys still take the pointer loop, so a long prefix keeps the
++        # pointer path's block sizes.
++        use_tensor_desc = skip_prefix or (
++            not identity_kv_indices
++            and kv_indices.numel() * _TENSOR_DESC_MIN_NEW_PER_PREFIX[BLOCK_DMODEL]
++            <= q_extend.shape[0]
++        )
++    if use_tensor_desc:
 +        BLOCK_M, BLOCK_N, num_warps = _TENSOR_DESC_BLOCK_SIZES[BLOCK_DMODEL]
 +        BLOCK_N_PREFIX = BLOCK_N
 +        USE_EXP2 = True
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1356,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1364,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
@@ -274,7 +282,7 @@ index 6a7bff0..db4533a 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1447,920 @@ def extend_attention_fwd(
+@@ -1288,12 +1455,927 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -287,6 +295,11 @@ index 6a7bff0..db4533a 100644
  
 +# BLOCK_DMODEL -> (BLOCK_M, BLOCK_N, num_warps) of the descriptor path, measured on a B580.
 +_TENSOR_DESC_BLOCK_SIZES = {128: (128, 16, 8), 256: (128, 16, 16)}
++# BLOCK_DMODEL -> new tokens per prefix token, over the batch, from which the
++# descriptor path is used when the prefix keys cannot be read from the paged pool.
++# They then take the pointer loop, which those block sizes slow down: with longer
++# prefixes the descriptor path took up to 1.8x the pointer path's time on a B580.
++_TENSOR_DESC_MIN_NEW_PER_PREFIX = {128: 2, 256: 16}
 +
 +
 +def _tensor_desc_ok(t):
@@ -744,7 +757,9 @@ index 6a7bff0..db4533a 100644
 +    (page_size % BLOCK_N == 0, and the new tokens continue the last prefix page).
 +
 +    Strides, GQA ratio and scale are constexpr: as runtime arguments they push
-+    IGC into a slower register allocator (#9306)."""
++    IGC into a slower register allocator (#9306). The body repeats
++    _fwd_xpu_paged_rows: calling it instead was 3-6% slower with head dim 128 on a
++    B580 (batch 16)."""
 +    NCH: tl.constexpr = D // C
 +    LOG2E: tl.constexpr = 1.4426950408889634
 +    # Longest first: consecutive programs walk one head's query blocks from the last.
@@ -1243,7 +1258,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..1b8744a 100644
+index e260c39..bb9e61a 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -1,3 +1,4 @@
@@ -1301,7 +1316,7 @@ index e260c39..1b8744a 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +371,470 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +371,519 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -1411,6 +1426,7 @@ index e260c39..1b8744a 100644
 +        slot_limit=None,
 +        expect_split=None,
 +        split_min_programs=None,
++        expect_desc=None,
 +        **call_kwargs,
 +    ):
 +        # Every key is read from a pool whose unused slots hold NaN, through the
@@ -1505,12 +1521,15 @@ index e260c39..1b8744a 100644
 +            split_configs.append(pick_split(*args))
 +            return split_configs[-1]
 +
-+        # Whether each launch loads V one DPAS K step at a time.
-+        one_k_step = []
++        # Whether each launch loads V one DPAS K step at a time, and whether each
++        # _fwd_kernel launch takes the descriptor path (expect_desc; None: either).
++        one_k_step, tensor_desc = [], []
 +
 +        def record_option(kernel):
 +            def launch(grid, *args, **kwargs):
 +                one_k_step.append(kwargs.get("dot_b_load_one_k_step", False))
++                if "USE_TENSOR_DESC" in kwargs:
++                    tensor_desc.append(kwargs["USE_TENSOR_DESC"])
 +                return kernel[grid](*args, **kwargs)
 +
 +            recorder = unittest.mock.MagicMock()
@@ -1520,6 +1539,9 @@ index e260c39..1b8744a 100644
 +            return recorder
 +
 +        with (
++            unittest.mock.patch.object(
++                ea, "_fwd_kernel", record_option(ea._fwd_kernel)
++            ),
 +            unittest.mock.patch.object(
 +                ea,
 +                "_fwd_kernel_xpu_paged",
@@ -1578,6 +1600,8 @@ index e260c39..1b8744a 100644
 +                [c is not None for c in split_configs], [expect_split], msg=msg
 +            )
 +            self.assertEqual(one_k_step, [expect_split], msg=msg)
++        if expect_desc is not None:
++            self.assertEqual(tensor_desc, [expect_desc and ea._is_xpu], msg=msg)
 +        torch.testing.assert_close(o.float(), o_ref, rtol=1e-2, atol=1e-2, msg=msg)
 +
 +    def test_extend_attention_xpu_paged_pool(self):
@@ -1619,10 +1643,10 @@ index e260c39..1b8744a 100644
 +        # Batches with head dim 128 that average at least 256 new tokens and more
 +        # than 512 tokens per sequence run 256-row programs in two halves, blocks
 +        # ending at the sequence's end, when the page size is a multiple of 32 and
-+        # the grid is large. The lengths give first blocks whose lower half is all before the
-+        # sequence (1 to 128 new tokens) or starts before it, full blocks, prefixes
-+        # on and off a 32-key tile, and sequences right after others (the rows
-+        # before a sequence's start must not be stored).
++        # the grid is large. The lengths give first blocks whose lower half is all
++        # before the sequence (1 to 128 new tokens) or starts before it, full
++        # blocks, prefixes on and off a 32-key tile, and sequences right after
++        # others (the rows before a sequence's start must not be stored).
 +        lens = [
 +            (37, 400),
 +            (0, 257),
@@ -1768,6 +1792,46 @@ index e260c39..1b8744a 100644
 +                self._run_extend_attention_xpu_paged(
 +                    dtype, 64, 12, 2, 128, case_lens, False, **kwargs
 +                )
++
++    def test_extend_attention_xpu_unpaged_prefix(self):
++        # Page size 1: the prefix keys take the pointer loop, so only batches with
++        # enough new tokens per prefix token take the descriptor path. The token
++        # counts are at each limit and one prefix token past it.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        for H_Q, H_KV, D in ((12, 2, 128), (8, 8, 96), (16, 4, 256)):
++            limit = 400 // ea._TENSOR_DESC_MIN_NEW_PER_PREFIX[max(D, 128)]
++            for lens, expect_desc in (
++                ([(limit - 1, 399), (1, 1)], True),
++                ([(limit, 399), (1, 1)], False),
++                ([(0, 129), (1000, 15)], False),
++            ):
++                self._run_extend_attention_xpu_paged(
++                    torch.bfloat16,
++                    1,
++                    H_Q,
++                    H_KV,
++                    D,
++                    lens,
++                    False,
++                    expect_desc=expect_desc,
++                )
++        # The dense prefix path and skip_prefix, one at a time.
++        for kwargs, expect_desc in (
++            (dict(ordered_pages=True, identity_kv_indices=True), False),
++            (dict(skip_prefix=True), True),
++        ):
++            self._run_extend_attention_xpu_paged(
++                torch.bfloat16,
++                1,
++                12,
++                2,
++                128,
++                [(1, 300)] if "identity_kv_indices" in kwargs else [(1000, 65)],
++                False,
++                expect_desc=expect_desc,
++                **kwargs,
++            )
 +
      def test_extend_attention_block_sizes(self):
          from sglang.kernels.ops.attention import extend_attention as ea
