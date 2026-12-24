@@ -484,7 +484,7 @@ def TritonIntelGPUWidenLoadStoreEncoding : Pass<"tritonintelgpu-widen-load-store
 
 def TritonIntelGPUShareDescriptorVectorWidth
     : Pass<"tritonintelgpu-share-descriptor-vector-width", "mlir::ModuleOp"> {
-  let summary = "Widen pointer loads to the vector width of related descriptor loads and stores";
+  let summary = "Widen pointer and descriptor loads to the vector width of related descriptor loads and stores";
 
   let description = [{
     Meant to run right after `tritongpu-coalesce`, which gives a pointer load the widest per-thread
@@ -499,7 +499,9 @@ def TritonIntelGPUShareDescriptorVectorWidth
     ops, `tt.dot` and `tt.broadcast`, and so does every block argument, including a loop-carried
     value. As Coalesce does, the pass caps that width by the load's extent along `order[0]` and by
     its elements per thread, and it rewrites the load only if the result is wider than the load's
-    own width.
+    own width. A `tt.descriptor_load` narrower than a related descriptor load or store of its shape
+    and order is re-encoded the same way, with no 128-bit condition (a pointer load must read under
+    128 bits per lane).
     A load whose pointer is a block argument (looking through the one `ttg.convert_layout` Coalesce
     inserts) keeps its width, and stores are never rewritten. `tt.descriptor_gather`,
     `tt.descriptor_scatter` and `tt.descriptor_reduce` do not contribute a width. The pass relies on
