@@ -2,10 +2,18 @@ XPU: tensor descriptors for Q, K, V and O in SGLang's extend attention kernel (_
 Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
 
 diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
-index 6a7bff0..3799a5c 100644
+index 6a7bff0..f7aa276 100644
 --- a/python/sglang/kernels/ops/attention/extend_attention.py
 +++ b/python/sglang/kernels/ops/attention/extend_attention.py
-@@ -29,9 +29,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+@@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
+ It supports page size = 1 and prefill with KV cache (i.e. extend).
+ """
+ 
++import functools
+ import logging
+ import math
+ from typing import Optional
+@@ -29,9 +30,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
  from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
  from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
  from sglang.srt.environ import envs
@@ -17,7 +25,7 @@ index 6a7bff0..3799a5c 100644
  _is_gfx95 = _is_hip and is_gfx95_supported()
  _is_gfx1250 = _is_hip and is_gfx1250_supported()
  
-@@ -393,6 +394,40 @@ def build_unified_kv_indices(
+@@ -393,6 +395,40 @@ def build_unified_kv_indices(
      return unified_kv_indptr, unified_kv_indices, prefix_lens
  
  
@@ -58,7 +66,7 @@ index 6a7bff0..3799a5c 100644
  @triton.jit
  def _fwd_kernel(
      Q_Extend,
-@@ -468,6 +503,7 @@ def _fwd_kernel(
+@@ -468,6 +504,7 @@ def _fwd_kernel(
      aux0_stride_t=0,
      aux0_stride_h=0,
      aux0_len=0,
@@ -66,7 +74,7 @@ index 6a7bff0..3799a5c 100644
  ):
      if USE_COMPACT_TILE_GRID:
          output_tile = tl.program_id(0)
-@@ -540,15 +576,27 @@ def _fwd_kernel(
+@@ -540,15 +577,27 @@ def _fwd_kernel(
              1.0,
          )
  
@@ -103,7 +111,7 @@ index 6a7bff0..3799a5c 100644
  
      if BLOCK_DPE > 0:
          offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
-@@ -761,7 +809,7 @@ def _fwd_kernel(
+@@ -761,7 +810,7 @@ def _fwd_kernel(
          cur_block_m_end = tl.where(
              block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
          )
@@ -112,7 +120,7 @@ index 6a7bff0..3799a5c 100644
      # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
      # so no tile under this floor holds an unmasked element -- tight for any
      # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
-@@ -919,6 +967,39 @@ def _fwd_kernel(
+@@ -919,6 +968,39 @@ def _fwd_kernel(
  
              e_max = n_e_max
  
@@ -152,7 +160,7 @@ index 6a7bff0..3799a5c 100644
      if HAS_SINK:
          cur_sink = tl.load(sink_ptr + cur_head)
          if USE_EXP2:
-@@ -948,7 +1029,18 @@ def _fwd_kernel(
+@@ -948,7 +1030,18 @@ def _fwd_kernel(
          + offs_dv[None, :]
      )
      deno_safe = tl.where(no_kv, 1.0, deno)
@@ -172,7 +180,7 @@ index 6a7bff0..3799a5c 100644
          tl.store(
              O_Extend + offs_o.T,
              (acc / deno_safe[:, None]).T,
-@@ -1192,6 +1284,43 @@ def extend_attention_fwd(
+@@ -1192,6 +1285,48 @@ def extend_attention_fwd(
          )
  
      use_compact_tile_grid = compact_q_tiles is not None
@@ -208,6 +216,11 @@ index 6a7bff0..3799a5c 100644
 +            not identity_kv_indices
 +            and kv_indices.numel() * _TENSOR_DESC_MIN_NEW_PER_PREFIX[BLOCK_DMODEL]
 +            <= q_extend.shape[0]
++            # One sequence with a prefix at head dim 128 took up to 1.4x the pointer
++            # path's time on a Data Center GPU Max 1100.
++            and not (
++                batch_size == 1 and Lq > 96 and _xpu_before_xe2(q_extend.device.index)
++            )
 +        )
 +    if use_tensor_desc:
 +        BLOCK_M, BLOCK_N, num_warps = _TENSOR_DESC_BLOCK_SIZES[BLOCK_DMODEL]
@@ -216,7 +229,7 @@ index 6a7bff0..3799a5c 100644
      if use_compact_tile_grid:
          grid = (compact_q_tiles, head_num)
      else:
-@@ -1199,6 +1328,8 @@ def extend_attention_fwd(
+@@ -1199,6 +1334,8 @@ def extend_attention_fwd(
      num_stages = (
          _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
      )
@@ -225,7 +238,7 @@ index 6a7bff0..3799a5c 100644
  
      extra_kargs = {}
      if _is_hip:
-@@ -1288,12 +1419,84 @@ def extend_attention_fwd(
+@@ -1288,12 +1425,92 @@ def extend_attention_fwd(
          aux0_stride_t=aux0_stride_t,
          aux0_stride_h=aux0_stride_h,
          aux0_len=aux0_len,
@@ -243,6 +256,14 @@ index 6a7bff0..3799a5c 100644
 +# sizes slow down: with longer prefixes the descriptor path took up to 1.8x the
 +# pointer path's time on a B580.
 +_TENSOR_DESC_MIN_NEW_PER_PREFIX = {128: 2, 256: 16}
++
++
++@functools.lru_cache
++def _xpu_before_xe2(device_index):
++    """Whether this XPU is older than Xe2, as the Data Center GPU Max series is."""
++    # SYCL's architecture value holds the IP version: its major is bits 30 and up, 20
++    # for Xe2.
++    return torch.xpu.get_device_properties(device_index).architecture >> 30 < 20
 +
 +
 +def _tensor_desc_ok(t):
@@ -325,7 +346,7 @@ index 0f6e98f..fdcb32d 100644
      # verifies that startup warmup covers every kernel specialization used at
      # serving time.
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index e260c39..4b6e5c5 100644
+index e260c39..5129154 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -165,6 +165,39 @@ def decode_attention_fwd_torch(
@@ -368,7 +389,7 @@ index e260c39..4b6e5c5 100644
  class TestTritonAttention(CustomTestCase):
      def _set_all_seeds(self, seed):
          """Set all random seeds for reproducibility."""
-@@ -334,6 +367,228 @@ class TestTritonAttention(CustomTestCase):
+@@ -334,6 +367,261 @@ class TestTritonAttention(CustomTestCase):
          for value in attention_values:
              self._test_extend_attention_once(19, 12331, 12, 4, value)
  
@@ -578,6 +599,21 @@ index e260c39..4b6e5c5 100644
 +                    lens,
 +                    expect_desc=expect_desc,
 +                )
++        # Before Xe2, one sequence with a prefix keeps the pointer path at head dim
++        # 128, but not without a prefix, in a larger batch or at head dim 96.
++        for before_xe2, (H_Q, H_KV, D), lens, expect_desc in (
++            (True, (12, 2, 128), [(64, 200)], False),
++            (False, (12, 2, 128), [(64, 200)], True),
++            (True, (12, 2, 128), [(0, 200)], True),
++            (True, (12, 2, 128), [(64, 199), (0, 1)], True),
++            (True, (8, 8, 96), [(64, 200)], True),
++        ):
++            with unittest.mock.patch.object(
++                ea, "_xpu_before_xe2", lambda device_index: before_xe2
++            ):
++                self._run_extend_attention_xpu_paged(
++                    torch.bfloat16, 1, H_Q, H_KV, D, lens, expect_desc=expect_desc
++                )
 +        # The dense prefix path and skip_prefix, one at a time.
 +        for kwargs, expect_desc in (
 +            (dict(ordered_pages=True, identity_kv_indices=True), False),
@@ -593,6 +629,24 @@ index e260c39..4b6e5c5 100644
 +                expect_desc=expect_desc,
 +                **kwargs,
 +            )
++
++    def test_xpu_before_xe2(self):
++        # SYCL's values for a Data Center GPU Max (IP version 12.60), a B580 (20.1) and
++        # a CRI (35.11), as torch returns them.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        for architecture, expected in (
++            (0x30F000700, True),
++            (0x500400400, False),
++            (0x8C2C00000, False),
++        ):
++            props = unittest.mock.MagicMock(architecture=architecture)
++            with unittest.mock.patch.object(
++                torch.xpu, "get_device_properties", return_value=props
++            ):
++                self.assertEqual(
++                    ea._xpu_before_xe2.__wrapped__(0), expected, msg=hex(architecture)
++                )
 +
      def test_extend_attention_block_sizes(self):
          from sglang.kernels.ops.attention import extend_attention as ea
