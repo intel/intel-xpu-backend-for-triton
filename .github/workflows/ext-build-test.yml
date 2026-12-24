@@ -1,0 +1,341 @@
+name: "[ext] Build and test"
+run-name: "[ext] Build and test (${{ inputs.suite }}, py${{ inputs.python_version }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Test scope to run on the out-of-tree extension
+        type: choice
+        default: smoke
+        options:
+          - smoke
+          - full
+          - minicore_gluon
+          - language_and_scaled_dot
+          - triton-kernels
+          - rest
+          - proton
+      runner_label:
+        description: GPU runner label (empty = default Linux Max 1100 rolling pool)
+        type: string
+        default: ""
+      python_version:
+        description: Python version
+        type: choice
+        default: "3.11"
+        options:
+          - "3.10"
+          - "3.11"
+          - "3.12"
+      run_lit:
+        description: Build triton-intel-opt and run Intel MLIR lit tests
+        type: boolean
+        default: true
+      include_proton:
+        description: Include Proton in full/rest suites (known 27 failures, #8552)
+        type: boolean
+        default: false
+
+concurrency:
+  group: ext-build-test-${{ github.ref }}-${{ inputs.suite }}
+  cancel-in-progress: true
+
+env:
+  EXT_CORE_CACHE_VERSION: "1"
+
+jobs:
+  gates:
+    name: Gates
+    runs-on: intel-ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Python
+        uses: ./.github/actions/setup-python
+        with:
+          python_version: ${{ inputs.python_version }}
+
+      - name: Check extension sources and core delta
+        shell: bash
+        run: |
+          python3 extension/scripts/sources.py check
+          python3 extension/scripts/core_delta.py --check
+
+      - name: Check branch hygiene
+        shell: bash
+        run: |
+          git fetch origin main:refs/remotes/origin/main
+          base=$(git merge-base HEAD origin/main)
+          outside=$(git diff --name-only "$base"..HEAD -- ':!extension/' ':!.github/workflows/ext-build-test.yml')
+          if [ -n "$outside" ]; then
+            echo "ERROR: changes outside extension/ and ext-build-test.yml:"
+            echo "$outside"
+            exit 1
+          fi
+
+  build:
+    name: Linux build (${{ inputs.suite }})
+    needs: gates
+    timeout-minutes: 120
+    runs-on: >-
+      ${{ fromJson(
+        inputs.runner_label &&
+        format('["linux", "gpu", "{0}"]', inputs.runner_label) ||
+        '["linux", "max1100", "rolling", "runner-0.0.22"]'
+      ) }}
+    defaults:
+      run:
+        shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Plan test matrix
+        id: plan
+        run: |
+          suite="${{ inputs.suite }}"
+          case "$suite" in
+            smoke)
+              echo 'matrix=[]' >> "$GITHUB_OUTPUT"
+              ;;
+            full)
+              echo 'matrix=["minicore_gluon","language_and_scaled_dot","triton-kernels","rest"]' >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "matrix=[\"$suite\"]" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install clang and lld
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          clang++ --version
+          ld.lld --version
+
+      - name: Install Python
+        uses: ./.github/actions/setup-python
+        with:
+          python_version: ${{ inputs.python_version }}
+
+      - name: Setup PyTorch
+        uses: ./.github/actions/setup-pytorch
+        with:
+          mode: source
+          cache: read-only
+
+      - name: Setup LLVM
+        uses: ./.github/actions/setup-llvm
+        with:
+          build_llvm: false
+
+      - name: Resolve upstream core pin
+        id: core-pin
+        run: |
+          echo "sha=$(python3 extension/scripts/sources.py pin)" >> "$GITHUB_OUTPUT"
+
+      - name: Load core wheel cache
+        id: core-cache
+        uses: ./.github/actions/load
+        with:
+          path: ${{ runner.temp }}/core-wheel
+          key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ inputs.python_version }}-${{ env.EXT_CORE_CACHE_VERSION }}
+          symlink: "false"
+
+      - name: Build or install upstream core wheel
+        run: |
+          export MAX_JOBS="$(nproc)"
+          mkdir -p "${{ runner.temp }}/wheels"
+          if compgen -G "${{ runner.temp }}/core-wheel/triton-*.whl" >/dev/null; then
+            python3 -m pip install --no-deps --force-reinstall "${{ runner.temp }}"/core-wheel/triton-*.whl
+          else
+            extension/scripts/linux/build-core-wheel.sh --install --out "${{ runner.temp }}/core-wheel"
+          fi
+          cp "${{ runner.temp }}"/core-wheel/triton-*.whl "${{ runner.temp }}/wheels/"
+
+      - name: Save core wheel cache
+        if: steps.core-cache.outputs.status == 'miss'
+        uses: ./.github/actions/save
+        with:
+          path: ${{ steps.core-cache.outputs.path }}
+          dest: ${{ steps.core-cache.outputs.dest }}
+
+      - name: Build and install triton-intel extension
+        run: |
+          export MAX_JOBS="$(nproc)"
+          extension/scripts/linux/build-extension-wheel.sh --install --out "${{ runner.temp }}/wheels"
+
+      - name: Upload built wheels
+        if: inputs.suite != 'smoke'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-wheels-${{ github.run_id }}
+          path: ${{ runner.temp }}/wheels/*.whl
+          retention-days: 1
+
+      - name: Install test dependencies and spirv-dis
+        run: |
+          python3 -m pip install pyelftools -r scripts/requirements-test.txt
+          source scripts/pytest-utils.sh
+          ensure_spirv_dis
+          mkdir -p "${{ runner.temp }}/reports"
+
+      - name: Build tools and run lit
+        if: inputs.run_lit
+        run: |
+          export MAX_JOBS="$(nproc)"
+          extension/scripts/linux/build-tools.sh "${{ runner.temp }}/ext-tools"
+          # Exclude 3 known fork-only core-delta lit failures (tracked in #8529).
+          python3 -c 'import sys; from lit.main import main; sys.exit(main())' -v \
+            --filter-out '(axis-info-assume|accelerate-matmul-ats|tritonintelgpu-invalid)\.mlir' \
+            --xunit-xml-output="${{ runner.temp }}/reports/lit.xml" \
+            "${{ runner.temp }}/ext-tools/lit"
+
+      - name: Run out-of-tree extension tests
+        run: |
+          rc=0
+          python3 extension/testing/run_tests.py --suites extension --reports "${{ runner.temp }}/reports" || rc=$?
+          cat "${{ runner.temp }}/reports/extension.log"
+          exit "$rc"
+
+      - name: Run GPU smoke tests
+        if: inputs.suite == 'smoke'
+        env:
+          PYTEST_PLUGINS: pytest_plugin
+          TRITON_INTEL_FORK_TEST_HELPERS: "1"
+        run: |
+          export PYTHONPATH="$PWD/extension/testing${PYTHONPATH:+:$PYTHONPATH}"
+          export PATH="$HOME/.local/bin:$PATH"
+          cd python/test/unit
+          python3 -m pytest -vv --device xpu \
+            --junitxml="${{ runner.temp }}/reports/smoke.xml" \
+            intel/test_intel_knobs.py \
+            intel/test_tensordesc_specialization.py \
+            intel/test_gluon_dpas_layout.py \
+            intel/test_dot_bf16_out_dtype.py \
+            intel/test_driver.py
+
+      - name: Upload build and smoke reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-reports-build-${{ github.run_id }}
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: ignore
+          retention-days: 7
+
+  test:
+    name: Linux (${{ matrix.group }})
+    needs: build
+    if: inputs.suite != 'smoke'
+    timeout-minutes: 240
+    runs-on: >-
+      ${{ fromJson(
+        inputs.runner_label &&
+        format('["linux", "gpu", "{0}"]', inputs.runner_label) ||
+        '["linux", "max1100", "rolling", "runner-0.0.22"]'
+      ) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJson(needs.build.outputs.matrix) }}
+    defaults:
+      run:
+        shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install Python
+        uses: ./.github/actions/setup-python
+        with:
+          python_version: ${{ inputs.python_version }}
+
+      - name: Setup PyTorch
+        uses: ./.github/actions/setup-pytorch
+        with:
+          mode: source
+          cache: read-only
+
+      - name: Download built wheels
+        uses: actions/download-artifact@v8
+        with:
+          name: ext-wheels-${{ github.run_id }}
+          path: ${{ runner.temp }}/wheels
+
+      - name: Install core and triton-intel wheels
+        run: |
+          # --no-deps keeps our built core wheel pinned; install pyelftools explicitly.
+          python3 -m pip install --no-deps --force-reinstall \
+            "${{ runner.temp }}"/wheels/triton-*.whl \
+            "${{ runner.temp }}"/wheels/triton_intel-*.whl
+          python3 -m pip install pyelftools
+          python3 -c "import triton, triton_intel; print(triton.__file__, triton_intel.__file__)"
+
+      - name: Install test dependencies and spirv-dis
+        run: |
+          python3 -m pip install -r scripts/requirements-test.txt
+          source scripts/pytest-utils.sh
+          ensure_spirv_dis
+          mkdir -p "${{ runner.temp }}/reports"
+
+      - name: Run ${{ matrix.group }} suites
+        run: |
+          case "${{ matrix.group }}" in
+            minicore_gluon)
+              suites="minicore,gluon"
+              ;;
+            language_and_scaled_dot)
+              suites="language,scaled-dot"
+              ;;
+            triton-kernels)
+              export PYTEST_MAX_PROCESSES=4
+              suites="triton-kernels"
+              ;;
+            rest)
+              suites="matmul,debug,interpreter,tutorial"
+              if [ "${{ inputs.include_proton }}" = "true" ]; then
+                suites="${suites},proton"
+              fi
+              ;;
+            proton)
+              suites="proton"
+              ;;
+            *)
+              echo "Unknown group: ${{ matrix.group }}" >&2
+              exit 1
+              ;;
+          esac
+          rc=0
+          python3 extension/testing/run_tests.py \
+            --suites "$suites" \
+            --skip-list default \
+            --reports "${{ runner.temp }}/reports" || rc=$?
+          for log in "${{ runner.temp }}"/reports/*.log; do
+            [ -f "$log" ] || continue
+            echo "=== $(basename "$log") (tail) ==="
+            tail -n 60 "$log"
+          done
+          exit "$rc"
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-reports-${{ matrix.group }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/reports
+          if-no-files-found: ignore
+          retention-days: 7

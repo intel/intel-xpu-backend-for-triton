@@ -1,0 +1,326 @@
+{
+  "kinds": {
+    "tests": "tests, CI, tutorials and test helpers: not part of the backend (the extension runs the same test files; testing/pytest_plugin supplies the helpers)",
+    "triton-kernels": "the fork's changes to triton_kernels, a package of its own next to core: installed from this repository's tree with either build (scripts/test-triton.sh), so the extension runs the same code",
+    "fork-build": "the in-tree build and packaging of the fork's wheel; the extension builds separately",
+    "windows": "Windows support of the fork's in-tree build; on Windows the extension's core is triton-windows",
+    "bridged": "core changes the backend needs that upstream does not have yet: supplied by a bridge (or the compat layer) and tracked under #8042",
+    "carried": "the fork's additions to core files that the extension provides on its side (no core change needed)",
+    "in-tree-only": "how the in-tree build integrates the backend into core (e.g. the XPU profiler inside libproton); the extension does it another way",
+    "not-needed": "fork changes to core behaviour with no effect on the extension (measured in the out-of-tree comparisons)",
+    "core-feature": "generic features the fork adds to core's own files: the extension, on upstream's core, does not have them, and no merge can bring them; upstream them or accept the difference",
+    "gap": "no out-of-tree equivalent until core changes (tracked under #8042)"
+  },
+  "patterns": {
+    "python/test/*": "tests",
+    "python/tutorials/*": "tests",
+    ".github/*": "tests",
+    "test/*": "tests",
+    "unittest/*": "tests",
+    "python/triton_kernels/tests/*": "tests",
+    "third_party/proton/test/*": "tests",
+    "third_party/proton/tutorials/*": "tests",
+    "third_party/amd/python/test/*": "tests",
+    "third_party/nvidia/unittest/*": "tests",
+    "python/conftest.py": "tests",
+    "python/triton/_internal_testing.py": "tests"
+  },
+  "groups": [
+    {
+      "kind": "fork-build",
+      "note": "the fork's wheel, tools and repository metadata",
+      "files": {
+        ".gitignore": "a4a05b47ae2ce441",
+        ".pre-commit-config.yaml": "7ad0fe729ea8daf7",
+        "CMakeLists.txt": "b1f1c87b864b90d0",
+        "LICENSE": "ef60bc2b2f2596ec",
+        "RELEASE.md": "7cbfbd0d451ae81b",
+        "docs/index.rst": "f564940c9eb50aec",
+        "pyproject.toml": "3b904151a2350e6d",
+        "python/requirements.txt": "fd951a16409b4899",
+        "setup.py": "9f4169139356cf12"
+      }
+    },
+    {
+      "kind": "fork-build",
+      "note": "core's tools link the backend's libraries by name (TritonIntelTestAnalysis; TritonIntelLLVMIR and TritonIntelGPUIR for triton-llvm-opt); the extension links its own lit drivers",
+      "files": {
+        "bin/CMakeLists.txt": "eab990d39c7de331"
+      }
+    },
+    {
+      "kind": "fork-build",
+      "note": "the fork's download of LLVM and tools (includes a Windows archive suffix)",
+      "files": {
+        "python/build_helpers.py": "7021f39ef7f3ed63"
+      }
+    },
+    {
+      "kind": "fork-build",
+      "note": "the flags and calls of the backend's LLVM IR passes; the extension compiles this file in place for its lit driver triton-intel-llvm-opt",
+      "files": {
+        "bin/triton-llvm-opt.cpp": "9a852ea91d0e0670"
+      }
+    },
+    {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "MSVC/Windows fixes in core and the NVIDIA/AMD backends",
+      "files": {
+        "python/triton/experimental/gsan/src/GSan.h": "1b69138361e4dff6",
+        "python/triton/experimental/gsan/src/gsan_testing.cc": "7d84bac2c1d89853",
+        "python/triton/runtime/cache.py": "4097ef529d1d44cd",
+        "third_party/amd/include/hipblas_instance.h": "bb015513dbfb8698",
+        "third_party/nvidia/CMakeLists.txt": "36c2f751f57f082e",
+        "third_party/nvidia/backend/compiler.py": "177f721536173b4f",
+        "third_party/nvidia/backend/driver.c": "09e4c27e6e77a845",
+        "third_party/nvidia/include/cublas_instance.h": "54c8681c76d554d5",
+        "third_party/nvidia/triton_nvidia.cc": "bb798c97313477de",
+        "lib/Dialect/TritonGPU/Transforms/WarpSpecialization/PartitionLoops.cpp": "0cc11e495ab7ba5a",
+        "python/triton/experimental/gsan/src/Compat.h": "643471d2683df646"
+      }
+    },
+    {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "Proton on Windows (dynamic loading, MSVC); the profiler CMake files also list the in-tree XPU sources",
+      "files": {
+        "third_party/proton/csrc/include/Driver/Dispatch.h": "b2cc98a3edcf0a25",
+        "third_party/proton/csrc/lib/Driver/GPU/HipApi.cpp": "236c7497fe10c354",
+        "third_party/proton/csrc/lib/Driver/GPU/HsaApi.cpp": "8ecd23ddd3d1af21",
+        "third_party/proton/csrc/lib/Driver/GPU/NvtxApi.cpp": "2b6b863182b96ecb",
+        "third_party/proton/csrc/lib/Driver/GPU/RoctracerApi.cpp": "599f0ac595867a88",
+        "third_party/proton/csrc/lib/Profiler/Cupti/CuptiProfiler.cpp": "4e9c1819ead9b031",
+        "third_party/proton/csrc/lib/Driver/CMakeLists.txt": "06ccc0b21e461031",
+        "third_party/proton/csrc/lib/Profiler/CMakeLists.txt": "f37c34c5cadbb498",
+        "third_party/proton/csrc/include/Data/TraceData.h": "94d2f87afe883e2f",
+        "third_party/proton/csrc/include/Data/TreeData.h": "91cb4aa79ba49289",
+        "third_party/proton/csrc/lib/Data/TraceData.cpp": "cb86dd53da66c325",
+        "third_party/proton/csrc/lib/Data/TreeData.cpp": "5dd9966c5e0615b4",
+        "third_party/proton/csrc/lib/Data/Dump/TreeDataDump.cpp": "999116246905f7e9"
+      }
+    },
+    {
+      "kind": "carried",
+      "tracking": "#8099",
+      "note": "tensor-descriptor specialization by the backend: the fork's core keys host descriptors with the backend's key, out of tree the backend's launcher compiles a variant with that key when core passed none (third_party/intel/backend/driver.py, off in tree); backends/compiler.py also widens GPUTarget.arch to dict (typing only)",
+      "files": {
+        "python/src/specialize.cc": "7fdeb64324a427de",
+        "python/triton/backends/compiler.py": "6ce73726583b22ab"
+      }
+    },
+    {
+      "kind": "bridged",
+      "tracking": "#8263 #8533",
+      "note": "the backend's binary artifacts (zebin/spv read as bytes, kept with TRITON_STORE_BINARY_ONLY, binary_ext from the metadata) and spvdis in AsmDict (binary_artifacts bridge); CompileTimer on perf_counter_ns (Windows, #7065). _init_handles is upstream's (the backend completes core's four-argument load_binary call and keeps the build flags a GRF retry selected in its launcher)",
+      "files": {
+        "python/triton/compiler/compiler.py": "cbd019cfe874682d"
+      }
+    },
+    {
+      "kind": "bridged",
+      "tracking": "#8264 #9348",
+      "note": "tl.dot with a bf16 accumulator on Intel for bf16 x bf16 and fp8 x fp8 (#8470) (bf16_dot bridge, copied at a75aa4e54e4b); also target-aware tensor_descriptor_pitch_alignment check (#9198, #9348 \u2014 PVC and BMG keep the upstream 16-byte default)",
+      "files": {
+        "python/triton/language/semantic.py": "1deed092e790d952"
+      }
+    },
+    {
+      "kind": "bridged",
+      "tracking": "#8384",
+      "note": "the DPAS branch of layoutToGluon (compat layer: the backend's converter, layout_from_ir, through core's converter registry when it has one, else a wrapper of get_gluon_layout_from_tensor)",
+      "files": {
+        "python/src/gluon_ir.cc": "dc65b97276b8e047"
+      }
+    },
+    {
+      "kind": "in-tree-only",
+      "tracking": "#8383",
+      "note": "libproton.start() takes the SYCL queue and the helper library; the separately built profiler takes them from XPUDriver.prepare_proton_session()",
+      "files": {
+        "third_party/proton/csrc/Proton.cpp": "c099182d332441af"
+      }
+    },
+    {
+      "kind": "carried",
+      "tracking": "#8313",
+      "note": "ttgl.intel (compat layer)",
+      "files": {
+        "python/triton/experimental/gluon/language/__init__.py": "d116e487a3e4514f"
+      }
+    },
+    {
+      "kind": "carried",
+      "tracking": "#8263",
+      "note": "spvdis: computed via spirv-dis in binary_artifacts bridge (binary_artifacts.py)",
+      "files": {
+        "python/triton/tools/disasm.py": "3db5baa04cd39adc"
+      }
+    },
+    {
+      "kind": "in-tree-only",
+      "note": "the XPU profiler built into core's libproton (DeviceType::XPU); the extension builds libproton_xpu and registers it at run time (upstream's runtime registration)",
+      "files": {
+        "third_party/proton/CMakeLists.txt": "c0b44225c9c2c7bd",
+        "third_party/proton/common/include/DeviceType.in": "78bc34e234b6a10f",
+        "third_party/proton/csrc/include/Profiler/GPUProfiler.h": "85386e3e2390b5ff",
+        "third_party/proton/csrc/include/Session/Session.h": "c329b23b00066758",
+        "third_party/proton/csrc/lib/Backend/Backend.cpp": "7a8b4c35695d3788",
+        "third_party/proton/csrc/lib/Runtime/CMakeLists.txt": "9278976473530ca7",
+        "third_party/proton/csrc/lib/Session/Session.cpp": "91cf7e7a8f240477",
+        "third_party/proton/proton/profile.py": "814105ce432f894e"
+      }
+    },
+    {
+      "kind": "in-tree-only",
+      "note": "core's TritonGPUToLLVM links TritonIntelGPUTransforms in tree",
+      "files": {
+        "lib/Conversion/TritonGPUToLLVM/CMakeLists.txt": "75f26885264adf87"
+      }
+    },
+    {
+      "kind": "not-needed",
+      "note": "axis info of pointer-to-tensor values; no kernel of the comparison has one in its TTIR",
+      "files": {
+        "include/triton/Analysis/AxisInfo.h": "3cd9c1275c8c2c14"
+      }
+    },
+    {
+      "kind": "not-needed",
+      "note": "DPAS in a canonicalization of TritonGPU ops (and the Intel tablegen dependency it needs); TTGIR of every compared kernel identical without it",
+      "files": {
+        "lib/Dialect/TritonGPU/IR/CMakeLists.txt": "94fb8e1282c9bb63"
+      }
+    },
+    {
+      "kind": "not-needed",
+      "tracking": "#2917",
+      "note": "the DPAS dot-operand checks in DotOperandEncodingAttr::verify: invalid IR is accepted without them (lit tritonintelgpu-invalid.mlir)",
+      "files": {
+        "lib/Dialect/TritonGPU/IR/Dialect.cpp": "ca026ac851aee2c7"
+      }
+    },
+    {
+      "kind": "core-feature",
+      "tracking": "#8462",
+      "note": "autotune warm-up in worker processes (TRITON_AUTOTUNE_WARMUP_WORKERS), which inherit triton.knobs.intel.target_json; knobs.py only adds its knob",
+      "files": {
+        "python/triton/_compile_warmup_pool.py": "cd6ffcb30fa37e9b",
+        "python/triton/knobs.py": "029eab28f788000c",
+        "python/triton/runtime/autotuner.py": "0af0daee0a28a039"
+      }
+    },
+    {
+      "kind": "windows",
+      "tracking": "#6291",
+      "note": "the generic Windows/MSVC build support in core's _build (cl/clang-cl command line, the Python libs dir), -std=c++20 for C++ sources, the compiler's output in the RuntimeError; the Intel launcher build is the backend's (third_party/intel/backend/build.py)",
+      "files": {
+        "python/triton/runtime/build.py": "c11cd3ba2e799cff"
+      }
+    },
+    {
+      "kind": "core-feature",
+      "tracking": "#9348",
+      "note": "make_tensor_descriptor docstring for backend-defined pitch alignment (#9198, #9348)",
+      "files": {
+        "python/triton/language/core.py": "33d411d03a8a4c65"
+      }
+    },
+    {
+      "kind": "core-feature",
+      "tracking": "#9093",
+      "note": "DWARF debug info for tensor variables as per-work-item arrays and __bf16 basic type (#9093): generic LLVMIR debug-info passes in core; upstream's core does not have them yet",
+      "files": {
+        "lib/Target/LLVMIR/LLVMDILocalVariable.cpp": "50ebf60d1d068079",
+        "lib/Target/LLVMIR/LLVMDIUtils.cpp": "370324740b39f77c"
+      }
+    },
+    {
+      "kind": "fork-build",
+      "note": "the fork's README documents Intel environment variables",
+      "files": {
+        "README.md": "49f4c64d9a1e42aa"
+      }
+    },
+    {
+      "kind": "fork-build",
+      "note": "the fork's docs version",
+      "files": {
+        "docs/conf.py": "f1232a78e55ef1aa"
+      }
+    },
+    {
+      "kind": "fork-build",
+      "note": "the fork's package version",
+      "files": {
+        "python/triton/__init__.py": "243f5c4339030202"
+      }
+    },
+    {
+      "kind": "in-tree-only",
+      "tracking": "#8552",
+      "note": "triton-opt calls the backend's registerIntelDialectsAndPasses (the extension's triton-intel-opt does it); the Proton Intel lowering registration belongs to Proton's XPU instrumentation mode (#8437, needs #8552)",
+      "files": {
+        "bin/RegisterTritonDialects.cpp": "9d1f7064b4f2e5ff"
+      }
+    },
+    {
+      "kind": "core-feature",
+      "tracking": "#8610",
+      "note": "the fork-only Signedness analysis (Signedness.cpp) and the signed div/rem AxisInfo fix that uses it: upstream's core has neither; the extension compiles Signedness.cpp for the backend's own users (extension/CMakeLists.txt, OOT-WORKAROUND), core's AxisInfo stays upstream's",
+      "files": {
+        "lib/Analysis/AxisInfo.cpp": "268dbed0e9b35f95",
+        "lib/Analysis/CMakeLists.txt": "667070edf6bab6a5"
+      }
+    },
+    {
+      "kind": "core-feature",
+      "tracking": "#8462",
+      "note": "CI compile-cache warm-up (#8462 family, #8805): reads triton.knobs.intel (gen_native_code at import, target_json for an offline target without a device)",
+      "files": {
+        "python/triton/_compile_warmup.py": "d392a7e8da95ef3d"
+      }
+    },
+    {
+      "kind": "windows",
+      "note": "links Python3::SABIModule for TRITON_STABLE_ABI builds on Windows (b2ee5eeba)",
+      "files": {
+        "third_party/amd/CMakeLists.txt": "f8fe32fc831f1f21"
+      }
+    },
+    {
+      "kind": "gap",
+      "tracking": "#8552",
+      "note": "Proton's instrumentation mode for XPU (#8437): Intel code in Proton's core files; out of tree needs a core opening (#8552)",
+      "files": {
+        "third_party/proton/Dialect/CMakeLists.txt": "32f7999578405c18",
+        "third_party/proton/Dialect/include/Conversion/ProtonGPUToLLVM/CMakeLists.txt": "20d1057e20930e2d",
+        "third_party/proton/Dialect/lib/ProtonGPUToLLVM/CMakeLists.txt": "20d1057e20930e2d",
+        "third_party/proton/Dialect/triton_proton.cc": "c3080b9c18507bb2",
+        "third_party/proton/common/lib/TraceDataIO/CircularLayoutParser.cpp": "88b21966c4c1953c",
+        "third_party/proton/proton/hooks/instrumentation.py": "cc33a6eca15a5115"
+      }
+    },
+    {
+      "kind": "not-needed",
+      "tracking": "#9111",
+      "note": "the scan lowering emits its ops in a fixed order, whatever order the C++ compiler evaluates call arguments in (#9111): the same ops, so no effect on the extension (lit tritongpu_scan_op_lowering passes out of tree)",
+      "files": {
+        "lib/Conversion/TritonGPUToLLVM/ScanOpToLLVM.cpp": "5aa4383477312cf9"
+      }
+    },
+    {
+      "kind": "triton-kernels",
+      "note": "backend selection for XPU (opt flags, roofline via triton.backends.intel.driver, target_info.is_xpu) and device-generic torch calls",
+      "files": {
+        "python/triton_kernels/triton_kernels/fpsan.py": "0ad903f918adc1df",
+        "python/triton_kernels/triton_kernels/matmul.py": "b53d705e36e374cb",
+        "python/triton_kernels/triton_kernels/matmul_details/opt_flags.py": "742d95a5f7593a05",
+        "python/triton_kernels/triton_kernels/roofline.py": "ee3fb1cd3da977cc",
+        "python/triton_kernels/triton_kernels/swiglu.py": "35c3aa68fc55c37c",
+        "python/triton_kernels/triton_kernels/target_info.py": "c452f239f6720cf3",
+        "python/triton_kernels/triton_kernels/testing.py": "e288cb1a8660d7aa"
+      }
+    }
+  ]
+}
