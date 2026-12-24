@@ -94,7 +94,8 @@ protected:
     }
     RankedTensorType vType = v.getType();
     Type f32Ty = rewriter.getF32Type();
-    Value v32 = arith::ExtFOp::create(rewriter, loc, vType.clone(f32Ty), v);
+    Value v32 = arith::ExtFOp::create(rewriter, loc, vType.clone(f32Ty), v,
+                                      arith::FastMathFlagsAttr{});
 
     // The scale is given as for the lhs, also for the rhs.
     if (opIdx == 1)
