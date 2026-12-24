@@ -39,3 +39,7 @@ python/triton_kernels/tests/test_matmul.py::test_persistent_matmul_residual_scal
 python/triton_kernels/tests/test_matmul.py::test_persistent_matmul_scale_bias_rounding
 # rowidxs path requires CUDA
 python/triton_kernels/tests/test_reduce.py::test_unpadded_batch_size_rowidxs_subtile
+
+# Platform limit on MTL: shared memory over the hardware limit
+# test_op: float32 x float32 1024-1000-2048 needs 73728 or 131072 bytes of shared memory (64 KB)
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-.*-float32-"]@regexp

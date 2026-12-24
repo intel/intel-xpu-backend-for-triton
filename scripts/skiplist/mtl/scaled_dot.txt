@@ -1,1 +1,13 @@
-python/test/unit/language/test_core.py::test_scaled_dot
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9381
+# test_scaled_dot: normal_type bf16, e4m3 or e5m2 makes the upcast and the dot run in bf16, and the process exits
+# because IGC disables SPV_INTEL_bfloat16_arithmetic on MTL (the backend assumes it on non-LTS drivers); the
+# 128-128-128 rhs_scale=True e4m3/e5m2 ids exceed the 500 s test timeout in optimize_llvm_mod first
+python/test/unit/language/test_core.py::test_scaled_dot[r".*-(bf16|e4m3|e5m2)-4-16-1"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9382
+# test_scaled_dot: no DPAS on MTL: the FMA path exceeds the PTSS limit (fp16 normal_type, rhs_scale=False)
+python/test/unit/language/test_core.py::test_scaled_dot[r"64-64-64-\w+-\w+-False-(e4m3|e5m2)-fp16-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"64-64-128-\w+-\w+-False-\w+-fp16-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"128-32-64-\w+-\w+-False-(e4m3|e5m2)-fp16-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"128-32-128-\w+-\w+-False-\w+-fp16-"]@regexp
+python/test/unit/language/test_core.py::test_scaled_dot[r"128-64-\w+-\w+-\w+-False-\w+-fp16-"]@regexp
