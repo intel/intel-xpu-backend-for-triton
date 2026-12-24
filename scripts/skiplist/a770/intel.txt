@@ -5,3 +5,5 @@
 python/test/unit/intel/test_dot_scaled_fp4x2.py::test_dot_scaled_fp4x2_matches_uint8
 python/test/unit/intel/test_dot_scaled_fp4x2.py::test_dot_scaled_fp4x2_masked_operand
 python/test/unit/intel/test_dot_scaled_fp4x2.py::test_dot_scaled_fp4x2_tensor_descriptor_loop
+# Hangs the GPU (i915 GPU HANG, then the process never returns), #9404
+python/test/unit/intel/test_fast_math.py::test_fp16_e4m3_dot_scaled_fast_math
