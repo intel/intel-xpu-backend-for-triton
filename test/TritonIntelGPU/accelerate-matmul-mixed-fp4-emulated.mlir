@@ -180,9 +180,22 @@ module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warp
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
 #blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 4], order = [1, 0]}>
 module attributes {"ttg.target" = "xpu", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.min_sg_size" = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate} {
-  // COM: fp16 x mxfp4, the accumulator at half of the registers.
+  // COM: fp16 x mxfp4, the accumulator at half of the registers. The decomposition multiplies B by its scales in
+  // COM: f32 and rounds the products once to fp16; an fp16 scale would flush 2^-25 to zero and make 2^16 infinite
+  // COM: (#9275).
   // CHECK-LABEL: tt.func @dot_scaled_fp16_fp4_c_half(
-  // CHECK: ttg.fp4_to_fp
+  // COM: The dot is transposed, so B is the first operand of the tt.dot.
+  // CHECK: [[B16:%.*]] = ttg.fp4_to_fp {{%.*}} {axis = 1 : i32} : tensor<128x32xi8, {{.*}}> -> tensor<128x64xf16, [[$BL:#.*]]>
+  // CHECK: [[B32:%.*]] = arith.extf [[B16]] : tensor<128x64xf16, [[$BL]]> to tensor<128x64xf32, [[$BL]]>
+  // CHECK: arith.extui %arg2 : tensor<128x2xi8, {{.*}}> to tensor<128x2xi32, {{.*}}>
+  // CHECK: arith.shli
+  // CHECK: [[S32:%.*]] = tt.bitcast {{%.*}} : tensor<128x2xi32, {{.*}}> -> tensor<128x2xf32, {{.*}}>
+  // CHECK: math.fma [[S32]], {{%.*}}, [[S32]] : tensor<128x2xf32, {{.*}}>
+  // CHECK-NOT: arith.truncf
+  // CHECK: [[SB:%.*]] = tt.reshape {{%.*}} : tensor<128x2x32xf32, {{.*}}> -> tensor<128x64xf32, [[$BL]]>
+  // CHECK: [[P:%.*]] = arith.mulf [[B32]], [[SB]] : tensor<128x64xf32, [[$BL]]>
+  // CHECK: [[P16:%.*]] = arith.truncf [[P]] : tensor<128x64xf32, [[$BL]]> to tensor<128x64xf16, [[$BL]]>
+  // CHECK: ttg.convert_layout [[P16]]
   // CHECK: tt.dot %
   // CHECK: tt.return
   // FN-LABEL: tt.func @dot_scaled_fp16_fp4_c_half(

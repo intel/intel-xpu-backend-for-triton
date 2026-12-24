@@ -147,24 +147,18 @@ def _is_emulated(ttgir):
     return "tt.dot_scaled" in ttgir and "ttg.fp4_to_fp" not in ttgir
 
 
-# With B loaded from pointers this tile has 16 rows per warp and keeps the decomposition, which rounds an fp16
-# scale to fp16 before the multiply: 2^-25 becomes 0 and 2^16 infinite.
-BOUNDARY_CASES = [
-    ("bf16", True),
-    ("fp16", True),
-    ("bf16", False),
-    pytest.param(
-        "fp16", False, marks=pytest.mark.xfail(strict=True,
-                                               reason="the decomposition rounds the scale to fp16 first (#9275)")),
-]
+# With B loaded from pointers this tile has 16 rows per warp and keeps the decomposition, which also multiplies by
+# an fp16 scale in f32 and rounds once (#9275).
+BOUNDARY_CASES = [("bf16", True), ("fp16", True), ("bf16", False), ("fp16", False)]
 
 
 @pytest.mark.parametrize("a_format, desc_b", BOUNDARY_CASES)
 @pytest.mark.parametrize("fast_math", [False, True])
 def test_mixed_fp4_dot_scaled_boundary_scales(a_format, desc_b, fast_math, device, monkeypatch):
     # bf16/fp16 x mxfp4 (see isEmulatedMixedFp4ScaledDot): each B value times its scale is exact in f32 and is
-    # rounded once to the 16-bit type, so the emulation gives the exactly rounded products, also for fp16 scales
-    # outside the fp16 range: 2^-25 (byte 102) and 2^16 (byte 143). A is an identity, so every output is one product.
+    # rounded once to the 16-bit type, so the emulation and the decomposition give the exactly rounded products, also
+    # for fp16 scales outside the fp16 range: 2^-25 (byte 102) and 2^16 (byte 143). A is an identity, so every output
+    # is one product.
     monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "1" if fast_math else "0")
     M, N, K = 64, 64, 128
     dtype = torch.float16 if a_format == "fp16" else torch.bfloat16
