@@ -115,6 +115,10 @@ class intel_knobs(base_knobs):
     disable_canonicalize_pointers: env_bool = env_bool("TRITON_INTEL_DISABLE_CANONICALIZE_POINTERS", True)
     enable_loop_distribution: env_bool = env_bool("TRITON_INTEL_ENABLE_LOOP_DISTRIBUTION", False)
     enable_sub_32_dpas: env_bool = env_bool("TRITON_INTEL_ENABLE_DPAS_FOR_WARP_SIZE_32", False)
+    # Default for the `pitch_variant` option: for a kernel whose integer arguments are the row pitch of 2D block
+    # loads, compile and launch a variant with no pitch check and no fallback copy when a launch's arguments give
+    # a valid pitch (issue #9324). Off by default, since the first such launch compiles a second kernel.
+    pitch_variant: env_bool = env_bool("TRITON_INTEL_PITCH_VARIANT", False)
     # Default for the `prefetch_cost_model` option: let the pipeliner drop a gapped dot operand's prefetch
     # (issue #8652). Off by default, since whether that wins depends on the launch and the operand pitches.
     enable_prefetch_cost_model: env_bool = env_bool("TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL", False)

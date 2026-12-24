@@ -416,6 +416,14 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
     with no versioning. `TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING=1` annotates none of these loads.
     A load outside any loop is annotated as it is, and LowerTo2DBlockLoad guards it.
 
+    When such a stride is a kernel argument, the pass records on the module what the argument must
+    satisfy for the pitch to be valid (`ttig.runtime_pitch_args`: argument number, min, max and
+    multiple, in elements). The launcher runs, for a launch whose arguments satisfy the record, a
+    variant of the kernel compiled with these facts stated on the arguments (`ttig.launch_min`,
+    `ttig.launch_max`, `ttig.launch_multiple_of`): the facts prove the pitch, so the variant has no
+    check and no copy of the nest. A nest that also checks a pitch that is not a kernel argument
+    (a computed stride, or one loaded from memory) records nothing: a variant would keep its copy.
+
     With `enable-descriptor-relayout`, the pass may also re-encode a rank-2, row-major descriptor load
     whose blocked layout does not lower to 2D block reads, in a function without `tt.dot` or
     `tt.dot_scaled`. It does so only when the load's users are layout converts, elementwise ops or

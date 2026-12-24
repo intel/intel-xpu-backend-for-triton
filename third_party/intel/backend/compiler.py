@@ -67,6 +67,9 @@ class XPUOptions:
     prefetch_cost_model: bool = False
     # Opt-in (TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY when unset); a kernel option, so a triton.Config can autotune it.
     optimize_reduction_locality: bool = False
+    # Opt-in (TRITON_INTEL_PITCH_VARIANT when unset); a kernel option, so a triton.Config can set it. The launcher
+    # reads it from the kernel's metadata (`_PitchVariant` in driver.py).
+    pitch_variant: bool = False
     # Opt-in (TRITON_INTEL_DOT_B_LOAD_ONE_K_STEP when unset); a kernel option, so a triton.Config can autotune it.
     # Loads a DPAS B operand one DPAS K step of rows per 2D block load (16 rows for 16-bit types instead of 32).
     dot_b_load_one_k_step: bool = False
@@ -448,6 +451,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
         if "optimize_reduction_locality" not in args:
             args["optimize_reduction_locality"] = knobs.intel.opt_reduction_locality
+        if "pitch_variant" not in args:
+            args["pitch_variant"] = knobs.intel.pitch_variant
         if "dot_b_load_one_k_step" not in args:
             args["dot_b_load_one_k_step"] = knobs.intel.dot_b_load_one_k_step
         if "tile_barrier" not in args:
@@ -741,6 +746,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
         pm.run(mod, 'make_ttgir')
+        # Integer arguments used as a runtime block IO pitch, for the launcher's valid pitch variant.
+        metadata["runtime_pitch_args"] = intel.get_runtime_pitch_args(mod)
         return mod
 
     def gluon_to_ttgir(self, src, metadata, options):

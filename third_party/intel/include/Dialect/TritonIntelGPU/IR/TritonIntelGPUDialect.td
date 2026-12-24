@@ -134,6 +134,29 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.block_io_checked_pitch_dim";
     }
 
+    /// Get the name of the module attribute listing the kernel arguments
+    /// used as the runtime pitch of a block IO load, with what each must
+    /// satisfy for the pitch to be valid: flat (argument number, min, max,
+    /// multiple) entries, in elements. MaterializeBlockPointer sets it for
+    /// the launcher, which checks the arguments of each launch against it.
+    static constexpr llvm::StringRef getRuntimePitchArgsAttrName() {
+      return "ttig.runtime_pitch_args";
+    }
+
+    /// Get the names of the kernel argument attributes with which the
+    /// launcher states what it checked on an integer argument before the
+    /// launch: its value is at least `ttig.launch_min`, at most
+    /// `ttig.launch_max` and a multiple of `ttig.launch_multiple_of`.
+    static constexpr llvm::StringRef getLaunchMinAttrName() {
+      return "ttig.launch_min";
+    }
+    static constexpr llvm::StringRef getLaunchMaxAttrName() {
+      return "ttig.launch_max";
+    }
+    static constexpr llvm::StringRef getLaunchMultipleOfAttrName() {
+      return "ttig.launch_multiple_of";
+    }
+
     /// Get the name of the attribute marking a `ttig.2d_block_load_from_ptr`
     /// (or prefetch) whose `base_height` is a runtime row-limit bound, not a
     /// fixed per-message tile height (see ttgi::matchRowLimitMask).

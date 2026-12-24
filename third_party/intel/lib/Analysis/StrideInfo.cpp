@@ -220,6 +220,25 @@ void StrideInfo::print(raw_ostream &os) const {
   }
 }
 
+/// The bit width of an integer or index element type (index as 64 bits), or
+/// 0 for any other type.
+static unsigned getIntOrIndexWidth(Type type) {
+  type = getElementTypeOrSelf(type);
+  if (auto intTy = dyn_cast<IntegerType>(type))
+    return intTy.getWidth();
+  if (isa<IndexType>(type))
+    return IndexType::kInternalStorageBitWidth;
+  return 0;
+}
+
+bool isWideningCast(Operation *op) {
+  if (isa<arith::ExtSIOp, arith::ExtUIOp>(op))
+    return true;
+  return isa<arith::IndexCastOp>(op) &&
+         getIntOrIndexWidth(op->getResult(0).getType()) >=
+             getIntOrIndexWidth(op->getOperand(0).getType());
+}
+
 using AxisInfoLookupFn = std::function<AxisInfo *(Value)>;
 
 namespace {
@@ -439,27 +458,6 @@ public:
     return operands[0]->getValue();
   }
 };
-
-/// The bit width of an integer or index element type (index as 64 bits), or
-/// 0 for any other type.
-static unsigned getIntOrIndexWidth(Type type) {
-  type = getElementTypeOrSelf(type);
-  if (auto intTy = dyn_cast<IntegerType>(type))
-    return intTy.getWidth();
-  if (isa<IndexType>(type))
-    return IndexType::kInternalStorageBitWidth;
-  return 0;
-}
-
-/// Whether the cast \p op keeps its operand's value: an extension, or an
-/// `index_cast` to a type at least as wide.
-static bool isWideningCast(Operation *op) {
-  if (isa<arith::ExtSIOp, arith::ExtUIOp>(op))
-    return true;
-  return isa<arith::IndexCastOp>(op) &&
-         getIntOrIndexWidth(op->getResult(0).getType()) >=
-             getIntOrIndexWidth(op->getOperand(0).getType());
-}
 
 // A cast that may narrow (`trunci`, `index_cast`): the integer strides pass
 // from operand 0, as for any offset (they assume it does not wrap), but a

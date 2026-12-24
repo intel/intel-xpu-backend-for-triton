@@ -6,12 +6,21 @@ kernel runs; a stride that is not a valid 2D block pitch (0 from `expand`, negat
 the right result.
 """
 
+import importlib
+import warnings
+
 import pytest
 import torch
 
 import triton
 import triton.language as tl
 from triton._internal_testing import is_xpu, xpu_properties
+
+
+def launched_kernel(kernel):
+    """The kernel the last launch ran: the valid pitch variant of `kernel` if the launcher took it."""
+    driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
+    return driver.launched_kernel(kernel)
 
 
 @triton.jit
@@ -86,8 +95,10 @@ def test_runtime_stride_pitch(kind, mask, device):
     b = torch.randn(K, N, device=device, dtype=torch.float16)
     c = torch.empty(M, N, device=device, dtype=torch.float16)
     grid = (triton.cdiv(M, BM), triton.cdiv(N, BN))
-    kernel = _gemm[grid](a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride(), BM=BM, BN=BN, BK=BK, MASK=mask,
-                         num_warps=4)
+    gemm = triton.jit(_gemm.fn)
+    kernel = gemm[grid](a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride(), BM=BM, BN=BN, BK=BK, MASK=mask, num_warps=4,
+                        pitch_variant=False)
+    assert kernel.run.pitch_variant is None
     ref = (a_ref.float() @ b.float()).half()
     torch.testing.assert_close(c, ref, atol=1e-1, rtol=1e-2)
     # The row stride of A is a runtime value: its load is versioned on the pitch check, made once before
@@ -119,7 +130,7 @@ def test_runtime_stride_pitch_no_loop(kind, device):
     a, sam, a_ref = _make_a(kind, M, K, device)
     b = torch.randn(K, N, device=device, dtype=torch.float16)
     c = torch.empty(M, N, device=device, dtype=torch.float16)
-    kernel = _dot[(1, )](a, b, c, sam, BM=M, BN=N, BK=K, num_warps=4)
+    kernel = triton.jit(_dot.fn)[(1, )](a, b, c, sam, BM=M, BN=N, BK=K, num_warps=4, pitch_variant=False)
     torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
     # A's load is stamped too (B's, with a constant pitch, always is): the pitch check guards it.
     ttgir = kernel.asm["ttgir"]
@@ -387,3 +398,266 @@ def test_runtime_stride_pitch_wrapped_rows(device):
     ttgir = kernel.asm["ttgir"]
     assert "ttig.block_io_checked_pitch_dim" not in ttgir
     assert ttgir.count("scf.for") == 1
+
+
+def _run_gemm(gemm, kind, device, BK=32, **options):
+    """Run `gemm` with the valid pitch variant asked for (`pitch_variant=True`) unless `options` say otherwise."""
+    options = {"pitch_variant": True, **options}
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 256
+    a, sam, a_ref = _make_a(kind, M, K, device)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = gemm[(1, 1)](a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride(), BM=16, BN=64, BK=BK, MASK=False,
+                          num_warps=4, **options)
+    torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    return kernel
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant(device):
+    """A launch whose stride argument gives a valid pitch runs a variant compiled with that fact: block loads with
+    no check and no copy of the loop. A launch of the same kernel with an invalid stride runs the checked kernel."""
+    gemm = triton.jit(_gemm.fn)
+    kernel = _run_gemm(gemm, "valid", device)
+    # What the compiler recorded, in f16 elements, for `sam` (IR argument 6) and `sbk` (IR argument 7, as `sak`
+    # is specialized to the constant 1): the row of the A tile (32 columns) or the B tile (64), the 24-bit pitch
+    # field and the target's pitch alignment.
+    multiple = xpu_properties().get("block_io_pitch_alignment", 16) // 2
+    assert [list(e) for e in kernel.metadata.runtime_pitch_args] == [[6, 32, 1 << 23, multiple],
+                                                                     [7, 64, 1 << 23, multiple]]
+    ttgir = kernel.asm["ttgir"]
+    assert ttgir.count("scf.if") == 1 and ttgir.count("scf.for") == 2
+
+    variant = launched_kernel(kernel)
+    assert variant is not kernel
+    ttgir = variant.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" in ttgir
+    assert "scf.if" not in ttgir
+    assert ttgir.count("scf.for") == 1
+    assert not variant.metadata.runtime_pitch_args
+
+    # 0, a negative stride and one past the 24-bit field are multiples of 16 as the valid stride is, so core
+    # launches the same kernel for them: the launcher must send them to the checked kernel.
+    for kind in ("zero", "negative", "past_24_bits", "under_64_bytes"):
+        assert _run_gemm(gemm, kind, device) is kernel
+        assert launched_kernel(kernel) is kernel
+    # A valid stride again, a different one: the same variant.
+    assert _run_gemm(gemm, "padded", device) is kernel
+    assert launched_kernel(kernel) is variant
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_under_row_width(device):
+    """The record carries the tile row: a 64-byte pitch is valid for a 32-column f16 tile and not for a 64-column
+    one, whose kernel must take the copy without block IO."""
+    gemm = triton.jit(_gemm.fn)
+    kernel = _run_gemm(gemm, "under_row_width", device, BK=32)
+    assert launched_kernel(kernel) is not kernel
+    kernel = _run_gemm(gemm, "under_row_width", device, BK=64)
+    assert launched_kernel(kernel) is kernel
+
+
+@triton.jit
+def _dot_after_unit(a_ptr, b_ptr, c_ptr, unit, sam, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    ok = tl.arange(0, BK)
+    a = tl.load(a_ptr + om[:, None] * sam + ok[None, :] * unit)
+    b = tl.load(b_ptr + ok[:, None] * BN + on[None, :])
+    tl.store(c_ptr + om[:, None] * BN + on[None, :], tl.dot(a, b).to(tl.float16))
+
+
+@pytest.mark.parametrize("kind", ["padded", "zero", "under_64_bytes"])
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_no_loop(kind, device):
+    """A load outside any loop: the variant has no `scf.if` guard around it. `unit` is 1, which core specializes
+    into a constant, so `sam` is IR argument 3 and launch argument 4."""
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 32
+    a, sam, a_ref = _make_a(kind, M, K, device)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = triton.jit(_dot_after_unit.fn)[(1, )](a, b, c, 1, sam, BM=M, BN=N, BK=K, num_warps=4, pitch_variant=True)
+    torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    assert [e[0] for e in kernel.metadata.runtime_pitch_args] == [3]
+    variant = launched_kernel(kernel)
+    if kind != "padded":
+        assert variant is kernel
+        return
+    assert variant is not kernel
+    # Proven in the variant, guarded by LowerTo2DBlockLoad in the checked kernel.
+    assert "ttig.block_io_checked_pitch_dim" in variant.asm["ttgir"]
+    assert "ttig.block_io_checked_pitch_dim" not in kernel.asm["ttgir"]
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_opt_in(device, monkeypatch):
+    """The variant is opt-in: the `pitch_variant` option, whose default is TRITON_INTEL_PITCH_VARIANT (off).
+    TRITON_KERNEL_OVERRIDE keeps the checked kernel in any case."""
+    monkeypatch.delenv("TRITON_INTEL_PITCH_VARIANT", raising=False)
+    kernel = _run_gemm(triton.jit(_gemm.fn), "valid", device, pitch_variant=False)
+    assert kernel.metadata.runtime_pitch_args
+    assert kernel.run.pitch_variant is None
+    assert launched_kernel(kernel) is kernel
+    # Unset: off, or what the environment says.
+    gemm = triton.jit(_gemm.fn)
+    a, sam, _ = _make_a("valid", 16, 256, device)
+    b = torch.randn(256, 64, device=device, dtype=torch.float16)
+    c = torch.empty(16, 64, device=device, dtype=torch.float16)
+    launch = lambda fn: fn[
+        (1, 1)](a, b, c, 16, 64, 256, sam, 1, *b.stride(), *c.stride(), BM=16, BN=64, BK=32, MASK=False, num_warps=4)
+    assert launch(gemm).run.pitch_variant is None
+    monkeypatch.setenv("TRITON_INTEL_PITCH_VARIANT", "1")
+    kernel = launch(triton.jit(_gemm.fn))
+    assert launched_kernel(kernel) is not kernel
+    # The option wins over the environment.
+    assert _run_gemm(triton.jit(_gemm.fn), "valid", device, pitch_variant=False).run.pitch_variant is None
+    monkeypatch.setattr(triton.knobs.compilation, "override", True)
+    kernel = _run_gemm(triton.jit(_gemm.fn), "valid", device, BK=16)
+    assert kernel.run.pitch_variant is None
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_compile_failure(device, monkeypatch):
+    """A variant that fails to compile warns once and is not compiled again: the checked kernel runs."""
+    gemm = triton.jit(_gemm.fn)
+    # An invalid stride first: the checked kernel is compiled and no variant is.
+    kernel = _run_gemm(gemm, "zero", device)
+    compiles = []
+
+    def boom(*args, **kwargs):
+        compiles.append(args)
+        raise RuntimeError("synthetic variant failure")
+
+    monkeypatch.setattr("triton.compiler.compile", boom)
+    with pytest.warns(UserWarning, match="no valid pitch variant"):
+        assert _run_gemm(gemm, "valid", device) is kernel
+    assert launched_kernel(kernel) is kernel
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _run_gemm(gemm, "padded", device) is kernel
+    assert launched_kernel(kernel) is kernel
+    assert len(compiles) == 1
+
+
+@triton.jit
+def _gemm_mixed(a_ptr, b_ptr, c_ptr, K, sam, sbk, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                BK: tl.constexpr):
+    """A's row stride is a kernel argument, B's is computed from one."""
+    a_ptrs = a_ptr + tl.arange(0, BM)[:, None] * sam + tl.arange(0, BK)[None, :]
+    b_ptrs = b_ptr + tl.arange(0, BK)[:, None] * (sbk * 2) + tl.arange(0, BN)[None, :]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for _ in range(0, K // BK):
+        acc = tl.dot(tl.load(a_ptrs), tl.load(b_ptrs), acc)
+        a_ptrs += BK
+        b_ptrs += BK * sbk * 2
+    tl.store(c_ptr + tl.arange(0, BM)[:, None] * N + tl.arange(0, BN)[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_mixed_nest(device):
+    """A nest that also checks a pitch that is no kernel argument records nothing: a variant would keep the copy
+    of the nest, so none is compiled."""
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 256
+    a, sam, a_ref = _make_a("valid", M, K, device)
+    b = torch.randn(K, 2 * N, device=device, dtype=torch.float16)[:, :N]
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = triton.jit(_gemm_mixed.fn)[(1, )](a, b, c, K, sam, N, N=N, BM=M, BN=N, BK=32, num_warps=4,
+                                               pitch_variant=True)
+    torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+    ttgir = kernel.asm["ttgir"]
+    assert ttgir.count("ttig.block_io_checked_pitch_dim") >= 2 and "scf.if" in ttgir
+    assert not kernel.metadata.runtime_pitch_args
+    assert kernel.run.pitch_variant is None
+    assert launched_kernel(kernel) is kernel
+
+
+@triton.jit
+def _gemm_after_descriptor(b_desc, a_ptr, c_ptr, K, sam, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
+                           BK: tl.constexpr):
+    om = tl.arange(0, BM)
+    on = tl.arange(0, BN)
+    a_ptrs = a_ptr + om[:, None] * sam + tl.arange(0, BK)[None, :]
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, K, BK):
+        acc += tl.dot(tl.load(a_ptrs), b_desc.load([k, 0]))
+        a_ptrs += BK
+    tl.store(c_ptr + om[:, None] * N + on[None, :], acc.to(tl.float16))
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_after_host_descriptor(device):
+    """A host tensor descriptor takes several kernel arguments: the stride argument after it is still the one the
+    launcher checks, so a valid stride runs a kernel with no check and an invalid one the checked kernel."""
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 256
+    gemm = triton.jit(_gemm_after_descriptor.fn)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    b_desc = TensorDescriptor(b, shape=[K, N], strides=[N, 1], block_shape=[32, N])
+    for kind, checked in (("valid", False), ("zero", True), ("under_64_bytes", True), ("padded", False)):
+        a, sam, a_ref = _make_a(kind, M, K, device)
+        c = torch.empty(M, N, device=device, dtype=torch.float16)
+        kernel = gemm[(1, )](b_desc, a, c, K, sam, N=N, BM=M, BN=N, BK=32, num_warps=4, pitch_variant=True)
+        torch.testing.assert_close(c, (a_ref.float() @ b.float()).half(), atol=1e-1, rtol=1e-2)
+        assert ("scf.if" in launched_kernel(kernel).asm["ttgir"]) == checked, kind
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.parametrize("signature, recorded, expected, arg_names", [
+    # A rank-2 descriptor is 11 kernel arguments: the stride after it is argument 11, at signature path (1, ).
+    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(11, 32, 1 << 23, 8)], [((1, ), (1, ), 32, 1 << 23, 8)], ()),
+    # A constexpr is no kernel argument.
+    ({"p": "*fp16", "c": "constexpr", "s": "i64"}, [(1, 32, 1 << 23, 8)], [((2, ), (2, ), 32, 1 << 23, 8)], ()),
+    # A signature that leaves out a constexpr: the launch path indexes the signature, the attribute path the
+    # function's arguments.
+    ({"p": "*fp16", "n": "i32", "s": "i32"}, [(2, 32, 1 << 23, 8)], [((2, ), (3, ), 32, 1 << 23, 8)],
+     ("p", "BLOCK", "n", "s")),
+    # A stride in a tuple argument: its path goes into the tuple.
+    ({"p": "*fp16", "s": ("i32", "i32")}, [(2, 32, 1 << 23, 8)], [((1, 1), (1, 1), 32, 1 << 23, 8)], ()),
+    # A field of a descriptor (its row stride), a narrow integer and an argument past the signature: no variant.
+    ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(3, 32, 1 << 23, 8)], [], ()),
+    ({"p": "*fp16", "s": "i16"}, [(1, 32, 1 << 23, 8)], [], ()),
+    ({"p": "*fp16", "s": "i32"}, [(2, 32, 1 << 23, 8)], [], ()),
+])
+def test_valid_pitch_variant_argument_layout(signature, recorded, expected, arg_names):
+    """The launcher maps a recorded kernel argument number to the launch argument it checks."""
+    from types import SimpleNamespace
+
+    driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
+    src = SimpleNamespace(fn=SimpleNamespace(arg_names=arg_names), ext="ttir", signature=signature, constants={},
+                          attrs={})
+    assert driver._PitchVariant.find(src, SimpleNamespace(runtime_pitch_args=recorded, pitch_variant=True)) == expected
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_not_needed(device):
+    """A pitch proven by `tl.assume` records no argument: no variant."""
+    torch.manual_seed(0)
+    M, N, K = 16, 64, 256
+    a, sam, _ = _make_a("valid", M, K, device)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    kernel = triton.jit(_gemm_assumed.fn, do_not_specialize=["sam"])[(1, )](a, b, c, K, sam, N=N, BM=M, BN=N, BK=32,
+                                                                            num_warps=4, pitch_variant=True)
+    assert not kernel.metadata.runtime_pitch_args
+    assert kernel.run.pitch_variant is None

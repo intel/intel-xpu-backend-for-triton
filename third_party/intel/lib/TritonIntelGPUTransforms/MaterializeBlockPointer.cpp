@@ -29,6 +29,7 @@
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/Debug.h"
 #include <functional>
+#include <numeric>
 #include <optional>
 #include <tuple>
 
@@ -624,8 +625,9 @@ private:
                      strideInfo, otherDim, elemSizeInBytes,
                      tensorTy.getDimSize(fastChangeDim), pitchAlignment)) {
         // Checked when the kernel runs, alignment included, unless
-        // isPitchProvenValid proves it from the pointer's divisibility (a
-        // `tl.multiple_of` hint) and the stride's range (`tl.assume`).
+        // isPitchProvenValid proves it: from the pointer's divisibility (a
+        // `tl.multiple_of` hint) and the stride's range (`tl.assume`), or
+        // from what the launcher states on the kernel argument.
         LDBG("Runtime stride along dim " << otherDim << " checked at run time");
         checkedStride = strideInfo->getStrideValue(otherDim);
       } else {
@@ -711,18 +713,23 @@ private:
           flattenLoop->removeAttr("tt.flatten");
         return;
       }
-      if (op->template getParentOfType<LoopLikeOpInterface>()) {
-        // The versioning compiles the loop nest twice. The knob trades the
-        // block IO of these loads for that compile time.
-        if (mlir::triton::intel_env::getBoolEnv(
-                "TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING")) {
-          LDBG("Runtime pitch versioning disabled: " << *op);
-          return;
-        }
+      bool inLoop = static_cast<bool>(
+          op->template getParentOfType<LoopLikeOpInterface>());
+      // The versioning compiles the loop nest twice. The knob trades the
+      // block IO of these loads for that compile time.
+      if (inLoop && mlir::triton::intel_env::getBoolEnv(
+                        "TRITON_INTEL_DISABLE_RUNTIME_PITCH_VERSIONING")) {
+        LDBG("Runtime pitch versioning disabled: " << *op);
+        return;
+      }
+      // A load in a loop is recorded with its nest (versionOnRuntimePitch).
+      if (inLoop) {
         runtimePitchLoads.push_back({op, runtimeStride, elemBytes, rowBytes,
                                      pitchDim, mode, flattenLoop});
         return;
       }
+      recordRuntimePitchArgument(runtimeStride, elemBytes, rowBytes,
+                                 ttgi::get2DBlockIOPitchAlignment(op));
     }
 
     const StringRef blockIOAttrName =
@@ -883,8 +890,25 @@ private:
           nest.flattenLoops.push_back(load->flattenLoop);
         nest.loads.push_back(load->load);
       }
-      if (nest.flag)
-        versioned.push_back(std::move(nest));
+      if (!nest.flag)
+        return;
+      // Record the kernel arguments the nest's pitches are for the launcher
+      // (recordRuntimePitchArgument), unless the nest also checks a pitch that
+      // is not one: a variant would keep the check of that pitch, and so the
+      // copy of the nest, and its compile would buy little.
+      auto isChecked = [](const auto &entry) {
+        return entry.second != nullptr;
+      };
+      if (llvm::all_of(llvm::make_filter_range(checks, isChecked),
+                       [](const auto &entry) {
+                         return getKernelArgument(std::get<0>(entry.first)) !=
+                                nullptr;
+                       }))
+        for (const auto &entry : llvm::make_filter_range(checks, isChecked))
+          recordRuntimePitchArgument(
+              std::get<0>(entry.first), std::get<1>(entry.first),
+              std::get<2>(entry.first), ttgi::get2DBlockIOPitchAlignment(root));
+      versioned.push_back(std::move(nest));
     };
     for (Operation *root : roots)
       versionNest(root, nests[root], /*isFallback=*/false);
@@ -1114,7 +1138,9 @@ private:
   }
 
   /// Whether everything materializeRuntimePitchCheck checks at run time holds
-  /// for every value of \p stride: its alignment (the target's,
+  /// for every value of \p stride. Either the launcher states it on the
+  /// kernel argument the stride is (isPitchValidAtLaunch), or it follows from
+  /// what the kernel says: its alignment (the target's,
   /// `pitchAlignment`), from the pointer's divisibility along \p pitchDim
   /// (`tl.multiple_of`, as main accepts it), and its range, from the integer
   /// range analysis (`tl.assume`): at least the tile row (and 64 bytes), at
@@ -1127,6 +1153,8 @@ private:
                      const tt::AxisInfo &axisInfo, Value stride,
                      unsigned elemBytes, int64_t rowBytes, unsigned pitchDim,
                      unsigned pitchAlignment) {
+    if (isPitchValidAtLaunch(stride, elemBytes, rowBytes, pitchAlignment))
+      return true;
     if (axisInfo.getDivisibility(pitchDim) % pitchAlignment != 0)
       return false;
     const DataFlowSolver *solver = getSolver();
@@ -1136,11 +1164,119 @@ private:
         tt::intel::collectRange(*solver, stride);
     if (!range)
       return false;
+    PitchStrideLimits limits =
+        getPitchStrideLimits(elemBytes, rowBytes, pitchAlignment);
+    return range->smin().getSExtValue() >= limits.min &&
+           range->smax().getSExtValue() <= limits.max;
+  }
+
+  /// What a valid pitch asks of the stride, in elements: at least \p min, at
+  /// most \p max and a multiple of \p multiple.
+  struct PitchStrideLimits {
+    int64_t min;
+    int64_t max;
+    int64_t multiple;
+  };
+
+  static PitchStrideLimits getPitchStrideLimits(unsigned elemBytes,
+                                                int64_t rowBytes,
+                                                unsigned pitchAlignment) {
     int64_t minPitch = std::max(ttgi::kMinBlockPitchBytes, rowBytes);
-    int64_t minStride = llvm::divideCeil(minPitch, elemBytes);
-    int64_t maxStride = ttgi::kMaxBlockPitchBytes / elemBytes;
-    return range->smin().getSExtValue() >= minStride &&
-           range->smax().getSExtValue() <= maxStride;
+    int64_t elem = elemBytes;
+    int64_t alignment = pitchAlignment;
+    return {(minPitch + elem - 1) / elem, ttgi::kMaxBlockPitchBytes / elem,
+            alignment / std::gcd(alignment, elem)};
+  }
+
+  /// The kernel argument \p stride is, looking through casts that keep the
+  /// value of a stride within the limits above (extensions, and an
+  /// `index_cast` that does not narrow); null if it is anything else, an
+  /// argument of another function, or one narrower than 32 bits.
+  static BlockArgument getKernelArgument(Value stride) {
+    while (Operation *def = stride.getDefiningOp()) {
+      if (!tt::intel::isWideningCast(def))
+        return nullptr;
+      stride = def->getOperand(0);
+    }
+    auto arg = dyn_cast<BlockArgument>(stride);
+    if (!arg)
+      return nullptr;
+    // Only an argument of the kernel itself is a launch argument: the
+    // arguments of a function it calls are numbered in that function.
+    auto func = dyn_cast<tt::FuncOp>(arg.getOwner()->getParentOp());
+    if (!func || !func.isPublic() || arg.getOwner() != &func.front())
+      return nullptr;
+    // The launcher checks the Python integer. An argument of at least 32
+    // bits holds every valid stride (at most 2^24) as it is, whatever its
+    // signedness; a narrower one may hold another value.
+    auto type = dyn_cast<IntegerType>(arg.getType());
+    if (!type || type.getWidth() < 32)
+      return nullptr;
+    return arg;
+  }
+
+  /// Whether the launcher states, on the kernel argument \p stride is, a
+  /// range and a divisor that make its pitch valid (see
+  /// `ttig.launch_min` in the dialect): it checks them on each launch, and
+  /// runs this kernel only if they hold.
+  static bool isPitchValidAtLaunch(Value stride, unsigned elemBytes,
+                                   int64_t rowBytes, unsigned pitchAlignment) {
+    BlockArgument arg = getKernelArgument(stride);
+    if (!arg)
+      return false;
+    auto func = cast<tt::FuncOp>(arg.getOwner()->getParentOp());
+    auto fact = [&](StringRef name) -> std::optional<int64_t> {
+      auto attr = func.getArgAttrOfType<IntegerAttr>(arg.getArgNumber(), name);
+      return attr ? std::optional<int64_t>(attr.getInt()) : std::nullopt;
+    };
+    std::optional<int64_t> min =
+        fact(ttgi::TritonIntelGPUDialect::getLaunchMinAttrName());
+    std::optional<int64_t> max =
+        fact(ttgi::TritonIntelGPUDialect::getLaunchMaxAttrName());
+    std::optional<int64_t> multiple =
+        fact(ttgi::TritonIntelGPUDialect::getLaunchMultipleOfAttrName());
+    if (!min || !max || !multiple || *multiple <= 0)
+      return false;
+    PitchStrideLimits limits =
+        getPitchStrideLimits(elemBytes, rowBytes, pitchAlignment);
+    return *min >= limits.min && *max <= limits.max && *min <= *max &&
+           *multiple % limits.multiple == 0;
+  }
+
+  /// Record, on the module, what the kernel argument \p stride is (if it is
+  /// one) must satisfy for its pitch to be valid: the launcher reads it
+  /// (`ttig.runtime_pitch_args`) and, for a launch whose arguments satisfy
+  /// it, compiles and runs a variant of the kernel that states it
+  /// (isPitchValidAtLaunch), so with no check of this pitch. The argument of
+  /// a load in a loop is recorded only if every pitch its nest checks is a
+  /// recorded one, so that the variant has no fallback copy of the nest.
+  static void recordRuntimePitchArgument(Value stride, unsigned elemBytes,
+                                         int64_t rowBytes,
+                                         unsigned pitchAlignment) {
+    BlockArgument arg = getKernelArgument(stride);
+    if (!arg)
+      return;
+    auto mod = arg.getOwner()->getParentOp()->getParentOfType<ModuleOp>();
+    StringRef name = ttgi::TritonIntelGPUDialect::getRuntimePitchArgsAttrName();
+    // Flat (argument, min, max, multiple) entries, one per argument.
+    SmallVector<int64_t> entries;
+    if (auto attr = mod->getAttrOfType<DenseI64ArrayAttr>(name))
+      llvm::append_range(entries, attr.asArrayRef());
+    PitchStrideLimits limits =
+        getPitchStrideLimits(elemBytes, rowBytes, pitchAlignment);
+    int64_t argNo = arg.getArgNumber();
+    size_t idx = 0;
+    for (; idx < entries.size(); idx += 4)
+      if (entries[idx] == argNo)
+        break;
+    if (idx == entries.size()) {
+      entries.append({argNo, limits.min, limits.max, limits.multiple});
+    } else {
+      entries[idx + 1] = std::max(entries[idx + 1], limits.min);
+      entries[idx + 2] = std::min(entries[idx + 2], limits.max);
+      entries[idx + 3] = std::lcm(entries[idx + 3], limits.multiple);
+    }
+    mod->setAttr(name, DenseI64ArrayAttr::get(mod.getContext(), entries));
   }
 
   /// Whether the offsets of \p ptr may be computed through an op that carries
