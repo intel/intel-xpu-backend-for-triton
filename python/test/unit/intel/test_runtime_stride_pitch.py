@@ -438,6 +438,8 @@ def test_valid_pitch_variant(device):
     assert "scf.if" not in ttgir
     assert ttgir.count("scf.for") == 1
     assert not variant.metadata.runtime_pitch_args
+    # The launch facts have done their work by then: they are not passed on to LLVM.
+    assert "ttig.launch_" not in variant.asm["llir"]
 
     # 0, a negative stride and one past the 24-bit field are multiples of 16 as the valid stride is, so core
     # launches the same kernel for them: the launcher must send them to the checked kernel.
@@ -645,6 +647,23 @@ def test_valid_pitch_variant_argument_layout(signature, recorded, expected, arg_
     src = SimpleNamespace(fn=SimpleNamespace(arg_names=arg_names), ext="ttir", signature=signature, constants={},
                           attrs={})
     assert driver._PitchVariant.find(src, SimpleNamespace(runtime_pitch_args=recorded, pitch_variant=True)) == expected
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.parametrize("stride, takes_variant", [
+    (264, True),  # In range and a multiple of 8.
+    (260, False),  # In range, not a multiple of 8.
+    (24, False),  # Under the minimum.
+    ((1 << 23) + 8, False),  # Over the maximum.
+    (32, True),
+    (1 << 23, True),
+])
+def test_valid_pitch_variant_select(stride, takes_variant):
+    """A launch takes the variant only when its stride meets the recorded minimum, maximum and multiple."""
+    driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
+    pitch_variant = driver._PitchVariant(src=None, metadata=None, checks=[((1, ), (1, ), 32, 1 << 23, 8)])
+    pitch_variant.variant = variant = object()  # Stands for the compiled variant: select does not compile it again.
+    assert (pitch_variant.select(("ptr", stride)) is variant) == takes_variant
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")

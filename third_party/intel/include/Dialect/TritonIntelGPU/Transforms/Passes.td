@@ -418,11 +418,14 @@ def TritonIntelGPUMaterializeBlockPointer : Pass<"tritonintelgpu-materialize-blo
 
     When such a stride is a kernel argument, the pass records on the module what the argument must
     satisfy for the pitch to be valid (`ttig.runtime_pitch_args`: argument number, min, max and
-    multiple, in elements). The launcher runs, for a launch whose arguments satisfy the record, a
-    variant of the kernel compiled with these facts stated on the arguments (`ttig.launch_min`,
-    `ttig.launch_max`, `ttig.launch_multiple_of`): the facts prove the pitch, so the variant has no
-    check and no copy of the nest. A nest that also checks a pitch that is not a kernel argument
-    (a computed stride, or one loaded from memory) records nothing: a variant would keep its copy.
+    multiple, in elements). With the `pitch_variant` option, the launcher runs, for a launch whose
+    arguments satisfy the record, a variant of the kernel compiled with these facts stated on the
+    arguments (`ttig.launch_min`, `ttig.launch_max`, `ttig.launch_multiple_of`): the facts prove the
+    pitch, so the variant has no check of it. A nest that also checks a pitch that is not a kernel
+    argument (a computed stride, or one loaded from memory) records nothing. A pitch loaded from
+    memory that the nest's checks don't see (one loaded in an inner `while` loop, or in the outer
+    loop of a nest that stores) is still checked in the variant, which then keeps the copy of the
+    loop nest the check guards.
 
     With `enable-descriptor-relayout`, the pass may also re-encode a rank-2, row-major descriptor load
     whose blocked layout does not lower to 2D block reads, in a function without `tt.dot` or

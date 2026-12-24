@@ -129,7 +129,9 @@ def TritonIntelGPU_Dialect : Dialect {
     /// the pitch of a `ttig.block_io` load that LowerTo2DBlockLoad need not
     /// check: MaterializeBlockPointer checked it before the loop nest the load
     /// is in (and versioned the nest on the check), or proved it valid at
-    /// compile time (`tl.multiple_of` and `tl.assume`).
+    /// compile time (`tl.multiple_of` and `tl.assume`, or the launch facts on
+    /// the kernel arguments of a pitch variant: `ttig.launch_min`,
+    /// `ttig.launch_max`, `ttig.launch_multiple_of`).
     static constexpr llvm::StringRef getBlockIOCheckedPitchDimAttrName() {
       return "ttig.block_io_checked_pitch_dim";
     }

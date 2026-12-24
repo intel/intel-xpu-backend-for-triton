@@ -895,7 +895,10 @@ private:
       // Record the kernel arguments the nest's pitches are for the launcher
       // (recordRuntimePitchArgument), unless the nest also checks a pitch that
       // is not one: a variant would keep the check of that pitch, and so the
-      // copy of the nest, and its compile would buy little.
+      // copy of the nest, and its compile would buy little. A pitch this nest
+      // doesn't check (one loaded in an inner while loop belongs to another
+      // nest; one in the outer loop of a nest that stores has no check here)
+      // is not seen, so a variant can still keep a check and a copy for it.
       auto isChecked = [](const auto &entry) {
         return entry.second != nullptr;
       };
@@ -1249,7 +1252,9 @@ private:
   /// it, compiles and runs a variant of the kernel that states it
   /// (isPitchValidAtLaunch), so with no check of this pitch. The argument of
   /// a load in a loop is recorded only if every pitch its nest checks is a
-  /// recorded one, so that the variant has no fallback copy of the nest.
+  /// recorded one. A pitch loaded from memory that the nest's checks don't
+  /// see (e.g. in an inner while loop) is still checked in the variant, which
+  /// then keeps the fallback copy of the loop nest for it.
   static void recordRuntimePitchArgument(Value stride, unsigned elemBytes,
                                          int64_t rowBytes,
                                          unsigned pitchAlignment) {
