@@ -1,11 +1,28 @@
 import argparse
+import importlib.util
 import re
 import os
 import uuid
 import json
 from datetime import datetime
+from pathlib import Path
 
 import pandas as pd
+
+
+def _load_shared_transform():
+    shared_path = Path(__file__).resolve().parents[2] / 'transform_results.py'
+    spec = importlib.util.spec_from_file_location('_benchmarks_transform_results', shared_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Unable to load {shared_path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_SHARED_TRANSFORM = _load_shared_transform()
+resolve_compiler = _SHARED_TRANSFORM.resolve_compiler
+extension_comment = _SHARED_TRANSFORM.extension_comment
 
 
 def parse_args():
@@ -66,7 +83,7 @@ def parse_llm_log(log_file_path, tag, model, max_new_tokens, batch_size):
             'ts': current_datetime,
             'benchmark_group': 'e2e-flex-attention',
             'benchmark': 'e2e-flex-attention',
-            'compiler': 'triton',
+            'compiler': resolve_compiler('triton'),
             'value_name': metric_name + '_s',
             'value': metric_value,
             'params': params_json,
@@ -93,6 +110,9 @@ def parse_llm_log(log_file_path, tag, model, max_new_tokens, batch_size):
 
     for name, val in host_info.items():
         df_results[name] = val
+    comment = extension_comment()
+    if comment:
+        df_results['comment'] = comment
 
     print(f'Extracted metrics: {json.dumps(metrics, indent=2)}')
     print(f'DataFrame shape: {df_results.shape}')
