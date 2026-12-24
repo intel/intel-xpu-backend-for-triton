@@ -33,7 +33,8 @@ Each hardware thread has a private register file. **Do not guess** GRF register 
 3. If the spill reaches **256 B per hardware thread** → recompile with the
    largest GRF mode this target auto-escalates to (256-GRF on every non-`cri`
    target; 512-GRF on `cri`; see the `GRF_MODES` table in `compiler.py`,
-   exposed as `properties['max_grf_mode']`)
+   exposed as `properties['max_grf_mode']`). Skipped when IGC already compiled the
+   first build with that GRF count, as it can on `cri`: only the flag is recorded
 4. Normalize to **dword-equivalents per lane** (`bytes / (4 × sub-group size)`) for
    *reporting* `n_spills`, the unit CUDA/HIP use and external consumers threshold on
 

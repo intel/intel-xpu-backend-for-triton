@@ -57,10 +57,17 @@ def test_auto_grf(device, monkeypatch, capfd, fresh_knobs):
         result = tl.sum(a, axis=0, keep_dims=True)
         tl.store(z + off, a + result)
 
-    _kernel[(1, )](z_tri, BLOCK=BLOCK, num_warps=2)
+    kernel = _kernel[(1, )](z_tri, BLOCK=BLOCK, num_warps=2)
     _ = torch.arange(0, BLOCK, dtype=torch.int32, device=device)
 
     outs = [line for line in capfd.readouterr().out.splitlines() if line]
+
+    if "already at large GRF mode" in outs[0]:
+        # IGC picked the retry's GRF mode by itself, so there is no rebuild to check (issue #9377).
+        # It does so on CRI (512) and can on Xe3 (256).
+        assert kernel.n_regs == int(xpu_properties()["max_grf_mode"])
+        assert "retrying with large GRF mode" not in "".join(outs)
+        return
 
     # The output should contain the recompiling information for large GRF mode.
     assert "retrying with large GRF mode" in outs[0]
@@ -100,7 +107,7 @@ def test_kernel_args_dump_reflects_auto_grf_retry(device, monkeypatch, capfd, tm
 
     _kernel[(1, )](z_tri, BLOCK=BLOCK, num_warps=2)
 
-    assert "retrying with large GRF mode" in capfd.readouterr().out
+    assert re.search("(retrying with|already at) large GRF mode", capfd.readouterr().out)
     large_grf_flag = f"-cl-intel-{max_grf_mode}-GRF-per-thread"
     [dump] = tmp_path.glob("*/args_data.json")
     assert large_grf_flag in json.loads(dump.read_text())["build_flags"]
@@ -148,7 +155,7 @@ def test_n_spills_reported_per_lane(device, monkeypatch, capfd, warp_size, fresh
                           r"rebuild at (\d+) B/hardware-thread")
     # Only the spill path logs numbers: the build-failure path enters the same branch
     # with an unknown `Spills` and reaches neither the threshold nor this format.
-    retried = re.compile(r"Detected spills for \"[^\"]*\", retrying with large GRF mode "
+    retried = re.compile(r"Detected spills for \"[^\"]*\", (?:retrying with|already at) large GRF mode "
                          r"\(\w+, spill (\d+) B/hardware-thread = (\d+) dword-equivalents/lane "
                          r"at SIMD(\d+), rebuild at (\d+) B/hardware-thread\)")
     # Keep the last match: it describes the finally selected binary.
@@ -172,12 +179,12 @@ def test_n_spills_reported_per_lane(device, monkeypatch, capfd, warp_size, fresh
     # threshold is duplicated; this is what catches the two copies drifting apart.
     assert logged_threshold == REBUILD_SPILL_BYTES_PER_THREAD
 
-    # Which log testifies about the decision depends on whether a rebuild happened, so
+    # Which log testifies about the decision depends on whether the gate asked to escalate, so
     # the oracle has two sides and each is valid only where the other is not.
-    rebuilds = retried.findall(out)
-    if rebuilds:
-        pre_bytes, pre_threshold = (int(rebuilds[-1][i]) for i in (0, 3))
-        assert pre_bytes >= pre_threshold, f"rebuilt below the threshold: {rebuilds[-1]}"
+    escalations = retried.findall(out)  # rebuilds, and skips at the GRF mode IGC already picked
+    if escalations:
+        pre_bytes, pre_threshold = (int(escalations[-1][i]) for i in (0, 3))
+        assert pre_bytes >= pre_threshold, f"escalated below the threshold: {escalations[-1]}"
         assert pre_threshold == REBUILD_SPILL_BYTES_PER_THREAD
     else:
         assert spill_bytes < logged_threshold, (f"accepted {spill_bytes} B/hardware-thread at or above the "
@@ -1523,6 +1530,34 @@ def _spilling_kernel(device):
     return _spilling_sum, z, block, f"-cl-intel-{max_grf_mode}-GRF-per-thread"
 
 
+def test_rebuild_skipped_at_the_grf_mode_igc_picked(device, monkeypatch, capfd, fresh_knobs):
+    """`load_binary` does not rebuild a spilling kernel at the GRF mode its first build already has (issue #9377), and
+    reports the flags the rebuild would have settled on. IGC picks 512 for this kernel on CRI, 128 or 256 on Xe3 and 128
+    elsewhere, so two escalation modes are passed explicitly: one is IGC's pick and skips, the other rebuilds."""
+    fresh_knobs.intel.gen_native_code = False
+    monkeypatch.setenv("TRITON_DEBUG", "1")
+    _spilling_sum, z, block, _ = _spilling_kernel(device)
+    kernel = _spilling_sum.warmup(z, BLOCK=block, grid=(1, ), num_warps=2)
+    skipped = []
+    for max_grf_mode in ("256", "512") if xpu_properties()["max_grf_mode"] == "512" else ("128", "256"):
+        capfd.readouterr()
+        module, function, n_regs, *_ = driver.active.utils.load_binary(kernel.name, kernel.kernel,
+                                                                       kernel.metadata.shared,
+                                                                       kernel.metadata.build_flags, True,
+                                                                       driver.active.get_current_device(), max_grf_mode)
+
+        out = capfd.readouterr().out
+        skip = "already at large GRF mode" in out
+        assert ("retrying with large GRF mode" in out) is not skip, out
+        assert n_regs == int(max_grf_mode)
+        # `function` is valid while `module` is alive.
+        assert f"-cl-intel-{max_grf_mode}-GRF-per-thread" in driver.active.utils.get_build_flags(function)
+        del module
+        if skip:
+            skipped.append(max_grf_mode)
+    assert len(skipped) == 1, skipped
+
+
 @pytest.fixture
 def launched_grf_modes():
     state = driver.active._benchmark_state
@@ -1700,8 +1735,8 @@ def test_auto_grf_on_build_failure(device, monkeypatch, capfd, grf_mode, expect_
 
     outs = capfd.readouterr().out
     if expect_retry and not generate_native_code:
-        # load_binary path prints a retry message to stdout.
-        assert "retrying with large GRF mode" in outs
+        # load_binary path prints a retry message to stdout, unless IGC picked the retry's GRF mode by itself.
+        assert re.search("(retrying with|already at) large GRF mode", outs)
     elif expect_retry and generate_native_code:
         # make_zebin path retries silently via ocloc — no stdout message.
         # Success without exception is sufficient verification.
