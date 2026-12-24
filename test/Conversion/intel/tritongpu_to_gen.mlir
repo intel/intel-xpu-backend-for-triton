@@ -3,6 +3,18 @@
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttig.support_sigmoid} {
+  // CHECK-LABEL: @sigmoid_f16
+  // CHECK: llvm.call spir_funccc @_Z21__spirv_FSigmoidINTELDh
+  tt.func @sigmoid_f16(%x: tensor<128xf16, #blocked>, %out: tensor<128x!tt.ptr<f16>, #blocked>) {
+    %one = arith.constant dense<1.0> : tensor<128xf16, #blocked>
+    %neg = arith.negf %x : tensor<128xf16, #blocked>
+    %exp = math.exp %neg : tensor<128xf16, #blocked>
+    %sum = arith.addf %one, %exp : tensor<128xf16, #blocked>
+    %result = arith.divf %one, %sum : tensor<128xf16, #blocked>
+    tt.store %out, %result : tensor<128x!tt.ptr<f16>, #blocked>
+    tt.return
+  }
+
   // CHECK-LABEL: @sigmoid_f32
   // CHECK: llvm.call spir_funccc @_Z21__spirv_FSigmoidINTELf
   tt.func @sigmoid_f32(%x: tensor<128xf32, #blocked>, %out: tensor<128x!tt.ptr<f32>, #blocked>) {

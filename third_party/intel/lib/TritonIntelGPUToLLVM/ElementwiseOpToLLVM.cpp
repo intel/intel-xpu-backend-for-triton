@@ -2544,8 +2544,6 @@ struct SigmoidConversion : public ConvertOpToLLVMPattern<arith::DivFOp> {
     if (!matchSigmoidDenom(op.getRhs(), expArg))
       return failure();
 
-    Type elemTy = getTypeConverter()->convertType(srcElemTy);
-
     // Remap both the exp argument (b) and the dividend (a).
     Value expArgRemapped = rewriter.getRemappedValue(expArg);
     if (!expArgRemapped)
@@ -2567,7 +2565,7 @@ struct SigmoidConversion : public ConvertOpToLLVMPattern<arith::DivFOp> {
     for (size_t i = 0; i < expArgVals.size(); ++i) {
       Value negB = LLVM::FNegOp::create(rewriter, loc, expArgVals[i]);
       auto sigmoidResult = mlir::triton::intel::convertWithFunctionCall(
-          b, negB, "__spirv_FSigmoidINTEL", elemTy, elemTy);
+          b, negB, "__spirv_FSigmoidINTEL", srcElemTy, srcElemTy);
       Value result =
           LLVM::FMulOp::create(rewriter, loc, lhsVals[i], sigmoidResult);
       resultVals.push_back(result);

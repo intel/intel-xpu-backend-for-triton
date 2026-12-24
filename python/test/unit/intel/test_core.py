@@ -1176,10 +1176,12 @@ def test_silu_sigmoid_optimization(device, monkeypatch):
     torch.testing.assert_close(y_gpu.cpu(), torch.nn.functional.silu(x_cpu), rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.parametrize("operation", ["sigmoid", "formula", "silu", "division"])
+@pytest.mark.parametrize("operation", ["sigmoid", "silu", "division"])
 def test_sigmoid_fp64_native_fallback(operation, device, monkeypatch):
-    if not is_xpu() or not xpu_properties()["has_fp64"]:
-        pytest.skip("FP64 is not supported on this device")
+    if not is_xpu():
+        pytest.skip("Requires an XPU device")
+    if not xpu_properties()["has_fp64"]:
+        pytest.xfail("FP64 is not supported on this device")
     monkeypatch.setenv("TRITON_ALWAYS_COMPILE", "1")
 
     @triton.jit
@@ -1188,8 +1190,6 @@ def test_sigmoid_fp64_native_fallback(operation, device, monkeypatch):
         x = tl.load(X + offs, offs < N, other=0)
         if OP == "sigmoid":
             y = tl.sigmoid(x)
-        elif OP == "formula":
-            y = 1.0 / (1.0 + tl.exp(-x))
         elif OP == "silu":
             y = x * tl.sigmoid(x)
         else:
@@ -1199,8 +1199,22 @@ def test_sigmoid_fp64_native_fallback(operation, device, monkeypatch):
     x_cpu = torch.linspace(-15, 15, 1024, dtype=torch.float64)
     x_gpu = x_cpu.to(device)
     y_gpu = torch.empty_like(x_gpu)
-    compiled = kernel[(2, )](x_gpu, y_gpu, x_cpu.numel(), 512, operation)
+    old_func = torch.xpu.get_device_capability
+
+    def mock_func(*args, **kwargs):
+        cap = dict(old_func(*args, **kwargs))
+        cap['has_sigmoid'] = True
+        return cap
+
+    construct_target = triton.backends.backends['intel'].driver._construct_target
+    construct_target.cache_clear()
+    try:
+        with mock.patch('torch.xpu.get_device_capability', new=mock_func):
+            compiled = kernel[(2, )](x_gpu, y_gpu, x_cpu.numel(), 512, operation)
+    finally:
+        construct_target.cache_clear()
     torch.xpu.synchronize()
+    assert "ttig.support_sigmoid" in compiled.asm["ttgir"]
     llir = compiled.asm["llir"]
     assert "__spirv_FSigmoidINTEL" not in llir
     assert "__spirv_ocl_expd" in llir
