@@ -121,10 +121,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Python (from pyenv) ${{ inputs.python_version }}
-        uses: ./.github/actions/setup-pyenv-python
+      - name: Install Python ${{ env.PYTHON_VERSION }}
+        uses: ./.github/actions/setup-python
         with:
-          python-version: ${{ env.PYTHON_VERSION }}
+          python_version: ${{ env.PYTHON_VERSION }}
 
       - name: Identify Python version
         run: |
