@@ -76,17 +76,6 @@ class CompilationHelper:
         include_dir += [os.path.join(dirname, "include")]
         library_dir += [os.path.join(dirname, "lib")]
 
-        if self.inject_pytorch_dep:
-            import torch
-
-            torch_path = torch.utils.cmake_prefix_path
-            include_dir += [
-                os.path.join(torch_path, "../../include"),
-                os.path.join(torch_path, "../../include/torch/csrc/api/include"),
-            ]
-            library_dir += [os.path.join(torch_path, "../../lib")]
-            self.libraries += ['torch']
-
         self._library_dir = library_dir
         self._include_dir = include_dir
 
@@ -382,13 +371,25 @@ def get_hasher_common(eventless_submit: bool = True):
 def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
     hasher = get_hasher_common(eventless_submit).copy()
     hasher.update(src.encode("utf-8"))
-    # `spirv_utils` is compiled with `-DTRITON_INTEL_INJECT_PYTORCH=1` when
-    # `INJECT_PYTORCH=True` (see below), which wraps kernel launches in a
-    # `RECORD_FUNCTION` scope. That flag is not part of `src`, so without it in the key
-    # an uninstrumented .so cached by an earlier run (e.g. the unit tests, which never
-    # set `INJECT_PYTORCH`) is reused and the profiler scope silently disappears.
-    if name == "spirv_utils" and COMPILATION_HELPER.inject_pytorch_dep:
-        hasher.update("inject_pytorch=True".encode("utf-8"))
+    library_dirs, include_dirs = COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir
+    libraries = COMPILATION_HELPER.libraries
+    # With `INJECT_PYTORCH=True`, `spirv_utils` wraps kernel launches in a `RECORD_FUNCTION` scope (the define
+    # below), which needs libtorch. The other helpers must not link it: the SPIR-V probe library is loaded by a
+    # `python -I` worker that does not import torch, and nothing tells the loader where libtorch is, so every JIT
+    # probe would fail. Read here and not with the options above, which an earlier helper may have computed before
+    # `INJECT_PYTORCH` was set.
+    inject_pytorch = name == "spirv_utils" and COMPILATION_HELPER.inject_pytorch_dep
+    if inject_pytorch:
+        import torch
+        torch_path = torch.utils.cmake_prefix_path
+        include_dirs = include_dirs + [
+            os.path.join(torch_path, "../../include"),
+            os.path.join(torch_path, "../../include/torch/csrc/api/include"),
+        ]
+        library_dirs = library_dirs + [os.path.join(torch_path, "../../lib")]
+        libraries = libraries + ["torch"]
+    # The key holds the libraries, so a build that links others is not reused, e.g. a `spirv_utils` without the scope.
+    hasher.update(f"libraries={libraries}".encode("utf-8"))
     key = hasher.hexdigest()
     cache = get_cache_manager(key)
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
@@ -405,7 +406,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
                 else:
                     extra_compiler_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
 
-            if COMPILATION_HELPER.inject_pytorch_dep and name == "spirv_utils":
+            if inject_pytorch:
                 if os.name == "nt":
                     extra_compiler_args += ["/DTRITON_INTEL_INJECT_PYTORCH=1", "/std:c++20"]
                 else:
@@ -418,8 +419,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
                     extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
 
             try:
-                so = _build(name, src_path, tmpdir, COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir,
-                            COMPILATION_HELPER.libraries, ccflags=extra_compiler_args,
+                so = _build(name, src_path, tmpdir, library_dirs, include_dirs, libraries, ccflags=extra_compiler_args,
                             use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
             except RuntimeError as error:
                 if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
