@@ -595,8 +595,10 @@ private:
         return false;
       }
 
-      // A constant stride must give a pitch with the target's alignment. A
-      // runtime one
+      // A constant stride must give a pitch the 2D block lowerings take
+      // (ttgi::isBlockPitchSupported), or the load stays a gather while its
+      // stamp still steers the layout passes (#9184). A zero stride is a
+      // broadcast: the lowerings use a dummy pitch for it. A runtime one
       // (-1) is taken for a dot operand only, and its pitch is checked when
       // the kernel runs.
       int64_t otherDimStride =
@@ -606,9 +608,13 @@ private:
       unsigned elemSizeInBytes = getIntOrFloatOrPtrBitWidth(elemTy) / 8;
       Value checkedStride;
       if (otherDimStride >= 0) {
-        if ((otherDimStride * elemSizeInBytes) % pitchAlignment != 0) {
-          LDBG("Stride fails " << pitchAlignment
-                               << "-byte pitch alignment: " << otherDimStride);
+        if (otherDimStride > 0 &&
+            !ttgi::isBlockPitchSupported(otherDimStride * elemSizeInBytes,
+                                         /*hasRuntimeStride=*/false, 0,
+                                         pitchAlignment)) {
+          LDBG("Unsupported constant pitch (" << pitchAlignment
+                                              << "-byte alignment): stride "
+                                              << otherDimStride);
           return false;
         }
       } else if (!isDotOperand) {
