@@ -4,8 +4,11 @@ import torch
 
 import triton_kernels_benchmark as benchmark_suite
 from triton_kernels_benchmark.sglang.attention_utils import repeat_kv_heads
+from triton_kernels_benchmark.sglang.sycl_tla import import_sycl_tla
 
 from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
+
+sycl_tla_attention = import_sycl_tla('sgl_kernel.flash_attn.flash_attn_varlen_func')
 
 VALIDATION_ATOL = 3e-2
 VALIDATION_RTOL = 3e-2
@@ -65,6 +68,32 @@ def _decode_attention_torch_ref(q, k_buffer, v_buffer, kv_indptr, sm_scale):
     return output
 
 
+def _decode_attention_triton_fn(args, n_ctx):  # pylint: disable=unused-argument
+    q, k_buffer, v_buffer, o, kv_indptr, kv_indices, attn_logits, attn_lse, num_kv_splits, max_kv_splits, sm_scale = args
+
+    def fn():
+        # The kernel writes into o in place and returns None; return the output for comparison.
+        decode_attention_fwd(q, k_buffer, v_buffer, o, kv_indptr, kv_indices, attn_logits, attn_lse, num_kv_splits,
+                             max_kv_splits, sm_scale, k_scale=1.0, v_scale=1.0)
+        return o
+
+    return fn
+
+
+def _decode_attention_sycl_tla_fn(args, n_ctx):
+    q, k_buffer, v_buffer, _, kv_indptr, _, _, _, _, _, sm_scale = args
+    # kv_indices is arange(total_tokens), so k_buffer/v_buffer already are the ragged KV layout of the varlen
+    # kernel: B queries of one token each, the keys of sequence b starting at kv_indptr[b].
+    cu_seqlens_q = torch.arange(q.shape[0] + 1, dtype=torch.int32, device=q.device)
+    return lambda: sycl_tla_attention(q, k_buffer, v_buffer, cu_seqlens_q, kv_indptr, 1, n_ctx, softmax_scale=sm_scale)
+
+
+PROVIDER_FN_FACTORIES = {
+    'triton': _decode_attention_triton_fn,
+    'sycl-tla': _decode_attention_sycl_tla_fn,
+}
+
+
 def get_dtype(dtype_str: str):
     if dtype_str == 'bfloat16':
         return torch.bfloat16
@@ -87,6 +116,8 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
     supported_providers = {
         'triton': 'triton',
     }
+    if sycl_tla_attention is not None:
+        supported_providers['sycl-tla'] = 'sycl-tla'
     providers = benchmark_suite.filter_providers(supported_providers, providers_filter)
 
     # pylint: disable=unused-argument
@@ -110,31 +141,22 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
         dtype = get_dtype(DTYPE)
 
         N_CTX = SEQ_LENS
-        (q, k_buffer, v_buffer, o, kv_indptr, kv_indices, attn_logits, attn_lse, num_kv_splits, max_kv_splits,
-         sm_scale) = gen_args(B, N_CTX, H_Q, H_KV, D, dtype, 'xpu')
+        args = gen_args(B, N_CTX, H_Q, H_KV, D, dtype, 'xpu')
 
         quantiles = [0.5, 0.0, 1.0]
-        if provider == 'triton' and MODE == 'fwd':
-            triton_fn = lambda: decode_attention_fwd(q, k_buffer, v_buffer, o, kv_indptr, kv_indices, attn_logits,
-                                                     attn_lse, num_kv_splits, max_kv_splits, sm_scale, k_scale=1.0,
-                                                     v_scale=1.0)
+        if provider in PROVIDER_FN_FACTORIES and MODE == 'fwd':
+            make_fn = PROVIDER_FN_FACTORIES[provider]
+            bench_fn = make_fn(args, N_CTX)
             B_val = min(B, VALIDATION_MAX_B)
             N_CTX_val = min(N_CTX, VALIDATION_MAX_N_CTX)
-            (q_ref, k_ref, v_ref, o_ref, kv_indptr_ref, kv_indices_ref, attn_logits_ref, attn_lse_ref,
-             num_kv_splits_ref, max_kv_splits_ref, sm_scale_ref) = gen_args(B_val, N_CTX_val, H_Q, H_KV, D, dtype,
-                                                                            'xpu')
+            args_ref = gen_args(B_val, N_CTX_val, H_Q, H_KV, D, dtype, 'xpu')
+            q_ref, k_ref, v_ref, _, kv_indptr_ref, _, _, _, _, _, sm_scale_ref = args_ref
 
-            def triton_ref_fn():
-                # The kernel writes into o_ref in place and returns None; return the output for comparison.
-                decode_attention_fwd(q_ref, k_ref, v_ref, o_ref, kv_indptr_ref, kv_indices_ref, attn_logits_ref,
-                                     attn_lse_ref, num_kv_splits_ref, max_kv_splits_ref, sm_scale_ref, k_scale=1.0,
-                                     v_scale=1.0)
-                return o_ref
-
+            provider_ref_fn = make_fn(args_ref, N_CTX_val)
             torch_ref_fn = lambda: _decode_attention_torch_ref(q_ref, k_ref, v_ref, kv_indptr_ref, sm_scale_ref)
-            benchmark_suite.assert_close(triton_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
-                                         err_msg='decode_attention')
-            _, min_ms, max_ms, mean, cv = benchmark_suite.do_bench(triton_fn, n_warmup=10, n_repeat=10,
+            benchmark_suite.assert_close(provider_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
+                                         err_msg=f'decode_attention {provider}')
+            _, min_ms, max_ms, mean, cv = benchmark_suite.do_bench(bench_fn, n_warmup=10, n_repeat=10,
                                                                    quantiles=quantiles)
 
         else:

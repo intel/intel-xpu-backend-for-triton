@@ -368,6 +368,45 @@ with `pip install --no-deps`. The wheel is cached in `/cache`, keyed by the
 `sgl-kernel-xpu` pin, AOT target, PyTorch cache key and `icpx` version, so it is
 only rebuilt when one of them changes.
 
+## Benchmarks
+
+`benchmarks/triton_kernels_benchmark/sglang/` times SGLang's Triton kernels
+(`triton-benchmarks run sglang-...`). `sglang-benchmarks.yml` runs them:
+`sglang-benchmarks-bmg.yml` daily on `b580`, and `on-label.yml` for the label
+`run-sglang-benchmarks`.
+
+On BMG the attention and fused MoE benchmarks also have a `sycl-tla` provider, the
+same operation through the SYCL-TLA kernels of `sgl_kernel`. `sglang-benchmarks.yml`
+builds that wheel when `install_sgl_kernel_xpu` is set, which the BMG callers do. It uses
+the same cache key as the tests workflows, but `/cache` is local to a runner host, so
+each host builds the wheel once: about 6 hours on the 14-core `b580` runner (2 build
+jobs). The provider is only added when
+`sgl_kernel` imports and the GPU is Xe2 (`sglang/sycl_tla.py`), so PVC keeps the Triton
+rows only. Each provider is checked against the same torch reference before it is timed.
+
+| Benchmark | SYCL-TLA provider |
+|---|---|
+| `sglang-prefill-attn` | `flash_attn_varlen_func`, `cu_seqlens` are `b_start_loc` |
+| `sglang-decode-attn` | `flash_attn_varlen_func`, one query token per sequence |
+| `sglang-extended-attn` | `flash_attn_varlen_func`, causal, `k_buffer` is already prefix + extend per sequence |
+| `sglang-fused-moe`, `sglang-fused-moe-fp8` | `fused_experts` (fp8: 128x128 block scales, bf16 activations) |
+
+Both providers read the same tensors. For decode and extend the Triton kernels index the
+KV buffer through `kv_indices`, which is the identity here, so the buffer already has the
+ragged layout the SYCL-TLA kernel takes and no gather is timed. The `sycl-tla` providers
+rely on `gen_args` giving every sequence the same length.
+
+Two things about `sglang-fused-moe`:
+
+- The `triton` provider calls the Triton `fused_experts` directly. SGLang's `fused_moe`
+  entry point dispatches to `sgl_kernel` on XPU unless the MoE runner backend is
+  `triton`, which would time the SYCL-TLA kernels as the baseline.
+- SGLang looks up a tuned MoE config per device, expert count and dtype and logs
+  `Using default MoE kernel config` when there is none, as for fp8 block weights on
+  B60 today. The `triton` rows then measure that default. With `sgl_kernel` installed
+  its small helper kernels (align, silu-mul, sum-reduce) also run in the `triton` rows,
+  as they do in serving.
+
 ## Usage
 
 ```bash
