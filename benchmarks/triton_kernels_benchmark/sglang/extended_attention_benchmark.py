@@ -1,18 +1,24 @@
 from typing import Optional
+from unittest import mock
 
 import torch
 
 import triton_kernels_benchmark as benchmark_suite
 from triton_kernels_benchmark.sglang.attention_utils import repeat_kv_heads
 
+from sglang.kernels.ops.attention import extend_attention
 from sglang.kernels.ops.attention.extend_attention import (
     extend_attention_fwd, )
+from sglang.srt.environ import envs
 
 VALIDATION_ATOL = 3e-2
 VALIDATION_RTOL = 3e-2
 VALIDATION_MAX_B = 2
 VALIDATION_MAX_EXTEND_LEN = 32
 VALIDATION_MAX_PREFIX_LEN = 128
+# gen_args starts every sequence on a page of PAGE_SIZE slots, as SGLang's paged allocator does, so that on XPU extend
+# attention reads every key from the paged KV pool (#8803).
+PAGE_SIZE = 64
 
 
 def gen_args(B, EXTEND_LEN, PREFIX_LEN, H_Q, H_KV, D, dtype, device):
@@ -21,8 +27,9 @@ def gen_args(B, EXTEND_LEN, PREFIX_LEN, H_Q, H_KV, D, dtype, device):
     b_seq_len_extend = torch.full((B, ), EXTEND_LEN, dtype=torch.int32, device=device)
     b_seq_len = b_seq_len_prefix + b_seq_len_extend
 
-    b_start_loc = torch.zeros((B, ), dtype=torch.int32, device=device)
-    b_start_loc[1:] = torch.cumsum(b_seq_len[:-1], 0)
+    # Each sequence takes whole pages.
+    slots_per_seq = -(-(PREFIX_LEN + EXTEND_LEN) // PAGE_SIZE) * PAGE_SIZE
+    b_start_loc = torch.arange(B, dtype=torch.int32, device=device) * slots_per_seq
     b_start_loc_extend = torch.zeros((B, ), dtype=torch.int32, device=device)
     b_start_loc_extend[1:] = torch.cumsum(b_seq_len_extend[:-1], 0)
 
@@ -33,7 +40,7 @@ def gen_args(B, EXTEND_LEN, PREFIX_LEN, H_Q, H_KV, D, dtype, device):
     for i in range(B):
         kv_indices[kv_indptr[i]:kv_indptr[i + 1]] = torch.arange(b_start_loc[i], b_start_loc[i] + b_seq_len_prefix[i])
 
-    total_token_num = torch.sum(b_seq_len).item()
+    total_token_num = B * slots_per_seq
     extend_token_num = torch.sum(b_seq_len_extend).item()
     k_buffer = torch.empty((total_token_num, H_KV, D), dtype=dtype, device=device).normal_(mean=0.1, std=0.2)
     v_buffer = torch.empty((total_token_num, H_KV, D), dtype=dtype, device=device).normal_(mean=0.1, std=0.2)
@@ -41,12 +48,15 @@ def gen_args(B, EXTEND_LEN, PREFIX_LEN, H_Q, H_KV, D, dtype, device):
     k_extend = torch.empty((extend_token_num, H_KV, D), dtype=dtype, device=device)
     v_extend = torch.empty((extend_token_num, H_KV, D), dtype=dtype, device=device)
     q_extend = torch.empty((extend_token_num, H_Q, D), dtype=dtype, device=device)
+    # The rows of each sequence's new tokens in k_buffer / v_buffer, right after its prefix rows.
+    extend_kv_indices = torch.empty((extend_token_num, ), dtype=torch.int64, device=device)
     for i in range(B):
         extend_start_in_buffer = b_start_loc[i] + b_seq_len_prefix[i]
         extend_end_in_buffer = b_start_loc[i] + b_seq_len[i]
         extend_start = b_start_loc_extend[i]
         extend_end = b_start_loc_extend[i] + b_seq_len_extend[i]
         k_extend[extend_start:extend_end] = k_buffer[extend_start_in_buffer:extend_end_in_buffer]
+        extend_kv_indices[extend_start:extend_end] = torch.arange(extend_start_in_buffer, extend_end_in_buffer)
         v_extend[extend_start:extend_end] = v_buffer[extend_start_in_buffer:extend_end_in_buffer]
         q_extend[extend_start:extend_end] = torch.empty((b_seq_len_extend[i], H_Q, D), dtype=dtype,
                                                         device=device).normal_(mean=0.1, std=0.2)
@@ -62,6 +72,7 @@ def gen_args(B, EXTEND_LEN, PREFIX_LEN, H_Q, H_KV, D, dtype, device):
     params.append((q_extend, k_extend, v_extend, o_extend))
     params.append((k_buffer, v_buffer))
     params.append((qo_indptr, kv_indptr, kv_indices, max_len_extend))
+    params.append(extend_kv_indices)
     return params
 
 
@@ -113,6 +124,11 @@ X_VALS = [[bs, *sizes, mode, dtype]
           for bs in [1, 16, 32, 64, 128]
           for mode in ['fwd']
           for dtype in ['bfloat16']]
+# Prefill with no prefix, as in https://github.com/intel/intel-xpu-backend-for-triton/issues/8803: the heads and head dim
+# of Qwen2.5-1.5B, Qwen3-8B and Qwen3.5-4B.
+X_VALS += [[bs, *sizes, 'fwd', 'bfloat16'] for sizes in [(1024, 0, 12, 2, 128),  #
+                                                         (1024, 0, 32, 8, 128),  #
+                                                         (1024, 0, 16, 4, 256)] for bs in [1, 16]]
 
 
 def get_benchmark(providers_filter: Optional[list[str]] = None):
@@ -146,6 +162,7 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
         q_extend, k_extend, v_extend, o_extend = params[0]
         k_buffer, v_buffer = params[1]
         qo_indptr, kv_indptr, kv_indices, max_len_extend = params[2]
+        extend_kv_indices = params[3]
         custom_mask = None
         mask_indptr = None
 
@@ -153,7 +170,8 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
         if provider == 'triton' and MODE == 'fwd':
             triton_fn = lambda: extend_attention_fwd(q_extend, k_extend, v_extend, o_extend, k_buffer, v_buffer,
                                                      qo_indptr, kv_indptr, kv_indices, custom_mask, True, mask_indptr,
-                                                     max_len_extend, k_scale=1.0, v_scale=1.0)
+                                                     max_len_extend, k_scale=1.0, v_scale=1.0, page_size=PAGE_SIZE,
+                                                     extend_kv_indices=extend_kv_indices)
             B_val = min(B, VALIDATION_MAX_B)
             EXTEND_LEN_val = min(EXTEND_LEN, VALIDATION_MAX_EXTEND_LEN)
             PREFIX_LEN_val = min(PREFIX_LEN, VALIDATION_MAX_PREFIX_LEN)
@@ -161,12 +179,14 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
             q_extend_ref, k_extend_ref, v_extend_ref, o_extend_ref = params_ref[0]
             k_buffer_ref, v_buffer_ref = params_ref[1]
             qo_indptr_ref, kv_indptr_ref, kv_indices_ref, max_len_extend_ref = params_ref[2]
+            extend_kv_indices_ref = params_ref[3]
 
             def triton_ref_fn():
                 # The kernel writes into o_extend_ref in place and returns None; return the output for comparison.
                 extend_attention_fwd(q_extend_ref, k_extend_ref, v_extend_ref, o_extend_ref, k_buffer_ref, v_buffer_ref,
                                      qo_indptr_ref, kv_indptr_ref, kv_indices_ref, custom_mask, True, mask_indptr,
-                                     max_len_extend_ref, k_scale=1.0, v_scale=1.0)
+                                     max_len_extend_ref, k_scale=1.0, v_scale=1.0, page_size=PAGE_SIZE,
+                                     extend_kv_indices=extend_kv_indices_ref)
                 return o_extend_ref
 
             torch_ref_fn = lambda: _extended_attention_torch_ref(q_extend_ref, k_extend_ref, v_extend_ref, k_buffer_ref,
@@ -174,6 +194,12 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
                                                                  kv_indices_ref)
             benchmark_suite.assert_close(triton_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
                                          err_msg='extended_attention')
+            # The timed call reads every key from the paged KV pool, unless the descriptor paths are switched off.
+            paged_fn = extend_attention._extend_attention_fwd_xpu_paged  # pylint: disable=protected-access
+            with mock.patch.object(extend_attention, '_extend_attention_fwd_xpu_paged', wraps=paged_fn) as paged:
+                triton_fn()
+            if envs.SGLANG_TRITON_XPU_TENSOR_DESC.get():
+                assert paged.call_count == 1, 'extended attention did not take the paged-pool path'
             _, min_ms, max_ms, mean, cv = benchmark_suite.do_bench(triton_fn, n_warmup=10, n_repeat=10,
                                                                    quantiles=quantiles)
 

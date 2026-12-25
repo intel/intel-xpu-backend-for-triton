@@ -1,0 +1,1539 @@
+XPU: tensor-descriptor paths for SGLang's extend attention (_fwd_kernel; _fwd_kernel_xpu_paged over the paged KV pool), issue #8803.
+Applied by install-sglang.sh after sglang-test-fix.patch. See scripts/sglang/README.md.
+
+diff --git a/python/sglang/kernels/ops/attention/extend_attention.py b/python/sglang/kernels/ops/attention/extend_attention.py
+index 6a7bff0..d33dad8 100644
+--- a/python/sglang/kernels/ops/attention/extend_attention.py
++++ b/python/sglang/kernels/ops/attention/extend_attention.py
+@@ -16,6 +16,7 @@ Memory-efficient attention for prefill.
+ It supports page size = 1 and prefill with KV cache (i.e. extend).
+ """
+ 
++import functools
+ import logging
+ import math
+ from typing import Optional
+@@ -29,9 +30,10 @@ from sglang.kernels.ops.attention.decode_attention import _extract_kv_strides
+ from sglang.kernels.ops.attention.dflash_block_splitkv import dflash_block_splitkv
+ from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+ from sglang.srt.environ import envs
+-from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip
++from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported, is_hip, is_xpu
+ 
+ _is_hip = is_hip()
++_is_xpu = is_xpu()
+ _is_gfx95 = _is_hip and is_gfx95_supported()
+ _is_gfx1250 = _is_hip and is_gfx1250_supported()
+ 
+@@ -393,6 +395,40 @@ def build_unified_kv_indices(
+     return unified_kv_indptr, unified_kv_indices, prefix_lens
+ 
+ 
++@triton.jit
++def _fwd_tensor_desc_block(
++    q,
++    k_desc,
++    v_desc,
++    start_n,
++    offs_qm,
++    offs_n,
++    acc,
++    deno,
++    e_max,
++    qk_scale,
++    CAUSAL: tl.constexpr,
++    USE_EXP2: tl.constexpr,
++):
++    k = k_desc.load([start_n, 0])
++    qk = tl.dot(q, k.T, out_dtype=tl.float32) * qk_scale
++    if CAUSAL:
++        qk = tl.where(offs_qm[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf"))
++    row_max = tl.max(qk, 1)
++    row_max_fixed = tl.where(row_max == float("-inf"), -1e20, row_max)
++    n_e_max = tl.maximum(row_max_fixed, e_max)
++    if USE_EXP2:
++        re_scale = tl.exp2(e_max - n_e_max)
++        p = tl.exp2(qk - n_e_max[:, None])
++    else:
++        re_scale = tl.exp(e_max - n_e_max)
++        p = tl.exp(qk - n_e_max[:, None])
++    deno = deno * re_scale + tl.sum(p, 1)
++    v = v_desc.load([start_n, 0])
++    acc = tl.dot(p.to(v.dtype), v, acc * re_scale[:, None])
++    return acc, deno, n_e_max
++
++
+ @triton.jit
+ def _fwd_kernel(
+     Q_Extend,
+@@ -468,6 +504,7 @@ def _fwd_kernel(
+     aux0_stride_t=0,
+     aux0_stride_h=0,
+     aux0_len=0,
++    USE_TENSOR_DESC: tl.constexpr = False,
+ ):
+     if USE_COMPACT_TILE_GRID:
+         output_tile = tl.program_id(0)
+@@ -540,15 +577,27 @@ def _fwd_kernel(
+             1.0,
+         )
+ 
+-    offs_q = (
+-        (cur_seq_extend_start_idx + cur_block_m * BLOCK_M + offs_m[:, None])
+-        * stride_qbs
+-        + cur_head * stride_qh
+-        + offs_d[None, :]
+-    )
+-    q = tl.load(
+-        Q_Extend + offs_q, mask=(mask_m[:, None]) & (mask_d[None, :]), other=0.0
+-    )
++    if USE_TENSOR_DESC:
++        # Per-sequence descriptors: rows past the end of this sequence read as
++        # zeros, not as the next sequence's tokens.
++        seq_start = cur_seq_extend_start_idx.to(tl.int64)
++        q_desc = tl.make_tensor_descriptor(
++            Q_Extend + seq_start * stride_qbs + cur_head * stride_qh,
++            shape=[cur_seq_len_extend, Lq],
++            strides=[stride_qbs, 1],
++            block_shape=[BLOCK_M, BLOCK_DMODEL],
++        )
++        q = q_desc.load([cur_block_m * BLOCK_M, 0])
++    else:
++        offs_q = (
++            (cur_seq_extend_start_idx + cur_block_m * BLOCK_M + offs_m[:, None])
++            * stride_qbs
++            + cur_head * stride_qh
++            + offs_d[None, :]
++        )
++        q = tl.load(
++            Q_Extend + offs_q, mask=(mask_m[:, None]) & (mask_d[None, :]), other=0.0
++        )
+ 
+     if BLOCK_DPE > 0:
+         offs_dpe = BLOCK_DMODEL + tl.arange(0, BLOCK_DPE)
+@@ -761,7 +810,7 @@ def _fwd_kernel(
+         cur_block_m_end = tl.where(
+             block_boundary >= 0, cur_seq_len_extend, cur_block_m_end
+         )
+-    extend_end = 0 if SKIP_EXTEND else cur_block_m_end
++    extend_end = 0 if SKIP_EXTEND or USE_TENSOR_DESC else cur_block_m_end
+     # Causal or not, the mask below keeps (q, kv) only if q <= kv + SLIDING_WINDOW_SIZE,
+     # so no tile under this floor holds an unmasked element -- tight for any
+     # BLOCK_M/BLOCK_N. SKIP_TILE already zeroes them; bounding the loop also drops
+@@ -919,6 +968,39 @@ def _fwd_kernel(
+ 
+             e_max = n_e_max
+ 
++    if USE_TENSOR_DESC:
++        k_desc = tl.make_tensor_descriptor(
++            K_Extend + seq_start * stride_kbs + cur_kv_head * stride_kh,
++            shape=[cur_seq_len_extend, Lq],
++            strides=[stride_kbs, 1],
++            block_shape=[BLOCK_N, BLOCK_DMODEL],
++        )
++        v_desc = tl.make_tensor_descriptor(
++            V_Extend + seq_start * stride_vbs + cur_kv_head * stride_vh,
++            shape=[cur_seq_len_extend, Lv],
++            strides=[stride_vbs, 1],
++            block_shape=[BLOCK_N, BLOCK_DV],
++        )
++        qk_scale = sm_scale * LOG2E if USE_EXP2 else sm_scale
++        block_start = cur_block_m * BLOCK_M
++        offs_qm = block_start + offs_m
++        # Keys before this block come before every query row of it: no mask.
++        for start_n in range(0, block_start, BLOCK_N):
++            start_n = tl.multiple_of(start_n, BLOCK_N)
++            acc, deno, e_max = _fwd_tensor_desc_block(
++                q, k_desc, v_desc, start_n, offs_qm, offs_n, acc, deno, e_max,
++                qk_scale, False, USE_EXP2,
++            )
++        # The diagonal block: causal mask. Keys past the end of the sequence
++        # read as zeros and are masked, as they are later than every row kept.
++        # Descriptor offsets are 32-bit; the index pointers may be int64.
++        for start_n in range(block_start, cur_block_m_end.to(tl.int32), BLOCK_N):
++            start_n = tl.multiple_of(start_n, BLOCK_N)
++            acc, deno, e_max = _fwd_tensor_desc_block(
++                q, k_desc, v_desc, start_n, offs_qm, offs_n, acc, deno, e_max,
++                qk_scale, True, USE_EXP2,
++            )
++
+     if HAS_SINK:
+         cur_sink = tl.load(sink_ptr + cur_head)
+         if USE_EXP2:
+@@ -948,7 +1030,18 @@ def _fwd_kernel(
+         + offs_dv[None, :]
+     )
+     deno_safe = tl.where(no_kv, 1.0, deno)
+-    if STORE_TRANSPOSE:
++    if USE_TENSOR_DESC:
++        o_desc = tl.make_tensor_descriptor(
++            O_Extend + seq_start * stride_obs + cur_head * stride_oh,
++            shape=[cur_seq_len_extend, Lv],
++            strides=[stride_obs, 1],
++            block_shape=[BLOCK_M, BLOCK_DV],
++        )
++        o_desc.store(
++            [cur_block_m * BLOCK_M, 0],
++            (acc / deno_safe[:, None]).to(O_Extend.dtype.element_ty),
++        )
++    elif STORE_TRANSPOSE:
+         tl.store(
+             O_Extend + offs_o.T,
+             (acc / deno_safe[:, None]).T,
+@@ -995,6 +1088,7 @@ def extend_attention_fwd(
+     identity_kv_indices: bool = False,
+     bf16_dot: bool = False,
+     block_boundaries=None,
++    extend_kv_indices=None,
+ ):
+     """
+     q_extend, k_extend, v_extend, o_extend: contiguous tensors
+@@ -1014,6 +1108,9 @@ def extend_attention_fwd(
+     prefix or zero-prefix kernel). No effect on a BF16 cache.
+     ``block_boundaries``: [num_seqs, 2] int32, absolute (state end, question end),
+     (-1, -1) = causal; ignored with a custom mask or ``is_causal=False``.
++    ``extend_kv_indices``: the slots of the new tokens in ``k_buffer`` / ``v_buffer``,
++    which must already hold them. On XPU it lets the descriptor path read every key
++    from the paged pool (page sizes that are a multiple of 16).
+     """
+     Lq, Lk, Lv = (
+         q_extend.shape[-1],
+@@ -1192,6 +1289,80 @@ def extend_attention_fwd(
+         )
+ 
+     use_compact_tile_grid = compact_q_tiles is not None
++
++    use_tensor_desc = _use_tensor_desc(
++        q_extend,
++        k_extend,
++        v_extend,
++        o_extend,
++        Lq,
++        Lv,
++        is_causal=is_causal,
++        custom_mask=custom_mask,
++        sliding_window_size=sliding_window_size,
++        logit_cap=logit_cap,
++        xai_temperature_len=xai_temperature_len,
++        sinks=sinks,
++        score_mod=score_mod,
++        aux_tensors=aux_tensors,
++        block_boundaries=block_boundaries,
++        skip_extend=skip_extend,
++        use_fp8=USE_FP8_PREFIX or USE_FP8_EXTEND,
++        BLOCK_DPE=BLOCK_DPE,
++        use_compact_tile_grid=use_compact_tile_grid,
++    )
++    if use_tensor_desc and extend_kv_indices is not None:
++        paged_config = _xpu_paged_config(
++            Lq,
++            page_size,
++            batch_size,
++            kv_indices.numel(),
++            q_extend.shape[0],
++            _xpu_before_xe2(q_extend.device.index),
++        )
++        if (
++            paged_config is not None
++            and lse_extend is None
++            and not skip_prefix
++            and window_kv_offsets is None
++            and not identity_kv_indices
++            and not bf16_dot
++            and k_scale == 1.0
++            and v_scale == 1.0
++            and k_buffer.dtype == v_buffer.dtype == q_extend.dtype
++            and k_buffer.shape[0] <= _XPU_PAGED_MAX_SLOTS
++            and _tensor_desc_ok(k_buffer)
++            and _tensor_desc_ok(v_buffer)
++        ):
++            _extend_attention_fwd_xpu_paged(
++                q_extend,
++                o_extend,
++                k_buffer,
++                v_buffer,
++                qo_indptr,
++                kv_indptr,
++                kv_indices,
++                extend_kv_indices,
++                max_len_extend,
++                sm_scale,
++                paged_config,
++            )
++            return
++    if use_tensor_desc:
++        # No request has a prefix: leave the prefix loop out of the kernel.
++        if kv_indices.numel() == 0 and not identity_kv_indices:
++            skip_prefix = True
++        # The prefix keys still take the pointer loop, so a long prefix keeps the
++        # pointer path's block sizes.
++        use_tensor_desc = skip_prefix or (
++            not identity_kv_indices
++            and kv_indices.numel() * _TENSOR_DESC_MIN_NEW_PER_PREFIX[BLOCK_DMODEL]
++            <= q_extend.shape[0]
++        )
++    if use_tensor_desc:
++        BLOCK_M, BLOCK_N, num_warps = _TENSOR_DESC_BLOCK_SIZES[BLOCK_DMODEL]
++        BLOCK_N_PREFIX = BLOCK_N
++        USE_EXP2 = True
+     if use_compact_tile_grid:
+         grid = (compact_q_tiles, head_num)
+     else:
+@@ -1199,6 +1370,8 @@ def extend_attention_fwd(
+     num_stages = (
+         _get_num_stages_for_extend_attention(Lq, Lv, BLOCK_N) if kimi_k3_shape else 1
+     )
++    if use_tensor_desc:
++        num_stages = 2
+ 
+     extra_kargs = {}
+     if _is_hip:
+@@ -1288,12 +1461,472 @@ def extend_attention_fwd(
+         aux0_stride_t=aux0_stride_t,
+         aux0_stride_h=aux0_stride_h,
+         aux0_len=aux0_len,
++        USE_TENSOR_DESC=use_tensor_desc,
+         num_warps=num_warps,
+         num_stages=num_stages,
+         **extra_kargs,
+     )
+ 
+ 
++# BLOCK_DMODEL -> (BLOCK_M, BLOCK_N, num_warps) of the descriptor path, measured on a B580.
++_TENSOR_DESC_BLOCK_SIZES = {128: (128, 16, 8), 256: (128, 16, 16)}
++# BLOCK_DMODEL -> new tokens per prefix token, over the batch, from which the
++# descriptor path is used when the prefix keys cannot be read from the paged pool.
++# They then take the pointer loop, which those block sizes slow down: with longer
++# prefixes the descriptor path took up to 1.8x the pointer path's time on a B580.
++_TENSOR_DESC_MIN_NEW_PER_PREFIX = {128: 2, 256: 16}
++
++
++def _tensor_desc_ok(t):
++    # Tensor descriptors need a 16-byte aligned base, 16-byte multiple strides
++    # but the last, and a last stride of 1.
++    es = t.element_size()
++    return (
++        t.data_ptr() % 16 == 0
++        and t.stride(-1) == 1
++        and all((s * es) % 16 == 0 for s in t.stride()[:-1])
++    )
++
++
++def _use_tensor_desc(
++    q_extend,
++    k_extend,
++    v_extend,
++    o_extend,
++    Lq,
++    Lv,
++    *,
++    is_causal,
++    custom_mask,
++    sliding_window_size,
++    logit_cap,
++    xai_temperature_len,
++    sinks,
++    score_mod,
++    aux_tensors,
++    block_boundaries,
++    skip_extend,
++    use_fp8,
++    BLOCK_DPE,
++    use_compact_tile_grid,
++):
++    """XPU: whether extend_attention_fwd takes the tensor-descriptor path of _fwd_kernel.
++
++    It covers the common causal case only; every other feature keeps the pointer path.
++    """
++    return (
++        _is_xpu
++        and envs.SGLANG_TRITON_XPU_TENSOR_DESC.get()
++        and is_causal
++        and custom_mask is None
++        and sliding_window_size <= 0
++        and logit_cap <= 0
++        and xai_temperature_len <= 0
++        and sinks is None
++        and score_mod is None
++        and aux_tensors is None
++        and block_boundaries is None
++        and not skip_extend
++        and not use_fp8
++        and BLOCK_DPE == 0
++        and not use_compact_tile_grid
++        and Lq == Lv
++        and triton.next_power_of_2(Lq) in _TENSOR_DESC_BLOCK_SIZES
++        and Lq > 64
++        and q_extend.dtype == k_extend.dtype == v_extend.dtype
++        and q_extend.dtype in (torch.bfloat16, torch.float16)
++        and all(_tensor_desc_ok(t) for t in (q_extend, k_extend, v_extend, o_extend))
++    )
++
++
++# XPU paged-pool path: Lq -> (page_size multiple, (BLOCK_M, BLOCK_N, num_warps, C)) of
++# its 256-row and of its 128-row programs, num_stages 2, measured on a B580. Every
++# BLOCK_N-key tile must be BLOCK_N consecutive slots of one page, and every warp own
++# BLOCK_M // num_warps consecutive rows.
++_XPU_PAGED_CONFIGS = {
++    128: ((32, (256, 32, 16, 32)), (16, (128, 16, 8, 32))),
++    96: ((64, (256, 64, 16, 32)), (16, (128, 16, 8, 32))),
++    256: ((32, (256, 32, 32, 64)), (16, (128, 16, 16, 64))),
++}
++# The same before Xe2, measured on a Max 1100 with an older and a newer driver: the
++# 256-row programs, the 128-row ones, and the tokens per sequence, prefix and new,
++# that the 256-row ones need. The 16-key programs above serve the smaller pages.
++_XPU_PAGED_CONFIGS_BEFORE_XE2 = {
++    128: ((32, (256, 32, 16, 32)), (32, (128, 32, 8, 32)), 1536),
++    96: ((64, (256, 64, 16, 32)), (32, (128, 32, 8, 32)), 0),
++    256: ((32, (256, 32, 32, 64)), (32, (128, 32, 16, 64)), 0),
++}
++
++
++@functools.lru_cache
++def _xpu_before_xe2(device_index):
++    """Whether this XPU is older than Xe2, as the Data Center GPU Max series is."""
++    # SYCL's architecture value holds the IP version: its major is bits 30 and up, 20
++    # for Xe2.
++    return torch.xpu.get_device_properties(device_index).architecture >> 30 < 20
++
++
++# The pool's slot count is the descriptors' height, a 24-bit field of the 2D
++# block read that is not checked at run time.
++_XPU_PAGED_MAX_SLOTS = 1 << 24
++
++
++def _xpu_paged_config(
++    Lq, page_size, n_seq, n_prefix_tokens, n_new_tokens, before_xe2=False
++):
++    """(BLOCK_M, BLOCK_N, num_warps, C) of the XPU paged-pool path for this batch, or
++    None.
++
++    256-row programs read each key tile once for twice the rows, but a sequence with
++    few new tokens leaves most of their rows empty. Measured on a B580 at batches 16
++    and 64: from 256 new tokens and 768 tokens in all per sequence, on average, they
++    took 0.78-1.03x the time of the 128-row ones; with 128 new tokens, or 256 and no
++    prefix, 0.99-1.43x."""
++    if Lq not in _XPU_PAGED_CONFIGS:
++        return None
++    if before_xe2:
++        large, small, min_tokens = _XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
++        few_tokens = (
++            n_new_tokens < large[1][0] * n_seq
++            or n_prefix_tokens + n_new_tokens < min_tokens * n_seq
++        )
++        smallest = _XPU_PAGED_CONFIGS[Lq][1]
++        configs = (small, smallest) if few_tokens else (large, small, smallest)
++    else:
++        large, small = _XPU_PAGED_CONFIGS[Lq]
++        rows = large[1][0] * n_seq
++        few_tokens = n_new_tokens < rows or n_prefix_tokens + n_new_tokens < 3 * rows
++        configs = (small,) if few_tokens else (large, small)
++    for multiple, config in configs:
++        if page_size % multiple == 0:
++            return config
++    return None
++
++
++@triton.jit
++def _xpu_paged_softmax(
++    qk, offs_qm, start_n, offs_n, deno, e_max, qk_scale, CAUSAL: tl.constexpr
++):
++    """Online-softmax step on one tile's scores: (p, re_scale, deno, e_max)."""
++    qk = qk * qk_scale
++    if CAUSAL:
++        qk = tl.where(
++            offs_qm[:, None] >= (start_n + offs_n[None, :]), qk, float("-inf")
++        )
++    row_max = tl.max(qk, 1)
++    n_e_max = tl.maximum(tl.where(row_max == float("-inf"), -1e20, row_max), e_max)
++    re_scale = tl.exp2(e_max - n_e_max)
++    p = tl.exp2(qk - n_e_max[:, None])
++    deno = deno * re_scale + tl.sum(p, 1)
++    return p, re_scale, deno, n_e_max
++
++
++@triton.jit
++def _fwd_xpu_paged_block(
++    q0,
++    q1,
++    q2,
++    q3,
++    k_desc,
++    v_desc,
++    slot0,
++    start_n,
++    offs_qm,
++    offs_n,
++    a0,
++    a1,
++    a2,
++    a3,
++    deno,
++    e_max,
++    qk_scale,
++    C: tl.constexpr,
++    NCH: tl.constexpr,
++    CAUSAL: tl.constexpr,
++):
++    """One tile of keys at slots slot0.. on head-dim chunks of C: Q.K^T accumulated
++    over the chunks, P.V into one accumulator per chunk."""
++    qk = tl.dot(q0, k_desc.load([slot0, 0]).T)
++    qk = tl.dot(q1, k_desc.load([slot0, C]).T, qk)
++    qk = tl.dot(q2, k_desc.load([slot0, 2 * C]).T, qk)
++    if NCH == 4:
++        qk = tl.dot(q3, k_desc.load([slot0, 3 * C]).T, qk)
++    p, re_scale, deno, e_max = _xpu_paged_softmax(
++        qk, offs_qm, start_n, offs_n, deno, e_max, qk_scale, CAUSAL
++    )
++    pb = p.to(q0.dtype)
++    v = v_desc.load([slot0, 0])
++    a0 = tl.dot(pb, v, a0 * re_scale[:, None])
++    v = v_desc.load([slot0, C])
++    a1 = tl.dot(pb, v, a1 * re_scale[:, None])
++    v = v_desc.load([slot0, 2 * C])
++    a2 = tl.dot(pb, v, a2 * re_scale[:, None])
++    if NCH == 4:
++        v = v_desc.load([slot0, 3 * C])
++        a3 = tl.dot(pb, v, a3 * re_scale[:, None])
++    return a0, a1, a2, a3, deno, e_max
++
++
++@tl.core.extern
++def _xpu_warp_id(_semantic=None):
++    """Index of the calling warp in its program: a scalar that differs between warps."""
++    return tl.core.extern_elementwise(
++        "",
++        "",
++        [],
++        {(): ("_Z16get_sub_group_id", tl.int32)},
++        is_pure=True,
++        _semantic=_semantic,
++    )
++
++
++@triton.jit
++def _fwd_kernel_xpu_paged(
++    Q,
++    O,
++    K_Buffer,
++    V_Buffer,
++    qo_indptr,
++    kv_indptr,
++    kv_indices,
++    extend_kv_indices,
++    num_kv_slots,
++    SM_SCALE: tl.constexpr,
++    KV_GROUP: tl.constexpr,
++    SQ_BS: tl.constexpr,
++    SQ_H: tl.constexpr,
++    SO_BS: tl.constexpr,
++    SO_H: tl.constexpr,
++    SBK_BS: tl.constexpr,
++    SBK_H: tl.constexpr,
++    SBV_BS: tl.constexpr,
++    SBV_H: tl.constexpr,
++    D: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    C: tl.constexpr,
++    WARP_ROWS: tl.constexpr,
++):
++    """XPU: causal extend attention with every key, prefix and extend, read from
++    the paged pool through tensor descriptors. kv_indptr / kv_indices list each
++    sequence's prefix slots, extend_kv_indices its new tokens' slots in qo_indptr's
++    order. A BLOCK_N-aligned tile of positions is BLOCK_N consecutive slots
++    (page_size % BLOCK_N == 0, and the new tokens continue the last prefix page).
++
++    Strides, GQA ratio and scale are constexpr: as runtime arguments they push
++    IGC into a slower register allocator (#9306).
++
++    Each warp owns WARP_ROWS consecutive rows of the block and ends its loops at its
++    own last row, not at the block's: on the causal diagonal the keys after it are
++    masked for every row the warp owns. Nothing in the loops may therefore
++    communicate between warps, and the DPAS layout must keep those rows together;
++    test_extend_attention_xpu_paged_pool fails if it does not. With WARP_ROWS 0 every
++    warp ends at the block's last row."""
++    NCH: tl.constexpr = D // C
++    LOG2E: tl.constexpr = 1.4426950408889634
++    # Longest first: consecutive programs walk one head's query blocks from the last.
++    n_seq = tl.num_programs(0)
++    n_head = tl.num_programs(1)
++    n_m = tl.num_programs(2)
++    pid = tl.program_id(0) + n_seq * (tl.program_id(1) + n_head * tl.program_id(2))
++    cur_block_m = n_m - 1 - pid % n_m
++    cur_head = (pid // n_m) % n_head
++    cur_seq = pid // (n_m * n_head)
++    cur_kv_head = cur_head // KV_GROUP
++    # The index pointers may be int64; the lengths fit in int32, which keeps the
++    # positions, the loop counters and the causal mask of every tile 32-bit.
++    ext_start = tl.load(qo_indptr + cur_seq)
++    ext_len = (tl.load(qo_indptr + cur_seq + 1) - ext_start).to(tl.int32)
++    block_start = cur_block_m * BLOCK_M
++    if block_start >= ext_len:
++        return
++    kv_start = tl.load(kv_indptr + cur_seq)
++    prefix_len = (tl.load(kv_indptr + cur_seq + 1) - kv_start).to(tl.int32)
++    seq_start = ext_start.to(tl.int64)
++    head = cur_head.to(tl.int64)
++    kv_head = cur_kv_head.to(tl.int64)
++    q_desc = tl.make_tensor_descriptor(
++        Q + seq_start * SQ_BS + head * SQ_H,
++        shape=[ext_len, D],
++        strides=[SQ_BS, 1],
++        block_shape=[BLOCK_M, C],
++    )
++    k_desc = tl.make_tensor_descriptor(
++        K_Buffer + kv_head * SBK_H,
++        shape=[num_kv_slots, D],
++        strides=[SBK_BS, 1],
++        block_shape=[BLOCK_N, C],
++    )
++    v_desc = tl.make_tensor_descriptor(
++        V_Buffer + kv_head * SBV_H,
++        shape=[num_kv_slots, D],
++        strides=[SBV_BS, 1],
++        block_shape=[BLOCK_N, C],
++    )
++    q0 = q_desc.load([block_start, 0])
++    q1 = q_desc.load([block_start, C])
++    q2 = q_desc.load([block_start, 2 * C])
++    q3 = q0
++    if NCH == 4:
++        q3 = q_desc.load([block_start, 3 * C])
++    a0 = tl.zeros([BLOCK_M, C], dtype=tl.float32)
++    a1 = tl.zeros([BLOCK_M, C], dtype=tl.float32)
++    a2 = tl.zeros([BLOCK_M, C], dtype=tl.float32)
++    a3 = tl.zeros([BLOCK_M, C], dtype=tl.float32)
++    deno = tl.zeros([BLOCK_M], dtype=tl.float32)
++    e_max = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
++    offs_qm = prefix_len + block_start + tl.arange(0, BLOCK_M)  # query positions
++    offs_n = tl.arange(0, BLOCK_N)
++    qk_scale = SM_SCALE * LOG2E
++    # A tile's first slot: from the prefix's slots below prefix_len, else from the
++    # new tokens' (pre + p and ext + p are the slot of position p).
++    pre = kv_indices + kv_start
++    ext = extend_kv_indices + ext_start - prefix_len
++    n_limit = prefix_len + ext_len
++    # Full tiles before this block's first query: no mask.
++    split = (prefix_len + block_start) // BLOCK_N * BLOCK_N
++    if WARP_ROWS == 0:
++        n_end = prefix_len + tl.minimum(ext_len, block_start + BLOCK_M)
++    else:
++        # This warp's rows: the keys end after its last one, and a warp whose rows all
++        # lie past the sequence reads none.
++        warp_start = block_start + _xpu_warp_id() * WARP_ROWS
++        n_end = prefix_len + tl.minimum(ext_len, warp_start + WARP_ROWS)
++        if warp_start >= ext_len:
++            split = 0
++            n_end = 0
++    for start_n in range(0, split, BLOCK_N):
++        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
++        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
++            q0,
++            q1,
++            q2,
++            q3,
++            k_desc,
++            v_desc,
++            slot0,
++            start_n,
++            offs_qm,
++            offs_n,
++            a0,
++            a1,
++            a2,
++            a3,
++            deno,
++            e_max,
++            qk_scale,
++            C,
++            NCH,
++            False,
++        )
++    # The tiles this block's queries reach: causal mask. The last tile can run
++    # past the sequence; the mask drops those keys, as they are later than every
++    # query, but 0 * NaN is NaN, so their V rows must read as zeros: each tile's
++    # V descriptor ends at the sequence's last key, and the 2D block read
++    # zero-fills the rows past it.
++    for start_n in range(split, n_end, BLOCK_N):
++        slot0 = tl.load(tl.where(start_n < prefix_len, pre, ext) + start_n).to(tl.int32)
++        v_tile = tl.make_tensor_descriptor(
++            V_Buffer + kv_head * SBV_H,
++            shape=[slot0 + tl.minimum(n_limit - start_n, BLOCK_N).to(tl.int32), D],
++            strides=[SBV_BS, 1],
++            block_shape=[BLOCK_N, C],
++        )
++        a0, a1, a2, a3, deno, e_max = _fwd_xpu_paged_block(
++            q0,
++            q1,
++            q2,
++            q3,
++            k_desc,
++            v_tile,
++            slot0,
++            start_n,
++            offs_qm,
++            offs_n,
++            a0,
++            a1,
++            a2,
++            a3,
++            deno,
++            e_max,
++            qk_scale,
++            C,
++            NCH,
++            True,
++        )
++    inv = 1.0 / deno[:, None]
++    o_desc = tl.make_tensor_descriptor(
++        O + seq_start * SO_BS + head * SO_H,
++        shape=[ext_len, D],
++        strides=[SO_BS, 1],
++        block_shape=[BLOCK_M, C],
++    )
++    o_desc.store([block_start, 0], (a0 * inv).to(O.dtype.element_ty))
++    o_desc.store([block_start, C], (a1 * inv).to(O.dtype.element_ty))
++    o_desc.store([block_start, 2 * C], (a2 * inv).to(O.dtype.element_ty))
++    if NCH == 4:
++        o_desc.store([block_start, 3 * C], (a3 * inv).to(O.dtype.element_ty))
++
++
++def _extend_attention_fwd_xpu_paged(
++    q_extend,
++    o_extend,
++    k_buffer,
++    v_buffer,
++    qo_indptr,
++    kv_indptr,
++    kv_indices,
++    extend_kv_indices,
++    max_len_extend,
++    sm_scale,
++    config,
++):
++    """Launch _fwd_kernel_xpu_paged with config, one of _XPU_PAGED_CONFIGS, on each
++    sequence's prefix and extend slots."""
++    if extend_kv_indices.dtype != kv_indices.dtype:
++        # The kernel picks each tile's slot list with one select.
++        extend_kv_indices = extend_kv_indices.to(kv_indices.dtype)
++    bs, head_num = qo_indptr.shape[0] - 1, q_extend.shape[1]
++    BLOCK_M, BLOCK_N, num_warps, C = config
++    D = q_extend.shape[-1]
++    before_xe2 = _xpu_before_xe2(q_extend.device.index)
++    grid = (bs, head_num, triton.cdiv(max_len_extend, BLOCK_M))
++    _fwd_kernel_xpu_paged[grid](
++        q_extend,
++        o_extend,
++        k_buffer,
++        v_buffer,
++        qo_indptr,
++        kv_indptr,
++        kv_indices,
++        extend_kv_indices,
++        k_buffer.shape[0],
++        SM_SCALE=sm_scale,
++        KV_GROUP=head_num // k_buffer.shape[1],
++        SQ_BS=q_extend.stride(0),
++        SQ_H=q_extend.stride(1),
++        SO_BS=o_extend.stride(0),
++        SO_H=o_extend.stride(1),
++        SBK_BS=k_buffer.stride(0),
++        SBK_H=k_buffer.stride(1),
++        SBV_BS=v_buffer.stride(0),
++        SBV_H=v_buffer.stride(1),
++        D=D,
++        BLOCK_M=BLOCK_M,
++        BLOCK_N=BLOCK_N,
++        C=C,
++        # On a Max 1100, ending each warp early made the 256-row programs of head dim
++        # 256 up to 2x slower.
++        WARP_ROWS=0 if before_xe2 and D == 256 else BLOCK_M // num_warps,
++        num_warps=num_warps,
++        num_stages=2,
++        # V loads of at most 16 rows, one DPAS K step: 2-5% faster with the 256-row
++        # programs on a B580, no gain on a Max 1100 and up to 26% slower there, and no
++        # change for 16-key tiles.
++        dot_b_load_one_k_step=not before_xe2,
++    )
++
++
+ @triton.jit
+ def _fwd_kernel_unified(
+     Q,
+diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
+index 0f6e98f..f154fd4 100644
+--- a/python/sglang/srt/environ.py
++++ b/python/sglang/srt/environ.py
+@@ -1609,6 +1609,10 @@ class Envs:
+     # ragged-aware launch). HIP only (ignored elsewhere), and used only when it
+     # launches fewer tiles than the legacy grid; 0 turns it off.
+     SGLANG_TRITON_COMPACT_EXTEND_ATTENTION = EnvBool(True)
++    # XPU only: extend attention loads Q, K and V and stores O through tensor descriptors (2D block
++    # IO) when the call allows it, and reads every key from the paged pool when the caller passes the
++    # new tokens' slots and the page size is a multiple of 16; 0 keeps the pointer path.
++    SGLANG_TRITON_XPU_TENSOR_DESC = EnvBool(True)
+     # Raise if Triton loads a kernel after the engine starts serving. This
+     # verifies that startup warmup covers every kernel specialization used at
+     # serving time.
+diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
+index 136e874..4617ffe 100644
+--- a/python/sglang/srt/layers/attention/triton_backend.py
++++ b/python/sglang/srt/layers/attention/triton_backend.py
+@@ -2198,6 +2198,19 @@ class TritonAttnBackend(AttentionBackend):
+             )
+             return (o, lse) if return_lse else o
+ 
++        # XPU: the new tokens' K/V were just saved at out_cache_loc, so extend
++        # attention can read every key from the paged pool. Window sub-pools
++        # store them at other slots.
++        extend_kv_kwargs = {}
++        if (
++            _is_xpu
++            and save_kv_cache
++            and layer.sliding_window_size in (None, -1)
++            and self.kv_layers.route(layer.layer_id).sub_pool
++            not in self.window_write_sub_pools
++        ):
++            extend_kv_kwargs["extend_kv_indices"] = forward_batch.out_cache_loc
++
+         self._forward_extend_kernel(
+             layer,
+             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
+@@ -2227,6 +2240,7 @@ class TritonAttnBackend(AttentionBackend):
+             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+             bf16_dot=self.draft_bf16_dot,
+             **({"lse_extend": lse} if lse is not None else {}),
++            **extend_kv_kwargs,
+         )
+         return (o, lse) if return_lse else o
+ 
+diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
+index e260c39..46ee73a 100644
+--- a/test/registered/attention/test_triton_attention_kernels.py
++++ b/test/registered/attention/test_triton_attention_kernels.py
+@@ -37,6 +37,9 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
+ register_cuda_ci(est_time=55, stage="base-b", runner_config="1-gpu-large")
+ register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
+ 
++# Dtypes of the XPU paged-pool extend attention tests.
++_XPU_PAGED_TEST_DTYPES = (torch.bfloat16, torch.float16)
++
+ 
+ def extend_attention_fwd_torch(
+     q: torch.Tensor,  # [extend_tokens, H_Q, D]
+@@ -165,6 +168,39 @@ def decode_attention_fwd_torch(
+     return o_ref
+ 
+ 
++def _paged_slots(prefix_lens, ext_lens, page_size, generator, ordered=False):
++    """Paged-allocator slots: each sequence owns whole pages, taken in random order,
++    and its new tokens continue its prefix's last page. Position p of sequence i is
++    slot page_table[i][p // page_size] * page_size + p % page_size.
++
++    Returns (kv_indptr, kv_indices, extend_kv_indices, num_slots); two spare pages
++    stay unused. ``ordered`` takes the pages in order instead."""
++    # Built on the CPU, where the generator is, whatever the default device: in CI,
++    # test_create_kvindices.py sets one for the rest of the process.
++    with torch.device("cpu"):
++        pages = [-(-(p + e) // page_size) for p, e in zip(prefix_lens, ext_lens)]
++        order = torch.randperm(sum(pages) + 2, generator=generator)
++        if ordered:
++            order = torch.arange(sum(pages) + 2)
++        prefix_slots, ext_slots = [], []
++        first = 0
++        for p, e, n in zip(prefix_lens, ext_lens, pages):
++            table = order[first : first + n]
++            first += n
++            pos = torch.arange(p + e)
++            slots = table[pos // page_size] * page_size + pos % page_size
++            prefix_slots.append(slots[:p])
++            ext_slots.append(slots[p:])
++        kv_indptr = torch.zeros(len(prefix_lens) + 1, dtype=torch.int32)
++        kv_indptr[1:] = torch.cumsum(torch.tensor(prefix_lens, dtype=torch.int32), 0)
++        return (
++            kv_indptr,
++            torch.cat(prefix_slots),
++            torch.cat(ext_slots),
++            (sum(pages) + 2) * page_size,
++        )
++
++
+ class TestTritonAttention(CustomTestCase):
+     def _set_all_seeds(self, seed):
+         """Set all random seeds for reproducibility."""
+@@ -334,6 +370,580 @@ class TestTritonAttention(CustomTestCase):
+         for value in attention_values:
+             self._test_extend_attention_once(19, 12331, 12, 4, value)
+ 
++    def test_extend_attention_no_prefix(self):
++        # No request has a prefix, so on XPU the tensor-descriptor path of
++        # _fwd_kernel leaves the prefix loop out. The lengths are not all
++        # multiples of its 128 x 16 tiles, and include 1.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        device = get_device()
++        dtype = torch.bfloat16
++        ext_lens = [1, 15, 128, 129, 300, 1024]
++        B = len(ext_lens)
++        tokens = sum(ext_lens)
++        qo_indptr_i32 = torch.zeros((B + 1,), dtype=torch.int32, device=device)
++        qo_indptr_i32[1:] = torch.cumsum(
++            torch.tensor(ext_lens, dtype=torch.int32, device=device), dim=0
++        )
++        kv_indices = torch.empty((0,), dtype=torch.int64, device=device)
++        orig_use_tensor_desc = ea._use_tensor_desc
++        # (H_Q, H_KV, D, takes the descriptor path on XPU, index pointer dtype)
++        for H_Q, H_KV, D, expect_desc, index_dtype in (
++            (12, 2, 128, True, torch.int32),
++            # SGLang's attention backends pass int64 index pointers.
++            (12, 2, 128, True, torch.int64),
++            (16, 4, 256, True, torch.int32),
++            (8, 8, 96, True, torch.int32),
++            (8, 8, 64, False, torch.int32),
++        ):
++            qo_indptr = qo_indptr_i32.to(index_dtype)
++            kv_indptr = torch.zeros_like(qo_indptr)
++            q = torch.empty((tokens, H_Q, D), dtype=dtype, device=device)
++            k = torch.empty((tokens, H_KV, D), dtype=dtype, device=device)
++            v = torch.empty((tokens, H_KV, D), dtype=dtype, device=device)
++            for t in (q, k, v):
++                t.normal_(mean=0.1, std=0.2)
++            o_ref = torch.empty((tokens, H_Q, D), dtype=torch.float32, device=device)
++            extend_attention_fwd_torch(
++                q.float(),
++                k.float(),
++                v.float(),
++                o_ref,
++                k.float(),
++                v.float(),
++                qo_indptr,
++                kv_indptr,
++                kv_indices,
++                -1,
++            )
++            for use_desc in (True, False):
++                taken = []
++
++                def spy(*args, **kwargs):
++                    taken.append(orig_use_tensor_desc(*args, **kwargs))
++                    return taken[-1]
++
++                o = torch.empty_like(q)
++                with temp_set_env(
++                    allow_sglang=True, SGLANG_TRITON_XPU_TENSOR_DESC=str(use_desc)
++                ), unittest.mock.patch.object(ea, "_use_tensor_desc", spy):
++                    extend_attention_fwd(
++                        q,
++                        k,
++                        v,
++                        o,
++                        k,
++                        v,
++                        qo_indptr,
++                        kv_indptr,
++                        kv_indices,
++                        None,
++                        True,
++                        None,
++                        max(ext_lens),
++                        1.0,
++                        1.0,
++                    )
++                self.assertEqual(taken, [use_desc and expect_desc and ea._is_xpu])
++                torch.testing.assert_close(
++                    o.float(),
++                    o_ref,
++                    rtol=1e-2,
++                    atol=1e-3,
++                    msg=f"H_Q={H_Q} H_KV={H_KV} D={D} descriptor switch {use_desc}",
++                )
++
++    def _run_extend_attention_xpu_paged(
++        self,
++        dtype,
++        page_size,
++        H_Q,
++        H_KV,
++        D,
++        lens,
++        expect_paged,
++        strided_q=False,
++        sm_scale=None,
++        int32_slots=False,
++        pass_slots=True,
++        kv_dtype=None,
++        misaligned=None,
++        ordered_pages=False,
++        skip_prefix=False,
++        k_scale=1.0,
++        v_scale=1.0,
++        lse=False,
++        slot_limit=None,
++        expect_rows=None,
++        expect_desc=None,
++        before_xe2=None,
++        expect_launch=None,
++        **call_kwargs,
++    ):
++        # Every key is read from a pool whose unused slots hold NaN, through the
++        # paged allocator's slots: prefix pages in random order, new tokens
++        # continuing the last prefix page.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        device = get_device()
++        prefix_lens = [p for p, _ in lens]
++        ext_lens = [e for _, e in lens]
++        B, tokens = len(lens), sum(ext_lens)
++        g = torch.Generator().manual_seed(0)
++        kv_indptr, kv_indices, extend_kv_indices, num_slots = _paged_slots(
++            prefix_lens, ext_lens, page_size, g, ordered=ordered_pages
++        )
++        kv_indptr = kv_indptr.to(device)
++        kv_indices = kv_indices.to(device)
++        extend_kv_indices = extend_kv_indices.to(device)
++        if int32_slots:
++            extend_kv_indices = extend_kv_indices.to(torch.int32)
++        qo_indptr = torch.zeros((B + 1,), dtype=torch.int32, device=device)
++        qo_indptr[1:] = torch.cumsum(
++            torch.tensor(ext_lens, dtype=torch.int32, device=device), dim=0
++        )
++
++        def pool(shift):
++            # shift > 0: a base that is not 16-byte aligned.
++            flat = torch.full(
++                (num_slots * H_KV * D + 8,),
++                float("nan"),
++                dtype=kv_dtype or dtype,
++                device=device,
++            )
++            return flat[shift : shift + num_slots * H_KV * D].view(num_slots, H_KV, D)
++
++        k_buffer = pool(int(misaligned == "k"))
++        v_buffer = pool(int(misaligned == "v"))
++        used = torch.cat([kv_indices, extend_kv_indices.long()])
++        k_buffer[used] = torch.empty(
++            (used.numel(), H_KV, D), dtype=k_buffer.dtype, device=device
++        ).normal_(mean=0.1, std=0.2)
++        v_buffer[used] = torch.empty(
++            (used.numel(), H_KV, D), dtype=v_buffer.dtype, device=device
++        ).normal_(mean=0.1, std=0.2)
++        k_extend = k_buffer[extend_kv_indices.long()].to(dtype)
++        v_extend = v_buffer[extend_kv_indices.long()].to(dtype)
++        if strided_q:
++            # A slice of a fused qkv tensor, as the model passes it.
++            qkv = torch.empty(
++                (tokens, H_Q + 2 * H_KV, D), dtype=dtype, device=device
++            ).normal_(mean=0.1, std=0.2)
++            q = qkv[:, :H_Q]
++        else:
++            q = torch.empty((tokens, H_Q, D), dtype=dtype, device=device)
++            q.normal_(mean=0.1, std=0.2)
++        o_ref = torch.empty((tokens, H_Q, D), dtype=torch.float32, device=device)
++        # The reference scales by D**-0.5; fold any other scale into q. k_scale and
++        # v_scale apply to the cached prefix; skip_prefix attends the extend only.
++        q_ref = q.float() if sm_scale is None else q.float() * (sm_scale * D**0.5)
++        extend_attention_fwd_torch(
++            q_ref,
++            k_extend.float(),
++            v_extend.float(),
++            o_ref,
++            k_buffer.float() * k_scale,
++            v_buffer.float() * v_scale,
++            qo_indptr,
++            torch.zeros_like(kv_indptr) if skip_prefix else kv_indptr,
++            kv_indices[:0] if skip_prefix else kv_indices,
++            -1,
++        )
++        if lse:
++            call_kwargs["lse_extend"] = torch.empty(
++                (tokens, H_Q), dtype=torch.float32, device=device
++            )
++        o = torch.empty((tokens, H_Q, D), dtype=dtype, device=device)
++        # slot_limit: the paged path's pool-size limit, relative to this pool's size.
++        max_slots = (
++            ea._XPU_PAGED_MAX_SLOTS if slot_limit is None else num_slots + slot_limit
++        )
++        # The rows per program of each paged launch (expect_rows; None: either), its
++        # (BLOCK_M, BLOCK_N, WARP_ROWS, dot_b_load_one_k_step) (expect_launch), and
++        # whether each _fwd_kernel launch takes the descriptor path (expect_desc;
++        # None: either). before_xe2: the settings of that hardware, on any XPU.
++        launches, tensor_desc = [], []
++        launch_args = ("BLOCK_M", "BLOCK_N", "WARP_ROWS", "dot_b_load_one_k_step")
++
++        def record(kernel, names, values):
++            recorder = unittest.mock.MagicMock()
++
++            def getitem(grid):
++                def launch(*args, **kwargs):
++                    values.append(tuple(kwargs[name] for name in names))
++                    return kernel[grid](*args, **kwargs)
++
++                return launch
++
++            recorder.__getitem__.side_effect = getitem
++            return recorder
++
++        with (
++            unittest.mock.patch.object(
++                ea,
++                "_fwd_kernel",
++                record(ea._fwd_kernel, ("USE_TENSOR_DESC",), tensor_desc),
++            ),
++            unittest.mock.patch.object(
++                ea,
++                "_fwd_kernel_xpu_paged",
++                record(ea._fwd_kernel_xpu_paged, launch_args, launches),
++            ),
++            unittest.mock.patch.object(ea, "_XPU_PAGED_MAX_SLOTS", max_slots),
++            unittest.mock.patch.object(
++                ea,
++                "_xpu_before_xe2",
++                ea._xpu_before_xe2
++                if before_xe2 is None
++                else lambda device_index: before_xe2,
++            ),
++            unittest.mock.patch.object(
++                ea,
++                "_extend_attention_fwd_xpu_paged",
++                wraps=ea._extend_attention_fwd_xpu_paged,
++            ) as paged,
++        ):
++            extend_attention_fwd(
++                q,
++                k_extend,
++                v_extend,
++                o,
++                k_buffer,
++                v_buffer,
++                qo_indptr,
++                kv_indptr,
++                kv_indices,
++                None,
++                True,
++                None,
++                max(ext_lens),
++                k_scale,
++                v_scale,
++                sm_scale=sm_scale,
++                skip_prefix=skip_prefix,
++                page_size=page_size,
++                extend_kv_indices=extend_kv_indices if pass_slots else None,
++                **call_kwargs,
++            )
++        msg = (
++            f"{dtype} page_size={page_size} H_Q={H_Q} H_KV={H_KV} D={D} lens={lens}"
++            f" strided_q={strided_q} sm_scale={sm_scale} int32_slots={int32_slots}"
++            f" pass_slots={pass_slots} kv_dtype={kv_dtype} misaligned={misaligned}"
++            f" skip_prefix={skip_prefix} k_scale={k_scale} v_scale={v_scale} lse={lse}"
++            f" slot_limit={slot_limit} before_xe2={before_xe2} {call_kwargs.keys()}"
++        )
++        self.assertEqual(paged.call_count, int(expect_paged and ea._is_xpu), msg=msg)
++        if expect_rows is not None and paged.call_count:
++            self.assertEqual([m for m, *_ in launches], [expect_rows], msg=msg)
++        if expect_launch is not None and paged.call_count:
++            self.assertEqual(launches, [expect_launch], msg=msg)
++        if expect_desc is not None:
++            self.assertEqual(tensor_desc, [(expect_desc and ea._is_xpu,)], msg=msg)
++        torch.testing.assert_close(o.float(), o_ref, rtol=1e-2, atol=1e-2, msg=msg)
++
++    def test_extend_attention_xpu_paged_pool(self):
++        # On XPU, page sizes that are a multiple of 16 read every key (prefix and
++        # extend) from the paged pool through tensor descriptors. The lengths
++        # include a prefix shorter than a tile, a prefix that does not end on a
++        # tile, a single new token, and a last page that holds one token.
++        for dtype, page_size, (H_Q, H_KV, D) in itertools.product(
++            _XPU_PAGED_TEST_DTYPES,
++            (16, 32, 64),
++            ((12, 2, 128), (8, 8, 96), (16, 4, 256)),
++        ):
++            ps = page_size
++            lens = [
++                (0, 129),
++                (1, 15),
++                (15, 1),
++                (2 * ps, 128),
++                (2 * ps + 7, 300),
++                (2 * ps, ps + 1),
++            ]
++            self._run_extend_attention_xpu_paged(dtype, ps, H_Q, H_KV, D, lens, True)
++        lens = [(0, 129), (1, 15), (15, 1), (128, 128), (135, 300), (128, 65)]
++        no_prefix = [(0, e) for _, e in lens]
++        for dtype in _XPU_PAGED_TEST_DTYPES:
++            for kwargs, case_lens in (
++                (dict(strided_q=True), lens),
++                (dict(sm_scale=0.05), lens),
++                (dict(int32_slots=True), lens),
++                ({}, no_prefix),
++                # A pool of exactly the paged path's slot limit.
++                (dict(slot_limit=0), lens),
++            ):
++                self._run_extend_attention_xpu_paged(
++                    dtype, 64, 32, 8, 128, case_lens, True, **kwargs
++                )
++
++    def test_extend_attention_xpu_paged_256_rows(self):
++        # Batches that average at least 256 new tokens and 768 tokens in all per
++        # sequence run 256-row programs, if a tile of keys fits a page. Every warp
++        # ends at its own last row: the lengths give full and partial blocks, blocks
++        # with a single row, warps whose rows are partly or all past the sequence,
++        # prefixes on and off a tile, and sequences right after others.
++        lens = [
++            (37, 400),
++            (0, 257),
++            (5, 255),
++            (64, 511),
++            (0, 1024),
++            (1152, 512),
++            (33, 129),
++            (0, 128),
++            (31, 384),
++            (96, 640),
++            (15, 1),
++            (4000, 60),
++        ]
++        for dtype, (page_size, (H_Q, H_KV, D)) in itertools.product(
++            _XPU_PAGED_TEST_DTYPES,
++            (
++                (32, (12, 2, 128)),
++                (64, (32, 8, 128)),
++                (64, (8, 8, 96)),
++                (32, (16, 4, 256)),
++            ),
++        ):
++            self._run_extend_attention_xpu_paged(
++                dtype,
++                page_size,
++                H_Q,
++                H_KV,
++                D,
++                lens,
++                True,
++                expect_rows=256,
++                before_xe2=False,
++            )
++        # No prefix at all; then the same batch on the 128-row programs, whose warps
++        # end early too: the page is smaller than the 256-row programs' tile.
++        no_prefix = [(0, 1024), (0, 897), (0, 385)]
++        for H_Q, H_KV, D in ((12, 2, 128), (8, 8, 96), (16, 4, 256)):
++            for page_size, rows in ((64, 256), (16, 128)):
++                self._run_extend_attention_xpu_paged(
++                    torch.bfloat16,
++                    page_size,
++                    H_Q,
++                    H_KV,
++                    D,
++                    no_prefix,
++                    True,
++                    expect_rows=rows,
++                    before_xe2=False,
++                )
++
++    def test_extend_attention_xpu_paged_before_xe2(self):
++        # The settings of the Data Center GPU Max series, which compute the same
++        # result on any XPU: V loads as tall as the tile, 32-key tiles in the 128-row
++        # programs too, and for head dim 256 no early end per warp.
++        few = [(0, 129), (1, 15), (15, 1), (64, 511), (135, 300), (1152, 512)]
++        many = [(1152, 512), (700, 1024), (2000, 257)]
++        for dtype, (lens, page_size, (H_Q, H_KV, D), launch) in itertools.product(
++            _XPU_PAGED_TEST_DTYPES,
++            (
++                (few, 32, (32, 8, 128), (128, 32, 16, False)),
++                (few, 16, (12, 2, 128), (128, 16, 16, False)),
++                (few, 64, (8, 8, 96), (128, 32, 16, False)),
++                (few, 64, (16, 4, 256), (128, 32, 0, False)),
++                (few, 16, (16, 4, 256), (128, 16, 0, False)),
++                (many, 64, (12, 2, 128), (256, 32, 16, False)),
++                (many, 64, (8, 8, 96), (256, 64, 16, False)),
++                (many, 32, (8, 8, 96), (128, 32, 16, False)),
++                (many, 64, (16, 4, 256), (256, 32, 0, False)),
++            ),
++        ):
++            self._run_extend_attention_xpu_paged(
++                dtype,
++                page_size,
++                H_Q,
++                H_KV,
++                D,
++                lens,
++                True,
++                before_xe2=True,
++                expect_launch=launch,
++            )
++        # The same calls on Xe2.
++        for D, H_Q, H_KV, launch in (
++            (128, 12, 2, (128, 16, 16, True)),
++            (256, 16, 4, (128, 16, 8, True)),
++        ):
++            self._run_extend_attention_xpu_paged(
++                torch.float16,
++                64,
++                H_Q,
++                H_KV,
++                D,
++                [(0, 129), (135, 65)],
++                True,
++                before_xe2=False,
++                expect_launch=launch,
++            )
++
++    def test_xpu_before_xe2(self):
++        # SYCL's values for a Data Center GPU Max (IP version 12.60), a B580 (20.1) and
++        # a CRI (35.11), as torch returns them.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        for architecture, expected in (
++            (0x30F000700, True),
++            (0x500400400, False),
++            (0x8C2C00000, False),
++        ):
++            props = unittest.mock.MagicMock(architecture=architecture)
++            with unittest.mock.patch.object(
++                torch.xpu, "get_device_properties", return_value=props
++            ):
++                self.assertEqual(
++                    ea._xpu_before_xe2.__wrapped__(0), expected, msg=hex(architecture)
++                )
++
++    def test_xpu_paged_config(self):
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        for Lq, ((multiple, large), (_, small)) in ea._XPU_PAGED_CONFIGS.items():
++            # 4 sequences at both limits: 256 new tokens and 768 tokens each.
++            args = dict(
++                Lq=Lq,
++                page_size=multiple,
++                n_seq=4,
++                n_prefix_tokens=2048,
++                n_new_tokens=1024,
++            )
++            for change, config in (
++                ({}, large),
++                (dict(page_size=2 * multiple), large),
++                (dict(n_prefix_tokens=0, n_new_tokens=3072), large),
++                (dict(page_size=multiple // 2), small),
++                (dict(page_size=multiple * 3 // 2), small),
++                (dict(n_prefix_tokens=2049, n_new_tokens=1023), small),
++                (dict(n_prefix_tokens=2047), small),
++                (dict(n_seq=5), small),
++                (dict(page_size=8), None),
++                (dict(page_size=1), None),
++            ):
++                self.assertEqual(
++                    ea._xpu_paged_config(**{**args, **change}), config, msg=(Lq, change)
++                )
++        # Before Xe2: 256 new tokens per sequence, and 1536 tokens for head dim 128.
++        for Lq, tokens in ((128, 1536), (96, 256), (256, 256)):
++            (multiple, large), (_, mid), _ = ea._XPU_PAGED_CONFIGS_BEFORE_XE2[Lq]
++            small = ea._XPU_PAGED_CONFIGS[Lq][1][1]
++            args = dict(
++                Lq=Lq,
++                page_size=multiple,
++                n_seq=4,
++                n_prefix_tokens=4 * tokens - 1024,
++                n_new_tokens=1024,
++                before_xe2=True,
++            )
++            for change, config in (
++                ({}, large),
++                (dict(page_size=2 * multiple), large),
++                (dict(page_size=32), large if multiple == 32 else mid),
++                (dict(page_size=16), small),
++                (dict(page_size=48), small),
++                (dict(page_size=8), None),
++                (dict(n_prefix_tokens=8192, n_new_tokens=1023), mid),
++                (dict(n_prefix_tokens=8192, n_new_tokens=1023, page_size=16), small),
++                (dict(n_seq=5), mid),
++                (dict(n_prefix_tokens=0, n_new_tokens=4 * tokens - 1), mid),
++                (dict(n_prefix_tokens=0, n_new_tokens=4 * tokens), large),
++            ):
++                self.assertEqual(
++                    ea._xpu_paged_config(**{**args, **change}), config, msg=(Lq, change)
++                )
++        self.assertIsNone(
++            ea._xpu_paged_config(
++                64, 64, n_seq=4, n_prefix_tokens=2048, n_new_tokens=1024
++            )
++        )
++
++    def test_extend_attention_xpu_paged_fallback(self):
++        # Page sizes that are not a multiple of 16, head dims without a paged tile,
++        # callers that do not pass the new tokens' slots, and a cache whose dtype
++        # is not q's (fp8 in practice; fp32 here) keep today's path.
++        lens = [(0, 129), (1, 15), (15, 1), (128, 128), (135, 300), (128, 65)]
++        for dtype in _XPU_PAGED_TEST_DTYPES:
++            for page_size, (H_Q, H_KV, D), kwargs in (
++                (1, (12, 2, 128), {}),
++                (8, (12, 2, 128), {}),
++                (64, (8, 8, 64), {}),
++                (64, (12, 2, 128), dict(pass_slots=False)),
++            ):
++                self._run_extend_attention_xpu_paged(
++                    dtype, page_size, H_Q, H_KV, D, lens, False, **kwargs
++                )
++        # So do the calls the paged kernel does not implement, one at a time.
++        short = [(128, 65), (1, 15)]
++        for dtype in _XPU_PAGED_TEST_DTYPES:
++            for case_lens, kwargs in (
++                (short, dict(kv_dtype=torch.float32)),
++                (short, dict(misaligned="k")),
++                (short, dict(misaligned="v")),
++                (short, dict(lse=True)),
++                (short, dict(skip_prefix=True)),
++                (short, dict(k_scale=0.5)),
++                (short, dict(v_scale=2.0)),
++                (short, dict(bf16_dot=True)),
++                # A pool with more slots than a 2D block read's height field holds.
++                (short, dict(slot_limit=-1)),
++                (
++                    short,
++                    dict(
++                        window_kv_offsets=torch.zeros(
++                            2, dtype=torch.int32, device=get_device()
++                        )
++                    ),
++                ),
++                # A dense prefix: one sequence, pages in order.
++                ([(135, 40)], dict(ordered_pages=True, identity_kv_indices=True)),
++            ):
++                self._run_extend_attention_xpu_paged(
++                    dtype, 64, 12, 2, 128, case_lens, False, **kwargs
++                )
++
++    def test_extend_attention_xpu_unpaged_prefix(self):
++        # Page size 1: the prefix keys take the pointer loop, so only batches with
++        # enough new tokens per prefix token take the descriptor path. The token
++        # counts are at each limit and one prefix token past it.
++        from sglang.kernels.ops.attention import extend_attention as ea
++
++        for H_Q, H_KV, D in ((12, 2, 128), (8, 8, 96), (16, 4, 256)):
++            limit = 400 // ea._TENSOR_DESC_MIN_NEW_PER_PREFIX[max(D, 128)]
++            for lens, expect_desc in (
++                ([(limit - 1, 399), (1, 1)], True),
++                ([(limit, 399), (1, 1)], False),
++                ([(0, 129), (1000, 15)], False),
++            ):
++                self._run_extend_attention_xpu_paged(
++                    torch.bfloat16,
++                    1,
++                    H_Q,
++                    H_KV,
++                    D,
++                    lens,
++                    False,
++                    expect_desc=expect_desc,
++                )
++        # The dense prefix path and skip_prefix, one at a time.
++        for kwargs, expect_desc in (
++            (dict(ordered_pages=True, identity_kv_indices=True), False),
++            (dict(skip_prefix=True), True),
++        ):
++            self._run_extend_attention_xpu_paged(
++                torch.bfloat16,
++                1,
++                12,
++                2,
++                128,
++                [(1, 300)] if "identity_kv_indices" in kwargs else [(1000, 65)],
++                False,
++                expect_desc=expect_desc,
++                **kwargs,
++            )
++
+     def test_extend_attention_block_sizes(self):
+         from sglang.kernels.ops.attention import extend_attention as ea
+ 
+diff --git a/test/registered/attention/unittests/dense/test_triton.py b/test/registered/attention/unittests/dense/test_triton.py
+index 3187472..3323bd3 100644
+--- a/test/registered/attention/unittests/dense/test_triton.py
++++ b/test/registered/attention/unittests/dense/test_triton.py
+@@ -1,16 +1,23 @@
+ import unittest
++import unittest.mock
+ 
+ import torch
+ 
++from sglang.kernels.ops.attention import extend_attention
++from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+-from sglang.srt.utils import get_device_module, is_hip
++from sglang.srt.utils import get_device_module, is_hip, is_xpu
+ from sglang.test.ci.ci_register import (
+     register_amd_ci,
+     register_cuda_ci,
+     register_xpu_ci,
+ )
+ from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
++    DENSE_ATOL,
++    DENSE_RTOL,
+     DenseAttentionCase,
++    build_dense_attention_fixture,
++    expected_dense_fixture_output,
+     make_dense_cases,
+     run_dense_attention_case,
+ )
+@@ -466,6 +473,64 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
+             with self.subTest(case=case.name, backend=case.backend):
+                 run_dense_frozen_kv_mtp_cuda_graph_runner_case(self, case)
+ 
++    # Head dim 128 at page size 16: on XPU, extend attention reads every key from
++    # the paged pool when the backend passes the new tokens' slots.
++    XPU_PAGED_POOL_CASE = DenseAttentionCase(
++        name="xpu_paged_pool",
++        backend="triton",
++        forward_mode=ForwardMode.EXTEND,
++        num_heads=8,
++        num_kv_heads=2,
++        page_size=16,
++        prefix_lens=(0, 15, 32),
++        extend_lens=(17, 2, 16),
++    )
++
++    def _spy_xpu_paged(self):
++        return unittest.mock.patch.object(
++            extend_attention,
++            "_extend_attention_fwd_xpu_paged",
++            wraps=extend_attention._extend_attention_fwd_xpu_paged,
++        )
++
++    @unittest.skipIf(not is_xpu(), "XPU only")
++    def test_xpu_extend_reads_the_paged_pool(self):
++        with self._spy_xpu_paged() as paged:
++            run_dense_attention_case(self, self.XPU_PAGED_POOL_CASE, head_dim=128)
++        self.assertGreaterEqual(paged.call_count, 1)
++
++    @unittest.skipIf(not is_xpu(), "XPU only")
++    def test_xpu_extend_without_saved_kv_keeps_today_path(self):
++        # save_kv_cache=False: the caller stored the new K/V itself, so the backend
++        # cannot promise they sit at out_cache_loc and keeps today's path.
++        fixture = build_dense_attention_fixture(
++            self, self.XPU_PAGED_POOL_CASE, head_dim=128
++        )
++        module, forward_batch = fixture.actual_module, fixture.forward_batch
++        q, k, v = module.project_qkv(fixture.input_hidden)
++        fixture.runner.token_to_kv_pool.set_kv_buffer(
++            module.attn,
++            forward_batch.out_cache_loc,
++            k.view(-1, module.num_kv_heads, module.head_dim),
++            v.view(-1, module.num_kv_heads, module.head_dim),
++        )
++        with (
++            torch.no_grad(),
++            forward_context(ForwardContext(attn_backend=fixture.backend)),
++            self._spy_xpu_paged() as paged,
++        ):
++            fixture.backend.init_forward_metadata(forward_batch)
++            out = module.o_proj(
++                module.attn(q, k, v, forward_batch, save_kv_cache=False)
++            )
++        self.assertEqual(paged.call_count, 0)
++        torch.testing.assert_close(
++            out,
++            expected_dense_fixture_output(fixture),
++            atol=DENSE_ATOL,
++            rtol=DENSE_RTOL,
++        )
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
