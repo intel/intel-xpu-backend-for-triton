@@ -255,6 +255,31 @@ def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
     assert ccflags == ["-DFLAG"]
 
 
+def test_build_msvc_keeps_compiler_flags_before_link(monkeypatch, tmp_path: pathlib.Path):
+    """`cl` hands everything after `/link` to the linker, so compiler flags go before it and linker flags after."""
+    cl = str(tmp_path / "cl")
+    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: cl if cmd in ("cl", cl) else None)
+    monkeypatch.setenv("CXX", cl)
+    monkeypatch.delenv("TRITON_INTEL_SYCL_COMPILER", raising=False)
+    monkeypatch.delenv("TRITON_SUPPRESS_SYCL_DISABLE_FSYCL_SYCLHPP_WARNING", raising=False)
+    monkeypatch.delenv("TRITON_SUPPRESS_GCC_HOST_CODE_DEPRECATION_WARNINGS", raising=False)
+    cmds = []
+    monkeypatch.setattr(intel_build.subprocess, "run", lambda cmd, **kwargs: cmds.append(cmd))
+    intel_build._build("mod", "mod.cpp", str(tmp_path), [], [], [], ["/DFLAG"], ldflags=["/LIBPATH:dir"])
+    cmd = cmds[0]
+    assert cmd.index("/DFLAG") < cmd.index("/link"), cmd
+    assert cmd.index("-DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING") < cmd.index("/link"), cmd
+    assert cmd.index("/LIBPATH:dir") > cmd.index("/link"), cmd
+    assert "-Wno-deprecated-declarations" not in cmd, cmd  # `cl` has `/wd4996` instead
+
+
+def test_eventless_submit_off_on_windows(monkeypatch):
+    """Windows launchers keep the event (`driver.c` explains what eventless submit loses on older drivers)."""
+    monkeypatch.setattr(intel_driver, "os", types.SimpleNamespace(name="nt"))
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert intel_driver.XPUUtils._use_eventless_submit(None) is False
+
+
 def test_helper_loads_from_warm_cache_in_fresh_process(tmp_path: pathlib.Path):
     """A helper loads in a process that hasn't imported torch, from a cold and then a warm cache. On Windows, with
     `icpx` or `ONEAPI_ROOT`, only PyTorch makes the SYCL runtime DLL loadable, and a warm cache skips the build."""
