@@ -155,6 +155,11 @@ XPU, so that their tests run:
   faster for skewed mixed batches (one long prefill plus 63-255 decodes) on
   Max 1550 and B580, and about even for the 8-sequence batch of the test.
 
+The patch also adds a barrier at the end of the chunk loop of the XPU
+`chunk_gated_delta_rule_fwd_h` kernel. The kernel stores `h` to global memory and
+reloads it for the next chunk with a different split between warps, so without
+the barrier it can read old values.
+
 `test_fused_split_qk_norm_matches_existing_rounding` allows 1 ULP on XPU, like
 its 198-token variant, because the two kernels sum in a different order.
 
