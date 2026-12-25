@@ -222,9 +222,45 @@ def test_warmup_nights_come_from_the_effective_config():
     assert warmup_nights(SuppressConfig(flip_days=1, coverage_history=10)) == 10 + 3 + 2  # the baseline is longer
 
 
-def test_report_covers_only_the_requested_nights():
+def test_report_covers_only_the_as_of_night():
     rep = run(load_catalog(), FakeSource(["gemm"]), ["nightly-b580-micro"], AS_OF, 2, gate=fake_gate)
     assert rep.as_of == AS_OF and {v.night for v in rep.verdicts} == {AS_OF}
+
+
+@pytest.mark.parametrize("flagged_from, expected", [(9, frozenset({date(2026, 11, 9)})), (10, frozenset({AS_OF}))])
+def test_storm_nights_list_only_nights_inside_the_requested_window(flagged_from, expected):
+    """--nights 3 on the 10th: window is Nov 8..10; the storm of Oct 9 or 10 is warm-up, not part of the output."""
+    src = FakeSource([f"flash-attn-{i}" for i in range(3)], flagged_from=flagged_from)
+    rep = run(load_catalog(), src, ["nightly-b580-micro"], AS_OF, 3, SuppressConfig(storm_threshold=3), gate=fake_gate)
+    assert rep.suppression.storm_nights == expected
+
+
+def test_a_custom_family_of_wins_over_the_catalog_family():
+    src = FakeSource(["flash-attn-1", "gemm", "softmax"], flagged_from=10)  # three catalog families
+    cfg = SuppressConfig(storm_threshold=3, family_of=lambda _b: "everything")
+    rep = run(load_catalog(), src, ["nightly-b580-micro"], AS_OF, 1, cfg, gate=fake_gate)
+    assert [(d.family, d.count) for d in rep.suppression.storms] == [("everything", 3)]
+
+
+def test_rows_of_one_run_with_different_values_in_two_scopes_are_both_kept():
+    seen = []
+
+    def counting_gate(series, thresholds, night):
+        if night == AS_OF:
+            seen.append(sum(p.n_raw for p in series.points if p.night == night))
+        return fake_gate(series, thresholds, night)
+
+    class Values:  # same key, run and time; the second scope reports another value
+
+        def observations(self, scope, _start, _end):
+            key = SeriesKey("micro", "b580", "client", "gemm", "triton", "tflops", "{}")
+            yield Observation(key, "A", datetime(2026, 11, 10, 3, tzinfo=timezone.utc),
+                              10.0 if scope.name == "nightly-b580-micro" else 20.0)
+
+    cat = load_catalog()
+    cat = replace(cat, scopes={**cat.scopes, "other": replace(cat.scopes["nightly-b580-micro"], name="other")})
+    run(cat, Values(), ["nightly-b580-micro", "other"], AS_OF, 1, gate=counting_gate)
+    assert seen == [2]
 
 
 def test_scope_order_does_not_change_which_rows_count():
@@ -308,3 +344,37 @@ def test_weekly_artifact_scope_regressions_are_reported_not_held():
     rep = run(cat, WeeklyMicro(), ["weekly-artifact"], AS_OF, 15, gate=fake_gate)
     assert [v.key.benchmark for v in rep.suppression.new] == ["gemm"] and not rep.suppression.held
     assert not rep.suppression.suspect
+
+
+class ShrinkingWeekly:
+    """A weekly run every 7 days ending on *end*. Runs 0..4 weeks back carry one case ("c0"), older runs ten
+    cases; "c0" drops on *end* itself."""
+
+    def observations(self, scope, start, end):
+        week = 0
+        while (day := end - timedelta(days=7 * week)) >= start:
+            for i in range(1 if week <= 4 else 10):
+                key = SeriesKey(scope.source, scope.platform, "client", f"c{i}", "triton", "tflops", "{}")
+                low = week == 0 and i == 0
+                yield Observation(key, f"r{week}", datetime(day.year, day.month, day.day, 3, tzinfo=timezone.utc),
+                                  5.0 if low else 10.0)
+            week += 1
+
+
+@pytest.mark.parametrize("nights", [1, 2, 8, 30])
+def test_sparse_source_warmup_is_counted_in_data_nights_so_nights_does_not_change_the_result(nights):
+    """Run size fell from 10 cases to 1 four runs ago: tonight's lone flag is a partial run whatever --nights is
+    (33 calendar nights of warm-up would see only ~5 weekly runs and read the small runs as the baseline)."""
+    rep = run(load_catalog(overlays=[WEEKLY]), ShrinkingWeekly(), ["weekly-micro"], AS_OF, nights, gate=fake_gate)
+    assert not rep.suppression.new and rep.suppression.held == {"micro": 1}
+
+
+def test_sparse_warmup_stops_when_the_source_has_no_older_data():
+
+    class Short(ShrinkingWeekly):  # only 3 weekly runs exist: fewer than the baseline wants, no endless reads
+
+        def observations(self, scope, start, end):
+            yield from (o for o in super().observations(scope, max(start, end - timedelta(days=14)), end))
+
+    rep = run(load_catalog(overlays=[WEEKLY]), Short(), ["weekly-micro"], AS_OF, 1, gate=fake_gate)
+    assert [v.key.benchmark for v in rep.suppression.new] == ["c0"]
