@@ -550,3 +550,42 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 // CHECK:           %[[V:.*]] = tt.load %arg0, %arg2, %{{.*}} :
 // CHECK-NOT:       arith.andi
 // CHECK:           arith.select %arg1, %[[V]], %arg3
+
+// -----
+
+// COM: A vector broadcast into a tile (`x[:, None]`) is typically held whole by
+// COM: every lane, so its load is uniform and a narrower mask saves nothing. Such
+// COM: narrowed loads also crash IGC (#9408), so the mask is left as written.
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @broadcast_vector_is_left_alone(%ptr: tensor<32x!tt.ptr<f32>>, %c: tensor<32xi1>, %w: tensor<32xi1>, %s: tensor<32xf32>) -> tensor<32x1xf32> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<32xf32>
+    %v = tt.load %ptr, %w, %cst : tensor<32x!tt.ptr<f32>>
+    %m = arith.mulf %v, %s : tensor<32xf32>
+    %r = arith.select %c, %m, %cst : tensor<32xi1>, tensor<32xf32>
+    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<32xf32> -> tensor<32x1xf32>
+    tt.return %e : tensor<32x1xf32>
+  }
+}
+// CHECK-LABEL:   tt.func @broadcast_vector_is_left_alone(
+// CHECK:           %[[V:.*]] = tt.load %arg0, %arg2, %{{.*}} :
+// CHECK-NOT:       arith.andi
+// CHECK:           arith.select %arg1,
+// CHECK:           tt.expand_dims
+
+// -----
+
+// COM: Dropping a load nothing observes adds no mask arithmetic, so it still
+// COM: applies to a broadcast vector.
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @broadcast_vector_still_drops_unobserved(%ptr: tensor<32x!tt.ptr<f32>>, %c: tensor<32xi1>, %w: tensor<32xi1>, %z: tensor<32xf32>) -> tensor<32x1xf32> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<32xf32>
+    %mask = arith.andi %c, %w : tensor<32xi1>
+    %v = tt.load %ptr, %mask, %cst : tensor<32x!tt.ptr<f32>>
+    %r = arith.select %c, %z, %v : tensor<32xi1>, tensor<32xf32>
+    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<32xf32> -> tensor<32x1xf32>
+    tt.return %e : tensor<32x1xf32>
+  }
+}
+// CHECK-LABEL:   tt.func @broadcast_vector_still_drops_unobserved(
+// CHECK-NOT:       tt.load
+// CHECK:           tt.expand_dims

@@ -182,8 +182,13 @@ static void collectConjuncts(Value v, SmallVectorImpl<Value> &conjuncts,
 /// consumers to discover them.
 ///
 /// Returns false if \p v flows somewhere this walk cannot describe, or if
-/// nothing was learned; in either case \p facts must not be used.
-static bool collectUseFacts(Value v, Facts &facts) {
+/// nothing was learned; in either case \p facts must not be used. \p stopAt,
+/// if given, receives the lane-mixing operation the walk ended at, or null if
+/// it ended anywhere else.
+static bool collectUseFacts(Value v, Facts &facts,
+                            Operation **stopAt = nullptr) {
+  if (stopAt)
+    *stopAt = nullptr;
   for (unsigned step = 0; step != MaxUseChain; ++step) {
     // Nothing observes this at all. `simplify` leaves the arm it replaced
     // behind for the canonicalizer, so a chain that dead-ends is exactly a load
@@ -215,8 +220,11 @@ static bool collectUseFacts(Value v, Facts &facts) {
     // Anything that mixes lanes reads the very lanes the conditions would let
     // us drop, so it ends the walk -- for the same reason `simplify` refuses to
     // rewrite through one.
-    if (!isLaneWise(user) || user->getNumResults() != 1)
+    if (!isLaneWise(user) || user->getNumResults() != 1) {
+      if (stopAt)
+        *stopAt = user;
       return !facts.empty();
+    }
     v = user->getResult(0);
   }
   return !facts.empty();
@@ -606,7 +614,8 @@ bool Propagator::narrowMasksByUse(ModuleOp mod) {
       continue;
 
     Facts facts;
-    if (!collectUseFacts(load.getResult(), facts))
+    Operation *stopAt;
+    if (!collectUseFacts(load.getResult(), facts, &stopAt))
       continue;
 
     // The mask is already false wherever anything looks: the load contributes
@@ -647,6 +656,17 @@ bool Propagator::narrowMasksByUse(ModuleOp mod) {
     // it removes the load.
     if (auto tensorTy = dyn_cast<RankedTensorType>(load.getType());
         tensorTy && tensorTy.getRank() >= 2)
+      continue;
+
+    // A rank-1 value broadcast into a tile (`x[:, None]`) is usually laid out
+    // so that every lane holds the whole vector -- a slice of a DPAS operand
+    // layout once it feeds a `tt.dot`. Its load is then uniform: the lanes a
+    // narrower mask would skip are re-read by every other lane anyway, so
+    // there is nothing to save. And such loads, each feeding a select on a
+    // condition now also in its mask, make IGC 2.42 raise a floating-point
+    // exception in its EmitPass once eight or more of them are in a row
+    // (#9408).
+    if (isa_and_nonnull<tt::ExpandDimsOp>(stopAt))
       continue;
 
     // Otherwise AND in the conditions the mask does not already imply. A
