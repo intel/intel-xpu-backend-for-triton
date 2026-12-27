@@ -1115,3 +1115,201 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
     tt.return %out : tensor<64x64xf16, #rt>
   }
 }
+
+// -----
+
+// COM: The same two loads with the f16 tile first: the record still takes the
+// COM: tighter of each limit, here the f32 tile's maximum.
+#rt = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK: module attributes {{.*}}ttig.runtime_pitch_args = array<i64: 1, 128, 4194304, 8>
+  // CHECK-LABEL: tt.func public @launch_pitch_two_loads_f16_first
+  // CHECK: scf.if
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
+  // CHECK: } else {
+  // CHECK: tt.return
+  tt.func public @launch_pitch_two_loads_f16_first(%p: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32, %q: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<64x64xf32, #rt> {
+    %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
+    %dotc = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #rt>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %step = arith.constant dense<64> : tensor<64x64xi32, #rt>
+    %zero = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #rt>
+    %c = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>>
+    %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>> -> tensor<1x64xi32, #rt>
+    %cb = tt.broadcast %ce : tensor<1x64xi32, #rt> -> tensor<64x64xi32, #rt>
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>>
+    %re = tt.expand_dims %r {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>> -> tensor<64x1xi32, #rt>
+    %ss = tt.splat %stride : i32 -> tensor<64x1xi32, #rt>
+    %ro = arith.muli %re, %ss : tensor<64x1xi32, #rt>
+    %rb = tt.broadcast %ro : tensor<64x1xi32, #rt> -> tensor<64x64xi32, #rt>
+    %off = arith.addi %rb, %cb {tt.divisibility = dense<[16, 16]> : tensor<2xi32>} : tensor<64x64xi32, #rt>
+    %base = tt.splat %p : !tt.ptr<f32> -> tensor<64x64x!tt.ptr<f32>, #rt>
+    %ptr = tt.addptr %base, %off : tensor<64x64x!tt.ptr<f32>, #rt>, tensor<64x64xi32, #rt>
+    %c2 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #rt}>>
+    %ce2 = tt.expand_dims %c2 {axis = 0 : i32} : tensor<128xi32, #ttg.slice<{dim = 0, parent = #rt}>> -> tensor<1x128xi32, #rt>
+    %cb2 = tt.broadcast %ce2 : tensor<1x128xi32, #rt> -> tensor<64x128xi32, #rt>
+    %ss2 = tt.splat %stride : i32 -> tensor<64x1xi32, #rt>
+    %ro2 = arith.muli %re, %ss2 : tensor<64x1xi32, #rt>
+    %rb2 = tt.broadcast %ro2 : tensor<64x1xi32, #rt> -> tensor<64x128xi32, #rt>
+    %off2 = arith.addi %rb2, %cb2 {tt.divisibility = dense<[16, 16]> : tensor<2xi32>} : tensor<64x128xi32, #rt>
+    %base2 = tt.splat %q : !tt.ptr<f16> -> tensor<64x128x!tt.ptr<f16>, #rt>
+    %ptr2 = tt.addptr %base2, %off2 : tensor<64x128x!tt.ptr<f16>, #rt>, tensor<64x128xi32, #rt>
+    %dotb2 = arith.constant dense<0.000000e+00> : tensor<128x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
+    %res:2 = scf.for %i = %c0 to %n step %c1 iter_args(%a = %ptr, %acc = %zero) -> (tensor<64x64x!tt.ptr<f32>, #rt>, tensor<64x64xf32, #rt>) : i32 {
+      %w = tt.load %ptr2 : tensor<64x128x!tt.ptr<f16>, #rt>
+      %w_dot = ttg.convert_layout %w : tensor<64x128xf16, #rt> -> tensor<64x128xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>>
+      %w_acc = tt.dot %w_dot, %dotb2, %dotc : tensor<64x128xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>> * tensor<128x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>> -> tensor<64x64xf32, #rt>
+      %v = tt.load %a : tensor<64x64x!tt.ptr<f32>, #rt>
+      %v_dot = ttg.convert_layout %v : tensor<64x64xf32, #rt> -> tensor<64x64xf32, #ttg.dot_op<{opIdx = 0, parent = #rt}>>
+      %v_acc = tt.dot %v_dot, %dotb, %dotc : tensor<64x64xf32, #ttg.dot_op<{opIdx = 0, parent = #rt}>> * tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #rt}>> -> tensor<64x64xf32, #rt>
+      %na = arith.addf %acc, %v : tensor<64x64xf32, #rt>
+      %an = tt.addptr %a, %step : tensor<64x64x!tt.ptr<f32>, #rt>, tensor<64x64xi32, #rt>
+      scf.yield %an, %na : tensor<64x64x!tt.ptr<f32>, #rt>, tensor<64x64xf32, #rt>
+    }
+    tt.return %res#1 : tensor<64x64xf32, #rt>
+  }
+}
+
+// -----
+
+// COM: A `tl.multiple_of` hint on the stride argument (`tt.annotate`) keeps it
+// COM: the kernel argument: it is recorded.
+#rt = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK: module attributes {{.*}}ttig.runtime_pitch_args = array<i64: 1, 64, 8388608, 8>
+  // CHECK-LABEL: tt.func public @launch_pitch_annotated_argument
+  // CHECK: scf.if
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
+  // CHECK: } else {
+  // CHECK: tt.return
+  tt.func public @launch_pitch_annotated_argument(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32) -> tensor<64x64xf16, #rt> {
+    %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
+    %dotc = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #rt>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %step = arith.constant dense<64> : tensor<64x64xi32, #rt>
+    %zero = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #rt>
+    %c = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>>
+    %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>> -> tensor<1x64xi32, #rt>
+    %cb = tt.broadcast %ce : tensor<1x64xi32, #rt> -> tensor<64x64xi32, #rt>
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>>
+    %re = tt.expand_dims %r {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>> -> tensor<64x1xi32, #rt>
+    %sa = tt.annotate %stride {tt.divisibility = 16 : i32} : i32
+    %ss = tt.splat %sa : i32 -> tensor<64x1xi32, #rt>
+    %ro = arith.muli %re, %ss : tensor<64x1xi32, #rt>
+    %rb = tt.broadcast %ro : tensor<64x1xi32, #rt> -> tensor<64x64xi32, #rt>
+    %off = arith.addi %rb, %cb {tt.divisibility = dense<[16, 16]> : tensor<2xi32>} : tensor<64x64xi32, #rt>
+    %base = tt.splat %p : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #rt>
+    %ptr = tt.addptr %base, %off : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+    %res:2 = scf.for %i = %c0 to %n step %c1 iter_args(%a = %ptr, %acc = %zero) -> (tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xf16, #rt>) : i32 {
+      %v = tt.load %a : tensor<64x64x!tt.ptr<f16>, #rt>
+      %v_dot = ttg.convert_layout %v : tensor<64x64xf16, #rt> -> tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>>
+      %v_acc = tt.dot %v_dot, %dotb, %dotc : tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>> * tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>> -> tensor<64x64xf32, #rt>
+      %na = arith.addf %acc, %v : tensor<64x64xf16, #rt>
+      %an = tt.addptr %a, %step : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+      scf.yield %an, %na : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xf16, #rt>
+    }
+    tt.return %res#1 : tensor<64x64xf16, #rt>
+  }
+}
+
+// -----
+
+// COM: The stated facts on the argument prove the pitch through the hint too.
+#rt = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-NOT: ttig.runtime_pitch_args
+  // CHECK-LABEL: tt.func public @launch_pitch_annotated_argument_stated
+  // CHECK-NOT: scf.if
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
+  // CHECK-NOT: scf.if
+  // CHECK: tt.return
+  tt.func public @launch_pitch_annotated_argument_stated(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 64 : i32, ttig.launch_max = 8388608 : i32, ttig.launch_multiple_of = 8 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
+    %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
+    %dotc = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #rt>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %step = arith.constant dense<64> : tensor<64x64xi32, #rt>
+    %zero = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #rt>
+    %c = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>>
+    %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>> -> tensor<1x64xi32, #rt>
+    %cb = tt.broadcast %ce : tensor<1x64xi32, #rt> -> tensor<64x64xi32, #rt>
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>>
+    %re = tt.expand_dims %r {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>> -> tensor<64x1xi32, #rt>
+    %sa = tt.annotate %stride {tt.divisibility = 16 : i32} : i32
+    %ss = tt.splat %sa : i32 -> tensor<64x1xi32, #rt>
+    %ro = arith.muli %re, %ss : tensor<64x1xi32, #rt>
+    %rb = tt.broadcast %ro : tensor<64x1xi32, #rt> -> tensor<64x64xi32, #rt>
+    %off = arith.addi %rb, %cb {tt.divisibility = dense<[16, 16]> : tensor<2xi32>} : tensor<64x64xi32, #rt>
+    %base = tt.splat %p : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #rt>
+    %ptr = tt.addptr %base, %off : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+    %res:2 = scf.for %i = %c0 to %n step %c1 iter_args(%a = %ptr, %acc = %zero) -> (tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xf16, #rt>) : i32 {
+      %v = tt.load %a : tensor<64x64x!tt.ptr<f16>, #rt>
+      %v_dot = ttg.convert_layout %v : tensor<64x64xf16, #rt> -> tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>>
+      %v_acc = tt.dot %v_dot, %dotb, %dotc : tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>> * tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>> -> tensor<64x64xf32, #rt>
+      %na = arith.addf %acc, %v : tensor<64x64xf16, #rt>
+      %an = tt.addptr %a, %step : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+      scf.yield %an, %na : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xf16, #rt>
+    }
+    tt.return %res#1 : tensor<64x64xf16, #rt>
+  }
+}
+
+// -----
+
+// COM: A nest that stores, with X's stride a kernel argument and Y's loaded in
+// COM: the outer loop: Y's pitch can't be checked ahead of the nest, and its
+// COM: loop is inside the versioned nest, so Y keeps no block IO and has no
+// COM: check. The nest checks only X's pitch, a kernel argument: it is
+// COM: recorded.
+#rt = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK: module attributes {{.*}}ttig.runtime_pitch_args = array<i64: 1, 64, 8388608, 8>
+  // CHECK-LABEL: tt.func public @launch_pitch_storing_nest
+  tt.func public @launch_pitch_storing_nest(%px: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %sx: i32, %py: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %strides: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %out: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32, %k: i32) {
+    %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c16 = arith.constant 16 : i32
+    %zero = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #rt>
+    %step = arith.constant dense<64> : tensor<64x64xi32, #rt>
+    %c = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>>
+    %ce = tt.expand_dims %c {axis = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 0, parent = #rt}>> -> tensor<1x64xi32, #rt>
+    %cb = tt.broadcast %ce : tensor<1x64xi32, #rt> -> tensor<64x64xi32, #rt>
+    %r = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>>
+    %re = tt.expand_dims %r {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #rt}>> -> tensor<64x1xi32, #rt>
+    %sxs = tt.splat %sx : i32 -> tensor<64x1xi32, #rt>
+    %rox = arith.muli %re, %sxs : tensor<64x1xi32, #rt>
+    %rbx = tt.broadcast %rox : tensor<64x1xi32, #rt> -> tensor<64x64xi32, #rt>
+    %offx = arith.addi %rbx, %cb {tt.divisibility = dense<[16, 16]> : tensor<2xi32>} : tensor<64x64xi32, #rt>
+    %basex = tt.splat %px : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #rt>
+    %ptrx = tt.addptr %basex, %offx : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+    %basey = tt.splat %py : !tt.ptr<f16> -> tensor<64x64x!tt.ptr<f16>, #rt>
+    %obase = tt.splat %out : !tt.ptr<f32> -> tensor<64x64x!tt.ptr<f32>, #rt>
+    %optr = tt.addptr %obase, %offx : tensor<64x64x!tt.ptr<f32>, #rt>, tensor<64x64xi32, #rt>
+    scf.for %t = %c0 to %n step %c1 : i32 {
+      %sp = tt.addptr %strides, %t : !tt.ptr<i32>, i32
+      %ld = tt.load %sp : !tt.ptr<i32>
+      %sy = arith.muli %ld, %c16 : i32
+      %sys = tt.splat %sy : i32 -> tensor<64x1xi32, #rt>
+      %roy = arith.muli %re, %sys : tensor<64x1xi32, #rt>
+      %rby = tt.broadcast %roy : tensor<64x1xi32, #rt> -> tensor<64x64xi32, #rt>
+      %offy = arith.addi %rby, %cb : tensor<64x64xi32, #rt>
+      %ptry = tt.addptr %basey, %offy : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+      %res:3 = scf.for %i = %c0 to %k step %c1 iter_args(%qx = %ptrx, %qy = %ptry, %acc = %zero) -> (tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xf32, #rt>) : i32 {
+        %vx = tt.load %qx : tensor<64x64x!tt.ptr<f16>, #rt>
+        %vy = tt.load %qy : tensor<64x64x!tt.ptr<f16>, #rt>
+        %vx_dot = ttg.convert_layout %vx : tensor<64x64xf16, #rt> -> tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>>
+        %vy_dot = ttg.convert_layout %vy : tensor<64x64xf16, #rt> -> tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>>
+        %dx = tt.dot %vx_dot, %dotb, %acc : tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>> * tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>> -> tensor<64x64xf32, #rt>
+        %dy = tt.dot %vy_dot, %dotb, %dx : tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #rt}>> * tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>> -> tensor<64x64xf32, #rt>
+        %nx = tt.addptr %qx, %step : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+        %ny = tt.addptr %qy, %step : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xi32, #rt>
+        scf.yield %nx, %ny, %dy : tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64x!tt.ptr<f16>, #rt>, tensor<64x64xf32, #rt>
+      }
+      tt.store %optr, %res#2 : tensor<64x64x!tt.ptr<f32>, #rt>
+    }
+    tt.return
+  }
+}

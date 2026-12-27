@@ -858,9 +858,7 @@ class _PitchVariant:
 
     def select(self, args):
         for arg_path, _, lo, hi, multiple in self.checks:
-            value = args[arg_path[0]]
-            for j in arg_path[1:]:
-                value = value[j]
+            value = get_iterable_path(args, arg_path)
             if not isinstance(value, int) or not lo <= value <= hi or value % multiple:
                 self._last.variant = None
                 return None

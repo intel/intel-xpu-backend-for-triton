@@ -907,7 +907,7 @@ private:
                          return getKernelArgument(std::get<0>(entry.first)) !=
                                 nullptr;
                        }))
-        for (const auto &entry : llvm::make_filter_range(checks, isChecked))
+        for (const auto &entry : checks)
           recordRuntimePitchArgument(
               std::get<0>(entry.first), std::get<1>(entry.first),
               std::get<2>(entry.first), ttgi::get2DBlockIOPitchAlignment(root));
@@ -1187,17 +1187,19 @@ private:
     int64_t minPitch = std::max(ttgi::kMinBlockPitchBytes, rowBytes);
     int64_t elem = elemBytes;
     int64_t alignment = pitchAlignment;
-    return {(minPitch + elem - 1) / elem, ttgi::kMaxBlockPitchBytes / elem,
+    int64_t min = llvm::divideCeil(minPitch, elem);
+    return {min, ttgi::kMaxBlockPitchBytes / elem,
             alignment / std::gcd(alignment, elem)};
   }
 
   /// The kernel argument \p stride is, looking through casts that keep the
   /// value of a stride within the limits above (extensions, and an
-  /// `index_cast` that does not narrow); null if it is anything else, an
+  /// `index_cast` that does not narrow) and through `tt.annotate` (a hint such
+  /// as `tl.multiple_of` on the argument); null if it is anything else, an
   /// argument of another function, or one narrower than 32 bits.
   static BlockArgument getKernelArgument(Value stride) {
     while (Operation *def = stride.getDefiningOp()) {
-      if (!tt::intel::isWideningCast(def))
+      if (!isa<tt::AnnotateOp>(def) && !tt::intel::isWideningCast(def))
         return nullptr;
       stride = def->getOperand(0);
     }

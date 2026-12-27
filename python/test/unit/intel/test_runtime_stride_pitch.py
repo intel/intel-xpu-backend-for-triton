@@ -655,15 +655,19 @@ def test_valid_pitch_variant_argument_layout(signature, recorded, expected, arg_
     (260, False),  # In range, not a multiple of 8.
     (24, False),  # Under the minimum.
     ((1 << 23) + 8, False),  # Over the maximum.
-    (32, True),
-    (1 << 23, True),
+    (32, True),  # The minimum.
+    (1 << 23, True),  # The maximum.
+    (264.0, False),  # A float passed for the integer argument: the variant's facts are about an integer.
 ])
-def test_valid_pitch_variant_select(stride, takes_variant):
-    """A launch takes the variant only when its stride meets the recorded minimum, maximum and multiple."""
+@pytest.mark.parametrize("nested", [False, True])
+def test_valid_pitch_variant_select(stride, takes_variant, nested):
+    """A launch takes the variant only when its stride meets the recorded minimum, maximum and multiple, also for
+    a stride inside a tuple argument."""
     driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
-    pitch_variant = driver._PitchVariant(src=None, metadata=None, checks=[((1, ), (1, ), 32, 1 << 23, 8)])
+    path, args = ((1, 1), ("ptr", (0, stride))) if nested else ((1, ), ("ptr", stride))
+    pitch_variant = driver._PitchVariant(src=None, metadata=None, checks=[(path, path, 32, 1 << 23, 8)])
     pitch_variant.variant = variant = object()  # Stands for the compiled variant: select does not compile it again.
-    assert (pitch_variant.select(("ptr", stride)) is variant) == takes_variant
+    assert (pitch_variant.select(args) is variant) == takes_variant
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
