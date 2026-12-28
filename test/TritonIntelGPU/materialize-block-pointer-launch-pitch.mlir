@@ -1267,6 +1267,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
   // CHECK: module attributes {{.*}}ttig.runtime_pitch_args = array<i64: 1, 64, 8388608, 8>
   // CHECK-LABEL: tt.func public @launch_pitch_storing_nest
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
+  // CHECK-NEXT: tt.load %{{.*}} : tensor
   tt.func public @launch_pitch_storing_nest(%px: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %sx: i32, %py: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %strides: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %out: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32, %k: i32) {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
     %c0 = arith.constant 0 : i32

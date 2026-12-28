@@ -7,6 +7,7 @@ the right result.
 """
 
 import importlib
+import threading
 import warnings
 
 import pytest
@@ -647,6 +648,32 @@ def test_valid_pitch_variant_argument_layout(signature, recorded, expected, arg_
     src = SimpleNamespace(fn=SimpleNamespace(arg_names=arg_names), ext="ttir", signature=signature, constants={},
                           attrs={})
     assert driver._PitchVariant.find(src, SimpleNamespace(runtime_pitch_args=recorded, pitch_variant=True)) == expected
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_reentrant_launch(device, fresh_knobs):
+    """A compile hook that launches the same kernel with a valid stride while the variant compiles (under the
+    variant's lock) runs the variant too, instead of deadlocking."""
+    gemm = triton.jit(_gemm.fn)
+    inner = []
+
+    def listener(src, **kwargs):
+        if getattr(src, "_intel_pitch_variant", False) and not inner:
+            inner.append(None)
+            inner[0] = launched_kernel(_run_gemm(gemm, "padded", device))
+
+    fresh_knobs.compilation.listener = listener
+    outer = []
+    # In a thread, so that a deadlock fails the test instead of hanging it.
+    thread = threading.Thread(target=lambda: outer.append(launched_kernel(_run_gemm(gemm, "valid", device))),
+                              daemon=True)
+    thread.start()
+    thread.join(timeout=600)
+    assert not thread.is_alive(), "the launch from the compile hook deadlocked"
+    assert inner and inner[0] is not None and "scf.if" not in inner[0].asm["ttgir"]
+    assert outer and "scf.if" not in outer[0].asm["ttgir"]
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")

@@ -823,7 +823,9 @@ class _PitchVariant:
     def __init__(self, src, metadata, checks):
         self.src, self.metadata, self.checks = src, metadata, checks
         self.variant = _MISSING
-        self.lock = threading.Lock()
+        # Reentrant, as for `_HostDescriptorVariants`: the variant is compiled and loaded under it, and a compile
+        # or load hook may launch the same kernel.
+        self.lock = threading.RLock()
         self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
 
     @staticmethod
