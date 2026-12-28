@@ -182,13 +182,8 @@ static void collectConjuncts(Value v, SmallVectorImpl<Value> &conjuncts,
 /// consumers to discover them.
 ///
 /// Returns false if \p v flows somewhere this walk cannot describe, or if
-/// nothing was learned; in either case \p facts must not be used. \p stopAt,
-/// if given, receives the lane-mixing operation the walk ended at, or null if
-/// it ended anywhere else.
-static bool collectUseFacts(Value v, Facts &facts,
-                            Operation **stopAt = nullptr) {
-  if (stopAt)
-    *stopAt = nullptr;
+/// nothing was learned; in either case \p facts must not be used.
+static bool collectUseFacts(Value v, Facts &facts) {
   for (unsigned step = 0; step != MaxUseChain; ++step) {
     // Nothing observes this at all. `simplify` leaves the arm it replaced
     // behind for the canonicalizer, so a chain that dead-ends is exactly a load
@@ -220,14 +215,35 @@ static bool collectUseFacts(Value v, Facts &facts,
     // Anything that mixes lanes reads the very lanes the conditions would let
     // us drop, so it ends the walk -- for the same reason `simplify` refuses to
     // rewrite through one.
-    if (!isLaneWise(user) || user->getNumResults() != 1) {
-      if (stopAt)
-        *stopAt = user;
+    if (!isLaneWise(user) || user->getNumResults() != 1)
       return !facts.empty();
-    }
     v = user->getResult(0);
   }
   return !facts.empty();
+}
+
+/// Returns true if \p v, followed through every use and the lane-wise ops and
+/// selects after it, reaches an op that broadcasts a rank-1 value into a tile:
+/// `tt.expand_dims`, or a `tt.reshape` that only adds a unit dimension. Unlike
+/// `collectUseFacts` this looks at every use, so a second consumer of the value
+/// cannot hide the broadcast.
+static bool feedsBroadcast(Value v) {
+  SmallVector<Value> worklist{v};
+  DenseSet<Value> seen{v};
+  while (!worklist.empty() && seen.size() <= 4 * MaxUseChain) {
+    Value cur = worklist.pop_back_val();
+    for (Operation *user : cur.getUsers()) {
+      if (isa<tt::ExpandDimsOp>(user))
+        return true;
+      if (auto reshape = dyn_cast<tt::ReshapeOp>(user);
+          reshape && reshape.getExpandDimsAxis())
+        return true;
+      if ((isa<arith::SelectOp>(user) || isLaneWise(user)) &&
+          user->getNumResults() == 1 && seen.insert(user->getResult(0)).second)
+        worklist.push_back(user->getResult(0));
+    }
+  }
+  return false;
 }
 
 /// Returns true if every lane on which a mask with conjuncts \p maskConjuncts
@@ -614,8 +630,7 @@ bool Propagator::narrowMasksByUse(ModuleOp mod) {
       continue;
 
     Facts facts;
-    Operation *stopAt;
-    if (!collectUseFacts(load.getResult(), facts, &stopAt))
+    if (!collectUseFacts(load.getResult(), facts))
       continue;
 
     // The mask is already false wherever anything looks: the load contributes
@@ -658,15 +673,14 @@ bool Propagator::narrowMasksByUse(ModuleOp mod) {
         tensorTy && tensorTy.getRank() >= 2)
       continue;
 
-    // A rank-1 value broadcast into a tile (`x[:, None]`) is usually laid out
-    // so that every lane holds the whole vector -- a slice of a DPAS operand
-    // layout once it feeds a `tt.dot`. Its load is then uniform: the lanes a
-    // narrower mask would skip are re-read by every other lane anyway, so
-    // there is nothing to save. And such loads, each feeding a select on a
-    // condition now also in its mask, make IGC 2.42 raise a floating-point
-    // exception in its EmitPass once eight or more of them are in a row
-    // (#9408).
-    if (isa_and_nonnull<tt::ExpandDimsOp>(stopAt))
+    // FIXME: workaround for an IGC crash (#8788, #9408), seen with IGC 2.42,
+    // 2.43 and 2.45. In SGLang's Mamba2 `_chunk_state_fwd_kernel`, narrowing a
+    // vector that is then broadcast into a DPAS operand (`x[:, None]`) gives a
+    // run of predicated loads, each feeding a select on a condition that is
+    // also in its mask, and IGC raises a floating-point exception in EmitPass.
+    // Each lane holds the whole vector there, so the narrowed mask saves little
+    // even when it works. Drop this check once CI has an IGC that compiles it.
+    if (feedsBroadcast(load.getResult()))
       continue;
 
     // Otherwise AND in the conditions the mask does not already imply. A

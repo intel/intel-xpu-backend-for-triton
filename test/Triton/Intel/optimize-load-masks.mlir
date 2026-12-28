@@ -553,9 +553,8 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 
 // -----
 
-// COM: A vector broadcast into a tile (`x[:, None]`) is typically held whole by
-// COM: every lane, so its load is uniform and a narrower mask saves nothing. Such
-// COM: narrowed loads also crash IGC (#9408), so the mask is left as written.
+// COM: Workaround for an IGC crash (#8788, #9408): a vector broadcast into a
+// COM: tile (`x[:, None]`) keeps its mask as written.
 module attributes {"ttg.num-warps" = 4 : i32} {
   tt.func @broadcast_vector_is_left_alone(%ptr: tensor<32x!tt.ptr<f32>>, %c: tensor<32xi1>, %w: tensor<32xi1>, %s: tensor<32xf32>) -> tensor<32x1xf32> {
     %cst = arith.constant dense<0.000000e+00> : tensor<32xf32>
@@ -574,18 +573,62 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 
 // -----
 
+// COM: A second use of the selected vector must not hide the broadcast: the
+// COM: use-fact walk stops at the multi-use value, the broadcast check does not.
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @broadcast_with_second_use_is_left_alone(%ptr: tensor<32x!tt.ptr<f32>>, %c: tensor<32xi1>, %w: tensor<32xi1>, %s: tensor<32xf32>) -> (tensor<32x1xf32>, f32) {
+    %cst = arith.constant dense<0.000000e+00> : tensor<32xf32>
+    %v = tt.load %ptr, %w, %cst : tensor<32x!tt.ptr<f32>>
+    %m = arith.mulf %v, %s : tensor<32xf32>
+    %r = arith.select %c, %m, %cst : tensor<32xi1>, tensor<32xf32>
+    %e = tt.expand_dims %r {axis = 1 : i32} : tensor<32xf32> -> tensor<32x1xf32>
+    %sum = "tt.reduce"(%r) <{axis = 0 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %add = arith.addf %a, %b : f32
+      tt.reduce.return %add : f32
+    }) : (tensor<32xf32>) -> f32
+    tt.return %e, %sum : tensor<32x1xf32>, f32
+  }
+}
+// CHECK-LABEL:   tt.func @broadcast_with_second_use_is_left_alone(
+// CHECK:           tt.load %arg0, %arg2, %{{.*}} :
+// CHECK-NOT:       arith.andi
+// CHECK:           tt.expand_dims
+
+// -----
+
+// COM: A reshape that only adds a unit dimension is the same broadcast.
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @broadcast_by_reshape_is_left_alone(%ptr: tensor<32x!tt.ptr<f32>>, %c: tensor<32xi1>, %w: tensor<32xi1>, %s: tensor<32xf32>) -> tensor<32x1xf32> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<32xf32>
+    %v = tt.load %ptr, %w, %cst : tensor<32x!tt.ptr<f32>>
+    %m = arith.mulf %v, %s : tensor<32xf32>
+    %r = arith.select %c, %m, %cst : tensor<32xi1>, tensor<32xf32>
+    %e = tt.reshape %r : tensor<32xf32> -> tensor<32x1xf32>
+    tt.return %e : tensor<32x1xf32>
+  }
+}
+// CHECK-LABEL:   tt.func @broadcast_by_reshape_is_left_alone(
+// CHECK:           tt.load %arg0, %arg2, %{{.*}} :
+// CHECK-NOT:       arith.andi
+// CHECK:           tt.reshape
+
+// -----
+
 // COM: Dropping a load nothing observes adds no mask arithmetic, so it still
-// COM: applies to a broadcast vector.
+// COM: applies to a broadcast vector. Without an `other` the reuse phase leaves
+// COM: the load alone, so this reaches the drop; the dead load is left for the
+// COM: canonicalizer.
 module attributes {"ttg.num-warps" = 4 : i32} {
   tt.func @broadcast_vector_still_drops_unobserved(%ptr: tensor<32x!tt.ptr<f32>>, %c: tensor<32xi1>, %w: tensor<32xi1>, %z: tensor<32xf32>) -> tensor<32x1xf32> {
-    %cst = arith.constant dense<0.000000e+00> : tensor<32xf32>
     %mask = arith.andi %c, %w : tensor<32xi1>
-    %v = tt.load %ptr, %mask, %cst : tensor<32x!tt.ptr<f32>>
+    %v = tt.load %ptr, %mask : tensor<32x!tt.ptr<f32>>
     %r = arith.select %c, %z, %v : tensor<32xi1>, tensor<32xf32>
     %e = tt.expand_dims %r {axis = 1 : i32} : tensor<32xf32> -> tensor<32x1xf32>
     tt.return %e : tensor<32x1xf32>
   }
 }
 // CHECK-LABEL:   tt.func @broadcast_vector_still_drops_unobserved(
-// CHECK-NOT:       tt.load
+// CHECK:           %[[Z:.*]] = arith.constant dense<0.000000e+00>
+// CHECK:           arith.select %arg1, %arg3, %[[Z]]
 // CHECK:           tt.expand_dims
