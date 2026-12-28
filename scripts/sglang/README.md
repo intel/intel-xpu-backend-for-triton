@@ -38,6 +38,16 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   `test_extend_attention_xpu_paged_fallback`, and in the dense backend tests
   `test_xpu_extend_reads_the_paged_pool` and
   `test_xpu_extend_without_saved_kv_keeps_today_path`.
+  The patch also changes SGLang's default `--page-size` on XPU from 1 to 64 when
+  the prefill attention backend is Triton, because the kernel cannot run at 1
+  (#9403). An explicit `--page-size` wins. The default stays 1, with a warning,
+  for settings that do not work with 64: a `--chunked-prefill-size` that is not a
+  multiple of 64, NGRAM speculative decoding with
+  `--speculative-ngram-max-bfs-breadth` above 1 (its default is 10), and the Mamba
+  radix cache in `no_buffer` mode or with a `--mamba-track-interval` that is not a
+  multiple of 64. The prefix cache reuses whole pages, so with 64 up to 63
+  matching tokens per request are computed again. `test_xpu_triton_page_size.py`
+  checks these rules.
 - `sglang-xpu-extend-attention-max.patch` - applied after it: settings of that
   kernel for GPUs before Xe2 (Data Center GPU Max, #8803). It runs 256-row
   programs from 256 new tokens (and 1536 tokens in all with head dim 128) per
@@ -59,7 +69,7 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 
 | Flag | Test files, relative to `sglang/test/` |
 |---|---|
-| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py`, `registered/kernels/ops/attention/test_compute_position.py` |
+| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py`, `registered/kernels/ops/attention/test_compute_position.py`, `registered/unit/server_args/test_xpu_triton_page_size.py` |
 | `--sglang-quant` | `registered/kernels/ops/quantization/test_fp8_kernel.py`, `test_awq_dequant.py`, `registered/kernels/ops/gemm/test_triton_scaled_mm.py` |
 | `--sglang-moe` | `registered/moe/test_fused_moe.py`, `registered/kernels/ops/lora/test_fused_moe_lora_kernel.py` |
 | `--sglang-mamba` | `registered/layers/mamba/test_causal_conv1d.py`, `test_mamba_ssm.py`, `test_mamba_ssm_ssd.py` |
@@ -291,7 +301,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 47 passed, 3 skipped upstream | 318s |
+| `--sglang-attention` | 52 passed, 3 skipped upstream | 318s |
 | `--sglang-quant` | 4 passed, 173 subtests | 59s |
 | `--sglang-moe` | 10 passed, 408 subtests | 150s |
 | `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |

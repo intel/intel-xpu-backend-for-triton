@@ -437,6 +437,55 @@ index f45511a..759d008 100644
  @triton.jit
  def _fwd_kernel_unified(
      Q,
+diff --git a/python/sglang/srt/arg_groups/overrides.py b/python/sglang/srt/arg_groups/overrides.py
+index 617c59d..74efcbe 100644
+--- a/python/sglang/srt/arg_groups/overrides.py
++++ b/python/sglang/srt/arg_groups/overrides.py
+@@ -1741,6 +1741,35 @@ def _deterministic_aiter_prefill_page_size(view: Any) -> dict:
+     return {}
+ 
+ 
++def _xpu_default_page_size(view: Any) -> int:
++    """64 with Triton prefill attention, which then reads the KV pool with 2D block IO
++    (_fwd_kernel_xpu_paged), unless another setting only works with page size 1."""
++    page_size = 64
++    if attention_backends_of(view)[0] != "triton":
++        return 1
++    chunk = view.chunked_prefill_size
++    if chunk is not None and chunk > 0 and chunk % page_size != 0:
++        reason = f"--chunked-prefill-size {chunk} is not a multiple of {page_size}"
++    elif (
++        view.speculative_algorithm == "NGRAM"
++        and view.speculative_ngram_max_bfs_breadth > 1
++    ):
++        reason = "--speculative-ngram-max-bfs-breadth is above 1"
++    elif view.uses_mamba_radix_cache and (
++        view.mamba_radix_cache_strategy == "no_buffer"
++        or view.mamba_track_interval % page_size != 0
++    ):
++        reason = "of the Mamba radix cache settings"
++    else:
++        logger.info("Setting page_size=%d as default for Triton on XPU.", page_size)
++        return page_size
++    logger.warning(
++        "Keeping page_size=1 because %s. Prefill with a long cached prefix is slower.",
++        reason,
++    )
++    return 1
++
++
+ @register_post_process
+ def _page_size_default(view: Any) -> dict:
+     if view.page_size is not None:
+@@ -1762,6 +1791,8 @@ def _page_size_default(view: Any) -> dict:
+             "SGLANG_AITER_KV_CACHE_LAYOUT=vectorized_5d."
+         )
+         return {"page_size": 64}
++    if get_platform().is_xpu:
++        return {"page_size": _xpu_default_page_size(view)}
+     if not get_platform().is_musa:
+         return {"page_size": 1}
+     return {"page_size": 64}
 diff --git a/python/sglang/srt/environ.py b/python/sglang/srt/environ.py
 index fdcb32d..f154fd4 100644
 --- a/python/sglang/srt/environ.py
@@ -1009,3 +1058,110 @@ index 3187472..3323bd3 100644
  
  if __name__ == "__main__":
      unittest.main()
+diff --git a/test/registered/unit/server_args/test_xpu_triton_page_size.py b/test/registered/unit/server_args/test_xpu_triton_page_size.py
+new file mode 100644
+index 0000000..75093e0
+--- /dev/null
++++ b/test/registered/unit/server_args/test_xpu_triton_page_size.py
+@@ -0,0 +1,101 @@
++import unittest
++from types import SimpleNamespace
++
++from sglang.srt.arg_groups.model_override_base import ResolvedView
++from sglang.srt.arg_groups.overrides import _page_size_default
++from sglang.srt.runtime_context import override_platform
++from sglang.test.ci.ci_register import register_cpu_ci
++from sglang.test.test_utils import CustomTestCase
++
++register_cpu_ci(est_time=5, suite="base-a-test-cpu")
++
++XPU = dict(is_xpu=True, is_cuda=False, is_hip=False, is_musa=False)
++
++
++class TestXpuTritonPageSize(CustomTestCase):
++    def _page(self, platform=XPU, **fields):
++        defaults = dict(
++            attention_backend="triton",
++            prefill_attention_backend=None,
++            decode_attention_backend=None,
++            page_size=None,
++            chunked_prefill_size=2048,
++            speculative_algorithm=None,
++            speculative_ngram_max_bfs_breadth=10,
++            uses_mamba_radix_cache=False,
++            mamba_radix_cache_strategy="auto",
++            mamba_track_interval=256,
++        )
++        defaults.update(fields)
++        with override_platform(**platform):
++            return _page_size_default(ResolvedView(SimpleNamespace(**defaults)))
++
++    def _check(self, expected, cases, **kwargs):
++        for fields in cases:
++            with self.subTest(**fields):
++                self.assertEqual(self._page(**kwargs, **fields), expected)
++
++    def test_triton_gets_64(self):
++        self._check(
++            {"page_size": 64},
++            (
++                {},
++                {"chunked_prefill_size": -1},
++                {"chunked_prefill_size": None},
++                {
++                    "attention_backend": "torch_native",
++                    "prefill_attention_backend": "triton",
++                },
++                {"speculative_algorithm": "EAGLE"},
++                {
++                    "speculative_algorithm": "NGRAM",
++                    "speculative_ngram_max_bfs_breadth": 1,
++                },
++                {
++                    "uses_mamba_radix_cache": True,
++                    "mamba_radix_cache_strategy": "extra_buffer",
++                },
++                # Mamba settings do not matter without its radix cache.
++                {"mamba_radix_cache_strategy": "no_buffer", "mamba_track_interval": 1},
++            ),
++        )
++
++    def test_settings_that_need_page_size_one(self):
++        self._check(
++            {"page_size": 1},
++            (
++                {"chunked_prefill_size": 1000},
++                {"chunked_prefill_size": 32},
++                {"speculative_algorithm": "NGRAM"},
++                {
++                    "uses_mamba_radix_cache": True,
++                    "mamba_radix_cache_strategy": "no_buffer",
++                },
++                {
++                    "uses_mamba_radix_cache": True,
++                    "mamba_radix_cache_strategy": "extra_buffer",
++                    "mamba_track_interval": 100,
++                },
++            ),
++        )
++
++    def test_other_prefill_backends_keep_one(self):
++        self._check(
++            {"page_size": 1},
++            (
++                {"attention_backend": "torch_native"},
++                {"prefill_attention_backend": "torch_native"},
++            ),
++        )
++
++    def test_explicit_page_size_kept(self):
++        self._check({}, ({"page_size": 1}, {"page_size": 16}, {"page_size": 128}))
++
++    def test_other_platforms_unchanged(self):
++        off = dict(XPU, is_xpu=False)
++        self._check({"page_size": 1}, ({},), platform=dict(off, is_cuda=True))
++        self._check({"page_size": 64}, ({},), platform=dict(off, is_musa=True))
++
++
++if __name__ == "__main__":
++    unittest.main()
