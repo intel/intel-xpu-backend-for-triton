@@ -240,13 +240,16 @@ def test_target_probe_memo_key_separates_native_arch_device_driver(monkeypatch):
         assert len(calls) == len(TARGET_PROBES), (native, device_arch, device_id, driver_version)
 
 
-def _stub_disagreeing_probes(monkeypatch, ocloc_only=None):
-    """Every target probe but `ocloc_only` passes on the JIT and fails on `ocloc`; each records (probe, native)."""
+BF8_DPAS = "has_subgroup_matrix_multiply_accumulate_bfloat8"
+
+
+def _stub_disagreeing_probes(monkeypatch):
+    """Only `ocloc` accepts BF8 DPAS, and only the JIT the other target probes; each call records (probe, native)."""
     calls = []
 
     def probe(native, *args, name):
         calls.append((name, native))
-        return native if name == ocloc_only else not native
+        return native if name == TARGET_PROBES[BF8_DPAS] else not native
 
     for name in (*TARGET_PROBES.values(), "accepts_256b_prefetch"):
         monkeypatch.setattr(spirv_probes, name, functools.partial(probe, name=name))
@@ -257,53 +260,45 @@ def _stub_disagreeing_probes(monkeypatch, ocloc_only=None):
     return calls
 
 
-def _on_attributes(backend, options):
+def _annotated(backend, options):
+    """The `PROBED_KEYS` whose module attribute `annotate_module` turns on."""
     module_opts = SimpleNamespace()
     compiler.XPUBackend.annotate_module(module_opts, backend.properties, options)
-    return [attr for attr in PROBED_ATTRS if getattr(module_opts, attr)]
+    return [key for key, attr in zip(PROBED_KEYS, PROBED_ATTRS) if getattr(module_opts, attr)]
 
 
-@pytest.mark.parametrize("prefetch_reported", [False, True])
-def test_native_code_kernel_takes_the_ocloc_verdicts(monkeypatch, prefetch_reported):
+@pytest.mark.parametrize("reported", [("has_f8_conversions", ), ("has_f4_conversions", "has_256b_prefetch")])
+def test_native_code_kernel_takes_the_ocloc_verdicts(monkeypatch, reported):
     # With the AOT knobs off, `parse_target` asks the JIT, but `ocloc` builds a `generate_native_code` kernel (#9168).
-    # Only `ocloc` accepts BF8 DPAS.
-    bf8 = "support_subgroup_matrix_multiply_accumulate_bf8"
-    calls = _stub_disagreeing_probes(monkeypatch, ocloc_only="accepts_bf8_dpas")
-    reported = {"has_f8_conversions": True, **({"has_256b_prefetch": True} if prefetch_reported else {})}
-    backend = compiler.XPUBackend(_make_target(SHAPE_CHECKED, device_id=1, **reported))
+    calls = _stub_disagreeing_probes(monkeypatch)
+    backend = compiler.XPUBackend(_make_target(SHAPE_CHECKED, device_id=1, **dict.fromkeys(reported, True)))
     calls.clear()
-    assert _on_attributes(backend, backend.parse_options({})) == [attr for attr in PROBED_ATTRS if attr != bf8]
+    assert _annotated(backend, backend.parse_options({})) == [key for key in PROBED_KEYS if key != BF8_DPAS]
     assert calls == []
     # The target's values win, and an unreported 256B prefetch is off, as with the knobs on. Memoized: the second
     # kernel probes nothing.
-    native = [bf8, "support_f8_conversion", *(["support_256b_prefetch"] if prefetch_reported else [])]
     for _ in range(2):
-        assert _on_attributes(backend, backend.parse_options({"generate_native_code": True})) == native
-    assert sorted(calls) == sorted((name, True) for name in TARGET_PROBES.values() if name != "accepts_f8_conversions")
+        native = _annotated(backend, backend.parse_options({"generate_native_code": True}))
+        assert native == [key for key in PROBED_KEYS if key in (BF8_DPAS, *reported)]
+    assert sorted(calls) == sorted((name, True) for key, name in TARGET_PROBES.items() if key not in reported)
 
 
 def test_native_code_kernel_probes_nothing_on_lts(monkeypatch):
-    calls = _stub_disagreeing_probes(monkeypatch, ocloc_only="accepts_bf8_dpas")
+    calls = _stub_disagreeing_probes(monkeypatch)
     backend = compiler.XPUBackend(_make_target(LTS, device_id=1))
-    assert _on_attributes(backend, backend.parse_options({"generate_native_code": True})) == []
+    assert _annotated(backend, backend.parse_options({"generate_native_code": True})) == []
     assert calls == []
 
 
-def test_native_code_kernel_reuses_the_knob_probes(monkeypatch):
-    monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")
+@pytest.mark.parametrize("knob", ["TRITON_XPU_GEN_NATIVE_CODE", "TRITON_INTEL_ENABLE_IGC_SHADER_DUMP"])
+def test_knob_kernel_keeps_the_backend_properties(monkeypatch, knob):
+    monkeypatch.setenv(knob, "1")
     calls = _stub_disagreeing_probes(monkeypatch)
     backend = compiler.XPUBackend(_make_target(SHAPE_CHECKED, device_id=1))
-    calls.clear()
-    assert _on_attributes(backend, backend.parse_options({})) == []
-    assert calls == []
-
-
-def test_knob_kernel_keeps_the_backend_properties(monkeypatch):
-    monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")
-    _stub_disagreeing_probes(monkeypatch)
-    backend = compiler.XPUBackend(_make_target(SHAPE_CHECKED, device_id=1))
     backend.properties["has_f8_conversions"] = True  # as a backend subclass's `parse_target` may set it
-    assert _on_attributes(backend, backend.parse_options({})) == ["support_f8_conversion"]
+    calls.clear()
+    assert _annotated(backend, backend.parse_options({})) == [BF8_DPAS, "has_f8_conversions"]
+    assert calls == []
 
 
 def test_builds_memo_skips_disk_reads_on_repeat(monkeypatch):
