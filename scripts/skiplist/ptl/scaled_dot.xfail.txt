@@ -1,0 +1,2 @@
+# checks the AMD bf16/fp16 x MX upcast
+python/test/unit/language/test_core.py::test_scaled_dot_mx_nan_inf_codes
