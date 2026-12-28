@@ -278,7 +278,7 @@
       "tracking": "#8462",
       "note": "CI compile-cache warm-up (#8462 family, #8805): reads triton.knobs.intel (gen_native_code at import, target_json for an offline target without a device)",
       "files": {
-        "python/triton/_compile_warmup.py": "d392a7e8da95ef3d"
+        "python/triton/_compile_warmup.py": "ee733b193daad286"
       }
     },
     {
