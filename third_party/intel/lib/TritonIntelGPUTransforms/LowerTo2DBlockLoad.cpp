@@ -758,9 +758,11 @@ private:
       LDBG("Tile validation failed for load: " << *op);
       return;
     }
-    auto sizeInfo =
-        ttgi::getBlockIOLoadTileSize(llEncoding, contiguousDim, elemSizeInBits,
-                                     maskAxisInfo, oneMatrixPerLoadForBT);
+    unsigned maxRowGrowthHeight =
+        ttgi::getBlockIOLoadMaxRowGrowthHeight(op, tensorTy);
+    auto sizeInfo = ttgi::getBlockIOLoadTileSize(
+        llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
+        oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxRowGrowthHeight);
     rowDim = sizeInfo.rowDim;
     colDim = sizeInfo.colDim;
     tileWidth = sizeInfo.tileWidth;
@@ -809,9 +811,9 @@ private:
              << *op);
         return;
       }
-      sizeInfo = ttgi::getBlockIOLoadTileSize(llEncoding, contiguousDim,
-                                              elemSizeInBits, maskAxisInfo,
-                                              oneMatrixPerLoadForBT);
+      sizeInfo = ttgi::getBlockIOLoadTileSize(
+          llEncoding, contiguousDim, elemSizeInBits, maskAxisInfo,
+          oneMatrixPerLoadForBT, /*innerRowDimOnly=*/false, maxRowGrowthHeight);
       rowDim = sizeInfo.rowDim;
       colDim = sizeInfo.colDim;
       tileWidth = sizeInfo.tileWidth;

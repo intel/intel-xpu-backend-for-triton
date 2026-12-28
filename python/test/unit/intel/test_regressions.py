@@ -2271,7 +2271,6 @@ _SUB_BYTE_CTPOP_CALL = re.compile(r"call [^\n]*@llvm\.ctpop\.(v\d+)?i[2-7]\(")
 # XPU device-side asserts abort the process: SIGABRT on POSIX; on Windows STATUS_STACK_BUFFER_OVERRUN, or
 # STATUS_BREAKPOINT for some executed asserts (see test_debug.py).
 _XPU_ASSERT_EXIT_CODES = (0xC0000409, 0x80000003) if sys.platform == "win32" else (-signal.SIGABRT, )
-_XPU_ASSERT_EXIT_CODE_RE = "|".join(map(str, _XPU_ASSERT_EXIT_CODES))
 
 
 def _skip_without_sub_group_size_32():
@@ -2380,5 +2379,7 @@ def test_regression_9270_device_assert_fires_two_elements_per_thread(dtype, bad,
     elements must still fire the assert, which aborts the process.
     """
     _skip_without_sub_group_size_32()
-    with pytest.raises(RuntimeError, match=rf"exited with code ({_XPU_ASSERT_EXIT_CODE_RE}) "):
-        run_in_process(_run_bounds_check_9270, (dtype, bad, device))
+    result = run_in_process(_run_bounds_check_9270, (dtype, bad, device), allow_abort=True)
+    stderr = result.driver_stderr_output
+    assert getattr(result.exc, "exitcode", None) in _XPU_ASSERT_EXIT_CODES, (result.exc, stderr)
+    assert "Assertion `index out of bounds` failed" in stderr, stderr

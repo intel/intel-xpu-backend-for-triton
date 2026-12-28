@@ -109,7 +109,7 @@ def _launch(num_warps, n=4096, kernel=None):
 @triton.jit
 def _heavy_spill(a_ptr, b_ptr, c_ptr, d_ptr, out_ptr, n, BLOCK: tl.constexpr):
     """A kernel with enough live values to spill at a large BLOCK, so the runtime
-    spill-based recompile (driver.c, a spill of at least 1024 B/hardware-thread)
+    spill-based recompile (driver.c, a spill of at least 256 B/hardware-thread)
     fires."""
     offs = tl.arange(0, BLOCK)
     m = offs < n
@@ -193,17 +193,17 @@ def _large_grf_retries(calls) -> int:
     return sum(1 for c in calls if any(flag in str(a) for a in c))
 
 
-@pytest.mark.parametrize("spill_size, expected_retries", [(960, 0), (1024, 1)])
+@pytest.mark.parametrize("spill_size, expected_retries", [(192, 0), (256, 1)])
 @_requires_warps(4)
 @pytest.mark.skipif(not _has_ocloc(), reason="`ocloc` not on PATH — AOT path can't be exercised")
-def test_spill_gate_rebuilds_at_1024_bytes_per_thread(monkeypatch, fresh_triton_cache, spill_size, expected_retries):
-    """The rebuild fires at 1024 B/hardware-thread and not one dword-per-lane below.
+def test_spill_gate_rebuilds_at_256_bytes_per_thread(monkeypatch, fresh_triton_cache, spill_size, expected_retries):
+    """The rebuild fires at 256 B/hardware-thread and not one dword-per-lane below.
 
     Stubbing the spill probe is what makes this the only place the exact boundary
     meets the real retry loop, with no dependence on how much a kernel happens to
     spill. The gate compares bytes, so `WARP_SIZE` does not enter into it.
     """
-    # On LTS any positive spill rebuilds (issue #8106), so 960 B would retry too.
+    # On LTS any positive spill rebuilds (issue #8106), so 192 B would retry too.
     if xpu_properties()['is_lts']:
         pytest.skip("rolling-only: the LTS gate rebuilds on any spill")
 

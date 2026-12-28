@@ -50,12 +50,13 @@ def test_empty_kernel(device):
         # of the 12 that rule covers.
         (64, False, True),
         (64, True, False),
-        # The rolling boundary.
-        (960, False, True),
-        (1024, False, False),  # first rebuild
-        # Inside the band #7959 silenced: at SIMD32 these are 11 and 16
-        # dword-equivalents/lane, both at or under its 16-slot budget, and 1408 B is a
-        # real mixnet_l size from the #8077 census.
+        # The rolling boundary, one dword per lane apart at SIMD16.
+        (192, False, True),
+        (256, False, False),  # first rebuild
+        # Under the former 1024 B gate: the issue #9190 fp8 and NVFP4 decode kernels.
+        (384, False, False),
+        (704, False, False),
+        # 1408 B is a real mixnet_l size from the #8077 census.
         (1408, False, False),
         (2048, False, False),
         # LTS rebuilds for any spill regardless of magnitude.

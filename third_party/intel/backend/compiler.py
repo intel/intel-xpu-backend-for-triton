@@ -67,6 +67,9 @@ class XPUOptions:
     prefetch_cost_model: bool = False
     # Opt-in (TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY when unset); a kernel option, so a triton.Config can autotune it.
     optimize_reduction_locality: bool = False
+    # Opt-in (TRITON_INTEL_DOT_B_LOAD_ONE_K_STEP when unset); a kernel option, so a triton.Config can autotune it.
+    # Loads a DPAS B operand one DPAS K step of rows per 2D block load (16 rows for 16-bit types instead of 32).
+    dot_b_load_one_k_step: bool = False
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
     extern_libs: dict = None
     debug: bool = False
@@ -121,24 +124,15 @@ class XPUOptions:
         return self.reduce_variable_liveness and self.in_loop_sink
 
 
-# The largest rebuild threshold that keeps every *accepted* kernel strictly below
-# PyTorch inductor's `spill_threshold` -- 16 dword-equivalents per lane by default off
-# HIP -- at every sub-group width the backend can compile at. SIMD16 is the binding
-# case, being the narrowest (`warp_size` defaults to 32 and `setThreadsPerWarp` only
-# ever lowers it to 16): 16 slots/lane is 16 * 4 * 16 = 1024 B there, so 1025 would
-# already let a SIMD16 kernel reach inductor's threshold on the default-GRF build.
-# Inductor prunes strictly above 16, so this leaves a slot of margin at SIMD16.
-#
-# Bytes, not slots, is what makes that bound hold: the same 16 slots/lane is 2048 B at
-# SIMD32, so comparing slots at the *compiled* width lets the byte budget float up with
-# it. #7959 did exactly that and the gate went silent from 1024 B all the way to 2175 B
-# at SIMD32 -- the band issue #8077 regressed in. Taking the minimum over widths means
-# the wider width fires early (8 slots/lane at SIMD32), which is the safe direction: a
-# rebuild costs compile time, while declining leaves inductor timing a spilling binary.
+# Spill, in bytes per hardware thread, at which the default-GRF build is rebuilt at
+# large GRF; a rebuild costs one more compile. Spilling kernels ran faster at 256 GRF
+# down to a 256 B spill (issue #7821). Keep it at most 1024 B: 16 slots per lane at
+# SIMD16, inductor's `spill_threshold`. A byte count, not a per-lane slot count, so the
+# gate does not move with the sub-group size (issue #8077).
 #
 # Kept in sync with driver.c, except on the LTS driver line -- see
 # `accepts_default_grf`.
-REBUILD_SPILL_BYTES_PER_THREAD = 1024
+REBUILD_SPILL_BYTES_PER_THREAD = 256
 
 # IGC build flag for each explicit `grf_mode` that has one. Only LTS passes these; elsewhere the mode is
 # requested through the kernel's SPV_INTEL_maximum_registers execution mode (see `make_llir`). '160' and '192'
@@ -258,32 +252,10 @@ def grf_register_size_for(sub_group_sizes) -> int:
 def accepts_default_grf(spill_size, is_lts):
     """Whether the default-GRF build is good enough to skip the large-GRF rebuild.
 
-    Rolling rebuilds once the spill reaches `REBUILD_SPILL_BYTES_PER_THREAD` bytes per
-    hardware thread -- the level that keeps an accepted kernel under inductor's
-    `spill_threshold` at the narrowest width we compile at. Fixing a byte count rather
-    than a per-lane slot count is what makes that hold at every width: #7959's rule
-    compared slots at the compiled width, so the effective budget doubled with the
-    sub-group size -- 2176 B at SIMD32 -- and the gate stayed silent across a band where
-    rebuilding measurably paid (issue #8077).
-
-    Inductor's threshold sets the level but grants no licence below it: it only prunes
-    configs from inductor's timing contest, so a spill under it is not one inductor has
-    approved. Declining the rebuild leaves inductor timing the spilling default-GRF
-    binary with no faster rival to pick.
-
-    LTS IGC prices the resulting binaries differently: declining the rebuild costs
-    +21% end to end on `pyhpc_isoneutral_mixing` (Max 1100, 12 of 165 configs
-    affected, issue #8106), while the same 12 configs measure neutral on rolling. So
-    LTS keeps the older rule of rebuilding on any spill.
-
-    Both branches compare bytes, the unit both spill probes report. Neither needs the
-    compiled sub-group size: routing the spill and the threshold through the same
-    truncating bytes-to-dword-equivalents conversion cancels the divisor, so the
-    per-lane form of this gate decided exactly
-    `spill_size >= REBUILD_SPILL_BYTES_PER_THREAD` at every width a power-of-two
-    4 * threads_per_warp divides -- every width the backend can reach, plus the
-    unknown-width fallback. That conversion lives in `Spills::slotsPerLane` in
-    driver.c, which is the only producer of `n_spills` on either path.
+    Rolling rebuilds once the spill reaches `REBUILD_SPILL_BYTES_PER_THREAD`. LTS
+    rebuilds on any spill: declining costs +21% end to end on `pyhpc_isoneutral_mixing`
+    there (issue #8106). `spill_size` is in bytes per hardware thread, the unit both
+    spill probes report.
     """
     if is_lts:
         return spill_size <= 0
@@ -476,6 +448,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
         if "optimize_reduction_locality" not in args:
             args["optimize_reduction_locality"] = knobs.intel.opt_reduction_locality
+        if "dot_b_load_one_k_step" not in args:
+            args["dot_b_load_one_k_step"] = knobs.intel.dot_b_load_one_k_step
         if "tile_barrier" not in args:
             args["tile_barrier"] = knobs.intel.pipeline_tile_barrier
         options = XPUOptions(**args)
@@ -591,7 +565,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             raise WorkGroupSizeOutOfResources(opt.num_warps, opt.warp_size, max_work_group_size, smaller_warp_size,
                                               opt.sub_32_dpas)
         # The backend has no CTA cluster support: getClusterCTAId is hardwired to
-        # 0, clusterBarrier is a plain workgroup barrier, and loadDShared /
+        # 0, clusterBarrier rejects cluster synchronization, and loadDShared /
         # storeDShared ignore the ctaId they are given. Accepting num_ctas > 1
         # would silently miscompile any cross-CTA communication.
         if opt.num_ctas != 1:
@@ -677,6 +651,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
     @classmethod
     @track
     def make_ttgir(cls, mod, metadata, opt, properties):
+        intel.set_dot_b_load_one_k_step(mod, opt.dot_b_load_one_k_step)
         # Annotate module with information required by subsequent transformations.
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -810,6 +785,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
+        intel.set_dot_b_load_one_k_step(mod, options.dot_b_load_one_k_step)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
         # nanoseconds.
@@ -852,6 +828,10 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.passes.ttgpuir.add_mark_fast_math_reassoc_barriers(pm)
         intel.passes.ttgpuir.add_to_llvmir(pm, options.dynamic_shared_memory)
         intel.passes.ttgpuir.add_gen_to_llvm(pm)
+        # Two tensors of different layouts that share one LLVM struct and reach the same block argument, such as a
+        # loop value carried in two layouts, leave a tensor -> tensor `unrealized_conversion_cast` chain that the
+        # conversion does not fold, and `llvm.to_module` rejects it.
+        passes.convert.add_reconcile_unrealized_casts(pm)
 
         if knobs.compilation.dump_ir_extract_di_local_variables:
             # Attach variable debug info while each thread's slice of a tensor is still a single struct; the

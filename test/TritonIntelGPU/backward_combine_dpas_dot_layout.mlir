@@ -302,3 +302,35 @@ module attributes {"ttg.num-warps" = 2 : i32, ttig.support_2d_block_io} {
     tt.return %0 : tensor<4x128xf16, #blocked1>
   }
 }
+
+// -----
+
+// COM: `ttig.dot_b_load_one_k_step` splits a DPAS B load into more messages on
+// COM: purpose, and the load cost model leaves that out: the B load still takes
+// COM: the dot layout instead of keeping #blocked and a ttg.convert_layout.
+// CHECK: #[[$DPAS_B:.+]] = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
+#dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 16, warpsPerCTA = [1, 4], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth=1}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #dpas, kWidth=2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, "ttig.support_2d_block_io", "ttig.dot_b_load_one_k_step"} {
+  // CHECK-LABEL: @dot_b_load_one_k_step_keeps_dot_layout
+  tt.func public @dot_b_load_one_k_step_keeps_dot_layout(%a: tensor<64x32xf16, #dot0>, %ptr: !tt.ptr<f16>, %n: i32, %k: i32, %stride: i64) -> tensor<64x256xf32, #dpas> {
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x256xf32, #dpas>
+    %desc = tt.make_tensor_descriptor %ptr, [%k, %n], [%stride, %c1_i64] : <f16>, <32x256xf16>
+    // CHECK: scf.for
+    // CHECK: tt.descriptor_load {{.*}} -> tensor<32x256xf16, #ttg.dot_op<{opIdx = 1, parent = #[[$DPAS_B]], kWidth = 2}>>
+    // CHECK-NOT: ttg.convert_layout
+    // CHECK: tt.dot
+    %r = scf.for %iv = %c0_i32 to %k step %c32_i32 iter_args(%acc = %cst) -> (tensor<64x256xf32, #dpas>) : i32 {
+      %b = tt.descriptor_load %desc[%iv, %c0_i32] {ttig.block_io = "row_major"} : !tt.tensordesc<32x256xf16> -> tensor<32x256xf16, #blocked>
+      %bd = ttg.convert_layout %b : tensor<32x256xf16, #blocked> -> tensor<32x256xf16, #dot1>
+      %d = tt.dot %a, %bd, %acc, inputPrecision = tf32 : tensor<64x32xf16, #dot0> * tensor<32x256xf16, #dot1> -> tensor<64x256xf32, #dpas>
+      scf.yield %d : tensor<64x256xf32, #dpas>
+    }
+    tt.return %r : tensor<64x256xf32, #dpas>
+  }
+}

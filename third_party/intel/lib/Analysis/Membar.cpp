@@ -1,5 +1,6 @@
 #include "intel/include/Analysis/Membar.h"
 #include "intel/include/Analysis/Utility.h"
+#include "intel/include/Dialect/TritonIntelGPU/IR/Dialect.h"
 #include "triton/Analysis/BufferRegion.h"
 #include "triton/Analysis/Membar/CFGBuilder.h"
 #include "triton/Analysis/Membar/Dependencies.h"
@@ -92,7 +93,31 @@ struct SharedLoadRanges {
 
 /// Find these ranges for every op that reads shared memory. Only uses in the
 /// block of the load count.
-SharedLoadRanges findSharedLoadRanges(const MembarCFG &cfg) {
+SharedLoadRanges findSharedLoadRanges(const MembarCFG &cfg,
+                                      ArrayRef<mb::Demand> demands) {
+  // A barrier between adjacent dot operand loads can also protect the
+  // first buffer from reuse in the next iteration. Penalizing this short
+  // range can force a second barrier ahead of the first store (#9342).
+  llvm::BitVector pairedLoads(cfg.nodes.size());
+  for (const auto &d : demands) {
+    auto load = dyn_cast<ttg::LocalLoadOp>(cfg.nodes[d.source].op);
+    if (!load || !load->hasOneUse() ||
+        load.getSrc().getDefiningOp() != cfg.nodes[d.sink].op)
+      continue;
+    // On B580, keeping A live across the barrier increased spills for
+    // shared-linear DPAS and even for FMA with swizzled staging. Restrict
+    // this heuristic to swizzled DPAS. The layout alone cannot bound spills.
+    if (!isa<ttg::SwizzledSharedEncodingAttr>(
+            load.getSrc().getType().getEncoding()))
+      continue;
+    auto b = dyn_cast<ttg::LocalLoadOp>(load->getNextNode());
+    if (!b)
+      continue;
+    auto dot = dyn_cast<triton::DotOp>(b->getNextNode());
+    if (dot && isa<ttg::intel::DpasEncodingAttr>(dot.getType().getEncoding()) &&
+        dot.getA() == load.getResult() && dot.getB() == b.getResult())
+      pairedLoads.set(d.source);
+  }
   SharedLoadRanges ranges{llvm::BitVector(cfg.nodes.size()),
                           llvm::BitVector(cfg.nodes.size())};
   // Memory descriptors and tokens don't hold data.
@@ -133,6 +158,8 @@ SharedLoadRanges findSharedLoadRanges(const MembarCFG &cfg) {
       Operation *op = cfg.nodes[next].op;
       if (op->getBlock() != block || last->isBeforeInBlock(op))
         break;
+      if (pairedLoads.test(id) && op == node.op->getNextNode())
+        continue;
       if (lastDirect->isBeforeInBlock(op))
         ranges.derived.set(next);
       else
@@ -151,7 +178,7 @@ void avoidSharedLoadRanges(const MembarCFG &cfg, ArrayRef<mb::Demand> demands,
                            mb::CutSolution &cut) {
   if (cut.sites.none())
     return;
-  SharedLoadRanges ranges = findSharedLoadRanges(cfg);
+  SharedLoadRanges ranges = findSharedLoadRanges(cfg, demands);
   auto countInRanges = [&](const llvm::BitVector &sites) {
     std::pair<unsigned, unsigned> count;
     for (unsigned site : sites.set_bits()) {
