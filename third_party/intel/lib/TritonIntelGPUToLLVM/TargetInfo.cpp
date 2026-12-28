@@ -153,6 +153,9 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
 
 void TargetInfo::acquireAfterAtomicBarrier(Location loc,
                                            RewriterBase &rewriter) const {
+  // The workgroup acquire is intended to extend the issuing lane's acquire
+  // to the other warps after the local barrier. Whether Intel's memory
+  // ordering makes this handoff sufficient still requires validation.
   LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
                         getAtomicSyncScope(MemSyncScope::CTA));
 }
