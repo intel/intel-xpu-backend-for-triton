@@ -24,8 +24,8 @@ on:
         description: Python version
         type: choice
         default: "3.11"
+        # extension/pyproject.toml requires Python 3.11 or newer
         options:
-          - "3.10"
           - "3.11"
           - "3.12"
       run_lit:
