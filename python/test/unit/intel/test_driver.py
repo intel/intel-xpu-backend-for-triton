@@ -1280,14 +1280,14 @@ def test_int8_fma_dot_lowering_follows_driver_version(device, fresh_knobs, versi
     ("has_spirv_2d_block_io", True, "26.27.39122.11", "1.15.38308+1", True),
     ("has_spirv_2d_block_io", True, None, "1.15.38308+1", False),  # no usable `ocloc`: fall back to the driver
     ("has_spirv_2d_block_io", True, None, "1.17.39122+11", True),
-    ("has_bf16_fpext", False, "26.43.40627.1", "1.18.40196+8", False),
-    ("has_bf16_fpext", True, "26.43.40627.1", "1.18.40196+8", True),
-    ("has_bf16_fpext", True, None, "1.18.40196+8", False),
-    ("has_bf16_fpext", True, None, "1.18.40627", True),
     ("has_dp4a_operand_order_fix", True, "26.35.39758.10", "1.17.40196+8", False),  # AOT: `ocloc`'s IGC 2.41.5
     ("has_dp4a_operand_order_fix", True, "26.40.40196.8", "1.17.39758+10", True),  # AOT: `ocloc`'s IGC 2.42.6
     ("has_dp4a_operand_order_fix", False, "26.35.39758.10", "1.17.40196+8", True),  # JIT: the driver's IGC 2.42.6
     ("has_dp4a_operand_order_fix", True, None, "1.17.40196+8", False),  # no usable `ocloc`: keep dp4a
+    ("has_bf16_fpext", False, "26.43.40627.1", "1.18.40196+8", False),
+    ("has_bf16_fpext", True, "26.43.40627.1", "1.18.40196+8", True),
+    ("has_bf16_fpext", True, None, "1.18.40196+8", False),
+    ("has_bf16_fpext", True, None, "1.18.40627", True),
 ])
 def test_igc_option_source(device, monkeypatch, fresh_knobs, option, native, ocloc_version, driver_version, expected):
     fresh_knobs.intel.gen_native_code = False
