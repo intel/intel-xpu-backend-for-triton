@@ -60,7 +60,7 @@ Upstream ships no Windows wheel. The core is `triton-windows`, built for extensi
   (`NATIVE_ERROR`). Passing `--venv` after `--` works only when that Python is the repository's `.venv`.
 - It skips the installs of `scripts/test-triton.sh`. Install `scripts/requirements-test.txt` first, and PyTorch
   (`scripts/install-pytorch.sh`) for the suites that need it.
-- `extension` runs `extension/tests/`: compat aliases, the status of all 3 bridges, `.spv` overrides,
+- `extension` runs `extension/tests/`: compat aliases, the status of all 3 bridges, `.spv` and `.zebin` overrides,
   `asm["spvdis"]` and pickling, the `TRITON_STORE_BINARY_ONLY` error, import order, isolation on a native failure or
   an in-tree core, and the runner's guards. Tests that launch kernels skip without an XPU device.
 - `lit` runs the backend's lit tests with the drivers from `build-tools.sh` / `build-tools.ps1`

@@ -68,6 +68,26 @@ def test_kernel_override_with_spirv(tmp_path):
 
 
 @requires_xpu
+@pytest.mark.skipif(sys.platform == "win32", reason="native code (.zebin) is PyTorch Inductor's default on Linux")
+def test_kernel_override_with_zebin(tmp_path):
+    # TRITON_KERNEL_OVERRIDE of a native-code kernel (TRITON_XPU_GEN_NATIVE_CODE, which PyTorch Inductor requests on
+    # Linux): the kernel is the dumped .zebin, read as bytes by the binary_artifacts bridge, from a fresh cache
+    dump = tmp_path / "dump"
+    code = KERNEL + 'k = run()\nprint("BINARY", k.metadata.binary_ext, type(k.kernel).__name__, len(k.kernel))\n'
+    r = _run(tmp_path, code, "kernel.py", TRITON_XPU_GEN_NATIVE_CODE="1", TRITON_KERNEL_DUMP="1",
+             TRITON_DUMP_DIR=str(dump), TRITON_ALWAYS_COMPILE="1")
+    assert r.returncode == 0, r.stderr[-2000:]
+    zebins = list(dump.rglob("*.zebin"))
+    assert zebins
+    assert f"BINARY zebin bytes {zebins[0].stat().st_size}" in r.stdout, r.stdout
+    r = _run(tmp_path, code, "kernel.py", TRITON_XPU_GEN_NATIVE_CODE="1", TRITON_KERNEL_OVERRIDE="1",
+             TRITON_OVERRIDE_DIR=str(dump), TRITON_ALWAYS_COMPILE="1", TRITON_CACHE_DIR=str(tmp_path / "cache2"))
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "add.zebin" in r.stdout
+    assert f"BINARY zebin bytes {zebins[0].stat().st_size}" in r.stdout, r.stdout
+
+
+@requires_xpu
 def test_store_binary_only_reports_the_gap(tmp_path):
     import triton_intel
     if triton_intel.bridges()["binary_artifacts"] == "core":
