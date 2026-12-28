@@ -133,6 +133,8 @@ void init_triton_intel_passes_ttgpuir(py::module_ &&m) {
               &gpu::intel::TritonAnnotateModuleOptions::supportDPASWithBF8)
       .def_rw("support_16bit_atomics",
               &gpu::intel::TritonAnnotateModuleOptions::support16BitAtomics)
+      .def_rw("support_native_atomic_load",
+              &gpu::intel::TritonAnnotateModuleOptions::supportNativeAtomicLoad)
       .def_rw("support_sigmoid",
               &gpu::intel::TritonAnnotateModuleOptions::supportSigmoid)
       .def_rw("support_2d_block_io",

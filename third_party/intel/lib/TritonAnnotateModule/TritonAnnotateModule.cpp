@@ -99,6 +99,11 @@ struct TritonAnnotateModule
           ttgi::TritonIntelGPUDialect::getSupport16BitAtomicsAttrName(),
           builder.getUnitAttr());
 
+    if (supportNativeAtomicLoad)
+      mod->setAttr(
+          ttgi::TritonIntelGPUDialect::getSupportNativeAtomicLoadAttrName(),
+          builder.getUnitAttr());
+
     if (supportSigmoid)
       mod->setAttr(ttgi::TritonIntelGPUDialect::getSupportSigmoidAttrName(),
                    builder.getUnitAttr());

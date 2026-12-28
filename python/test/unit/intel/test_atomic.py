@@ -6,6 +6,39 @@ import triton
 import triton.language as tl
 
 
+@pytest.mark.parametrize("mode", ["relaxed", "acquire", "cta", "sys", "i32", "masked", "vector", "rmw"])
+def test_scalar_atomic_load_lowering(mode, device):
+    from triton.compiler.compiler import make_backend
+
+    @triton.jit
+    def kernel(source, output, MODE: tl.constexpr):
+        offsets = tl.arange(0, 256)
+        if MODE == "rmw":
+            value = tl.atomic_add(source, 0, sem="relaxed")
+        elif MODE == "vector":
+            value = tl.atomic_load(source + offsets, sem="relaxed")
+        elif MODE == "masked":
+            value = tl.atomic_load(source, mask=tl.program_id(0) == 0, sem="relaxed")
+        elif MODE == "cta" or MODE == "sys":
+            value = tl.atomic_load(source, sem="relaxed", scope=MODE)
+        else:
+            value = tl.atomic_load(source, sem="acquire" if MODE == "acquire" else "relaxed")
+        tl.store(output + offsets, value)
+
+    dtype = torch.int32 if mode == "i32" else torch.int64
+    expected = 0x12340002 if mode == "i32" else 0x4040000000000002
+    source = torch.full((256, ), expected, dtype=dtype, device=device)
+    output = torch.zeros_like(source)
+    binary = kernel[(1, )](source, output, mode, num_warps=8)
+    torch.testing.assert_close(output, torch.full_like(output, expected), atol=0, rtol=0)
+    torch.testing.assert_close(source, output, atol=0, rtol=0)
+    backend = make_backend(triton.runtime.driver.active.get_current_target())
+    native = backend.properties["has_native_atomic_load"] and binary.metadata.warp_size == 32 and mode == "relaxed"
+    assert ("lsc_atomic_load.ugm" in binary.asm["llir"]) == native
+    if mode == "rmw":
+        assert "atomicrmw" in binary.asm["llir"]
+
+
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N", [(128, 128), (64, 128), (32, 128), (32, 64), (32, 32)])
 def test_tensor_atomic_rmw_2d_grid(BLOCK_M, BLOCK_N, device):
     """Regression: atomic_add must not be duplicated by remove-layout-conversions

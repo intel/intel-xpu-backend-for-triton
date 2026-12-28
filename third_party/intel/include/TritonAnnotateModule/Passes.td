@@ -43,6 +43,8 @@ def TritonAnnotateModule: Pass<"triton-annotate-module", "mlir::ModuleOp"> {
            "whether F4 conversion instruction is available">,
     Option<"supportF8Conversion", "support-f8-conversion", "bool", /*default*/"false",
            "whether B/HF8 <-> HF conversion instruction is available">,
+    Option<"supportNativeAtomicLoad", "support-native-atomic-load", "bool", "false",
+           "Enable native LSC atomic loads for supported scalar types">,
     Option<"support16BitAtomics", "support-16bit-atomics", "bool", /*default*/"false",
            "whether 16bit atomic operations are available">,
     Option<"supportSigmoid", "support-sigmoid", "bool", /*default*/"false",

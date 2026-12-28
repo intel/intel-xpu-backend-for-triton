@@ -258,6 +258,40 @@ private:
   const TargetInfoBase &targetInfo;
 };
 
+static bool useNativeAtomicLoad(triton::AtomicLoadOp op) {
+  auto module = op->getParentOfType<ModuleOp>();
+  auto ptr = dyn_cast<triton::PointerType>(op.getPtr().getType());
+  return ptr && ptr.getAddressSpace() == PtrAddrSpace::Global &&
+         op.getType().isInteger(64) && !op.getMask() &&
+         op.getSem() == MemSemantic::RELAXED &&
+         op.getScope() == MemSyncScope::GPU &&
+         TritonGPUDialect::getNumCTAs(module) == 1 &&
+         TritonGPUDialect::getThreadsPerWarp(module) == 32 &&
+         module->hasAttr(
+             ttgi::TritonIntelGPUDialect::getSupportNativeAtomicLoadAttrName());
+}
+
+static Value loadNativeI64(ConversionPatternRewriter &rewriter, Location loc,
+                           Value ptr, Value pred) {
+  auto builder = TritonLLVMOpBuilder(loc, rewriter);
+  return emitPredicated(
+             rewriter, loc, pred, ValueRange{builder.undef(i64_ty)},
+             [&]() -> SmallVector<Value> {
+               Value address = builder.ptrtoint(i64_ty, ptr);
+               auto load = LLVM::InlineAsmOp::create(
+                   rewriter, loc, i64_ty, ValueRange{address},
+                   "lsc_atomic_load.ugm (M1, 32) $0:d64 flat[$1]:a64 %null "
+                   "%null",
+                   "=rw,rw,~{memory}", true, false, LLVM::TailCallKind::None,
+                   false,
+                   LLVM::AsmDialectAttr::get(rewriter.getContext(),
+                                             LLVM::AsmDialect::AD_ATT),
+                   ArrayAttr::get(rewriter.getContext(), {}));
+               return {load.getResult(0)};
+             })
+      .front();
+}
+
 struct AtomicLoadOpConversion
     : public ConvertOpToLLVMPattern<triton::AtomicLoadOp> {
   AtomicLoadOpConversion(LLVMTypeConverter &converter,
@@ -271,7 +305,9 @@ struct AtomicLoadOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     Type valueElemTy = getTypeConverter()->convertType(
         getElementTypeOrSelf(op.getResult().getType()));
-    if (!needsWordEmulation(op->getParentOfType<ModuleOp>(), valueElemTy))
+    bool native = useNativeAtomicLoad(op);
+    if (!native &&
+        !needsWordEmulation(op->getParentOfType<ModuleOp>(), valueElemTy))
       return rewriter.notifyMatchFailure(
           op, "defer to upstream atomic_load lowering");
 
@@ -286,8 +322,12 @@ struct AtomicLoadOpConversion
     if (adaptor.getMask())
       maskElements =
           unpackUniqueTensorElements(loc, adaptor.getMask(), rewriter);
-    Value threadPred = emitRedundantThreadPredicate(
-        getFreeVariableMasks(op.getPtr().getType()), rewriter, loc, targetInfo);
+    auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
+    Value threadPred =
+        native
+            ? emitMemoryThreadPredicate(op, freeVarMasks, rewriter, targetInfo)
+            : emitRedundantThreadPredicate(freeVarMasks, rewriter, loc,
+                                           targetInfo);
 
     SmallVector<Value> resultVals;
     resultVals.reserve(ptrElements.size());
@@ -295,8 +335,11 @@ struct AtomicLoadOpConversion
       Value pred = maskElements.empty()
                        ? threadPred
                        : maybeAnd(rewriter, loc, threadPred, maskElements[i]);
-      resultVals.push_back(emulateAtomicLoad(rewriter, loc, ptrElement,
-                                             valueElemTy, pred, syncScope));
+      if (native)
+        resultVals.push_back(loadNativeI64(rewriter, loc, ptrElement, pred));
+      else
+        resultVals.push_back(emulateAtomicLoad(rewriter, loc, ptrElement,
+                                               valueElemTy, pred, syncScope));
     }
 
     if (sem == MemSemantic::ACQUIRE)
