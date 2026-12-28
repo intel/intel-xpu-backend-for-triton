@@ -326,7 +326,7 @@ index 4617ffe..1400a64 100644
              return _hip.forward_decode_unified(
                  self,
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index 0203924..372e3db 100644
+index 39305fb..8b524b9 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -1,10 +1,13 @@
@@ -362,7 +362,7 @@ index 0203924..372e3db 100644
  def extend_attention_fwd_torch(
      q: torch.Tensor,  # [extend_tokens, H_Q, D]
      k: torch.Tensor,  # [extend_tokens, H_KV, D]
-@@ -1669,6 +1677,109 @@ class TestTritonAttention(CustomTestCase):
+@@ -1674,6 +1682,109 @@ class TestTritonAttention(CustomTestCase):
              msg=f"decode_attention mismatch, max_abs_err={max_abs_err}",
          )
  

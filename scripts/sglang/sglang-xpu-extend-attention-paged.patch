@@ -533,7 +533,7 @@ index 136e874..4617ffe 100644
          return (o, lse) if return_lse else o
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index 7b33402..d295b87 100644
+index 792596c..835c33e 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -36,6 +36,8 @@ from sglang.test.test_utils import CustomTestCase, is_in_amd_ci
