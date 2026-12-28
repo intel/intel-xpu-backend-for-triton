@@ -573,8 +573,14 @@ def accepts_256b_prefetch(native: bool, device_arch: str, device_id: int | None,
                           driver_version: str | None = None) -> bool:
     """Whether a 2D block prefetch with 256-byte rows builds for this compile.
 
-    Before 2.38, IGC does not check the shape against the platform and builds it for any part with 2D block I/O.
+    Before 2.38, IGC does not check the shape against the platform and builds it for any part with 2D block I/O, so
+    an `ocloc` that is older, or whose version is unknown, counts as a no.
     """
+    if native:
+        from .driver import get_ocloc_version, has_spirv_2d_block_io  # deferred, like the library build
+        version = get_ocloc_version()
+        if version is None or not has_spirv_2d_block_io(version):
+            return False
     return _builds(native, device_arch, device_id, _PREFETCH_256B_IR, driver_version)
 
 
@@ -605,9 +611,8 @@ def probe_target_capabilities(tgt_prop: dict, device_arch: str, native: bool, is
     }
     # IGC builds a 256B prefetch even for parts without it unless it checks the block shape against the platform,
     # which its SPIR-V 2D block builtin resolver does. Kernels use that resolver on the same drivers
-    # (`has_spirv_2d_block_io`), so only those are probed, and only for the JIT; for `ocloc`, the target's value is
-    # kept.
-    if not native and has_spirv_2d_block_io(driver_version):
+    # (`has_spirv_2d_block_io`), so only those are probed. For `ocloc`, the probe checks the version of `ocloc`.
+    if native or has_spirv_2d_block_io(driver_version):
         probes['has_256b_prefetch'] = accepts_256b_prefetch
     memo_key = (native, device_arch, device_id, driver_version)
     probed_values = _TARGET_PROBE_CACHE.get(memo_key, {})
