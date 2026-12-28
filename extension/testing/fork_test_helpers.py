@@ -4,6 +4,9 @@ The fork adds test helpers to core's `triton._internal_testing` (`is_xpu_<arch>`
 ...), and its test files import them from there. `install()` runs those definitions, taken from the repository's copy
 of the module (every top-level definition the fork adds or changes, scripts/sources.py), inside the installed core's
 module right after it is imported, or at once if it already is.
+A few test files also import a fork-only name of another core module. For those, `install()` adds a stand-in that
+does what the installed core does, never the fork's definition, which would hide the difference: `stand_ins()` lists
+the ones in use, and pytest_plugin expects the tests of that fork behaviour to fail while they are.
 Tests that run work in child processes (`run_in_process`, spawn start method) pickle functions by module name, so
 the children need the same helpers: `sitecustomize.py` calls `install()` at every interpreter start of the run
 (TRITON_INTEL_FORK_TEST_HELPERS=1).
@@ -78,6 +81,12 @@ def _apply(name, module):
     if name in _done:
         return
     _done.add(name)
+    for attr, stand_in in _STAND_INS.get(name, {}).items():
+        if not hasattr(module, attr):  # retires once core has the name
+            setattr(module, attr, stand_in)
+            _stand_ins_used.add(f"{name}.{attr}")
+    if name not in _HELPER_MODULES:
+        return
     src, text = _sources()[name]
     path = _helper_file(name, src, text)
     exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), module.__dict__)
@@ -99,7 +108,25 @@ class _Loader(importlib.abc.Loader):
         return getattr(self._loader, attr)
 
 
-_MODULES = ("triton._internal_testing", )
+def _warmup_pool_env_vars():
+    """Stand-in for the fork's `triton._compile_warmup_pool._cache_invalidating_env_vars`: what this core's warm-up
+    pool hands its workers with each task (`ProcessPoolWarmupDispatcher.dispatch`), core's cache-invalidating env vars
+    that are set. The fork's pool adds each backend's (#9160)."""
+    from triton._C.libtriton import get_cache_invalidating_env_vars
+
+    return dict(get_cache_invalidating_env_vars())
+
+
+_HELPER_MODULES = ("triton._internal_testing", )
+# {core module: {fork-only name the repository's test files import: stand-in}}
+_STAND_INS = {"triton._compile_warmup_pool": {"_cache_invalidating_env_vars": _warmup_pool_env_vars}}
+_stand_ins_used: set[str] = set()
+_MODULES = (*_HELPER_MODULES, *_STAND_INS)
+
+
+def stand_ins() -> frozenset[str]:
+    """The stand-ins in use in this process, as `module.name`."""
+    return frozenset(_stand_ins_used)
 
 
 class _Finder(importlib.abc.MetaPathFinder):

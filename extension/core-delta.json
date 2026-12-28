@@ -203,7 +203,7 @@
     {
       "kind": "core-feature",
       "tracking": "#8462",
-      "note": "autotune warm-up in worker processes (TRITON_AUTOTUNE_WARMUP_WORKERS), which inherit triton.knobs.intel.target_json; knobs.py only adds its knob",
+      "note": "autotune warm-up in worker processes (TRITON_AUTOTUNE_WARMUP_WORKERS), which inherit triton.knobs.intel.target_json; knobs.py only adds its knob. The pool also hands its workers the backend's cache-invalidating env vars (#9160), upstream's hands them core's only: test_knob_env_var_is_cache_invalidating is an expected failure on the extension (extension/testing/pytest_plugin)",
       "files": {
         "python/triton/_compile_warmup_pool.py": "cd6ffcb30fa37e9b",
         "python/triton/knobs.py": "029eab28f788000c",

@@ -136,6 +136,11 @@ change upstream and switches itself off. `triton_intel.bridges()` reports their 
 - Fork changes that exist only in core have no out-of-tree equivalent until they are upstreamed (`core-delta.json`
   lists all): `TRITON_STORE_BINARY_ONLY=1` (#8263), the autotune warm-up worker pool (#8462), the signed div/rem
   AxisInfo fix (#8610), the DPAS verifier checks in core, and the Proton instrumentation mode (#8552).
+- Upstream's compile warm-up pool (`triton._compile_warmup_pool`) hands its workers core's cache-invalidating env
+  vars, not the backend's as the fork's does (#9160). A worker that started before an Intel one changed compiles under
+  its own cache key, so the real run misses that warm-up entry and compiles the kernel itself: a lost cache hit, not a
+  wrong kernel. `intel/test_knob_cache_key.py::test_knob_env_var_is_cache_invalidating` is a strict expected failure
+  on the extension for that reason (`testing/pytest_plugin`).
 - The extension compiles the fork's `Signedness` analysis from `lib/Analysis/Signedness.cpp`. The AOT tools live in
   `triton_intel.backend.tools`.
 - For host tensor descriptor launches, core returns its generic kernel while the launcher runs the backend's
