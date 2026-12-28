@@ -59,7 +59,7 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
   layer (`_decode_kernel_xpu_paged` in `decode_attention_xpu.py`) that reads 64 KV
   slots at a time through tensor descriptors, instead of the two launches of
   `decode_attention.py`. When a request is longer than 1536 tokens and the batch
-  leaves more than half of the Xe-cores idle, each request is split over 8
+  leaves at least half of the Xe-cores idle, each request is split over 8
   work-groups, which `_fwd_kernel_stage2` merges. It covers grouped-query attention
   (2 to 16 query heads per KV head) with head dim 64, 128 or 256 in bf16 or fp16 and
   no sliding window; everything else, and `SGLANG_TRITON_XPU_TENSOR_DESC=0`, keeps

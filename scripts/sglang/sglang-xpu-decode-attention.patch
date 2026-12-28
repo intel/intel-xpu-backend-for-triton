@@ -3,7 +3,7 @@ Applied by install-sglang.sh after sglang-xpu-extend-attention-max.patch. See sc
 
 diff --git a/python/sglang/kernels/ops/attention/decode_attention_xpu.py b/python/sglang/kernels/ops/attention/decode_attention_xpu.py
 new file mode 100644
-index 0000000..c2c06dc
+index 0000000..9625354
 --- /dev/null
 +++ b/python/sglang/kernels/ops/attention/decode_attention_xpu.py
 @@ -0,0 +1,214 @@
@@ -33,7 +33,7 @@ index 0000000..c2c06dc
 +_HEAD_DIMS = (64, 128, 256)
 +_MAX_GROUP = 16
 +# A long request is split over this many work-groups, merged by _fwd_kernel_stage2,
-+# when the batch leaves more than half of the device's cores idle.
++# when the batch leaves at least half of the device's cores idle.
 +_SPLITS = 8
 +_SPLIT_MIN_TOKENS = 1536
 +
