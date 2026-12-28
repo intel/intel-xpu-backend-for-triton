@@ -143,7 +143,7 @@ index 759d008..c912217 100644
  
  
 diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
-index d295b87..0203924 100644
+index 835c33e..39305fb 100644
 --- a/test/registered/attention/test_triton_attention_kernels.py
 +++ b/test/registered/attention/test_triton_attention_kernels.py
 @@ -475,6 +475,8 @@ class TestTritonAttention(CustomTestCase):
