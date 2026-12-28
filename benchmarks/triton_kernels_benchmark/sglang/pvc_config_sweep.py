@@ -16,9 +16,14 @@ from sglang.kernels.ops.attention import extend_attention as ea
 
 SYNC = torch.xpu.synchronize
 HEADS = [(32, 8, 128), (12, 2, 128), (32, 32, 96), (16, 4, 256)]
-NO_PREFIX = [[(0, e)] * b for b in (1, 2, 4) for e in (16, 32, 64, 128, 256, 512)]  # (prefix, new tokens)
-PREFIX = [[(64, 1024), (0, 1)]] + [[(64, 1024)] * b for b in (1, 2, 4, 8)]
-PREFIX_128 = [[(64, e)] * b for b in (1, 2, 4, 8) for e in (128, 256, 512)] + [[(512, 1024)] * b for b in (1, 2, 4, 8)]
+NO_PREFIX = [[(0, e)] for e in (16, 64, 128, 256)]  # (prefix, new tokens)
+PREFIX = [[(64, 1024)]]
+# Just above 16384 query heads * new tokens, and long single sequences.
+PREFIX_128 = {
+    32: [[(64, 520)], [(256, 520)], [(64, 260)] * 2, [(64, 2048)], [(1024, 2048)]],
+    12: [[(64, 1400)], [(700, 1400)], [(64, 700)] * 2, [(350, 700)] * 2, [(64, 350)] * 4, [(64, 176)] * 8, [(64, 2048)],
+         [(1024, 2048)], [(64, 4096)], [(64, 1400), (0, 1)]],
+}
 ROUNDS, SEEN = 12, set()
 
 
@@ -107,7 +112,7 @@ def main():
     p = torch.xpu.get_device_properties(0)
     print(p.name, "sub-slices", p.gpu_subslice_count, "driver", p.driver_version, flush=True)
     for hq, hkv, D in HEADS:
-        for lens in NO_PREFIX + PREFIX + (PREFIX_128 if D == 128 else []):
+        for lens in NO_PREFIX + PREFIX + (PREFIX_128[hq] if D == 128 else []):
             run_case(hq, hkv, D, lens)
 
 
