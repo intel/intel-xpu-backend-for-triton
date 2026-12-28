@@ -118,7 +118,8 @@ try {
   Import-VsDevEnv
   $pin = Invoke-Native { & $py "$ext\scripts\sources.py" pin }
 
-  if (-not $TritonWindowsDir) {
+  $managed = -not $TritonWindowsDir
+  if ($managed) {
     $TritonWindowsDir = Join-Path $WorkDir 'triton-windows'
     if (-not (Test-Path $TritonWindowsDir)) {
       Step "triton-windows: upstream $pin + triton-windows $TritonWindowsRef" {
@@ -138,6 +139,18 @@ try {
   $TritonWindowsDir = (Resolve-Path $TritonWindowsDir).Path
   if (Invoke-Native { git -C $TritonWindowsDir ls-files --unmerged }) {
     throw "unresolved conflicts in ${TritonWindowsDir}: resolve the files marked U, git add them and rerun"
+  }
+  # A managed tree stays at the pin of the run that prepared it: after an upstream merge it would build the old core.
+  # The delta is uncommitted on top of the pin, so stash, checkout and stash pop move it with any manual resolutions.
+  if ($managed) {
+    $at = Invoke-Native { git -C $TritonWindowsDir rev-parse HEAD }
+    if ($at -ne $pin) {
+      $git = "git -C `"$TritonWindowsDir`""
+      throw ("$TritonWindowsDir is prepared for upstream $at, not for this repository's pin ${pin}. To move it and " +
+        "keep your conflict resolutions, run '$git stash', '$git checkout --detach $pin' and '$git stash pop', " +
+        "resolve any files marked U, git add them and rerun. To prepare it again from scratch, run " +
+        "'git -C `"$repo`" worktree remove --force `"$TritonWindowsDir`"' and rerun.")
+    }
   }
 
   $venv = Join-Path $WorkDir 'venv'

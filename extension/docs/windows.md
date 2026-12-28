@@ -63,7 +63,14 @@ Both wheels land in `build-windows\wheels`. `-Help` lists all options. The main 
 scikit-build-core and Ninja (no build isolation). With `-Install` it also checks that the backend loads.
 
 Rerun `build-core-wheel.ps1` when the extension starts to use a core or LLVM symbol the core does not export yet
-(the extension then fails to link), and after every upstream merge.
+(the extension then fails to link), and after every upstream merge. After an upstream merge the script stops if
+`build-windows\triton-windows` is still at the previous pin and prints the commands that move it:
+
+- `git stash`, `git checkout --detach <pin>` and `git stash pop` in that tree keep your conflict resolutions. If the
+  pop stops on conflicts, resolve them, `git add` them and run `git stash drop`.
+- `git worktree remove --force <tree>` instead lets the next run prepare the tree from scratch.
+
+A `-TritonWindowsDir` checkout is used as it is.
 
 ### Lit tools and tests
 
