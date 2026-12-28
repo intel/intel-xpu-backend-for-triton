@@ -9,17 +9,21 @@ Both builds compile the same backend sources in place. Nothing outside `extensio
 
 ## Linux host (development)
 
-Needs an activated Python 3.11+ environment, `clang` and `lld`.
+Needs an activated Python 3.11+ environment, `clang` and `lld`. The `extension` test suite also needs `spirv-dis`.
 
 ```bash
 extension/scripts/linux/build-core-wheel.sh --install       # upstream core, as upstream builds it
 extension/scripts/linux/build-extension-wheel.sh --install  # triton-intel against that core
+source scripts/pytest-utils.sh && ensure_spirv_dis          # spirv-dis on PATH, as CI does
 python extension/testing/run_tests.py --suites core,gluon,extension --skip-list default
 ```
 
 - Clang is required. GCC spells MLIR's implicit TypeIDs differently from the clang-built `libtriton`, which breaks
   the backend's passes at run time. The clang version does not have to match core's.
 - `--out <dir>` keeps a wheel. `BUILD_DIR=<dir>` keeps the extension's build tree for incremental builds.
+- `ensure_spirv_dis` uses the first `spirv-dis` with `SPV_INTEL_predicated_io` support (or `TRITON_SPIRV_DIS_PATH`)
+  and otherwise builds one into `~/.local/bin`. Without it `test_asm_spvdis_and_pickle` fails with
+  `Cannot find spirv-dis`.
 - `extension/scripts/linux/build-tools.sh <build dir>` builds the lit-test drivers (`triton-intel-opt`,
   `triton-intel-llvm-opt`, `triton-intel-translate`, not in the wheel). They link the active Python's shared
   libpython, or the one passed as a second argument. The CMake options behind it are `TRITON_INTEL_BUILD_TOOLS=ON`
