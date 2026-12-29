@@ -1,4 +1,6 @@
-// RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm | FileCheck %s
+// RUN: triton-opt %s -split-input-file --intel-allocate-shared-memory --convert-triton-intel-gpu-to-llvm --convert-tritongen-to-llvm > %t
+// RUN: FileCheck %s < %t
+// RUN: FileCheck %s --check-prefix=NO-BARRIER < %t
 
 // COM: Rows are 16-byte aligned, as sub-group block writes require (#9244).
 
@@ -582,6 +584,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @test_back_to_back
+  // CHECK-NOT: {{[bB]arrier}}
   tt.func @test_back_to_back(%arg0: tensor<32x64xf32, #blocked>, %arg1: tensor<32x64xf32, #blocked>) -> (tensor<32x64xf32, #blocked1>, tensor<32x64xf32, #blocked1>) {
     // CHECK-NOT:       {{_Z7barrierj|__spirv_ControlBarrier}}
     // CHECK-COUNT-32:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
@@ -794,14 +797,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_2_cont_back_2_back(
+  // NO-BARRIER-LABEL: llvm.func spir_kernelcc @test_2_cont_back_2_back(
+  // NO-BARRIER-NOT:   {{[bB]arrier}}
+  // NO-BARRIER:       llvm.return
   tt.func @test_2_cont_back_2_back(%arg0: tensor<64x64xf32, #blocked>, %arg1: tensor<64x64xf32, #blocked>) -> (tensor<64x64xf32, #blocked1>, tensor<64x64xf32, #blocked1>) {
-    // CHECK-NOT:       {{_Z7barrierj|__spirv_ControlBarrier}}
     // CHECK-COUNT-32:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
-    // CHECK-NOT:       {{_Z7barrierj|__spirv_ControlBarrier}}
     // CHECK-COUNT-2:   llvm.load %{{.*}} <alignment = 16> : !llvm.ptr<3> -> vector<16xi32>
-    // CHECK-NOT:       {{_Z7barrierj|__spirv_ControlBarrier|llvm.store}}
+    // CHECK-NOT:       llvm.store
     // CHECK-COUNT-32:  llvm.call spir_funccc @_Z30intel_sub_group_block_write_uiPU3AS3jj(
-    // CHECK-NOT:       {{_Z7barrierj|__spirv_ControlBarrier}}
     // CHECK:           llvm.return
     %0 = ttg.convert_layout %arg0 : tensor<64x64xf32, #blocked> -> tensor<64x64xf32, #blocked1>
     %1 = ttg.convert_layout %arg1 : tensor<64x64xf32, #blocked> -> tensor<64x64xf32, #blocked1>
