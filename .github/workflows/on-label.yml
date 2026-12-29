@@ -9,8 +9,12 @@ on:
       - 'release/**'
     types: [labeled]
 
+# The four labels of on-label-ext.yml start nothing here, and their own group keeps them from cancelling a run in
+# progress. Their list is repeated below, because neither concurrency nor a job's if can read env.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number }}${{
+    contains(fromJSON('["run-tests-ext", "run-benchmarks-ext", "run-vllm-benchmarks-ext", "run-sglang-benchmarks-ext"]'), github.event.label.name) && '-ext' || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -18,6 +22,7 @@ jobs:
 
   vllm-tests-bmg:
     if: >-
+      !contains(fromJSON('["run-tests-ext", "run-benchmarks-ext", "run-vllm-benchmarks-ext", "run-sglang-benchmarks-ext"]'), github.event.label.name) &&
       contains(github.event.pull_request.labels.*.name, 'run-vllm-tests') &&
       !contains(github.event.pull_request.labels.*.name, 'pvc-only')
     uses: ./.github/workflows/vllm-tests-reusable.yml
@@ -28,6 +33,7 @@ jobs:
 
   vllm-tests-pvc:
     if: >-
+      !contains(fromJSON('["run-tests-ext", "run-benchmarks-ext", "run-vllm-benchmarks-ext", "run-sglang-benchmarks-ext"]'), github.event.label.name) &&
       contains(github.event.pull_request.labels.*.name, 'run-vllm-tests') &&
       !contains(github.event.pull_request.labels.*.name, 'bmg-only')
     uses: ./.github/workflows/vllm-tests-reusable.yml
@@ -39,6 +45,7 @@ jobs:
 
   sglang-tests-bmg:
     if: >-
+      !contains(fromJSON('["run-tests-ext", "run-benchmarks-ext", "run-vllm-benchmarks-ext", "run-sglang-benchmarks-ext"]'), github.event.label.name) &&
       contains(github.event.pull_request.labels.*.name, 'run-sglang-tests') &&
       !contains(github.event.pull_request.labels.*.name, 'pvc-only')
     uses: ./.github/workflows/sglang-tests-reusable.yml
@@ -50,6 +57,7 @@ jobs:
 
   sglang-tests-pvc:
     if: >-
+      !contains(fromJSON('["run-tests-ext", "run-benchmarks-ext", "run-vllm-benchmarks-ext", "run-sglang-benchmarks-ext"]'), github.event.label.name) &&
       contains(github.event.pull_request.labels.*.name, 'run-sglang-tests') &&
       !contains(github.event.pull_request.labels.*.name, 'bmg-only')
     uses: ./.github/workflows/sglang-tests-reusable.yml
@@ -64,10 +72,12 @@ jobs:
       contents: read
       id-token: write   # for Sigstore signing in the reusable wheel-build workflow
       actions: read     # for the PyTorch wheel from wheels-pytorch-linux.yml in the reusable wheel-build workflow
+    # The benchmark jobs below need this one, so they are skipped with it
     if: >-
-      contains(github.event.pull_request.labels.*.name, 'run-benchmarks') ||
+      !contains(fromJSON('["run-tests-ext", "run-benchmarks-ext", "run-vllm-benchmarks-ext", "run-sglang-benchmarks-ext"]'), github.event.label.name) &&
+      (contains(github.event.pull_request.labels.*.name, 'run-benchmarks') ||
       contains(github.event.pull_request.labels.*.name, 'run-vllm-benchmarks') ||
-      contains(github.event.pull_request.labels.*.name, 'run-sglang-benchmarks')
+      contains(github.event.pull_request.labels.*.name, 'run-sglang-benchmarks'))
     uses: ./.github/workflows/build-benchmarks-wheel.yml
     with:
       python-version: "3.11"

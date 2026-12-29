@@ -45,6 +45,38 @@ on:
         type: boolean
         default: true
 
+  # This workflow is also called from on-label-ext.yml.
+  workflow_call:
+    inputs:
+      suite:
+        description: Test scope to run on the out-of-tree extension
+        type: string
+        default: smoke
+      runner_label:
+        description: GPU runner label (empty = default Linux Max 1100 rolling pool)
+        type: string
+        default: ""
+      skip_list:
+        description: Directory in scripts/skiplist (empty = the one for runner_label, else default)
+        type: string
+        default: ""
+      python_version:
+        description: Python version
+        type: string
+        default: "3.11"
+      run_lit:
+        description: Build triton-intel-opt and run Intel MLIR lit tests
+        type: boolean
+        default: true
+      include_proton:
+        description: Include Proton in full/rest suites (known failures, issue 8552)
+        type: boolean
+        default: false
+      enforce_hygiene:
+        description: Fail when the ref changes files outside extension/
+        type: boolean
+        default: true
+
 permissions: read-all
 
 env:
