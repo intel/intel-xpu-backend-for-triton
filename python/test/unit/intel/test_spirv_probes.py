@@ -181,13 +181,14 @@ def test_parse_target_reads_each_probed_key(monkeypatch, key):
 
 def test_parse_target_passes_the_knobs_and_its_arch_to_the_probes(monkeypatch):
     seen, warmed = [], []
-    for name in TARGET_PROBES.values():
+    for name in ALL_TARGET_PROBES.values():
         monkeypatch.setattr(spirv_probes, name, lambda native, arch, *args: seen.append((native, arch)) or True)
     monkeypatch.setattr(spirv_probes, "warm_jit_probes", lambda *args: warmed.append(args))
     compiler.XPUBackend(_make_target(ROLLING))
     monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")
     compiler.XPUBackend(_make_target(ROLLING))
-    assert seen == [(native, "no_such_chip") for native in (False, True) for _ in TARGET_PROBES]
+    # On this driver only AOT asks for the 256B prefetch, too.
+    assert seen == [(False, "no_such_chip")] * len(TARGET_PROBES) + [(True, "no_such_chip")] * len(ALL_TARGET_PROBES)
     assert len(warmed) == 1  # the JIT batch helper is not started for an AOT target
 
 
