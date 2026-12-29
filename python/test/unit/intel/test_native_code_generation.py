@@ -87,7 +87,7 @@ def test_auto_large_grf(device, tmp_path):
     # retry_grf_mode_list branch in the Intel backend compiler).
     large_grf_flag = f"-cl-intel-{k.metadata.max_grf_mode}-GRF-per-thread"
     if large_grf_flag in k.metadata.zebin_build_flags:
-        return  # the rebuild fired, which is the whole assertion
+        return  # the gate escalated, by a rebuild or at the GRF mode IGC picked
 
     # Read the outcome before the predicate: `make_zebin` keeps the *adopted*
     # binary, so a successful rebuild lowers `k.kernel`'s spill below the gate and
