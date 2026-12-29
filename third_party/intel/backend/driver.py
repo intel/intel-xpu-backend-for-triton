@@ -676,18 +676,21 @@ def kernel_cache_dir(kernel_hash: str) -> str:
 
 
 _MISSING = object()
+_COMPILING = object()  # `_PitchVariant.variant` while one launch compiles it
 
 
-def _compile_variant(src, metadata, attrs, marker, what):
+def _compile_variant(src, metadata, attrs, markers, what):
     """Compile `src` again with the argument attributes `attrs` and the options of the kernel that `metadata`
-    describes. None if the variant fails to compile or load: the caller's kernel runs instead."""
+    describes, its source carrying the `markers` attributes. None if the variant fails to compile or load: the
+    caller's kernel runs instead."""
     from triton.compiler import compile as triton_compile
     from .compiler import XPUOptions
     variant_src = type(src)(src.fn, src.signature, src.constants, attrs)
     for name in ("_intel_desc_variant", "_intel_pitch_variant"):
         if getattr(src, name, False):
             setattr(variant_src, name, True)
-    setattr(variant_src, marker, True)
+    for marker in markers:
+        setattr(variant_src, marker, True)
     # Reconstruct compile options from metadata (JSON turned tuples into lists;
     # warp_size/num_warps reflect the post-annotation values recorded by the compiler).
     options = {
@@ -800,7 +803,7 @@ class _HostDescriptorVariants:
         attrs = dict(self.src.attrs or {})
         for (_, attr_path), k in zip(self.paths, key):
             attrs[attr_path] = self._backend.parse_attr(k)
-        return _compile_variant(self.src, self.metadata, attrs, "_intel_desc_variant",
+        return _compile_variant(self.src, self.metadata, attrs, ("_intel_desc_variant", ),
                                 f"host descriptor variant for {key}")
 
 
@@ -813,7 +816,8 @@ class _PitchVariant:
     argument must satisfy in `metadata.runtime_pitch_args`. On the first launch whose arguments all satisfy it, this
     compiles a variant that states these facts on the arguments (`ttig.launch_min`, `ttig.launch_max`,
     `ttig.launch_multiple_of`), so that its loads need no check and no copy; later launches run the variant when
-    their arguments satisfy the facts and the checked kernel otherwise. As for `_HostDescriptorVariants`, a variant
+    their arguments satisfy the facts and the checked kernel otherwise, as do launches while the variant compiles
+    (from any thread, e.g. from a compile or load hook). As for `_HostDescriptorVariants`, a variant
     that fails to compile or load is not retried, `warmup()` does not precompile it, consumers that load the
     kernel's binary themselves get the checked kernel, and the variant's compile bypasses
     `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`. Opt-in: the `pitch_variant` kernel option, whose
@@ -823,11 +827,10 @@ class _PitchVariant:
     def __init__(self, src, metadata, checks):
         self.src, self.metadata, self.checks = src, metadata, checks
         self.variant = _MISSING
-        # Reentrant, as for `_HostDescriptorVariants`: the variant is compiled and loaded under it, and a compile
-        # or load hook may launch the same kernel.
-        self.lock = threading.RLock()
+        # Guards only the claim of the compile, not the compile: compile and load hooks may launch the same kernel,
+        # from this thread or from one they wait for, and such a launch must not wait for this compile.
+        self.lock = threading.Lock()
         self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
-        self._compiling = threading.local()  # set while this thread compiles the variant
 
     @staticmethod
     def find(src, metadata):
@@ -867,19 +870,21 @@ class _PitchVariant:
                 return None
         variant = self.variant
         if variant is _MISSING:
-            if getattr(self._compiling, "active", False):
-                # A hook launched this kernel while this thread compiles the variant: run the checked kernel,
-                # instead of compiling the variant again (and again, if the hook launches on every compile).
-                self._last.variant = None
-                return None
             with self.lock:
-                if self.variant is _MISSING:
-                    self._compiling.active = True
-                    try:
-                        self.variant = self._compile()
-                    finally:
-                        self._compiling.active = False
                 variant = self.variant
+                if variant is _MISSING:
+                    self.variant = _COMPILING
+            if variant is _MISSING:
+                try:
+                    variant = self._compile()
+                except BaseException:  # e.g. KeyboardInterrupt: let the next launch compile it
+                    self.variant = _MISSING
+                    raise
+                self.variant = variant
+        if variant is _COMPILING:
+            # Launched while the variant compiles, on any thread (e.g. from a compile or load hook): run the checked
+            # kernel rather than wait for the compile or start another.
+            variant = None
         self._last.variant = variant
         return variant
 
@@ -888,7 +893,10 @@ class _PitchVariant:
         for _, attr_path, lo, hi, multiple in self.checks:
             attrs[attr_path] = list(attrs.get(attr_path) or ()) + [["ttig.launch_min", lo], ["ttig.launch_max", hi],
                                                                    ["ttig.launch_multiple_of", multiple]]
-        return _compile_variant(self.src, self.metadata, attrs, "_intel_pitch_variant", "valid pitch variant")
+        # Also marked as a descriptor variant: it runs only when no host descriptor variant does (there is none, or
+        # it failed), so its own launcher must not look for one again.
+        return _compile_variant(self.src, self.metadata, attrs, ("_intel_pitch_variant", "_intel_desc_variant"),
+                                "valid pitch variant")
 
 
 def launched_kernel(kernel):

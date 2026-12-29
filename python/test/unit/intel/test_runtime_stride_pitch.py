@@ -639,31 +639,42 @@ def test_valid_pitch_variant_after_host_descriptor(device):
     ({"d": "tensordesc<fp16[32,64]>", "s": "i32"}, [(3, 32, 1 << 23, 8)], [], ()),
     ({"p": "*fp16", "s": "i16"}, [(1, 32, 1 << 23, 8)], [], ()),
     ({"p": "*fp16", "s": "i32"}, [(2, 32, 1 << 23, 8)], [], ()),
+    # A kernel compiled from a `.ttir` file: its source has no `fn` (and no `attrs`), no variant.
+    ({"p": "*fp16", "s": "i32"}, [(1, 32, 1 << 23, 8)], [], None),
 ])
 def test_valid_pitch_variant_argument_layout(signature, recorded, expected, arg_names):
     """The launcher maps a recorded kernel argument number to the launch argument it checks."""
     from types import SimpleNamespace
 
     driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
-    src = SimpleNamespace(fn=SimpleNamespace(arg_names=arg_names), ext="ttir", signature=signature, constants={},
-                          attrs={})
+    fn = None if arg_names is None else SimpleNamespace(arg_names=arg_names)
+    src = SimpleNamespace(fn=fn, ext="ttir", signature=signature, constants={}, attrs={})
     assert driver._PitchVariant.find(src, SimpleNamespace(runtime_pitch_args=recorded, pitch_variant=True)) == expected
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
                    run=False)
-def test_valid_pitch_variant_reentrant_launch(device, fresh_knobs):
-    """A compile hook that launches the same kernel with a valid stride while the variant compiles (under the
-    variant's lock) runs the checked kernel, instead of deadlocking or compiling the variant again; the outer
+@pytest.mark.parametrize("same_thread", [True, False])
+def test_valid_pitch_variant_reentrant_launch(device, fresh_knobs, same_thread):
+    """A compile hook that launches the same kernel with a valid stride while the variant compiles, itself or from a
+    thread it waits for, runs the checked kernel, instead of deadlocking or compiling the variant again; the outer
     launch runs the variant."""
     gemm = triton.jit(_gemm.fn)
     inner = []
 
+    def launch():
+        inner.append(launched_kernel(_run_gemm(gemm, "padded", device)))
+
     def listener(src, **kwargs):
         # Launches on every variant compile: compiling the variant again for the nested launch would recurse.
         if getattr(src, "_intel_pitch_variant", False):
-            inner.append(launched_kernel(_run_gemm(gemm, "padded", device)))
+            if same_thread:
+                launch()
+            else:
+                waited = threading.Thread(target=launch, daemon=True)
+                waited.start()
+                waited.join()
 
     fresh_knobs.compilation.listener = listener
     outer = []
@@ -675,6 +686,31 @@ def test_valid_pitch_variant_reentrant_launch(device, fresh_knobs):
     assert not thread.is_alive(), "the launch from the compile hook deadlocked"
     assert len(inner) == 1 and "scf.if" in inner[0].asm["ttgir"]
     assert outer and "scf.if" not in outer[0].asm["ttgir"]
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+def test_valid_pitch_variant_marked_as_descriptor_variant(monkeypatch):
+    """The pitch variant runs only when no host descriptor variant does, so its source is marked as one: on a core
+    that does not key host descriptors, its launcher does not compile a descriptor variant again (one that failed)."""
+    from types import SimpleNamespace
+
+    driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
+
+    class Src(SimpleNamespace):
+
+        def __init__(self, fn, signature, constants, attrs):
+            super().__init__(fn=fn, signature=signature, constants=constants, attrs=attrs, ext="ttir")
+
+    compiled = []
+    monkeypatch.setattr(triton.compiler, "compile",
+                        lambda src, **kwargs: compiled.append(src) or SimpleNamespace(run=None))
+    monkeypatch.setattr(driver.native, "in_libtriton", False)  # a core that does not key host descriptors
+    src = Src(SimpleNamespace(arg_names=("d", "s")), {"d": "tensordesc<fp16[32,64]>", "s": "i32"}, {}, {})
+    metadata = SimpleNamespace(_asdict=dict, target=None, name="k")
+    assert driver._HostDescriptorVariants.find(src)  # the kernel itself would get descriptor variants
+    driver._PitchVariant(src, metadata, [((1, ), (1, ), 32, 1 << 23, 8)])._compile()
+    assert len(compiled) == 1 and compiled[0]._intel_pitch_variant
+    assert driver._HostDescriptorVariants.find(compiled[0]) == []
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
