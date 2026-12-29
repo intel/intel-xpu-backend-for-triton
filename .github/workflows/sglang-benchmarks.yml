@@ -1,4 +1,5 @@
 name: SGLang benchmarks
+run-name: ${{ inputs.out_of_tree && '[ext] SGLang benchmarks' || 'SGLang benchmarks' }}
 
 on:
   workflow_dispatch:
@@ -15,6 +16,10 @@ on:
         description: SGLang pin (commit hash), keep empty for default
         type: string
         default: ""
+      out_of_tree:
+        description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       runner_label:
@@ -30,6 +35,10 @@ on:
         description: SGLang pin (commit hash), keep empty for default
         type: string
         default: ""
+      out_of_tree:
+        description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
 
 permissions: read-all
 
@@ -102,7 +111,14 @@ jobs:
           extra-cache-key: ${{ steps.setup-pytorch.outputs.pytorch_cache_key }}
 
       - name: Setup Triton
+        if: ${{ !inputs.out_of_tree }}
         uses: ./.github/actions/setup-triton
+
+      - name: Setup Triton (out-of-tree extension)
+        if: ${{ inputs.out_of_tree }}
+        uses: ./.github/actions/setup-triton-ext
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Create reports dir
         run: |
@@ -120,6 +136,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           github-token: ${{ github.token }}
+          out-of-tree: ${{ inputs.out_of_tree }}
 
       - name: Install SGLang
         id: install-sglang
@@ -127,50 +144,57 @@ jobs:
         run: |
           ./scripts/test-triton.sh --install-sglang --skip-pip-install --skip-pytorch-install
 
+      # After SGLang, so that a Triton replaced by its dependencies is caught too
+      - name: Verify out-of-tree extension and reporting
+        id: verify-oot
+        if: ${{ inputs.out_of_tree && steps.install-sglang.outcome == 'success' }}
+        run: |
+          python3 .github/actions/setup-triton-ext/verify.py
+
       - name: Run sglang prefill attention benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-sglang.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
           triton-benchmarks run sglang-prefill-attn --reports $REPORTS --tag $TAG
 
       - name: Run sglang decode attention benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-sglang.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
           triton-benchmarks run sglang-decode-attn --reports $REPORTS --tag $TAG
 
       - name: Run sglang extended attention benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-sglang.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
           triton-benchmarks run sglang-extended-attn --reports $REPORTS --tag $TAG
 
       - name: Run sglang block fp8 gemm benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-sglang.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
           triton-benchmarks run sglang-block-fp8-gemm --reports $REPORTS --tag $TAG
 
       - name: Run sglang scaled_mm int8 benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-sglang.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
           triton-benchmarks run sglang-scaled-mm-int8 --reports $REPORTS --tag $TAG
 
       - name: Run sglang scaled_mm fp8 benchmark
-        if: ${{ steps.install-sglang.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-sglang.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
           triton-benchmarks run sglang-scaled-mm-fp8 --reports $REPORTS --tag $TAG
 
       - name: Upload benchmark reports
-        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: benchmark-reports-sglang

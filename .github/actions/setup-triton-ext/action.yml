@@ -1,0 +1,79 @@
+# Builds and installs upstream Triton (the core pinned by extension/) and the out-of-tree triton-intel extension.
+# The counterpart of setup-triton for out_of_tree runs. Needs a full clone (fetch-depth: 0) in the current directory
+# and PyTorch already installed.
+name: setup-triton-ext
+description: Build and install upstream Triton core and the out-of-tree triton-intel extension
+inputs:
+  python-version:
+    description: Python version, part of the core wheel cache key
+    required: true
+  cache-version:
+    description: Increase this value to reset the core wheel cache
+    default: "1"
+runs:
+  using: "composite"
+  steps:
+    - name: Check that the ref has the extension
+      shell: bash
+      run: |
+        if [ ! -f extension/scripts/sources.py ]; then
+          echo "::error::out_of_tree=true requires the extension/ directory on the checked-out ref"
+          exit 1
+        fi
+
+    - name: Setup LLVM
+      uses: ./.github/actions/setup-llvm
+      with:
+        build_llvm: "false"
+
+    - name: Resolve upstream core pin
+      id: core-pin
+      shell: bash
+      run: |
+        sha="$(python3 extension/scripts/sources.py pin)"
+        test -n "$sha"
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+    # The variables, their order and values are those of get_build_type() in the core's setup.py. A caller can set them,
+    # for example with env_vars of triton-benchmarks.yml. The cache key has no other build variables.
+    - name: Identify core build type
+      id: core-build-type
+      shell: bash
+      run: |
+        build_type=default
+        for name in DEBUG REL_WITH_DEB_INFO TRITON_REL_BUILD_WITH_ASSERTS TRITON_BUILD_WITH_O1; do
+          case "${!name^^}" in
+            ON|1|YES|TRUE|Y) build_type="${name,,}"; break ;;
+          esac
+        done
+        echo "name=$build_type" | tee -a "$GITHUB_OUTPUT"
+
+    - name: Load core wheel cache
+      id: core-cache
+      uses: ./.github/actions/load
+      with:
+        path: ${{ runner.temp }}/core-wheel
+        key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ inputs.python-version }}-${{ steps.core-build-type.outputs.name }}-${{ hashFiles('extension/scripts/linux/build-core-wheel.sh') }}-${{ inputs.cache-version }}
+        symlink: "false"
+
+    - name: Build and install core + triton-intel
+      shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
+      run: |
+        if ! command -v clang++ >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+        fi
+        export MAX_JOBS="${MAX_JOBS:-$(nproc)}"
+        if compgen -G "${{ runner.temp }}/core-wheel/triton-*.whl" >/dev/null; then
+          python3 -m pip install --no-deps --force-reinstall "${{ runner.temp }}"/core-wheel/triton-*.whl
+        else
+          extension/scripts/linux/build-core-wheel.sh --install --out "${{ runner.temp }}/core-wheel"
+        fi
+        extension/scripts/linux/build-extension-wheel.sh --install
+
+    - name: Save core wheel cache
+      if: ${{ steps.core-cache.outputs.status == 'miss' }}
+      uses: ./.github/actions/save
+      with:
+        path: ${{ steps.core-cache.outputs.path }}
+        dest: ${{ steps.core-cache.outputs.dest }}

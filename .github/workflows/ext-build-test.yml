@@ -195,7 +195,8 @@ jobs:
         uses: ./.github/actions/load
         with:
           path: ${{ runner.temp }}/core-wheel
-          key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ inputs.python_version }}-${{ hashFiles('extension/scripts/linux/build-core-wheel.sh') }}-${{ env.EXT_CORE_CACHE_VERSION }}
+          # The key of setup-triton-ext, with which this cache is shared. "default" is the build type.
+          key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ inputs.python_version }}-default-${{ hashFiles('extension/scripts/linux/build-core-wheel.sh') }}-${{ env.EXT_CORE_CACHE_VERSION }}
           symlink: "false"
 
       - name: Build or install upstream core wheel

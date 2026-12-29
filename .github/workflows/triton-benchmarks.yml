@@ -82,7 +82,6 @@ env:
   TAG: ${{ inputs.tag || (github.event_name == 'pull_request' && format('pr-{0}', github.event.number)) || (github.event_name == 'schedule' && 'ci') || 'test' }}
   N_RUNS: ${{ inputs.n_runs || '1' }}
   PROVIDER_ARGS: ${{ inputs.out_of_tree && '--provider triton' || '' }}
-  EXT_CORE_CACHE_VERSION: "1"
   TRITON_AUTOTUNE_WARMUP_WORKERS: 8
   TRITON_PRINT_AUTOTUNING: '1'
   TRITON_XPU_GEN_NATIVE_CODE: '1'
@@ -174,55 +173,12 @@ jobs:
             echo "PROTON_PROFILER is not supported with out_of_tree=true" >&2
             exit 1
           fi
-          if [ ! -f extension/scripts/sources.py ]; then
-            echo "out_of_tree=true requires the extension/ directory on the checked-out ref" >&2
-            exit 1
-          fi
 
-      - name: Setup LLVM (out-of-tree extension)
+      - name: Setup Triton (out-of-tree extension)
         if: ${{ inputs.out_of_tree }}
-        uses: ./.github/actions/setup-llvm
+        uses: ./.github/actions/setup-triton-ext
         with:
-          build_llvm: false
-
-      - name: Resolve upstream core pin
-        id: core-pin
-        if: ${{ inputs.out_of_tree }}
-        run: |
-          sha="$(python3 extension/scripts/sources.py pin)"
-          test -n "$sha"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-
-      - name: Load core wheel cache
-        id: core-cache
-        if: ${{ inputs.out_of_tree }}
-        uses: ./.github/actions/load
-        with:
-          path: ${{ runner.temp }}/core-wheel
-          key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ env.PYTHON_VERSION }}-${{ env.EXT_CORE_CACHE_VERSION }}
-          symlink: "false"
-
-      - name: Build and install out-of-tree core + triton-intel
-        if: ${{ inputs.out_of_tree }}
-        run: |
-          if ! command -v clang++ >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang lld
-          fi
-          export MAX_JOBS="${MAX_JOBS:-$(nproc)}"
-          if compgen -G "${{ runner.temp }}/core-wheel/triton-*.whl" >/dev/null; then
-            python3 -m pip install --no-deps --force-reinstall "${{ runner.temp }}"/core-wheel/triton-*.whl
-          else
-            extension/scripts/linux/build-core-wheel.sh --install --out "${{ runner.temp }}/core-wheel"
-          fi
-          extension/scripts/linux/build-extension-wheel.sh --install
-
-      - name: Save core wheel cache
-        if: ${{ inputs.out_of_tree && steps.core-cache.outputs.status == 'miss' }}
-        uses: ./.github/actions/save
-        with:
-          path: ${{ steps.core-cache.outputs.path }}
-          dest: ${{ steps.core-cache.outputs.dest }}
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Create reports dir
         run: |
@@ -235,24 +191,13 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           github-token: ${{ github.token }}
+          out-of-tree: ${{ inputs.out_of_tree }}
 
       - name: Verify out-of-tree extension and reporting
         id: verify-oot
         if: ${{ inputs.out_of_tree }}
         run: |
-          python3 - <<'PY'
-          import transform_results
-          from triton.backends.intel import native
-          assert not native.in_libtriton and native.intel is not None, (
-              f"Expected out-of-tree Intel extension, got in_libtriton={native.in_libtriton}, intel={native.intel}"
-          )
-          assert transform_results.resolve_compiler("triton") == "triton-ext", (
-              "Installed benchmark wheel does not tag out-of-tree results as triton-ext"
-          )
-          comment = transform_results.extension_comment()
-          assert comment.startswith("upstream="), f"Missing upstream commit metadata in comment: {comment!r}"
-          print("Verified OOT reporting:", transform_results.resolve_compiler("triton"), comment)
-          PY
+          python3 .github/actions/setup-triton-ext/verify.py
 
       - name: Run Triton Softmax kernel benchmark
         if: ${{ steps.install.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() && (inputs.benchmarks == '' || contains(fromJson(inputs.benchmarks || '[]'), 'softmax')) && !contains(fromJson(steps.skiplist.outputs.skip_benchmarks), 'softmax') }}

@@ -1,4 +1,5 @@
 name: vLLM benchmarks
+run-name: ${{ inputs.out_of_tree && '[ext] vLLM benchmarks' || 'vLLM benchmarks' }}
 
 on:
   workflow_dispatch:
@@ -19,6 +20,10 @@ on:
         description: vLLM XPU kernels commit hash to build from source, keep empty to install vLLM's pinned release
         type: string
         default: ""
+      out_of_tree:
+        description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       runner_label:
@@ -38,6 +43,10 @@ on:
         description: vLLM XPU kernels commit hash to build from source, keep empty to install vLLM's pinned release
         type: string
         default: ""
+      out_of_tree:
+        description: Build and benchmark out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
 
 permissions: read-all
 
@@ -98,7 +107,14 @@ jobs:
           lts: ${{ inputs.runner_label == 'lts' }}
 
       - name: Setup Triton
+        if: ${{ !inputs.out_of_tree }}
         uses: ./.github/actions/setup-triton
+
+      - name: Setup Triton (out-of-tree extension)
+        if: ${{ inputs.out_of_tree }}
+        uses: ./.github/actions/setup-triton-ext
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Create reports dir
         run: |
@@ -116,6 +132,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           github-token: ${{ github.token }}
+          out-of-tree: ${{ inputs.out_of_tree }}
 
       - name: Install vllm
         id: install-vllm
@@ -123,6 +140,13 @@ jobs:
         uses: ./.github/actions/install-vllm
         with:
           kernels-hash: ${{ inputs.kernels_hash }}
+
+      # After vLLM, so that a Triton replaced by its dependencies is caught too
+      - name: Verify out-of-tree extension and reporting
+        id: verify-oot
+        if: ${{ inputs.out_of_tree && steps.install-vllm.outcome == 'success' }}
+        run: |
+          python3 .github/actions/setup-triton-ext/verify.py
 
       - name: Report environment details
         timeout-minutes: 1
@@ -143,7 +167,7 @@ jobs:
           ./scripts/capture-hw-details.sh | tee -a "$REPORTS/.env"
 
       - name: Run vllm unified attention bf16
-        if: ${{ steps.install-vllm.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-vllm.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
@@ -151,7 +175,7 @@ jobs:
           bash run_benchmark.sh unified_attention --reports $REPORTS --tag $TAG
 
       - name: Run vllm unified attention fp8
-        if: ${{ steps.install-vllm.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-vllm.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
@@ -159,7 +183,7 @@ jobs:
           FP8="1" bash run_benchmark.sh unified_attention --reports $REPORTS --tag $TAG
 
       - name: Run vllm batched moe bf16
-        if: ${{ steps.install-vllm.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-vllm.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
@@ -168,7 +192,7 @@ jobs:
 
 
       - name: Run vllm batched moe fp8
-        if: ${{ steps.install-vllm.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-vllm.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
@@ -176,7 +200,7 @@ jobs:
           FP8="1" bash run_benchmark.sh batched_moe --reports $REPORTS --tag $TAG
 
       - name: Run vllm fused moe bf16
-        if: ${{ steps.install-vllm.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install-vllm.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         run: |
           source ./scripts/capture-hw-details.sh
 
@@ -184,7 +208,7 @@ jobs:
           bash run_benchmark.sh fused_moe --reports $REPORTS --tag $TAG
 
       - name: Upload benchmark reports
-        if: ${{ steps.install.outcome == 'success' && !cancelled() }}
+        if: ${{ steps.install.outcome == 'success' && steps.verify-oot.outcome != 'failure' && !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
           name: benchmark-reports-vllm
