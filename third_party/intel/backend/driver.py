@@ -419,12 +419,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(src)
             extra_compiler_args = []
-            extra_linker_args = []
-            if COMPILATION_HELPER.libsycl_dir:
-                if os.name == "nt":
-                    extra_linker_args += ["/LIBPATH:" + dir for dir in COMPILATION_HELPER.libsycl_dir]
-                else:
-                    extra_linker_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
+            # Windows needs only the search path, which `library_dirs` already has.
+            if COMPILATION_HELPER.libsycl_dir and os.name != "nt":
+                extra_compiler_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
 
             if inject_pytorch:
                 if os.name == "nt":
@@ -440,7 +437,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
 
             try:
                 so = _build(name, src_path, tmpdir, library_dirs, include_dirs, libraries, ccflags=extra_compiler_args,
-                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler, ldflags=extra_linker_args)
+                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
             except RuntimeError as error:
                 if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
                     raise

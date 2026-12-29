@@ -3,7 +3,6 @@
 Core's `triton.runtime.build._build` builds C with the host C compiler, so these are built here: with the SYCL
 compiler if there is one, otherwise with a host C++ compiler (MSVC on Windows) against the SYCL `find_sycl` found.
 """
-from collections.abc import Sequence
 import os
 import shutil
 import subprocess
@@ -36,7 +35,7 @@ def _is_msvc(cxx: str) -> bool:
 
 
 def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_dirs: list[str], libraries: list[str],
-           ccflags: list[str], use_sycl_compiler: bool = True, ldflags: Sequence[str] = ()) -> str:
+           ccflags: list[str], use_sycl_compiler: bool = True) -> str:
     if impl := knobs.build.impl:
         return impl(name, src, srcdir, library_dirs, include_dirs, libraries)
     cxx, is_sycl = _find_cxx(use_sycl_compiler)
@@ -61,7 +60,6 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
         link = ["/link", f"/OUT:{so}", f"/IMPLIB:{out}.lib", f"/PDB:{out}.pdb"]
         link += [f"/LIBPATH:{dir}" for dir in library_dirs]
         link += [f"{lib}.lib" for lib in libraries]
-        link += ldflags
     else:
         # for -Wno-psabi, see https://gcc.gnu.org/bugzilla/show_bug.cgi?id=111047
         cmd = [cxx, src, "-O3", "-shared", "-Wno-psabi"]
@@ -69,7 +67,7 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
         cmd += [f"-l{lib}" for lib in libraries]
         cmd += [f"-L{dir}" for dir in library_dirs]
         cmd += [f"-I{dir}" for dir in include_dirs]
-        cmd += ["-o", so, *ldflags]
+        cmd += ["-o", so]
     cmd += ccflags
     if is_sycl:
         cmd += ["-fsycl", "-fno-sycl-id-queries-fit-in-int"]
