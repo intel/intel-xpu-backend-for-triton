@@ -404,6 +404,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
         ]
         library_dirs = library_dirs + [os.path.join(torch_path, "../../lib")]
         libraries = libraries + ["torch"]
+        if os.name == "nt":
+            # A DLL resolves all its imports at link time; the RECORD_FUNCTION scope needs c10 and torch_cpu.
+            libraries = libraries + ["torch_cpu", "c10"]
     # The key holds the libraries, so a build that links others is not reused, e.g. a `spirv_utils` without the scope.
     hasher.update(f"libraries={libraries}".encode("utf-8"))
     key = hasher.hexdigest()
@@ -416,11 +419,12 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(src)
             extra_compiler_args = []
+            extra_linker_args = []
             if COMPILATION_HELPER.libsycl_dir:
                 if os.name == "nt":
-                    extra_compiler_args += ["/LIBPATH:" + dir for dir in COMPILATION_HELPER.libsycl_dir]
+                    extra_linker_args += ["/LIBPATH:" + dir for dir in COMPILATION_HELPER.libsycl_dir]
                 else:
-                    extra_compiler_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
+                    extra_linker_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
 
             if inject_pytorch:
                 if os.name == "nt":
@@ -436,7 +440,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
 
             try:
                 so = _build(name, src_path, tmpdir, library_dirs, include_dirs, libraries, ccflags=extra_compiler_args,
-                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler)
+                            use_sycl_compiler=COMPILATION_HELPER.use_sycl_compiler, ldflags=extra_linker_args)
             except RuntimeError as error:
                 if COMPILATION_HELPER.use_sycl_compiler or not str(error).startswith("Failed to find C++ compiler"):
                     raise
@@ -535,6 +539,9 @@ class XPUUtils(object):
         return torch.xpu.current_stream().sycl_queue
 
     def _use_eventless_submit(self):
+        # Not on Windows yet: device_assert and device_print without the event (driver.c) are untested there.
+        if os.name == "nt":
+            return False
         import torch
         properties = torch.xpu.get_device_capability(torch.xpu.current_device())
         # Event-less submission only saves time on the Level Zero v2 adapter, whose platform name ends in "V2". On v1
