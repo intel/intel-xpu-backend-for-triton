@@ -99,6 +99,12 @@ jobs:
         run: |
           triton-benchmarks-validate
 
+      - name: Test the report tools
+        run: |
+          pip install pytest
+          # This tests the checkout, not the installed wheel. conftest.py imports the benchmarks, which need a GPU.
+          python -m pytest --noconftest benchmarks/tests/test_transform_results.py
+
       - name: Upload benchmarks wheel
         uses: actions/upload-artifact@v7
         with:

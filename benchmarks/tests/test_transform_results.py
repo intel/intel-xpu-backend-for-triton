@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import types
@@ -210,11 +211,13 @@ fp32,5.0,4.0,6.0,120.0,2026-10-02 10:00:00.000000,1
     assert set(e2e_df["comment"]) == {"upstream=3.9.0+gitaf075062"}
 
 
-def test_build_report_runs_as_standalone_script(tmp_path):
+@pytest.mark.parametrize("benchmarks_on_path", [False, True])
+def test_build_report_runs_as_standalone_script(tmp_path, benchmarks_on_path):
     stale = tmp_path / "stale"
     stale.mkdir()
     (stale / "transform_results.py").write_text("# older wheel without resolve_compiler\n", encoding="utf-8")
     script = BENCHMARKS_DIR / "triton_kernels_benchmark" / "build_report.py"
+    path = [str(stale), str(BENCHMARKS_DIR)] if benchmarks_on_path else [str(stale)]
     proc = subprocess.run([sys.executable, str(script), "--help"], check=False, capture_output=True, text=True,
-                          env={"PATH": "", "PYTHONPATH": str(stale)})
+                          env={"PATH": "", "PYTHONPATH": os.pathsep.join(path)})
     assert proc.returncode == 0, proc.stderr
