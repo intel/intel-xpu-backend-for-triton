@@ -26,13 +26,15 @@ _EXPECTED_FAILURES = {
 
 _PITCH = "upstream's TritonSemantic always checks for 16-byte strides (fork-only since #9198, core-delta.json)"
 _DEBUG_INFO = "upstream's LLVMDILocalVariable.cpp has no array variables (fork-only since #9093, core-delta.json)"
-# (test file, test, exception, reason): tests of fork-only core changes. An entry has to go once core has the change:
-# the test then passes, which a strict expected failure reports as a failure.
+# (test file, test, expected exception, reason): tests of fork-only core changes. Any other failure of the test, such as
+# a wrong kernel result, still fails. An entry has to go once core has the change: the test then passes, which a strict
+# expected failure reports as a failure.
+_DUPLICATES = pytest.RaisesExc(AssertionError, match="^duplicate variables: ")
 _CORE_GAPS = [
     ("test_block_io.py", "test_block_io_pitch_alignment_frontend[2540-4]", ValueError, _PITCH),
     ("test_block_io.py", "test_block_io_pitch_alignment_frontend[2541-4]", AssertionError, _PITCH),
-    ("test_debuginfo.py", "test_tensor_variable_debuginfo[1]", AssertionError, _DEBUG_INFO),
-    ("test_debuginfo.py", "test_tensor_variable_debuginfo[16]", AssertionError, _DEBUG_INFO),
+    ("test_debuginfo.py", "test_tensor_variable_debuginfo[1]", _DUPLICATES, _DEBUG_INFO),
+    ("test_debuginfo.py", "test_tensor_variable_debuginfo[16]", _DUPLICATES, _DEBUG_INFO),
 ]
 
 
