@@ -53,18 +53,21 @@ def _run(tmp_path, code, script_name=None, **env):
 @requires_xpu
 def test_kernel_override_with_spirv(tmp_path):
     # TRITON_KERNEL_OVERRIDE with the dumped files, the .spv included (core's parse() reads only cubin/hsaco as
-    # binary; binary_artifacts bridge adds spv/zebin)
+    # binary; binary_artifacts bridge adds spv/zebin). A native-code run dumps a .spv too, so check what is launched.
     dump = tmp_path / "dump"
+    code = KERNEL + 'k = run()\nprint("SPIR-V LAUNCHED", k.kernel == k.asm["spv"])\n'
     # one script for both runs: the dump and override directories are keyed by the kernel's source hash, which
     # includes the file the kernel is defined in
-    r = _run(tmp_path, KERNEL + "run()\n", "kernel.py", TRITON_KERNEL_DUMP="1", TRITON_DUMP_DIR=str(dump),
-             TRITON_ALWAYS_COMPILE="1")
+    r = _run(tmp_path, code, "kernel.py", TRITON_XPU_GEN_NATIVE_CODE="0", TRITON_KERNEL_DUMP="1",
+             TRITON_DUMP_DIR=str(dump), TRITON_ALWAYS_COMPILE="1")
     assert r.returncode == 0, r.stderr[-2000:]
     assert list(dump.rglob("*.spv"))
-    r = _run(tmp_path, KERNEL + "run()\n", "kernel.py", TRITON_KERNEL_OVERRIDE="1", TRITON_OVERRIDE_DIR=str(dump),
-             TRITON_ALWAYS_COMPILE="1", TRITON_CACHE_DIR=str(tmp_path / "cache2"))
+    assert "SPIR-V LAUNCHED True" in r.stdout, r.stdout
+    r = _run(tmp_path, code, "kernel.py", TRITON_XPU_GEN_NATIVE_CODE="0", TRITON_KERNEL_OVERRIDE="1",
+             TRITON_OVERRIDE_DIR=str(dump), TRITON_ALWAYS_COMPILE="1", TRITON_CACHE_DIR=str(tmp_path / "cache2"))
     assert r.returncode == 0, r.stderr[-2000:]
     assert "add.spv" in r.stdout
+    assert "SPIR-V LAUNCHED True" in r.stdout, r.stdout
 
 
 @requires_xpu

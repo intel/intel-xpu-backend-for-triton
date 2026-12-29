@@ -141,6 +141,8 @@ change upstream and switches itself off. `triton_intel.bridges()` reports their 
   its own cache key, so the real run misses that warm-up entry and compiles the kernel itself: a lost cache hit, not a
   wrong kernel. `intel/test_knob_cache_key.py::test_knob_env_var_is_cache_invalidating` is a strict expected failure
   on the extension for that reason (`testing/pytest_plugin`).
+- The tests of two more fork-only core changes are strict expected failures too: 4-byte tensor descriptor strides
+  (#9198) and debug info for tensor variables (#9093).
 - The extension compiles the fork's `Signedness` analysis from `lib/Analysis/Signedness.cpp`. The AOT tools live in
   `triton_intel.backend.tools`.
 - For host tensor descriptor launches, core returns its generic kernel while the launcher runs the backend's
