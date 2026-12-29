@@ -239,6 +239,12 @@ See [`python/triton/knobs.py`](python/triton/knobs.py) for the full list of conf
   slower on small grids and at some operand row pitches. It is also a kernel option
   (`prefetch_cost_model=True`, usable as a `triton.Config` key), so the autotuner can
   try both settings.
+- `TRITON_INTEL_ENABLE_SIMD_AWARE_PASSES=1` (Intel XPU) enables the experimental
+  final TTGIR sequence: empty analysis, layout conversion removal, SIMD reduction
+  locality, and layout conversion removal. It is off by default. The kernel option
+  `enable_simd_aware_passes` overrides the environment setting. Set the environment
+  variable before the first launch; changing it does not invalidate in-process JIT
+  kernel caches.
 - `TRITON_INTEL_PIPELINE_TILE_BARRIER=0` (Intel XPU) stops the software pipeliner from
   putting a work-group barrier at the top of a loop that encloses a pipelined `tt.dot`
   loop. On by default: in a persistent kernel the barrier re-aligns the warps at every

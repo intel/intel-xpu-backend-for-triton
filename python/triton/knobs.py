@@ -614,6 +614,7 @@ class intel_knobs(base_knobs):
     # Default for the `prefetch_cost_model` option: let the pipeliner drop a gapped dot operand's prefetch
     # (issue #8652). Off by default, since whether that wins depends on the launch and the operand pitches.
     enable_prefetch_cost_model: env_bool = env_bool("TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL", False)
+    enable_simd_aware_passes: env_bool = env_bool("TRITON_INTEL_ENABLE_SIMD_AWARE_PASSES", False)
     # Default for the `tile_barrier` option: re-align a persistent kernel's warps at every tile (issue #8719).
     pipeline_tile_barrier: env_bool = env_bool("TRITON_INTEL_PIPELINE_TILE_BARRIER", True)
     # Forward pipeline barrier information as the driver's cooperation scheduling hint.

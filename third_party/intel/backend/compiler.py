@@ -76,6 +76,7 @@ class XPUOptions:
     enable_attention_igc_opts: bool = False
     # Opt-in (TRITON_INTEL_ENABLE_PREFETCH_COST_MODEL when unset); a kernel option, so a triton.Config can autotune it.
     prefetch_cost_model: bool = False
+    enable_simd_aware_passes: bool = False
     max_num_imprecise_acc_default: int = 0  # `max_num_imprecise_acc` only applies to fp8 -> fp32 dot on sm_90 for cuda
     extern_libs: dict = None
     debug: bool = False
@@ -416,6 +417,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["in_loop_sink"] = knobs.intel.in_loop_sink
         if "prefetch_cost_model" not in args:
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
+        if "enable_simd_aware_passes" not in args:
+            args["enable_simd_aware_passes"] = knobs.intel.enable_simd_aware_passes
         if "tile_barrier" not in args:
             args["tile_barrier"] = knobs.intel.pipeline_tile_barrier
         if "enable_cooperation_forwarding" not in args:
@@ -700,11 +703,11 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
 
-        # experimental for SIMD aware optimization on Xe3.
-        intel.passes.ttgpuir.add_empty_analysis(pm)
-        intel.passes.ttgpuir.add_remove_layout_conversions(pm)
-        intel.passes.ttgpuir.add_simd_reduce_locality(pm)
-        intel.passes.ttgpuir.add_remove_layout_conversions(pm)
+        if opt.enable_simd_aware_passes:
+            intel.passes.ttgpuir.add_empty_analysis(pm)
+            intel.passes.ttgpuir.add_remove_layout_conversions(pm)
+            intel.passes.ttgpuir.add_simd_reduce_locality(pm)
+            intel.passes.ttgpuir.add_remove_layout_conversions(pm)
 
         pm.run(mod, 'make_ttgir')
         return mod

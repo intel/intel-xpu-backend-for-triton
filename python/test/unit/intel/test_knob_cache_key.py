@@ -27,14 +27,19 @@ runtime-only dump switch) belongs in `CACHE_NEUTRAL_KNOBS` with a reason, the
 Python-side counterpart of `CACHE_NEUTRAL_ENV_VARS`.
 """
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock, call
+
 import pytest
 
 import triton
 import triton.language as tl
+import triton.backends.intel.compiler as intel_compiler
 from triton import knobs
 from triton._C.libtriton import get_cache_invalidating_env_vars
 from triton._internal_testing import is_xpu
-from triton.backends.intel.compiler import XPUOptions
+from triton.backends.compiler import GPUTarget
+from triton.backends.intel.compiler import XPUBackend, XPUOptions
 from triton.compiler.compiler import ASTSource, make_backend
 from triton.runtime import driver
 from triton.runtime.cache import get_cache_key
@@ -81,6 +86,7 @@ KNOBS_REFLECTED_IN_OPTIONS = {
     "enable_cooperation_forwarding": "enable_cooperation_forwarding",
     "enable_loop_distribution": "loop_distribute",
     "enable_prefetch_cost_model": "prefetch_cost_model",
+    "enable_simd_aware_passes": "enable_simd_aware_passes",
     "enable_sub_32_dpas": "sub_32_dpas",
     "gen_native_code": "generate_native_code",
     "in_loop_sink": "in_loop_sink",
@@ -147,6 +153,67 @@ def test_raw_env_var_is_cache_invalidating(env_var, monkeypatch):
 def test_reflected_knob_has_a_hashed_options_field(knob, field):
     # `XPUOptions.hash()` digests all of `__dict__`, so being a field is enough.
     assert field in XPUOptions.__dataclass_fields__
+
+
+@pytest.mark.parametrize("env, option, expected", [
+    (None, None, False),
+    ("0", None, False),
+    ("1", None, True),
+    ("1", False, False),
+    ("0", True, True),
+])
+def test_simd_aware_passes_option_precedence_and_hash(monkeypatch, env, option, expected):
+    if env is None:
+        monkeypatch.delenv("TRITON_INTEL_ENABLE_SIMD_AWARE_PASSES", raising=False)
+    else:
+        monkeypatch.setenv("TRITON_INTEL_ENABLE_SIMD_AWARE_PASSES", env)
+
+    class TestBackend(XPUBackend):
+        device_arch = "cri"
+
+    target = GPUTarget("xpu", {"__intel_already_queried_extensions__": True}, 32)
+    backend = TestBackend(target)
+    monkeypatch.setattr(intel_compiler, "accepts_long_vector", lambda *args: False)
+    monkeypatch.setattr(intel_compiler, "accepts_maximum_registers", lambda *args: False)
+    monkeypatch.setattr(intel_compiler, "has_spirv_2d_block_io", lambda *args: False)
+    opts = {} if option is None else {"enable_simd_aware_passes": option}
+    parsed = backend.parse_options(opts)
+    assert parsed.enable_simd_aware_passes is expected
+    assert parsed.hash() != backend.parse_options({"enable_simd_aware_passes": not expected}).hash()
+
+
+@pytest.mark.parametrize("instrumentation_mode", ["", "fpsan"])
+def test_simd_aware_passes_pipeline(monkeypatch, instrumentation_mode):
+    intel = MagicMock()
+    passes = MagicMock()
+    pm = MagicMock()
+    intel.get_threads_per_warp.return_value = 32
+    monkeypatch.setattr(intel_compiler, "intel", intel)
+    monkeypatch.setattr(intel_compiler, "passes", passes)
+    monkeypatch.setattr(intel_compiler, "ir", SimpleNamespace(pass_manager=lambda _: pm))
+    monkeypatch.setattr(XPUBackend, "annotate_module", lambda *args: None)
+    monkeypatch.setattr(XPUBackend, "validate_options", lambda *args: None)
+    monkeypatch.setattr(XPUBackend, "is_lts", lambda _: False)
+
+    mod = SimpleNamespace(context=object())
+    metadata = {"target": SimpleNamespace(arch={})}
+    properties = {"has_256b_load_store": False}
+    options = XPUOptions(instrumentation_mode=instrumentation_mode)
+    XPUBackend.make_ttgir(mod, metadata, options, properties)
+    disabled_calls = list(intel.passes.ttgpuir.mock_calls)
+    assert call.add_empty_analysis(pm) not in disabled_calls
+    assert call.add_simd_reduce_locality(pm) not in disabled_calls
+    assert disabled_calls.count(call.add_remove_layout_conversions(pm)) > 0
+
+    intel.passes.ttgpuir.reset_mock()
+    options.enable_simd_aware_passes = True
+    XPUBackend.make_ttgir(mod, metadata, options, properties)
+    assert intel.passes.ttgpuir.mock_calls == disabled_calls + [
+        call.add_empty_analysis(pm),
+        call.add_remove_layout_conversions(pm),
+        call.add_simd_reduce_locality(pm),
+        call.add_remove_layout_conversions(pm),
+    ]
 
 
 @pytest.mark.skipif(not is_xpu(), reason="needs an XPU target to build a cache key")
