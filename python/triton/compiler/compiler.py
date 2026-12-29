@@ -1,13 +1,13 @@
 from __future__ import annotations
 import hashlib
 import json
-from .._C.libtriton import get_cache_invalidating_env_vars, ir
+from .._C.libtriton import get_cache_invalidating_env_vars, ir, llvm
 from ..backends import backends
 from ..backends.compiler import Language
 from ..backends.compiler import BaseBackend, GPUTarget
 from .. import __version__, knobs
 from ..runtime.autotuner import OutOfResources
-from ..runtime.cache import get_cache_manager, get_dump_manager, get_override_manager, get_cache_key
+from ..runtime.cache import get_cache_manager, get_dump_manager, get_override_manager, get_cache_key, triton_key
 from ..runtime.driver import driver
 from ..tools.disasm import get_sass, get_spvdis
 from pathlib import Path
@@ -236,7 +236,148 @@ class CompileTimer:
         )
 
 
-def compile(src, target=None, options=None, _env_vars=None):
+def _llvm_kernel_prototype(module: str, name: str) -> str:
+    entry = re.escape(name)
+    pattern = rf"(?m)^\s*define\s+([^\n]*\bspir_kernel\b[^\n]*?)@{entry}\s*\("
+    match = re.search(pattern, module)
+    if not match:
+        raise ValueError("LLVM IR must retain the cached spir_kernel entry point")
+    start = match.end()
+    depth = 1
+    for pos in range(start, len(module)):
+        if module[pos] == "(":
+            depth += 1
+        elif module[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                return " ".join((match.group(1) + module[start:pos]).split())
+    raise ValueError("Unterminated LLVM kernel signature")
+
+
+def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launch_src=None):
+    compilation_listener = knobs.compilation.listener
+    if compilation_listener:
+        timer = CompileTimer()
+    if not isinstance(path, str):
+        raise TypeError("Cached IR replay requires a file path")
+    if options:
+        raise ValueError("Cached IR replay uses the original compilation options")
+    if knobs.compilation.override:
+        raise ValueError("Cached IR replay cannot be combined with TRITON_KERNEL_OVERRIDE")
+
+    path = Path(path)
+    ext = path.suffix[1:]
+    supported = ("ttir", "ttgir", "glir", "llir", "ptx", "amdgcn", "spv", "cubin", "hsaco", "zebin")
+    if ext not in supported:
+        raise ValueError(f"Unsupported replay stage {path.suffix!r}; expected one of {', '.join(supported)}")
+    data = path.read_bytes()
+    metadata_path = Path(cache_metadata) if cache_metadata is not None else path.with_suffix(".json")
+    metadata_bytes = metadata_path.read_bytes()
+    metadata = json.loads(metadata_bytes)
+    if metadata.get("ir_override"):
+        raise ValueError("Cached IR replay cannot be combined with an ir_override compilation option")
+    cached_target = GPUTarget(**metadata["target"])
+    if target is None:
+        target = driver.active.get_current_target()
+    if target != cached_target:
+        raise ValueError("Replay target does not match the cached compilation target")
+    target = cached_target
+    backend = make_backend(target)
+    context = ir.context()
+    source_path = metadata_path.with_suffix(".source")
+    if not source_path.is_file():
+        raise FileNotFoundError(f"Cached source required for replay is missing: {source_path}")
+    cached_source = IRSource(str(source_path), context, backend)
+    source_bytes = source_path.read_bytes()
+    if cached_source.name.lstrip("@") != metadata["name"]:
+        raise ValueError("Cached source entry point does not match cached metadata")
+    if launch_src is None:
+        if any(not (ty.startswith("*") or re.fullmatch(r"[iuf][0-9]+|bf16", ty))
+               for ty in cached_source.signature.values()):
+            raise ValueError("Direct replay only supports scalar and pointer arguments from cached source")
+        launch_src = cached_source
+        if metadata_path.with_suffix(".glir").is_file():
+            launch_src.language = Language.GLUON
+
+    compile_options = backend.parse_options(metadata)
+    stages = {}
+    backend.add_stages(stages, compile_options, launch_src.language)
+    if ext not in stages:
+        raise ValueError(f"Replay stage .{ext} is not available in the {target.backend} pipeline")
+    original_llir = b""
+    if ext == "llir" and target.backend == "xpu":
+        original_llir = metadata_path.with_suffix(".llir").read_bytes()
+        edited_text = data.decode("utf-8")
+        original_text = original_llir.decode("utf-8")
+        if _llvm_kernel_prototype(edited_text,
+                                  metadata["name"]) != _llvm_kernel_prototype(original_text, metadata["name"]):
+            raise ValueError("Edited LLVM IR kernel prototype differs from the cached LLVM IR")
+        if len(re.findall(r"(?m)^\s*define\s+[^\n]*\bspir_kernel\b", edited_text)) != 1:
+            raise ValueError("Edited LLVM IR must contain exactly one spir_kernel")
+    env_vars = get_cache_invalidating_env_vars() if env_vars is None else env_vars
+    key = hashlib.sha256()
+    for item in (b"cached-ir-replay-v1", ext.encode(), data, metadata_bytes, source_bytes, original_llir,
+                 backend.hash().encode(), compile_options.hash().encode(), triton_key().encode(),
+                 json.dumps(env_vars, sort_keys=True).encode()):
+        key.update(len(item).to_bytes(8, "little"))
+        key.update(item)
+    if knobs.runtime.add_stages_inspection_hook is not None:
+        inspection_key, _ = knobs.runtime.add_stages_inspection_hook()
+        key.update(inspection_key.encode())
+    hash = key.hexdigest()
+    manager = get_cache_manager(hash)
+    file_name = metadata_path.stem
+    metadata_filename = f"{file_name}.json"
+    group = manager.get_group(metadata_filename) or {}
+    if not knobs.compilation.always_compile and metadata_filename in group:
+        kernel = CompiledKernel(launch_src, group, hash)
+        if compilation_listener:
+            compilation_listener(src=launch_src, metadata=kernel.metadata._asdict(), metadata_group=group,
+                                 times=timer.end(), cache_hit=True)
+        return kernel
+
+    metadata["hash"] = hash
+    metadata["target"] = target
+    metadata["cache_dir"] = manager.cache_dir
+    metadata["triton_version"] = __version__
+    metadata["replay_ir"] = {"stage": ext, "sha256": hashlib.sha256(data).hexdigest()}
+    source_filename = f"{file_name}.source"
+    group[source_filename] = manager.put(source_bytes, source_filename)
+    ir_filename = f"{file_name}.{ext}"
+    ir_path = manager.put(data, ir_filename)
+    group[ir_filename] = ir_path
+    module = parse(ir_path, ext, context)
+    if ext in ("ttir", "ttgir", "glir"):
+        name = module.get_entry_func_name()
+        signature = module.get_function_signature(module.get_function(name))
+        if name != metadata["name"] or list(signature) != list(cached_source.signature.values()):
+            raise ValueError("Edited IR entry point or argument signature differs from cached source")
+    elif ext == "llir":
+        llvm.verify_llvm_ir(ir_path)
+
+    if compilation_listener:
+        timer.finished_ir_initialization()
+    expected_name = metadata["name"]
+    for next_ext, compile_ir in list(stages.items())[list(stages).index(ext) + 1:]:
+        module = compile_ir(module, metadata)
+        if metadata["name"] != expected_name:
+            raise ValueError("Edited IR changed the cached kernel entry point")
+        filename = f"{file_name}.{next_ext}"
+        if not knobs.compilation.store_binary_only or next_ext in ("cubin", "hsaco", "zebin", "spv"):
+            group[filename] = manager.put(module, filename)
+        if compilation_listener:
+            timer.stage_finished(next_ext)
+    group[metadata_filename] = manager.put(json.dumps(metadata, default=vars), metadata_filename, binary=False)
+    manager.put_group(metadata_filename, group)
+    if compilation_listener:
+        compilation_listener(src=launch_src, metadata=metadata, metadata_group=group, times=timer.end(),
+                             cache_hit=False)
+    return CompiledKernel(launch_src, group, hash)
+
+
+def compile(src, target=None, options=None, _env_vars=None, *, cache_metadata=None):
+    if cache_metadata is not None or (isinstance(src, str) and Path(src).suffix == ".llir"):
+        return _compile_cached_ir(src, target, options, _env_vars, cache_metadata)
     compilation_listener = knobs.compilation.listener
     if compilation_listener:
         timer = CompileTimer()
@@ -278,6 +419,32 @@ def compile(src, target=None, options=None, _env_vars=None):
     metadata_group = fn_cache_manager.get_group(metadata_filename) or {}
     metadata_path = metadata_group.get(metadata_filename)
     always_compile = knobs.compilation.always_compile
+    replay_stage = os.environ.get("TRITON_USE_CACHED_LLIR")
+    replay_path = os.environ.get("TRITON_CACHED_IR_PATH")
+    replay_kernel = os.environ.get("TRITON_CACHED_IR_KERNEL")
+    replay_hash = os.environ.get("TRITON_CACHED_IR_HASH")
+    if replay_path and not replay_kernel:
+        raise ValueError("TRITON_CACHED_IR_PATH requires TRITON_CACHED_IR_KERNEL")
+    if replay_path and not replay_hash:
+        raise ValueError("TRITON_CACHED_IR_PATH requires TRITON_CACHED_IR_HASH to select a specialization")
+    if ((replay_stage is not None or replay_path) and (not replay_kernel or replay_kernel == src.name.lstrip("@"))
+            and (not replay_hash or replay_hash == hash)):
+        if metadata_path is None:
+            raise RuntimeError(f"No cached compilation for {src.name}; run it normally before replaying IR")
+        if replay_path:
+            path = Path(replay_path)
+            if replay_stage and path.suffix != replay_stage:
+                raise ValueError(f"Replay file {path} does not match stage {replay_stage}")
+        else:
+            if not replay_stage or not replay_stage.startswith("."):
+                raise ValueError("TRITON_USE_CACHED_LLIR must be a stage extension such as .llir")
+            matches = [Path(path) for name, path in metadata_group.items() if Path(name).suffix == replay_stage]
+            if len(matches) != 1:
+                raise RuntimeError(f"Expected one cached {replay_stage} file for {src.name}, found {len(matches)}")
+            path = matches[0]
+        kernel = _compile_cached_ir(str(path), target, None, _env_vars, metadata_path, launch_src=src)
+        print(f"Replaying {src.name} specialization {hash} from {path}", flush=True)
+        return kernel
     if not always_compile and metadata_path is not None:
         # cache hit!
         res = CompiledKernel(src, metadata_group, hash)

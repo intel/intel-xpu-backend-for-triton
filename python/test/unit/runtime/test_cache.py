@@ -120,6 +120,223 @@ def test_remote_cache_manager_get_group_rejects_missing_child(fresh_knobs, tmp_p
 
 
 @triton.jit
+def cached_ir_replay_kernel(out):
+    tl.store(out, 7)
+
+
+def test_cached_ir_llvm_verifier(tmp_path):
+    from triton._C.libtriton import llvm
+
+    path = tmp_path / "test.llir"
+    path.write_text("define void @kernel() { ret void }")
+    llvm.verify_llvm_ir(str(path))
+    path.write_text("not LLVM IR")
+    with pytest.raises(RuntimeError, match="failed to parse LLVM IR"):
+        llvm.verify_llvm_ir(str(path))
+    invalid = """
+define void @kernel() { ret void }
+!llvm.module.flags = !{!0}
+!0 = !{i32 11, !"frame-pointer", i32 2}
+"""
+    path.write_text(invalid)
+    with pytest.raises(RuntimeError, match="invalid LLVM IR"):
+        llvm.verify_llvm_ir(str(path))
+
+
+def test_cached_ir_replay(fresh_knobs, tmp_path, monkeypatch, device):
+    if triton.runtime.driver.active.get_current_target().backend != "xpu":
+        pytest.skip("LLVM IR replay integration test requires Intel XPU")
+    fresh_knobs.cache.dir = str(tmp_path / "cache")
+    source = triton.compiler.ASTSource(cached_ir_replay_kernel, {"out": "*i32"})
+    baseline = triton.compile(source)
+    original_group = {name: pathlib.Path(path).read_bytes() for name, path in baseline.metadata_group.items()}
+    output = torch.empty(1, dtype=torch.int32, device=device)
+    baseline[(1, 1, 1)](output)
+    assert output.item() == 7
+
+    editable = tmp_path / "edited.llir"
+    llir = baseline.asm["llir"]
+    assert llir.count("i32 7, i1 ") == 1
+    editable.write_text(llir.replace("i32 7, i1 ", "i32 11, i1 "))
+    monkeypatch.setenv("TRITON_USE_CACHED_LLIR", ".llir")
+    monkeypatch.setenv("TRITON_CACHED_IR_KERNEL", cached_ir_replay_kernel.__name__)
+    monkeypatch.setenv("TRITON_CACHED_IR_PATH", str(editable))
+    monkeypatch.setenv("TRITON_CACHED_IR_HASH", baseline.hash)
+    replay = triton.compile(source)
+    assert replay.hash != baseline.hash
+    assert replay.asm["llir"] == editable.read_text()
+    assert replay.metadata.replay_ir["stage"] == "llir"
+    replay[(1, 1, 1)](output)
+    assert output.item() == 11
+    assert triton.compile(source).hash == replay.hash
+    monkeypatch.setenv("TRITON_CACHED_IR_HASH", "different-specialization")
+    assert triton.compile(source).hash == baseline.hash
+    monkeypatch.setenv("TRITON_CACHED_IR_HASH", baseline.hash)
+    editable.write_text(llir.replace("i32 7, i1 ", "i32 13, i1 "))
+    second = triton.compile(source)
+    assert second.hash not in (baseline.hash, replay.hash)
+    second[(1, 1, 1)](output)
+    assert output.item() == 13
+    fresh_knobs.compilation.always_compile = True
+    assert triton.compile(source).hash == second.hash
+    fresh_knobs.compilation.always_compile = False
+    assert {name: pathlib.Path(path).read_bytes() for name, path in baseline.metadata_group.items()} == original_group
+
+    monkeypatch.delenv("TRITON_CACHED_IR_PATH")
+    cached_replay = triton.compile(source)
+    cached_replay[(1, 1, 1)](output)
+    assert output.item() == 7
+    monkeypatch.setenv("TRITON_USE_CACHED_LLIR", ".ttir")
+    ttir = baseline.asm["ttir"]
+    assert ttir.count("arith.constant 7 : i32") == 1
+    editable_ttir = tmp_path / "edited.ttir"
+    editable_ttir.write_text(ttir.replace("arith.constant 7 : i32", "arith.constant 9 : i32"))
+    monkeypatch.setenv("TRITON_CACHED_IR_PATH", str(editable_ttir))
+    modified = triton.compile(source)
+    modified[(1, 1, 1)](output)
+    assert output.item() == 9
+
+    monkeypatch.delenv("TRITON_USE_CACHED_LLIR")
+    monkeypatch.delenv("TRITON_CACHED_IR_PATH")
+    assert triton.compile(source).hash == baseline.hash
+
+
+def test_cached_ir_replay_errors(fresh_knobs, tmp_path, monkeypatch, device):
+    if triton.runtime.driver.active.get_current_target().backend != "xpu":
+        pytest.skip("cached IR replay test requires Intel XPU")
+    fresh_knobs.cache.dir = str(tmp_path / "cache")
+    source = triton.compiler.ASTSource(cached_ir_replay_kernel, {"out": "*i32"})
+    monkeypatch.setenv("TRITON_USE_CACHED_LLIR", ".llir")
+    with pytest.raises(RuntimeError, match="run it normally"):
+        triton.compile(source)
+    monkeypatch.delenv("TRITON_USE_CACHED_LLIR")
+    baseline = triton.compile(source)
+    monkeypatch.setenv("TRITON_USE_CACHED_LLIR", ".ll")
+    with pytest.raises(RuntimeError, match="Expected one cached"):
+        triton.compile(source)
+    monkeypatch.setenv("TRITON_USE_CACHED_LLIR", ".llir")
+    monkeypatch.setenv("TRITON_CACHED_IR_PATH", str(tmp_path / "missing.llir"))
+    with pytest.raises(ValueError, match="requires TRITON_CACHED_IR_KERNEL"):
+        triton.compile(source)
+    monkeypatch.setenv("TRITON_CACHED_IR_KERNEL", cached_ir_replay_kernel.__name__)
+    with pytest.raises(ValueError, match="requires TRITON_CACHED_IR_HASH"):
+        triton.compile(source)
+    monkeypatch.setenv("TRITON_CACHED_IR_HASH", baseline.hash)
+    with pytest.raises(FileNotFoundError):
+        triton.compile(source)
+    monkeypatch.setenv("TRITON_CACHED_IR_PATH", str(tmp_path / "wrong.ttir"))
+    with pytest.raises(ValueError, match="does not match stage"):
+        triton.compile(source)
+    monkeypatch.delenv("TRITON_CACHED_IR_PATH")
+    fresh_knobs.compilation.override = True
+    with pytest.raises(ValueError, match="cannot be combined"):
+        triton.compile(source)
+    fresh_knobs.compilation.override = False
+    monkeypatch.setenv("TRITON_CACHED_IR_KERNEL", "different_kernel")
+    assert triton.compile(source).hash == baseline.hash
+
+
+def test_cached_ir_replay_jit(fresh_knobs, tmp_path, monkeypatch, device):
+    if triton.runtime.driver.active.get_current_target().backend != "xpu":
+        pytest.skip("cached IR replay test requires Intel XPU")
+
+    @triton.jit
+    def replay_kernel(out):
+        tl.store(out, 7)
+
+    fresh_knobs.cache.dir = str(tmp_path / "cache")
+    output = torch.empty(1, dtype=torch.int32, device=device)
+    baseline = replay_kernel[(1, )](output)
+    assert output.item() == 7
+    llir = baseline.asm["llir"]
+    assert llir.count("i32 7, i1 ") == 1
+    edited = tmp_path / "edited.llir"
+    edited.write_text(llir.replace("i32 7, i1 ", "i32 11, i1 "))
+    monkeypatch.setenv("TRITON_USE_CACHED_LLIR", ".llir")
+    monkeypatch.setenv("TRITON_CACHED_IR_KERNEL", replay_kernel.__name__)
+    monkeypatch.setenv("TRITON_CACHED_IR_PATH", str(edited))
+    monkeypatch.setenv("TRITON_CACHED_IR_HASH", baseline.hash)
+    replay_kernel.device_caches.clear()
+    replay = replay_kernel[(1, )](output)
+    assert replay.hash != baseline.hash
+    assert output.item() == 11
+    edited.write_text(llir.replace("i32 7, i1 ", "i32 13, i1 "))
+    replay_kernel.device_caches.clear()
+    second = replay_kernel[(1, )](output)
+    assert second.hash != replay.hash
+    assert output.item() == 13
+    monkeypatch.delenv("TRITON_USE_CACHED_LLIR")
+    monkeypatch.delenv("TRITON_CACHED_IR_PATH")
+    replay_kernel.device_caches.clear()
+    assert replay_kernel[(1, )](output).hash == baseline.hash
+    assert output.item() == 7
+
+
+def test_cached_ir_replay_direct(fresh_knobs, tmp_path, device):
+    if triton.runtime.driver.active.get_current_target().backend != "xpu":
+        pytest.skip("LLVM IR replay integration test requires Intel XPU")
+
+    @triton.jit
+    def replay_kernel(out, value, OFFSET: tl.constexpr):
+        tl.store(out, value + OFFSET)
+
+    fresh_knobs.cache.dir = str(tmp_path / "cache")
+    output = torch.empty(1, dtype=torch.int32, device=device)
+    baseline = replay_kernel[(1, )](output, 5, 7)
+    assert output.item() == 12
+    original_group = {name: pathlib.Path(path).read_bytes() for name, path in baseline.metadata_group.items()}
+    metadata = next(path for name, path in baseline.metadata_group.items() if name.endswith(".json"))
+    llir = baseline.asm["llir"]
+    assert ", 7, !dbg" in llir
+    editable = tmp_path / "edited.llir"
+    editable.write_text(llir.replace(", 7, !dbg", ", 11, !dbg"))
+    replay = triton.compile(str(editable), cache_metadata=metadata)
+    replay[(1, 1, 1)](output, 5)
+    assert output.item() == 16
+    assert replay.hash != baseline.hash
+    assert triton.compile(str(editable), cache_metadata=metadata).hash == replay.hash
+    editable.write_text(llir.replace(", 7, !dbg", ", 13, !dbg"))
+    second = triton.compile(str(editable), cache_metadata=metadata)
+    second[(1, 1, 1)](output, 5)
+    assert output.item() == 18
+    assert second.hash != replay.hash
+    assert {name: pathlib.Path(path).read_bytes() for name, path in baseline.metadata_group.items()} == original_group
+    binary_ext = getattr(baseline.metadata, "binary_ext", "spv")
+    binary_file = tmp_path / f"edited.{binary_ext}"
+    binary_file.write_bytes(baseline.asm[binary_ext])
+    binary = triton.compile(str(binary_file), cache_metadata=metadata)
+    binary[(1, 1, 1)](output, 5)
+    assert output.item() == 12
+
+    editable.write_text(llir.replace("spir_kernel", "spir_func", 1))
+    with pytest.raises(ValueError, match="spir_kernel"):
+        triton.compile(str(editable), cache_metadata=metadata)
+    editable.write_text(llir.replace("spir_kernel void", "spir_kernel i32", 1))
+    with pytest.raises(ValueError, match="prototype"):
+        triton.compile(str(editable), cache_metadata=metadata)
+    editable.write_text(llir + "\ninvalid llvm syntax\n")
+    with pytest.raises(RuntimeError, match="failed to parse LLVM IR"):
+        triton.compile(str(editable), cache_metadata=metadata)
+    with pytest.raises(FileNotFoundError):
+        triton.compile(str(editable))
+
+
+def test_cached_ir_replay_invalid_llvm(fresh_knobs, tmp_path, device):
+    if triton.runtime.driver.active.get_current_target().backend != "xpu":
+        pytest.skip("LLVM IR replay integration test requires Intel XPU")
+    fresh_knobs.cache.dir = str(tmp_path / "cache")
+    source = triton.compiler.ASTSource(cached_ir_replay_kernel, {"out": "*i32"})
+    baseline = triton.compile(source)
+    metadata = next(path for name, path in baseline.metadata_group.items() if name.endswith(".json"))
+    llir = baseline.asm["llir"]
+    assert 'i32 7, !"frame-pointer"' in llir
+    editable = tmp_path / "invalid.llir"
+    editable.write_text(llir.replace('i32 7, !"frame-pointer"', 'i32 11, !"frame-pointer"'))
+    with pytest.raises(RuntimeError, match="invalid LLVM IR"):
+        triton.compile(str(editable), cache_metadata=metadata)
+
+
+@triton.jit
 def function_0(i):
     return i + 1
 

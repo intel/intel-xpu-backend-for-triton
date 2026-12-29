@@ -7,6 +7,7 @@
 #include "triton/Version.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/AsmParser/Parser.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SchedulerRegistry.h"
@@ -21,6 +22,7 @@
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ModuleSummaryIndex.h"
 #include "llvm/IR/OptBisect.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
@@ -33,6 +35,7 @@
 #include "llvm/Passes/StandardInstrumentations.h"
 #include "llvm/Plugins/PassPlugin.h"
 #include "llvm/Support/CodeGen.h"
+#include "llvm/Support/Error.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include "llvm/Support/Signals.h"
@@ -65,6 +68,26 @@ namespace py = nanobind;
 using namespace llvm;
 
 namespace {
+
+llvm::Error verifyLLVMIR(llvm::StringRef path) {
+  llvm::LLVMContext context;
+  llvm::SMDiagnostic diagnostic;
+  // Debug-info upgrades can abort on invalid IR before it can be verified.
+  auto parsed = llvm::parseAssemblyFileWithIndexNoUpgradeDebugInfo(
+      path, diagnostic, context, nullptr,
+      [](llvm::StringRef, llvm::StringRef) { return std::nullopt; });
+  if (!parsed.Mod)
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "failed to parse LLVM IR: %s at line %d",
+                                   diagnostic.getMessage().str().c_str(),
+                                   diagnostic.getLineNo());
+  std::string message;
+  llvm::raw_string_ostream stream(message);
+  if (llvm::verifyModule(*parsed.Mod, &stream))
+    return llvm::createStringError(llvm::inconvertibleErrorCode(),
+                                   "invalid LLVM IR: %s", message.c_str());
+  return llvm::Error::success();
+}
 
 void enableFPContraction(llvm::Module &module) {
   for (llvm::Function &function : module)
@@ -537,6 +560,11 @@ void init_triton_llvm(py::module_ &m) {
         return llvmMod;
       },
       py::keep_alive<0, 2>(), py::call_guard<py::gil_scoped_release>());
+
+  m.def("verify_llvm_ir", [](const std::string &path) {
+    if (llvm::Error error = verifyLLVMIR(path))
+      throw std::runtime_error(llvm::toString(std::move(error)));
+  });
 
   m.def(
       "to_bitcode",

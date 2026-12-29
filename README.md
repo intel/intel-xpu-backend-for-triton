@@ -270,6 +270,15 @@ See [`python/triton/knobs.py`](python/triton/knobs.py) for the full list of conf
 - `TRITON_DUMP_DIR` specifies the directory to save the dumped IR and ptx/amdgcn when `TRITON_KERNEL_DUMP` is set to 1.
 - `TRITON_KERNEL_OVERRIDE` enables the override of the compiled kernel with a user-specified IR/ptx/amdgcn at the beginning of each compilation stage.
 - `TRITON_OVERRIDE_DIR` specifies the directory from which to load the IR/ptx/amdgcn files when `TRITON_KERNEL_OVERRIDE` is set to 1.
+- `TRITON_USE_CACHED_LLIR=<extension>` resumes compilation after a cached stage,
+  for example `.ttir`, `.ttgir`, `.glir`, `.llir`, `.ptx`, `.spv`, or `.zebin`,
+  where supported by the backend. The kernel must already have a complete cache
+  entry containing that stage.
+- `TRITON_CACHED_IR_KERNEL=<kernel_name>` limits cached IR replay to a single
+  kernel. `TRITON_CACHED_IR_PATH=<path>` supplies an edited file; its extension
+  identifies the stage. An external file also requires
+  `TRITON_CACHED_IR_HASH=<hash>` from the original kernel's JSON metadata, so
+  only that exact specialization is substituted.
 - `TRITON_F32_DEFAULT` sets the default input precision of `tl.dot` when using 32-bit floats, which can be either `ieee`, `tf32`, or `tf32x3`.
 - `TRITON_FRONT_END_DEBUGGING=1` disables exception wrapping when an error occurs in the compiler frontend, allowing the full stack trace to be seen.
 - `TRITON_DISABLE_LINE_INFO=1` removes all line information from the module.
@@ -294,6 +303,49 @@ export TRITON_OVERRIDE_DIR=<override_dir>
 # Step 3: Delete the stages that you do not want to override and modify the stage you do want to override
 # Step 4: Run the kernel again to see the overridden result
 ```
+
+**Cached IR replay**
+
+To run an existing benchmark with an edited stage, first run it normally and
+copy the selected specialization's cached IR to an editable location. Then
+start the benchmark in a new process with:
+
+```bash
+export TRITON_CACHED_IR_KERNEL=<kernel_name>
+export TRITON_CACHED_IR_HASH=<hash-from-kernel-json>
+export TRITON_CACHED_IR_PATH=/path/to/edited.llir
+```
+
+The benchmark supplies the original arguments, grid and launcher. Other
+specializations are left untouched. Check for the `Replaying ...` message to
+confirm that the chosen specialization was matched. Restart the process after
+every edit: in-process JIT caches do not automatically reload files.
+Alternatively, set `TRITON_USE_CACHED_LLIR=.llir` without a path to replay the
+cached stage.
+
+An edited file can also be compiled directly without running the original
+Python kernel:
+
+```python
+kernel = triton.compile("/path/to/edited.llir", cache_metadata="/path/to/cache/kernel.json")
+kernel[(grid_x, grid_y, grid_z)](output, input, scalar)
+```
+
+The cached `.source` and, for XPU LLVM IR, `.llir` must be beside the JSON.
+For an edited `.llir` beside its matching JSON, `cache_metadata` may be omitted.
+Direct launch takes the runtime arguments from the cached source signature,
+not the original Python constexpr arguments; it currently supports scalar and
+pointer arguments only. Benchmark replay retains the original Python launcher,
+including its argument handling.
+
+Replay uses cached target, options, entry point and resource metadata. Edits
+must preserve the kernel ABI, calling convention and launch resource needs;
+not all of these constraints can be checked automatically. Rebuilt artifacts
+use a separate content-addressed cache entry, but editing the original cached
+file changes the baseline, so work on a copy. Do not combine replay with
+`TRITON_KERNEL_OVERRIDE` or an `ir_override` option. Binary stages such as
+`.zebin` accept an already assembled binary; this does not assemble textual
+Intel GPU ISA.
 
 **Compiler Pipeline Inspection Steps**
 To introspect the pipeline `add_stages`, before running your kernels, simply set
