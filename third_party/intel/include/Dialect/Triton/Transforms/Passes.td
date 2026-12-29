@@ -331,7 +331,9 @@ def TritonIntelOptimizeLoadMasks
     any rank, whereas ANDing a routinely data-dependent condition into the mask
     of a load of rank 2 or more would cost the `ttig.block_io` tile a later pass
     grants on the strength of the mask's per-dimension constancy, so that
-    rewrite is limited to rank < 2.
+    rewrite is limited to rank < 2. It is also skipped for a vector that is
+    broadcast into a tile (`tt.expand_dims`, or a `tt.reshape` adding a unit
+    dimension), as a workaround for an IGC crash (#8788, #9408).
 
     Only strengthening may be applied to an existing load's mask: it reads a
     subset of what the load already read, so it can neither fault nor change an
