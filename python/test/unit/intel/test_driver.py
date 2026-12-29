@@ -1139,7 +1139,8 @@ def test_msvc_launcher_command(monkeypatch, compilation_helper, tmp_path: pathli
         cmds.append(cmd)
         raise _HelperBuilt
 
-    monkeypatch.setattr(intel_build.subprocess, "run", run)
+    # Only the build's own `subprocess`: `platform.architecture` also runs a command.
+    monkeypatch.setattr(intel_build, "subprocess", types.SimpleNamespace(**{**vars(subprocess), "run": run}))
     with pytest.raises(_HelperBuilt):
         intel_driver.compile_module_from_src("int launcher;\n", "spirv_utils", eventless_submit=False)
     link = cmds[0].index("/link")
