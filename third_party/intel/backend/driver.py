@@ -827,6 +827,7 @@ class _PitchVariant:
         # or load hook may launch the same kernel.
         self.lock = threading.RLock()
         self._last = threading.local()  # thread-local last launched variant for `launched_kernel`
+        self._compiling = threading.local()  # set while this thread compiles the variant
 
     @staticmethod
     def find(src, metadata):
@@ -866,9 +867,18 @@ class _PitchVariant:
                 return None
         variant = self.variant
         if variant is _MISSING:
+            if getattr(self._compiling, "active", False):
+                # A hook launched this kernel while this thread compiles the variant: run the checked kernel,
+                # instead of compiling the variant again (and again, if the hook launches on every compile).
+                self._last.variant = None
+                return None
             with self.lock:
                 if self.variant is _MISSING:
-                    self.variant = self._compile()
+                    self._compiling.active = True
+                    try:
+                        self.variant = self._compile()
+                    finally:
+                        self._compiling.active = False
                 variant = self.variant
         self._last.variant = variant
         return variant

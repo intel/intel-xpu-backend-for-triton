@@ -655,14 +655,15 @@ def test_valid_pitch_variant_argument_layout(signature, recorded, expected, arg_
                    run=False)
 def test_valid_pitch_variant_reentrant_launch(device, fresh_knobs):
     """A compile hook that launches the same kernel with a valid stride while the variant compiles (under the
-    variant's lock) runs the variant too, instead of deadlocking."""
+    variant's lock) runs the checked kernel, instead of deadlocking or compiling the variant again; the outer
+    launch runs the variant."""
     gemm = triton.jit(_gemm.fn)
     inner = []
 
     def listener(src, **kwargs):
-        if getattr(src, "_intel_pitch_variant", False) and not inner:
-            inner.append(None)
-            inner[0] = launched_kernel(_run_gemm(gemm, "padded", device))
+        # Launches on every variant compile: compiling the variant again for the nested launch would recurse.
+        if getattr(src, "_intel_pitch_variant", False):
+            inner.append(launched_kernel(_run_gemm(gemm, "padded", device)))
 
     fresh_knobs.compilation.listener = listener
     outer = []
@@ -672,7 +673,7 @@ def test_valid_pitch_variant_reentrant_launch(device, fresh_knobs):
     thread.start()
     thread.join(timeout=600)
     assert not thread.is_alive(), "the launch from the compile hook deadlocked"
-    assert inner and inner[0] is not None and "scf.if" not in inner[0].asm["ttgir"]
+    assert len(inner) == 1 and "scf.if" in inner[0].asm["ttgir"]
     assert outer and "scf.if" not in outer[0].asm["ttgir"]
 
 
