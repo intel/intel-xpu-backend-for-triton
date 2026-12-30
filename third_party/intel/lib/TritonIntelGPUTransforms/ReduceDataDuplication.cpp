@@ -117,6 +117,53 @@ int getNumLocalLdSt(RankedTensorType srcType, RankedTensorType dstType,
   return numInsts;
 }
 
+/// Return the number of shared memory accesses that a warp makes storing
+/// \p srcType to a buffer in \p sharedEnc and loading \p dstType from it, with
+/// the instructions vectorized as lowerLocalLdSt vectorizes them. An access
+/// moves at most one 4-byte word per bank, out of \p numBanks, so an
+/// instruction whose lanes touch several words of one bank takes as many
+/// accesses (lanes touching the same word share it).
+int getNumLocalLdStAccesses(RankedTensorType srcType, RankedTensorType dstType,
+                            Attribute sharedEnc, int numBanks) {
+  MLIRContext *ctx = srcType.getContext();
+  auto kReg = StringAttr::get(ctx, "register");
+  auto kLane = StringAttr::get(ctx, "lane");
+  auto kOffset = StringAttr::get(ctx, "offset");
+  LinearLayout shared = toLinearLayout(srcType.getShape(), sharedEnc);
+  int bitwidth = getIntOrFloatOrPtrBitWidth(srcType.getElementType());
+  int numAccesses = 0;
+  for (RankedTensorType type : {srcType, dstType}) {
+    LinearLayout regs = toLinearLayout(type);
+    regs = actionRemoveBroadcastedRegs(regs).apply(regs);
+    auto [vecSize, permutation] =
+        largestVectorisation(ctx, regs.invertAndCompose(shared), bitwidth);
+    LinearLayout regsToShared =
+        permutation.apply(regs).invertAndCompose(shared);
+    int vecBytes = std::max(1, vecSize * bitwidth / 8);
+    for (int reg = 0; reg < regsToShared.getInDimSize(kReg); reg += vecSize) {
+      SmallVector<int32_t> words;
+      for (int lane = 0; lane < regsToShared.getInDimSize(kLane); ++lane) {
+        SmallVector<std::pair<StringAttr, int32_t>> ins;
+        for (StringAttr dim : regsToShared.getInDimNames())
+          ins.push_back({dim, dim == kReg ? reg : dim == kLane ? lane : 0});
+        int byte = 0;
+        for (auto [dim, offset] : regsToShared.apply(ins))
+          if (dim == kOffset)
+            byte = offset * bitwidth / 8;
+        for (int word = byte / 4; word < (byte + vecBytes + 3) / 4; ++word)
+          words.push_back(word);
+      }
+      llvm::sort(words);
+      words.erase(llvm::unique(words), words.end());
+      SmallVector<int> wordsPerBank(numBanks, 0);
+      for (int32_t word : words)
+        ++wordsPerBank[word % numBanks];
+      numAccesses += *llvm::max_element(wordsPerBank);
+    }
+  }
+  return numAccesses;
+}
+
 class TritonIntelGPUReduceDataDuplicationPass
     : public intel::impl::TritonIntelGPUReduceDataDuplicationBase<
           TritonIntelGPUReduceDataDuplicationPass> {
@@ -192,6 +239,33 @@ public:
           if (2 * numSwizzled >= 3 * numLinear)
             sharedEnc = linearEnc;
         }
+      }
+      // Each thread holds the whole K extent of its rows of A and columns of B
+      // in an FMA dot, so a B tile stored N-contiguous as loaded can be read
+      // one element at a time: the B tile of a BN = 2 dot is read down K one
+      // element per load (#9395). Store a B tile K-contiguous instead when
+      // that takes at least 3x fewer shared memory accesses, counting an
+      // access per bank conflict with 16 banks: on BMG, the kernels this
+      // changed ran 3.8-7.1x faster. Counting instructions instead also took
+      // tiles whose K-contiguous stores put the lanes of a warp, K elements
+      // apart, on one bank; those kernels ran up to 3.3x slower. 16 banks
+      // matched the timings better than 32 or 64, and the tiles that 3x
+      // leaves out (BN = 4) measured 0.85-1.13x. Not in a kernel that can run
+      // with 512 GRFs: there a narrow pitch B tile is not staged through
+      // shared memory at all (#9184), and the other tiles this changed ran up
+      // to 8% slower on CRI.
+      if (rank == 2 && dstDotOp.getOpIdx() == 1 &&
+          !intel::canRunWith512GRFs(cvtOp) &&
+          isa<triton::gpu::BlockedEncodingAttr>(dstDotOp.getParent())) {
+        constexpr int numBanks = 16;
+        SmallVector<unsigned> transposedOrder{sharedOrder[1], sharedOrder[0]};
+        Attribute transposedEnc = triton::gpu::SwizzledSharedEncodingAttr::get(
+            mod.getContext(), dstDotOp, srcType.getShape(), transposedOrder,
+            triton::gpu::getCGALayout(srcEncoding), srcType.getElementType());
+        if (getNumLocalLdStAccesses(srcType, dstType, sharedEnc, numBanks) >=
+            3 * getNumLocalLdStAccesses(srcType, dstType, transposedEnc,
+                                        numBanks))
+          sharedEnc = transposedEnc;
       }
       auto tmpType = triton::gpu::MemDescType::get(
           dstType.getShape(), dstType.getElementType(), sharedEnc,

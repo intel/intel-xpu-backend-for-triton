@@ -450,6 +450,13 @@ static bool feedsDpasValue(tt::LoadOp loadOp) {
   return false;
 }
 
+bool canRunWith512GRFs(Operation *op) {
+  auto maxGRFMode = op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>(
+      TritonIntelGPUDialect::getMaxGRFModeAttrName());
+  return maxGRFMode && maxGRFMode.getValue() == "512" &&
+         ttg::lookupNumWarps(op) <= 32;
+}
+
 bool isExpensiveLoadOrStore(Operation *op) {
   assert(
       (isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp, tt::DescriptorStoreOp,
@@ -477,6 +484,15 @@ bool isExpensiveLoadOrStore(Operation *op) {
   if (blockIOAttr &&
       !op->getAttr(TritonIntelGPUDialect::getBlockIOStrideAttrName()) &&
       !op->hasAttr(TritonIntelGPUDialect::getBlockIOAnchorAttrName()) &&
+      !isMaskedLoadWithoutDotConsumer(op))
+    return false;
+
+  // A dot operand gather whose pitch is too narrow for a 2D block load, in a
+  // kernel that can run with 512 GRFs (see MaterializeBlockPointer): with
+  // that many registers, the gather issued directly in the dot's encoding
+  // beats one copy passed through shared memory. With fewer it spills, and
+  // the load is not marked.
+  if (op->hasAttr(TritonIntelGPUDialect::getNarrowPitchDotOperandAttrName()) &&
       !isMaskedLoadWithoutDotConsumer(op))
     return false;
 

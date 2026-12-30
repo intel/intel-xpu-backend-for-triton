@@ -53,11 +53,15 @@ struct PrefetchCandidate {
   Operation *op;
 
   /// Whether \p op has the block_io attribute and rank >= 2 result type,
-  /// making it eligible for 2D block prefetching.
+  /// making it eligible for 2D block prefetching. A narrow pitch dot operand
+  /// (see MaterializeBlockPointer) is staged the same way: its pointer then
+  /// advances ahead of the gather.
   static bool isCandidate(Operation *op) {
     if (!isa<tt::LoadOp, tt::DescriptorLoadOp>(op))
       return false;
-    if (!op->getAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName()))
+    if (!op->getAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName()) &&
+        !op->hasAttr(
+            ttgi::TritonIntelGPUDialect::getNarrowPitchDotOperandAttrName()))
       return false;
     auto resultTy = dyn_cast<RankedTensorType>(op->getResultTypes()[0]);
     return resultTy && resultTy.getRank() >= 2;

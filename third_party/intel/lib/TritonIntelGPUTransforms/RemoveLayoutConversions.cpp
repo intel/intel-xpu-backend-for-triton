@@ -618,6 +618,43 @@ static bool keepsStoreLayout(tt::DescriptorStoreOp storeOp,
          !storeOp->hasAttr(ttgi::TritonIntelGPUDialect::getBlockIOAttrName());
 }
 
+// Whether \p cvtOp converts the f16 B operand of a dot that does not use DPAS
+// (its dot operand layout has a blocked parent) for casts that only widen it.
+// AccelerateMatmul widens such an operand after this convert, so that the f16
+// values are what the convert moves (through shared memory); the propagation
+// must not carry the source layout across it, which would widen the values
+// first and move twice the bytes (issue #9395). Each thread then widens its
+// replicated copy of the tile, which pays off by the registers it saves on
+// long K columns: on BMG, keeping B tiles of 32 or more K values narrow made
+// the kernels 1.25x faster on geomean (up to 4.9x; BN = 2 tiles only once
+// ReduceDataDuplication stores them K-contiguous), tiles of 16 K values
+// 0.95x. Only B and only f16: keeping A or a bf16 B narrow across the convert
+// was slower. Not in a kernel that can run with 512 GRFs, where the registers
+// are not short: on CRI it made kernels up to 8% slower.
+static bool convertsF16FMADotOperandB(ttg::ConvertLayoutOp cvtOp) {
+  constexpr int64_t minKTile = 32;
+  if (ttgi::canRunWith512GRFs(cvtOp))
+    return false;
+  auto dotEnc =
+      dyn_cast<ttg::DotOperandEncodingAttr>(cvtOp.getType().getEncoding());
+  RankedTensorType srcType = cvtOp.getSrc().getType();
+  if (!dotEnc || dotEnc.getOpIdx() != 1 ||
+      !isa<ttg::BlockedEncodingAttr>(dotEnc.getParent()) ||
+      !srcType.getElementType().isF16() ||
+      srcType.getShape()[srcType.getRank() - 2] < minKTile)
+    return false;
+  Value result = cvtOp.getResult();
+  return !result.use_empty() &&
+         llvm::all_of(result.getUsers(), [](Operation *user) {
+           if (!isa<tt::FpToFpOp, arith::ExtFOp>(user))
+             return false;
+           return getElementBitWidth(
+                      cast<RankedTensorType>(user->getOperand(0).getType())) <
+                  getElementBitWidth(
+                      cast<RankedTensorType>(user->getResult(0).getType()));
+         });
+}
+
 // rewriteOp aborts on a non-scf op unless this holds for its new encoding.
 static bool canRewriteInPlace(Operation *op, Attribute encoding) {
   return canUseResultEncoding(op, encoding) ||
@@ -750,6 +787,9 @@ SmallVector<Value> LayoutPropagation::propagateToUsers(Value value,
       }
       continue;
     }
+    if (auto cvtOp = dyn_cast<ttg::ConvertLayoutOp>(user);
+        cvtOp && convertsF16FMADotOperandB(cvtOp))
+      continue;
     if (user->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
         user->hasTrait<OpTrait::Elementwise>() ||
         isa<tt::BroadcastOp, tt::ReduceOp, tt::ExpandDimsOp, tt::ReshapeOp,
