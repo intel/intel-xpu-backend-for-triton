@@ -412,7 +412,7 @@ getSubGroupReinterpretPackInfo(MLIRContext *ctx,
   return std::nullopt;
 }
 
-bool cvtIsSubGroupReinterpret(ConvertLayoutOp op) {  
+bool cvtIsSubGroupReinterpret(ConvertLayoutOp op) {
   if (!supportsSubGroupBitcastShuffle(op->getParentOfType<ModuleOp>()))
     return false;
 
