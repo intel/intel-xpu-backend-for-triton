@@ -351,7 +351,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [16, 2], warpsPerCTA = [1, 1], order = [1, 0]}>
 
-module attributes {"ttg.num-warps" = 1 : i32, ttg.shared = 0 : i32, "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-warps" = 1 : i32, ttg.shared = 0 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 64 : i32} {
 
   // CHECK:   llvm.func spir_funccc @llvm.genx.GenISA.SubgroupBitcastShuffle.v16i32.v8i64(vector<8xi64>) -> vector<16xi32>
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_reinterpret(
@@ -566,7 +566,7 @@ module attributes {"ttg.num-warps" = 1 : i32, ttg.shared = 1280 : i32, "ttg.thre
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 4], warpsPerCTA = [1, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 2], warpsPerCTA = [1, 1], order = [1, 0]}>
 
-module attributes {"ttg.num-warps" = 1 : i32, ttg.shared = 1280 : i32, "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-warps" = 1 : i32, ttg.shared = 1280 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_reinterpret(
   tt.func public @test_reinterpret(%arg0: tensor<32x32xf16, #blocked>)  -> tensor<32x32xf16, #blocked1> {
     //  lane mapping is not valid for reinterpret cast:
@@ -588,7 +588,7 @@ module attributes {"ttg.num-warps" = 1 : i32, ttg.shared = 1280 : i32, "ttg.thre
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_reinterpret(
   tt.func public @test_reinterpret(%arg0: tensor<32x32xf32, #blocked>)  -> tensor<32x32xf32, #blocked1> {
     //  lane mapping is not valid for reinterpret cast:
@@ -610,7 +610,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32}
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [2, 16], warpsPerCTA = [1, 1], order = [1, 0]}>
 
-module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL:   llvm.func spir_kernelcc @test_reinterpret(
   tt.func public @test_reinterpret(%arg0: tensor<32x32xf16, #blocked>)  -> tensor<32x32xf16, #blocked1> {
     //  lane mapping is not valid for reinterpret cast:
@@ -624,5 +624,39 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32}
     // CHECK-NOT: llvm.call spir_funccc @llvm.genx.GenISA.SubgroupBitcastShuffle
     %0 = ttg.convert_layout %arg0 : tensor<32x32xf16, #blocked> -> tensor<32x32xf16, #blocked1>
     tt.return %0 : tensor<32x32xf16, #blocked1>
+  }
+}
+
+// -----
+
+// COM: With 32-byte GRF registers IGC shuffles each SIMD16 half of a SIMD32
+// COM: sub-group on its own (#9233), so use per-element sub-group shuffles.
+#blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.grf_register_size = 32 : i32} {
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_no_reinterpret_simd32_grf32(
+  tt.func public @test_no_reinterpret_simd32_grf32(%arg0: tensor<1024xi32, #blocked>) -> tensor<1024xi32, #blocked1> {
+    // CHECK-NOT: GenISA.SubgroupBitcastShuffle
+    // CHECK-COUNT-32: llvm.call spir_funccc @_Z17sub_group_shuffleij
+    // CHECK-NOT: GenISA.SubgroupBitcastShuffle
+    // CHECK: llvm.return
+    %0 = ttg.convert_layout %arg0 : tensor<1024xi32, #blocked> -> tensor<1024xi32, #blocked1>
+    tt.return %0 : tensor<1024xi32, #blocked1>
+  }
+}
+
+// -----
+
+// COM: At SIMD16 there is one instance, so 32-byte GRF registers are fine.
+#blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [16], warpsPerCTA = [1], order = [0]}>
+
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.grf_register_size = 32 : i32} {
+  // CHECK-LABEL:   llvm.func spir_kernelcc @test_reinterpret_simd16_grf32(
+  tt.func public @test_reinterpret_simd16_grf32(%arg0: tensor<1024xi32, #blocked>) -> tensor<1024xi32, #blocked1> {
+    // CHECK: llvm.call spir_funccc @llvm.genx.GenISA.SubgroupBitcastShuffle.v2i32.v1i64
+    %0 = ttg.convert_layout %arg0 : tensor<1024xi32, #blocked> -> tensor<1024xi32, #blocked1>
+    tt.return %0 : tensor<1024xi32, #blocked1>
   }
 }

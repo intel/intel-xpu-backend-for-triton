@@ -30,7 +30,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32,
 // COM: Even aligned 64-bit elements cannot combine elements in an 8-byte load.
 #scalar = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 #rows = #ttg.slice<{dim = 1, parent = #scalar}>
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @gather_i64_single_element_chunk
   // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
   // CHECK: triton_gen.predicated_load {{.*}} -> i64
@@ -52,7 +52,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
 #moe_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 2], repCluster = [4, 2], A = [32, 16], B = [16, 32], C = [32, 32]}>
 #moe_dot = #ttg.dot_op<{opIdx = 0, parent = #moe_dpas, kWidth = 1}>
 #moe_rows = #ttg.slice<{dim = 1, parent = #moe_dot}>
-module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // COM: The packed load's row offsets must be redistributed between registers
   // COM: and lanes without shared memory, even though allocation already ran.
   // CHECK: module attributes {{.*}}ttg.shared = 0 : i32
@@ -111,7 +111,7 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 32 : i32,
 // rearrange its results into the packed row order.
 #vnni = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
 #vnni_rows = #ttg.slice<{dim = 1, parent = #vnni}>
-module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @gather_vnni_fallback
   // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
   // CHECK: triton_gen.predicated_load {{.*}} -> i16
@@ -136,7 +136,7 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32,
 #dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #dot = #ttg.dot_op<{opIdx = 0, parent = #dpas, kWidth = 1}>
 #rows = #ttg.slice<{dim = 1, parent = #dot}>
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg32_dpas_slice_rows
   // CHECK: llvm.call spir_funccc @_Z17sub_group_shuffleij
   // CHECK: triton_gen.predicated_load {{.*}} -> vector<1xi64>
@@ -159,7 +159,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
 #lts_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
 #lts_dot = #ttg.dot_op<{opIdx = 0, parent = #lts_dpas, kWidth = 1}>
 #lts_rows = #ttg.slice<{dim = 1, parent = #lts_dot}>
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.is_lts} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.is_lts, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg32_lts
   // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
   // CHECK: llvm.load
@@ -173,6 +173,30 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
     %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <f16>, <1x64xf16>
     %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xf16>, tensor<32xi32, #lts_rows>, i32) -> tensor<32x64xf16, #lts_dot>
     tt.return %result : tensor<32x64xf16, #lts_dot>
+  }
+}
+
+// -----
+
+// With 32-byte GRF registers IGC miscompiles the SIMD32 bitcast shuffle (#9233),
+// so SG32 must use per-lane loads.
+#grf32_dpas = #ttig.dpas<{repeatCount = 8, systolicDepth = 8, executionSize = 16, opsPerChan = 2, threadsPerWarp = 32, warpsPerCTA = [4, 1], repCluster = [1, 1], A = [8, 16], B = [16, 16], C = [8, 16]}>
+#grf32_dot = #ttg.dot_op<{opIdx = 0, parent = #grf32_dpas, kWidth = 1}>
+#grf32_rows = #ttg.slice<{dim = 1, parent = #grf32_dot}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 32 : i32} {
+  // CHECK-LABEL: llvm.func spir_kernelcc @gather_sg32_grf32
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: triton_gen.predicated_load {{.*}} -> i16
+  // CHECK-NOT: triton_gen.sub_group_bitcast_shuffle
+  // CHECK: llvm.return
+  tt.func public @gather_sg32_grf32(%base: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %rows: tensor<32xi32, #grf32_rows>) -> tensor<32x64xf16, #grf32_dot> {
+    %c0 = arith.constant 0 : i32
+    %c256 = arith.constant 256 : i32
+    %c64 = arith.constant 64 : i64
+    %c1 = arith.constant 1 : i64
+    %desc = tt.make_tensor_descriptor %base, [%c256, %c256], [%c64, %c1] : <f16>, <1x64xf16>
+    %result = ttig.descriptor_gather %desc[%rows, %c0] : (!tt.tensordesc<1x64xf16>, tensor<32xi32, #grf32_rows>, i32) -> tensor<32x64xf16, #grf32_dot>
+    tt.return %result : tensor<32x64xf16, #grf32_dot>
   }
 }
 
@@ -393,7 +417,7 @@ module attributes {"ttg.num-warps" = 8 : i32, "ttg.threads-per-warp" = 16 : i32,
 
 #mask_blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #mask_slice = #ttg.slice<{dim = 1, parent = #mask_blocked}>
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.support_predicated_io, ttig.grf_register_size = 64 : i32} {
   // MASK-LABEL: llvm.func spir_kernelcc @gather_mask_vectorized_fallback
   // MASK-NOT: triton_gen.sub_group_bitcast_shuffle
   // MASK: triton_gen.predicated_load {{.*}} -> i32
