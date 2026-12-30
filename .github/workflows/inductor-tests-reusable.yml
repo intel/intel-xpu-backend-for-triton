@@ -27,6 +27,10 @@ on:
         description: PyTorch repo (e.g. user/repo)
         type: string
         default: "pytorch/pytorch"
+      out_of_tree:
+        description: Build and test out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
 
 permissions: read-all
 
@@ -51,6 +55,9 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # The out-of-tree build finds its upstream core in the history; '1' is the default of the action
+          fetch-depth: ${{ inputs.out_of_tree && '0' || '1' }}
 
       - name: Install Python
         uses: actions/setup-python@v7
@@ -64,8 +71,33 @@ jobs:
           cache: read-only
           lts: ${{ inputs.runner_label == 'lts' }}
 
+      # A cached PyTorch is a link to a directory that other jobs use too, and the tests write reports and other files
+      # into their tree. An out-of-tree run gets a copy without earlier results, so that its reports do not mix with those
+      # of in-tree runs. The large directories are only read and stay links.
+      - name: Give the out-of-tree run its own PyTorch tree
+        if: ${{ always() && inputs.out_of_tree }}
+        run: |
+          if [ -L pytorch ]; then
+            cached="$(readlink -f pytorch)"
+            rm pytorch
+            mkdir pytorch
+            # tar exits with 1 when another job changes a file while it is read, and with 2 on real errors
+            { tar -C "$cached" -c --exclude=./{.git,build,dist,third_party,torch,test/test-reports} \
+              --exclude={.pytest_cache,__pycache__} . || [ $? -eq 1 ]; } | tar -C pytorch -x
+            for dir in .git build dist third_party torch; do
+              if [ -e "$cached/$dir" ]; then ln -s "$cached/$dir" pytorch/; fi
+            done
+          fi
+
       - name: Setup Triton
+        if: ${{ !inputs.out_of_tree }}
         uses: ./.github/actions/setup-triton
+
+      - name: Setup Triton (out-of-tree extension)
+        if: ${{ inputs.out_of_tree }}
+        uses: ./.github/actions/setup-triton-ext
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install python test dependencies
         run: |
@@ -98,12 +130,25 @@ jobs:
           COMPILER_VERSION=$COMPILER_VERSION
           EOF
 
+      - name: Verify out-of-tree extension
+        id: verify-oot
+        if: ${{ inputs.out_of_tree }}
+        run: |
+          python3 .github/actions/setup-triton-ext/verify_triton.py | tee "$RUNNER_TEMP/oot-triton.txt"
+          cat "$RUNNER_TEMP/oot-triton.txt" >> pytorch/test/test-reports/.env
+
       - name: Run inductor tests
         run: |
           export PYTORCH_TESTING_DEVICE_ONLY_FOR="xpu"
           # PTI's default local collection mode loses kernel timestamps and hangs test_analysis.py on Agama 40196.8 (#8789).
           export PTI_COLLECTION_MODE=0
           bash scripts/test-pytorch.sh ${{ inputs.suite }}
+
+      # test-pytorch.sh installs PyTorch's test requirements, which must not replace Triton
+      - name: Verify that the tests ran on the same out-of-tree extension
+        if: ${{ inputs.out_of_tree && !cancelled() && steps.verify-oot.outcome == 'success' }}
+        run: |
+          python3 .github/actions/setup-triton-ext/verify_triton.py | diff "$RUNNER_TEMP/oot-triton.txt" -
 
       - name: Upload test logs
         if: always()

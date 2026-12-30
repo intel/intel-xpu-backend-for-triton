@@ -1,0 +1,49 @@
+name: On label (ext)
+
+# Runs of the out-of-tree extension on a PR. A label starts only its own workflow, when it is added: remove it and add
+# it again to repeat the run. The PR needs extension/ in its merge result.
+
+permissions: read-all
+
+on:
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    if: github.event.label.name == 'run-tests-ext'
+    uses: ./.github/workflows/ext-build-test.yml
+    with:
+      suite: full
+      # A PR may change files outside extension/
+      enforce_hygiene: false
+
+  # The benchmarks wheel is not built here: install-benchmarks takes main's wheel, or builds the PR's benchmarks/ if
+  # the PR changes it. A shared wheel job would let one label cancel the wheel another label's run waits for.
+
+  triton-benchmarks:
+    if: github.event.label.name == 'run-benchmarks-ext'
+    uses: ./.github/workflows/triton-benchmarks.yml
+    with:
+      runner_label: b580
+      out_of_tree: true
+
+  vllm-benchmarks:
+    if: github.event.label.name == 'run-vllm-benchmarks-ext'
+    uses: ./.github/workflows/vllm-benchmarks.yml
+    with:
+      runner_label: b580
+      out_of_tree: true
+    secrets: inherit
+
+  sglang-benchmarks:
+    if: github.event.label.name == 'run-sglang-benchmarks-ext'
+    uses: ./.github/workflows/sglang-benchmarks.yml
+    with:
+      runner_label: b580
+      out_of_tree: true
+    secrets: inherit

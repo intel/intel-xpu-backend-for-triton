@@ -36,7 +36,7 @@ from triton.backends.compiler import GPUTarget
 from triton.backends.intel import build as intel_build
 from triton.backends.intel import compiler as intel_compiler
 from triton.backends.intel.driver import (CompilationHelper, _grf_mode_of, find_sycl_icpx, has_bf16_fpext,
-                                          has_spirv_2d_block_io)
+                                          has_dp4a_operand_order_fix, has_spirv_2d_block_io)
 from triton.backends.intel.errors import IntelGPUError
 from triton.runtime.errors import OutOfResources
 
@@ -1266,6 +1266,22 @@ def test_has_bf16_fpext(version, expected):
     assert has_bf16_fpext(version) is expected
 
 
+@pytest.mark.parametrize("version, expected", [
+    ("1.17.39758+10", False),  # compute-runtime 26.35.39758.10 (IGC 2.41.5), mis-pairs dp4a operands (#7854)
+    ("1.17.40195+99", False),
+    ("1.17.40196+8", True),  # 26.40.40196.8 (IGC 2.42.6), the first release with the IGC fix
+    ("1.17.40500+1", True),
+    ("26.35.39758.10", False),  # an `ocloc` version
+    ("26.40.40196.8", True),
+    ("1.6.35096+9", False),  # the LTS threshold release
+    ("garbage", False),  # unknown: keep the explicit dp4a lowering, correct with every IGC
+    ("", False),
+    (None, False),
+])
+def test_has_dp4a_operand_order_fix(version, expected):
+    assert has_dp4a_operand_order_fix(version) is expected
+
+
 def _target_with_driver_version(version):
     target = driver.active.get_current_target()
     return GPUTarget(target.backend, {**target.arch, "driver_version": version}, target.warp_size)
@@ -1319,6 +1335,36 @@ def test_bf16_upcast_lowering_follows_driver_version(device, fresh_knobs, versio
         assert builtins > 0 and fpexts == 0
 
 
+@pytest.mark.parametrize("version, uses_dp4a", [("1.17.39758+10", True),  # compute-runtime 26.35.39758.10 (IGC 2.41.5)
+                                                ("1.17.40196+8", False),  # 26.40.40196.8 (IGC 2.42.6)
+                                                ])
+def test_int8_fma_dot_lowering_follows_driver_version(device, fresh_knobs, version, uses_dp4a):
+    """An INT8 dot on the FMA path is lowered to dp4a where IGC predates 2.42 (#7854)."""
+    fresh_knobs.intel.gen_native_code = False
+
+    @triton.jit
+    def _kernel(a_ptr, b_ptr, c_ptr, x_ptr, BLOCK: tl.constexpr):
+        offs = tl.arange(0, BLOCK)
+        idx = offs[:, None] * BLOCK + offs[None, :]
+        a = tl.load(a_ptr + idx)
+        b = tl.load(b_ptr + idx)
+        tl.store(c_ptr + idx, tl.dot(a, b, acc=tl.load(c_ptr + idx), out_dtype=tl.int32))
+        # An IEEE f32 dot cannot use DPAS, so every dot of the function takes the FMA path.
+        x = tl.load(x_ptr + idx)
+        tl.store(x_ptr + idx, tl.dot(x, x, input_precision="ieee"))
+
+    src = triton.compiler.ASTSource(
+        _kernel, signature={"a_ptr": "*i8", "b_ptr": "*i8", "c_ptr": "*i32", "x_ptr": "*fp32", "BLOCK": "constexpr"},
+        constexprs={"BLOCK": 32})
+    compiled = triton.compile(src, target=_target_with_driver_version(version))
+    assert "#ttig.dpas" not in compiled.asm["ttgir"]
+    dp4a = compiled.asm["llir"].count("GenISA.dp4a")
+    if uses_dp4a:
+        assert dp4a > 0
+    else:
+        assert dp4a == 0
+
+
 @pytest.mark.parametrize("option, native, ocloc_version, driver_version, expected", [
     ("has_spirv_2d_block_io", False, "26.18.38308.1", "1.17.39122+11", True),  # JIT: the driver's IGC compiles
     ("has_spirv_2d_block_io", False, "26.27.39122.11", "1.15.38308+1", False),
@@ -1326,6 +1372,10 @@ def test_bf16_upcast_lowering_follows_driver_version(device, fresh_knobs, versio
     ("has_spirv_2d_block_io", True, "26.27.39122.11", "1.15.38308+1", True),
     ("has_spirv_2d_block_io", True, None, "1.15.38308+1", False),  # no usable `ocloc`: fall back to the driver
     ("has_spirv_2d_block_io", True, None, "1.17.39122+11", True),
+    ("has_dp4a_operand_order_fix", True, "26.35.39758.10", "1.17.40196+8", False),  # AOT: `ocloc`'s IGC 2.41.5
+    ("has_dp4a_operand_order_fix", True, "26.40.40196.8", "1.17.39758+10", True),  # AOT: `ocloc`'s IGC 2.42.6
+    ("has_dp4a_operand_order_fix", False, "26.35.39758.10", "1.17.40196+8", True),  # JIT: the driver's IGC 2.42.6
+    ("has_dp4a_operand_order_fix", True, None, "1.17.40196+8", False),  # no usable `ocloc`: keep dp4a
     ("has_bf16_fpext", False, "26.43.40627.1", "1.18.40196+8", False),
     ("has_bf16_fpext", True, "26.43.40627.1", "1.18.40196+8", True),
     ("has_bf16_fpext", True, None, "1.18.40196+8", False),

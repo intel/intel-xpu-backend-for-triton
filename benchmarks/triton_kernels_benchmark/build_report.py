@@ -2,13 +2,31 @@ from typing import Optional
 from dataclasses import asdict, dataclass, fields
 
 import argparse
+import importlib.util
 import warnings
 import os
 import uuid
 import json
 import datetime
+from pathlib import Path
 
 import pandas as pd
+
+
+def _load_transform_results():
+    # One directory up, both in a checkout and in an installed wheel. An import could find another copy on sys.path.
+    path = Path(__file__).resolve().parents[1] / "transform_results.py"
+    spec = importlib.util.spec_from_file_location("_benchmarks_transform_results", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_TRANSFORM_RESULTS = _load_transform_results()
+extension_comment = _TRANSFORM_RESULTS.extension_comment
+resolve_compiler = _TRANSFORM_RESULTS.resolve_compiler
 
 
 @dataclass
@@ -112,8 +130,11 @@ def build_report(args: PassedArgs, results_df: Optional[pd.DataFrame] = None):
     else:
         df_results["datetime"] = df["datetime"]
     df_results["benchmark"] = args.benchmark
-    df_results["compiler"] = args.compiler
+    df_results["compiler"] = resolve_compiler(args.compiler)
     df_results["tag"] = args.tag
+    comment = extension_comment()
+    if comment:
+        df_results["comment"] = comment
 
     for name, val in asdict(HostInfo.from_env()).items():
         df_results[name] = val

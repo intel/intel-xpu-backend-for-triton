@@ -222,6 +222,30 @@ static bool collectUseFacts(Value v, Facts &facts) {
   return !facts.empty();
 }
 
+/// Returns true if \p v, followed through every use and the lane-wise ops and
+/// selects after it, reaches an op that broadcasts a rank-1 value into a tile:
+/// `tt.expand_dims`, or a `tt.reshape` that only adds a unit dimension. Unlike
+/// `collectUseFacts` this looks at every use, so a second consumer of the value
+/// cannot hide the broadcast.
+static bool feedsBroadcast(Value v) {
+  SmallVector<Value> worklist{v};
+  DenseSet<Value> seen{v};
+  while (!worklist.empty() && seen.size() <= 4 * MaxUseChain) {
+    Value cur = worklist.pop_back_val();
+    for (Operation *user : cur.getUsers()) {
+      if (isa<tt::ExpandDimsOp>(user))
+        return true;
+      if (auto reshape = dyn_cast<tt::ReshapeOp>(user);
+          reshape && reshape.getExpandDimsAxis())
+        return true;
+      if ((isa<arith::SelectOp>(user) || isLaneWise(user)) &&
+          user->getNumResults() == 1 && seen.insert(user->getResult(0)).second)
+        worklist.push_back(user->getResult(0));
+    }
+  }
+  return false;
+}
+
 /// Returns true if every lane on which a mask with conjuncts \p maskConjuncts
 /// is true is a lane on which \p pred is true. Established structurally: each
 /// conjunct of \p pred is also a conjunct of the mask.
@@ -647,6 +671,16 @@ bool Propagator::narrowMasksByUse(ModuleOp mod) {
     // it removes the load.
     if (auto tensorTy = dyn_cast<RankedTensorType>(load.getType());
         tensorTy && tensorTy.getRank() >= 2)
+      continue;
+
+    // FIXME: workaround for an IGC crash (#8788, #9408), seen with IGC 2.42,
+    // 2.43 and 2.45. In SGLang's Mamba2 `_chunk_state_fwd_kernel`, narrowing a
+    // vector that is then broadcast into a DPAS operand (`x[:, None]`) gives a
+    // run of predicated loads, each feeding a select on a condition that is
+    // also in its mask, and IGC raises a floating-point exception in EmitPass.
+    // Each lane holds the whole vector there, so the narrowed mask saves little
+    // even when it works. Drop this check once CI has an IGC that compiles it.
+    if (feedsBroadcast(load.getResult()))
       continue;
 
     // Otherwise AND in the conditions the mask does not already imply. A
