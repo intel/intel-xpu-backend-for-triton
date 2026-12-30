@@ -714,6 +714,39 @@ def test_valid_pitch_variant_marked_as_descriptor_variant(monkeypatch):
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+def test_valid_pitch_variant_compiled_after_interrupted_compile(monkeypatch):
+    """A compile of the variant that is interrupted (`KeyboardInterrupt` is not an `Exception`, so it is not a failed
+    variant) leaves the variant uncompiled: the next valid launch compiles it, rather than run the checked kernel
+    for good."""
+    from types import SimpleNamespace
+
+    driver = importlib.import_module(type(triton.runtime.driver.active).__module__)
+
+    class Src(SimpleNamespace):
+
+        def __init__(self, fn, signature, constants, attrs):
+            super().__init__(fn=fn, signature=signature, constants=constants, attrs=attrs, ext="ttir")
+
+    calls = []
+
+    def compile_(src, **kwargs):
+        calls.append(src)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return SimpleNamespace(run=None)
+
+    monkeypatch.setattr(triton.compiler, "compile", compile_)
+    src = Src(SimpleNamespace(arg_names=("p", "s")), {"p": "*fp16", "s": "i32"}, {}, {})
+    variant = driver._PitchVariant(src, SimpleNamespace(_asdict=dict, target=None, name="k"),
+                                   [((1, ), (1, ), 32, 1 << 23, 8)])
+    args = (None, 264)
+    with pytest.raises(KeyboardInterrupt):
+        variant.select(args)
+    assert variant.select(args) is not None and len(calls) == 2
+    assert variant.select(args) is not None and len(calls) == 2  # Compiled once.
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
 @pytest.mark.parametrize("stride, takes_variant", [
     (264, True),  # In range and a multiple of 8.
     (260, False),  # In range, not a multiple of 8.

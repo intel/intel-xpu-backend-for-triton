@@ -686,9 +686,6 @@ def _compile_variant(src, metadata, attrs, markers, what):
     from triton.compiler import compile as triton_compile
     from .compiler import XPUOptions
     variant_src = type(src)(src.fn, src.signature, src.constants, attrs)
-    for name in ("_intel_desc_variant", "_intel_pitch_variant"):
-        if getattr(src, name, False):
-            setattr(variant_src, name, True)
     for marker in markers:
         setattr(variant_src, marker, True)
     # Reconstruct compile options from metadata (JSON turned tuples into lists;
@@ -882,8 +879,6 @@ class _PitchVariant:
                     raise
                 self.variant = variant
         if variant is _COMPILING:
-            # Launched while the variant compiles, on any thread (e.g. from a compile or load hook): run the checked
-            # kernel rather than wait for the compile or start another.
             variant = None
         self._last.variant = variant
         return variant

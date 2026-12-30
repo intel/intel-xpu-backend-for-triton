@@ -21,9 +21,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // NOVER-NOT: ttig.runtime_pitch_args
   // CHECK-LABEL: tt.func public @launch_pitch_recorded
   // NOVER-LABEL: tt.func public @launch_pitch_recorded
+  // NOVER-NOT: {{scf.if|ttig.block_io}}
+  // NOVER: tt.return
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_recorded(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -149,6 +152,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_min_too_low(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 63 : i32, ttig.launch_max = 8388608 : i32, ttig.launch_multiple_of = 8 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -190,6 +194,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_max_too_high(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 64 : i32, ttig.launch_max = 8388609 : i32, ttig.launch_multiple_of = 8 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -231,6 +236,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_multiple_too_small(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 64 : i32, ttig.launch_max = 8388608 : i32, ttig.launch_multiple_of = 4 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -272,6 +278,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_partial_facts(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 64 : i32, ttig.launch_max = 8388608 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -314,6 +321,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_align4(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -397,6 +405,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_f32(%p: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32) -> tensor<64x64xf32, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -440,6 +449,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_extended_argument(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -528,6 +538,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_computed_stride(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 64 : i32, ttig.launch_max = 8388608 : i32, ttig.launch_multiple_of = 8 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -571,6 +582,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_narrowed_argument(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i64 {ttig.launch_min = 64 : i64, ttig.launch_max = 8388608 : i64, ttig.launch_multiple_of = 8 : i64}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -615,6 +627,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_narrow_argument(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i16, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -657,6 +670,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_narrow_argument_stated(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i16 {ttig.launch_min = 64 : i16, ttig.launch_max = 16384 : i16, ttig.launch_multiple_of = 8 : i16}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -701,6 +715,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func private @launch_pitch_private_function(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 64 : i32, ttig.launch_max = 8388608 : i32, ttig.launch_multiple_of = 8 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -742,8 +757,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: module attributes {{.*}}ttig.runtime_pitch_args = array<i64: 1, 128, 4194304, 8>
   // CHECK-LABEL: tt.func public @launch_pitch_two_loads_one_argument
   // CHECK: scf.if
-  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32} : tensor<64x64x!tt.ptr<f32>
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32} : tensor<64x128x!tt.ptr<f16>
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_two_loads_one_argument(%p: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32, %q: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<64x64xf32, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -801,6 +818,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_mixed_nest(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32, %q: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -923,6 +941,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_i64_argument(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i64, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -1009,6 +1028,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_multiple_zero(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 64 : i32, ttig.launch_max = 8388608 : i32, ttig.launch_multiple_of = 0 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -1050,6 +1070,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_empty_range(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32 {ttig.launch_min = 4096 : i32, ttig.launch_max = 128 : i32, ttig.launch_multiple_of = 8 : i32}, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -1125,8 +1146,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: module attributes {{.*}}ttig.runtime_pitch_args = array<i64: 1, 128, 4194304, 8>
   // CHECK-LABEL: tt.func public @launch_pitch_two_loads_f16_first
   // CHECK: scf.if
-  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32} : tensor<64x128x!tt.ptr<f16>
+  // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32} : tensor<64x64x!tt.ptr<f32>
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_two_loads_f16_first(%p: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32, %q: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<64x64xf32, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -1182,6 +1205,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK: scf.if
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
   // CHECK: tt.return
   tt.func public @launch_pitch_annotated_argument(%p: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %stride: i32, %n: i32) -> tensor<64x64xf16, #rt> {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
@@ -1269,6 +1293,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
   // CHECK-LABEL: tt.func public @launch_pitch_storing_nest
   // CHECK: tt.load {{.*}} {ttig.block_io = "row_major", ttig.block_io_checked_pitch_dim = 0 : i32}
   // CHECK-NEXT: tt.load %{{[^ ]+}} : tensor
+  // CHECK: } else {
+  // CHECK-NOT: ttig.block_io
+  // CHECK: tt.return
   tt.func public @launch_pitch_storing_nest(%px: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %sx: i32, %py: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %strides: !tt.ptr<i32> {tt.divisibility = 16 : i32}, %out: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32, %k: i32) {
     %dotb = arith.constant dense<0.000000e+00> : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #rt}>>
     %c0 = arith.constant 0 : i32
