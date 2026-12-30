@@ -7,7 +7,7 @@
 // COM: can look through, before it is used. Without the attribute the sequence is the one in
 // COM: fp8e4m3_to_fp16.mlir, fp8e4m3_to_fp16_pairs.mlir and fp8e4m3_to_fp16_block_load.mlir.
 #blocked = #ttg.blocked<{sizePerThread = [16], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64", ttig.fast_math} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64", ttig.fast_math, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: @convert_fp8e4m3_to_fp16_fast_math
   tt.func public @convert_fp8e4m3_to_fp16_fast_math(%src: tensor<16xf8E4M3FN, #blocked>) -> tensor<16xf16, #blocked> {
     // CHECK-DAG: [[C256:%.*]] = llvm.mlir.constant(2.560000e+02 : f16) : f16
@@ -64,7 +64,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [1, 4], order = [1, 0]}>
 #dota = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
 #dotb = #ttg.dot_op<{opIdx = 1, parent = #blocked}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64", ttig.fast_math} {
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64", ttig.fast_math, ttig.grf_register_size = 64 : i32} {
   // CHECK-LABEL: @fp8e4m3_to_fp16_fma_operand_fast_math
   tt.func public @fp8e4m3_to_fp16_fma_operand_fast_math(%src: tensor<32x16xf8E4M3FN, #dota>, %b: tensor<16x32xf16, #dotb>, %c: tensor<32x32xf16, #blocked>) -> tensor<32x32xf16, #blocked> {
     // CHECK: [[M:%.*]] = llvm.fmul {{%.*}} : vector<2xf16>
