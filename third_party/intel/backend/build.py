@@ -11,7 +11,7 @@ import sysconfig
 from triton import knobs
 
 
-def _find_cxx(use_sycl_compiler: bool) -> tuple[str, bool]:
+def _find_cxx(use_sycl_compiler: bool) -> tuple[str | None, bool]:
     """The C++ compiler to build with, and whether it is the SYCL compiler."""
     csycl = knobs.intel.sycl_compiler and shutil.which(knobs.intel.sycl_compiler)
     csycl = csycl or shutil.which("icpx") or shutil.which("dpclang++")
@@ -26,7 +26,7 @@ def _find_cxx(use_sycl_compiler: bool) -> tuple[str, bool]:
         else:
             cxx = csycl or shutil.which("clang++") or shutil.which("g++")
         if not cxx:
-            raise RuntimeError("Failed to find C++ compiler. Please specify via CXX environment variable.")
+            return None, False
     return cxx, csycl is not None and os.path.normcase(cxx) == os.path.normcase(csycl)
 
 
@@ -39,6 +39,8 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
     if impl := knobs.build.impl:
         return impl(name, src, srcdir, library_dirs, include_dirs, libraries)
     cxx, is_sycl = _find_cxx(use_sycl_compiler)
+    if not cxx:
+        raise RuntimeError("Failed to find C++ compiler. Please specify via CXX environment variable.")
     so = os.path.join(srcdir, f"{name}{sysconfig.get_config_var('EXT_SUFFIX')}")
     scheme = sysconfig.get_default_scheme()
     # Debian's custom scheme, see `triton.runtime.build._build`.

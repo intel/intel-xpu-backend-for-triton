@@ -19,7 +19,7 @@ from triton._C.libtriton import getenv_bool
 import triton
 from triton.runtime import _allocation
 from triton.runtime.build import platform_key, _load_module_from_path
-from .build import _build
+from .build import _build, _find_cxx, _is_msvc
 from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
@@ -385,6 +385,12 @@ def get_hasher_common(eventless_submit: bool = True):
 
 
 def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
+    msvc = False
+    if os.name == "nt" and name == "spirv_utils":
+        cxx, is_sycl = _find_cxx(COMPILATION_HELPER.use_sycl_compiler)
+        msvc = cxx is not None and _is_msvc(cxx)
+        # Not with MSVC yet: a launcher built by it has not been tested without the event.
+        eventless_submit = eventless_submit and is_sycl
     hasher = get_hasher_common(eventless_submit).copy()
     hasher.update(src.encode("utf-8"))
     library_dirs, include_dirs = COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir
@@ -426,7 +432,7 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             if inject_pytorch:
                 extra_compiler_args += ["-DTRITON_INTEL_INJECT_PYTORCH=1"]
                 # `_build` already gives MSVC `/std:c++20`.
-                if os.name != "nt" or COMPILATION_HELPER.use_sycl_compiler:
+                if not msvc:
                     extra_compiler_args += ["-std=c++20"]
 
             if name == "spirv_utils" and eventless_submit:
@@ -533,9 +539,6 @@ class XPUUtils(object):
         return torch.xpu.current_stream().sycl_queue
 
     def _use_eventless_submit(self):
-        # Not with MSVC yet: a launcher built by it has not been tested without the event.
-        if os.name == "nt" and not COMPILATION_HELPER.use_sycl_compiler:
-            return False
         import torch
         properties = torch.xpu.get_device_capability(torch.xpu.current_device())
         # Event-less submission only saves time on the Level Zero v2 adapter, whose platform name ends in "V2". On v1
