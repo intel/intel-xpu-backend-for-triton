@@ -62,6 +62,8 @@ unsigned getGRFRegisterSizeBytes(ModuleOp mod);
 /// IGC rejects them in SIMD32 unless the GRF register is 64 bytes wide.
 bool supportsSubGroupBlockIO(ModuleOp mod);
 
+bool supportsSubGroupBitcastShuffle(ModuleOp mod);
+
 // The following four queries used to live on core's `ReduceOpHelper`, but the
 // Intel backend is their only consumer: core's own reduction lowering computes
 // its scratch space from linear layouts instead. They are kept here so the

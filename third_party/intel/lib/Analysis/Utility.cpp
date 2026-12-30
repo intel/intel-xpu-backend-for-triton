@@ -262,6 +262,16 @@ bool supportsSubGroupBlockIO(ModuleOp mod) {
          getGRFRegisterSizeBytes(mod) == 64;
 }
 
+bool supportsSubGroupBitcastShuffle(ModuleOp mod) {
+  // The sub-group bitcast shuffle operation is lowered to a GenISA intrinsic
+  // not implemented by the LTS driver.
+  if (isLTS(mod))
+    return false;
+
+  return TritonGPUDialect::getThreadsPerWarp(mod) < 32 ||
+         getGRFRegisterSizeBytes(mod) == 64;
+}
+
 unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
                                        unsigned bytesPerElement) {
   // Rows start 16-byte aligned: sub-group block writes require it (#9244), and
@@ -402,10 +412,8 @@ getSubGroupReinterpretPackInfo(MLIRContext *ctx,
   return std::nullopt;
 }
 
-bool cvtIsSubGroupReinterpret(ConvertLayoutOp op) {
-  // The sub-group bitcast shuffle operation is lowered to a GenISA intrinsic
-  // not implemented by the LTS driver.
-  if (isLTS(op))
+bool cvtIsSubGroupReinterpret(ConvertLayoutOp op) {  
+  if (!supportsSubGroupBitcastShuffle(op->getParentOfType<ModuleOp>()))
     return false;
 
   RankedTensorType srcTy = op.getSrc().getType();
