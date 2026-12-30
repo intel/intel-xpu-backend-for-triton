@@ -222,7 +222,7 @@ index 0000000..9625354
 +            FORCED_KV_SPLITS=splits,
 +        )
 diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
-index 4617ffe..1400a64 100644
+index 4617ffe..12a318f 100644
 --- a/python/sglang/srt/layers/attention/triton_backend.py
 +++ b/python/sglang/srt/layers/attention/triton_backend.py
 @@ -9,6 +9,10 @@ import msgspec
@@ -277,7 +277,7 @@ index 4617ffe..1400a64 100644
          )
  
      def init_cuda_graph_state(
-@@ -2722,6 +2739,47 @@ class TritonAttnBackend(AttentionBackend):
+@@ -2722,6 +2739,51 @@ class TritonAttnBackend(AttentionBackend):
              kv_indptr = self.forward_metadata.kv_indptr
              kv_indices = self.forward_metadata.kv_indices
  
@@ -304,7 +304,11 @@ index 4617ffe..1400a64 100644
 +                    and layer.sliding_window_size in (None, -1)
 +                    and logits_soft_cap == 0
 +                    and layer.xai_temperature_len <= 0
-+                    and (layer.k_scale is None or layer.v_scale is None)
++                    and (
++                        layer.k_scale is None
++                        or layer.v_scale is None
++                        or layer.k_scale_float == layer.v_scale_float == 1.0
++                    )
 +                    and xpu_paged_decode_applies(
 +                        xpu_q, k_buffer, v_buffer, xpu_o, self.page_size
 +                    )
@@ -473,7 +477,7 @@ index 39305fb..8b524b9 100644
          # Test configurations
          configs = [
 diff --git a/test/registered/attention/unittests/dense/test_triton.py b/test/registered/attention/unittests/dense/test_triton.py
-index 3323bd3..f08e821 100644
+index 3323bd3..ad53640 100644
 --- a/test/registered/attention/unittests/dense/test_triton.py
 +++ b/test/registered/attention/unittests/dense/test_triton.py
 @@ -3,7 +3,8 @@ import unittest.mock
@@ -486,7 +490,7 @@ index 3323bd3..f08e821 100644
  from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
  from sglang.srt.model_executor.forward_mode import ForwardMode
  from sglang.srt.utils import get_device_module, is_hip, is_xpu
-@@ -493,6 +494,119 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
+@@ -493,6 +494,124 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
              wraps=extend_attention._extend_attention_fwd_xpu_paged,
          )
  
@@ -583,6 +587,11 @@ index 3323bd3..f08e821 100644
 +        one = torch.ones(1)
 +        self.assertTrue(paged())
 +        self.assertTrue(paged(layer, dict(scale, k_scale=one, v_scale=None)))
++        # fp8 checkpoints without calibrated scales load 1.0.
++        unit = dict(k_scale_float=1.0, v_scale_float=1.0, k_scale=one, v_scale=one)
++        self.assertTrue(paged(layer, unit))
++        self.assertFalse(paged(layer, unit | dict(k_scale_float=2.0)))
++        self.assertFalse(paged(layer, unit | dict(v_scale_float=2.0)))
 +        for name, target, attrs in (
 +            ("mla", backend, dict(use_mla=True)),
 +            ("deterministic", backend, dict(enable_deterministic=True)),
