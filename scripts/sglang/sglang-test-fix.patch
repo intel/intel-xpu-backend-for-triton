@@ -952,10 +952,19 @@ index 2d3eaebf10..33aa192c29 100644
          batch_size = len(prefixes)
          if decode:
 diff --git a/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py b/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
-index 8ab4989527..82e24b52aa 100644
+index 8ab4989527..de68486263 100644
 --- a/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
 +++ b/python/sglang/srt/hardware_backend/xpu/kernels/fla/chunk_delta_h.py
-@@ -290,10 +290,6 @@ def chunk_gated_delta_rule_fwd_h(
+@@ -271,6 +271,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64_k_loop(
+                     b_h.to(p_hs.dtype.element_ty),
+                     mask=m_v[:, None] & ((k_blk + o_k64)[None, :] < K),
+                 )
++        # The next chunk reloads h from global memory across warps.
++        tl.debug_barrier()
+ 
+ 
+ def chunk_gated_delta_rule_fwd_h(
+@@ -290,10 +292,6 @@ def chunk_gated_delta_rule_fwd_h(
      track_chunk_idx: Optional[torch.Tensor] = None,
      chunk_offsets: Optional[torch.Tensor] = None,
  ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -966,7 +975,7 @@ index 8ab4989527..82e24b52aa 100644
      assert not (use_exp2 and g is not None), (
          "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
      )
-@@ -325,6 +321,19 @@ def chunk_gated_delta_rule_fwd_h(
+@@ -325,6 +323,19 @@ def chunk_gated_delta_rule_fwd_h(
  
      h = k.new_empty(B, NT, H, V, K)
  
