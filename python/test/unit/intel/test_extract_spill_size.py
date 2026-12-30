@@ -1,4 +1,5 @@
-"""Tests for `extract_spill_size_from_zebin` in the Intel backend.
+"""Tests for reading the spill size and GRF count of a zebin in the Intel backend, and for the `make_zebin` rebuild
+they decide.
 
 Regression coverage for https://github.com/intel/intel-xpu-backend-for-triton/issues/6901:
 a missing `.ze_info` section must not raise; it must warn and return 0.
@@ -6,13 +7,18 @@ a missing `.ze_info` section must not raise; it must warn and return 0.
 Regression coverage for https://github.com/intel/intel-xpu-backend-for-triton/issues/6941:
 a degenerate zebin (no `.text.<kernel>` and no `.symtab`) must be raised as
 `IntelGPUError` so the existing 256-GRF retry path catches it.
+
+Regression coverage for https://github.com/intel/intel-xpu-backend-for-triton/issues/9377:
+a spilling kernel must not be rebuilt at the GRF mode IGC already picked.
 """
 import struct
+import types
 import warnings
 
 import pytest
 
-from triton.backends.intel.compiler import extract_spill_size_from_zebin
+from triton.backends.intel import compiler as intel_compiler
+from triton.backends.intel.compiler import extract_grf_count_from_zebin, extract_spill_size_from_zebin
 from triton.backends.intel.errors import IntelGPUError
 
 
@@ -115,3 +121,55 @@ def test_ze_info_with_spill_size_returns_value(tmp_path):
 def test_ze_info_without_spill_size_returns_zero(tmp_path):
     zebin = _write_elf(tmp_path, [(".ze_info", b"kernels:\n  - name: foo\n")])
     assert extract_spill_size_from_zebin(zebin) == 0
+
+
+@pytest.mark.parametrize("sections, expected", [
+    ([(".ze_info", b"kernels:\n  - execution_env:\n      grf_count:       512\n")], 512),
+    ([(".ze_info", b"kernels:\n  - name: foo\n")], 0),
+    ([(".text.kernel", b"\x00")], 0),
+])
+def test_extract_grf_count(tmp_path, sections, expected):
+    assert extract_grf_count_from_zebin(_write_elf(tmp_path, sections)) == expected
+
+
+@pytest.mark.parametrize(
+    "grf_count, spill_size, max_grf_mode, num_warps, requested_flags, expected_builds, expected_flags", [
+        # IGC picked the escalation mode by itself: one build, reported with the flag the rebuild would have used.
+        (512, 4096, "512", 2, "", [""], "-cl-intel-512-GRF-per-thread"),
+        (512, 4096, "512", 2, "-foo", ["-foo"], "-foo -cl-intel-512-GRF-per-thread"),
+        # It picked another one, smaller or larger than the escalation mode: rebuild.
+        (192, 4096, "512", 2, "", ["", "-cl-intel-512-GRF-per-thread"], "-cl-intel-512-GRF-per-thread"),
+        (128, 4096, "256", 2, "", ["", "-cl-intel-256-GRF-per-thread"], "-cl-intel-256-GRF-per-thread"),
+        (512, 4096, "256", 2, "", ["", "-cl-intel-256-GRF-per-thread"], "-cl-intel-256-GRF-per-thread"),
+        # The zebin does not say which one: rebuild.
+        (None, 4096, "512", 2, "", ["", "-cl-intel-512-GRF-per-thread"], "-cl-intel-512-GRF-per-thread"),
+        # No rebuild was due, so no flag is reported.
+        (512, 0, "512", 2, "", [""], ""),
+        (512, 4096, "512", 64, "", [""], ""),
+    ])
+def test_make_zebin_skips_rebuild_at_the_grf_mode_igc_picked(monkeypatch, grf_count, spill_size, max_grf_mode,
+                                                             num_warps, requested_flags, expected_builds,
+                                                             expected_flags):
+    """`ocloc` is stubbed: the default build comes out at `grf_count`, and every build spills `spill_size` bytes."""
+    builds = []
+
+    def fake_ocloc(cmd, **kwargs):
+        flags = cmd[cmd.index("-options") + 1]
+        builds.append(flags)
+        zeinfo = f"kernels:\n  - execution_env:\n      spill_size: {spill_size}\n"
+        if grf_count is not None:
+            zeinfo += f"      grf_count: {grf_count}\n"
+        with open(cmd[cmd.index("-o") + 1], "wb") as f:
+            f.write(_build_elf64([(".ze_info", zeinfo.encode())]))
+        return ""
+
+    monkeypatch.setattr(intel_compiler.subprocess, "check_output", fake_ocloc)
+    monkeypatch.setattr(intel_compiler.XPUBackend, "device_arch", "cri", raising=False)
+    options = types.SimpleNamespace(grf_mode="default", num_warps=num_warps, is_lts=False, generate_native_code=True)
+    metadata = {"build_flags": requested_flags, "max_grf_mode": max_grf_mode}
+
+    intel_compiler.XPUBackend.make_zebin(b"", metadata, options)
+
+    assert builds == expected_builds
+    assert metadata["zebin_build_flags"] == expected_flags
+    assert metadata["build_flags"] == requested_flags
