@@ -1876,25 +1876,31 @@ index 79732c0d91..f400409955 100644
          )
      return o
 diff --git a/python/sglang/kernels/ops/attention/fla/wy_fast.py b/python/sglang/kernels/ops/attention/fla/wy_fast.py
-index dfcf04c33f..051c87fbfd 100644
+index dfcf04c33f..811ad559db 100644
 --- a/python/sglang/kernels/ops/attention/fla/wy_fast.py
 +++ b/python/sglang/kernels/ops/attention/fla/wy_fast.py
-@@ -9,7 +9,7 @@ import triton
- import triton.language as tl
- 
- from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
--from sglang.srt.utils import use_gfx115_kernels
-+from sglang.srt.utils import is_xpu, use_gfx115_kernels
+@@ -98,6 +98,15 @@ def recompute_w_u_fwd_kernel(
+         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)
  
  
- # @triton.autotune(
-@@ -139,7 +139,8 @@ def recompute_w_u_fwd(
++def _num_warps(device: torch.device) -> int:
++    # 4 warps spill registers on XPU, but 8 are slower on GPUs older than Xe2, as the
++    # Data Center GPU Max series is. Bits 30 and up of the architecture are the major
++    # IP version, 20 for Xe2.
++    if device.type != "xpu":
++        return 4
++    return 4 if torch.xpu.get_device_properties(device).architecture >> 30 < 20 else 8
++
++
+ def recompute_w_u_fwd(
+     k: torch.Tensor,
+     v: torch.Tensor,
+@@ -139,7 +148,7 @@ def recompute_w_u_fwd(
          BK=BK,
          BV=BV,
          IS_VARLEN=cu_seqlens is not None,
 -        num_warps=4,
-+        # 4 warps spill registers on XPU.
-+        num_warps=8 if is_xpu() else 4,
++        num_warps=_num_warps(k.device),
          num_stages=3,
      )
      return w, u
