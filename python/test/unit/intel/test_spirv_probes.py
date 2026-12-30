@@ -257,7 +257,8 @@ def _stub_disagreeing_probes(monkeypatch):
     """Only `ocloc` accepts BF8 DPAS, and only the JIT the other target probes; each call records (probe, native)."""
     calls = []
 
-    def probe(native, *args, name):
+    def probe(native, arch, *args, name):
+        assert arch == "no_such_chip"
         calls.append((name, native))
         return native if name == TARGET_PROBES[BF8_DPAS] else not native
 
@@ -541,7 +542,8 @@ def test_aot_new_probes_fail_closed_and_main_probes_fail_open(monkeypatch, ocloc
         return subprocess.CompletedProcess(cmd, 0 if ocloc == "builds" else 1, stdout="", stderr="")
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
-    for name in TARGET_PROBES.values():
+    monkeypatch.setattr(intel_driver, "get_ocloc_version", lambda: "26.27.39122.11")
+    for name in ALL_TARGET_PROBES.values():
         assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is new_probes, name
     for name in OPTION_PROBES:  # As on main, so that `make_zebin` reports a missing or broken `ocloc`.
         assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is True, name
