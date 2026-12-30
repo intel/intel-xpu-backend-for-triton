@@ -20,6 +20,10 @@ on:
         description: GPU runner label (empty = default Linux Max 1100 rolling pool)
         type: string
         default: ""
+      skip_list:
+        description: Directory in scripts/skiplist (empty = the one for runner_label, else default)
+        type: string
+        default: ""
       python_version:
         description: Python version
         type: choice
@@ -33,27 +37,94 @@ on:
         type: boolean
         default: true
       include_proton:
-        description: Include Proton in full/rest suites (known 27 failures, #8552)
+        description: Include Proton in full/rest suites (known failures, issue 8552)
         type: boolean
         default: false
+      enforce_hygiene:
+        description: Fail when the ref changes files outside extension/
+        type: boolean
+        default: true
 
-concurrency:
-  group: ext-build-test-${{ github.ref }}-${{ inputs.suite }}
-  cancel-in-progress: true
+  # This workflow is also called from on-label-ext.yml.
+  workflow_call:
+    inputs:
+      suite:
+        description: Test scope to run on the out-of-tree extension
+        type: string
+        default: smoke
+      runner_label:
+        description: GPU runner label (empty = default Linux Max 1100 rolling pool)
+        type: string
+        default: ""
+      skip_list:
+        description: Directory in scripts/skiplist (empty = the one for runner_label, else default)
+        type: string
+        default: ""
+      python_version:
+        description: Python version
+        type: string
+        default: "3.11"
+      run_lit:
+        description: Build triton-intel-opt and run Intel MLIR lit tests
+        type: boolean
+        default: true
+      include_proton:
+        description: Include Proton in full/rest suites (known failures, issue 8552)
+        type: boolean
+        default: false
+      enforce_hygiene:
+        description: Fail when the ref changes files outside extension/
+        type: boolean
+        default: true
+
+permissions: read-all
 
 env:
   EXT_CORE_CACHE_VERSION: "1"
+  # As in build-test-reusable.yml
+  TRITON_DISABLE_LINE_INFO: 1
 
 jobs:
   gates:
     name: Gates
     runs-on: intel-ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      skip_list: ${{ steps.skip-list.outputs.name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Check that the ref has the extension
+        shell: bash
+        run: |
+          if [ ! -f extension/scripts/sources.py ]; then
+            echo "::error::$GITHUB_REF_NAME has no extension/ directory, start this workflow on a branch that has it"
+            exit 1
+          fi
+
+      - name: Select the skip list
+        id: skip-list
+        shell: bash
+        env:
+          SKIP_LIST: ${{ inputs.skip_list }}
+          RUNNER_LABEL: ${{ inputs.runner_label }}
+        run: |
+          name="${SKIP_LIST//[[:space:]]/}"
+          if [ -z "$name" ]; then
+            label="${RUNNER_LABEL,,}"  # GitHub ignores the case of runner labels
+            case "$label" in
+              b580|b60) label=xe2 ;;
+            esac
+            if [ -n "$label" ] && [ -d "scripts/skiplist/$label" ]; then name="$label"; else name=default; fi
+          fi
+          if [ ! -d "scripts/skiplist/$name" ]; then
+            echo "::error::There is no scripts/skiplist/$name"
+            exit 1
+          fi
+          echo "name=$name" | tee -a "$GITHUB_OUTPUT"
 
       - name: Install Python
         uses: ./.github/actions/setup-python
@@ -67,6 +138,7 @@ jobs:
           python3 extension/scripts/core_delta.py --check
 
       - name: Check branch hygiene
+        if: inputs.enforce_hygiene
         shell: bash
         run: |
           git fetch origin main:refs/remotes/origin/main
@@ -81,7 +153,8 @@ jobs:
   build:
     name: Linux build (${{ inputs.suite }})
     needs: gates
-    timeout-minutes: 120
+    # As in build-test-reusable.yml: without a cached wheel this job builds PyTorch, which can take almost two hours
+    timeout-minutes: 720
     runs-on: >-
       ${{ fromJson(
         inputs.runner_label &&
@@ -134,6 +207,10 @@ jobs:
         with:
           mode: source
           cache: read-only
+          lts: ${{ inputs.runner_label == 'lts' }}
+          # The test jobs install this wheel instead of building PyTorch again
+          upload_artifact: ${{ inputs.suite != 'smoke' && format('ext-pytorch-{0}', github.run_id) || '' }}
+          upload_retention_days: 1
 
       - name: Setup LLVM
         uses: ./.github/actions/setup-llvm
@@ -150,7 +227,8 @@ jobs:
         uses: ./.github/actions/load
         with:
           path: ${{ runner.temp }}/core-wheel
-          key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ inputs.python_version }}-${{ env.EXT_CORE_CACHE_VERSION }}
+          # The key of setup-triton-ext, with which this cache is shared. "default" is the build type.
+          key: ext-core-${{ steps.core-pin.outputs.sha }}-py${{ inputs.python_version }}-default-${{ hashFiles('extension/scripts/linux/build-core-wheel.sh') }}-${{ env.EXT_CORE_CACHE_VERSION }}
           symlink: "false"
 
       - name: Build or install upstream core wheel
@@ -214,11 +292,16 @@ jobs:
         env:
           PYTEST_PLUGINS: pytest_plugin
           TRITON_INTEL_FORK_TEST_HELPERS: "1"
+          TRITON_XPU_GEN_NATIVE_CODE: 1
         run: |
           export PYTHONPATH="$PWD/extension/testing${PYTHONPATH:+:$PYTHONPATH}"
           export PATH="$HOME/.local/bin:$PATH"
+          list="$PWD/scripts/skiplist/${{ needs.gates.outputs.skip_list }}/intel"
+          skip=()
+          if [ -f "$list.txt" ]; then skip+=("--skip-from-file=$list.txt"); fi
+          if [ -f "$list.xfail.txt" ]; then skip+=("--xfail-norun-from-file=$list.xfail.txt"); fi
           cd python/test/unit
-          python3 -m pytest -vv --device xpu \
+          python3 -m pytest -vv --device xpu "${skip[@]}" \
             --junitxml="${{ runner.temp }}/reports/smoke.xml" \
             intel/test_intel_knobs.py \
             intel/test_tensordesc_specialization.py \
@@ -237,9 +320,9 @@ jobs:
 
   test:
     name: Linux (${{ matrix.group }})
-    needs: build
+    needs: [gates, build]
     if: inputs.suite != 'smoke'
-    timeout-minutes: 240
+    timeout-minutes: 720
     runs-on: >-
       ${{ fromJson(
         inputs.runner_label &&
@@ -250,6 +333,9 @@ jobs:
       fail-fast: false
       matrix:
         group: ${{ fromJson(needs.build.outputs.matrix) }}
+    env:
+      # As in build-test-reusable.yml. Not set for the build job: the extension's own tests also launch SPIR-V kernels.
+      TRITON_XPU_GEN_NATIVE_CODE: 1
     defaults:
       run:
         shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
@@ -269,6 +355,8 @@ jobs:
         with:
           mode: source
           cache: read-only
+          lts: ${{ inputs.runner_label == 'lts' }}
+          download_artifact: ext-pytorch-${{ github.run_id }}
 
       - name: Download built wheels
         uses: actions/download-artifact@v8
@@ -294,39 +382,41 @@ jobs:
 
       - name: Run ${{ matrix.group }} suites
         run: |
+          reports="${{ runner.temp }}/reports"
+          rc=0
+          run_suites() {  # SUITES REPORTS_DIR [test-triton.sh options]
+            python3 extension/testing/run_tests.py --suites "$1" --skip-list "${{ needs.gates.outputs.skip_list }}" \
+              --reports "$2" -- "${@:3}" || rc=$?
+          }
           case "${{ matrix.group }}" in
             minicore_gluon)
-              suites="minicore,gluon"
+              # No gluon on LTS, as in build-test-reusable.yml
+              run_suites "minicore${{ inputs.runner_label != 'lts' && ',gluon' || '' }}" "$reports"
               ;;
             language_and_scaled_dot)
-              suites="language,scaled-dot"
+              run_suites language,scaled-dot "$reports"
               ;;
             triton-kernels)
-              export PYTEST_MAX_PROCESSES=4
-              suites="triton-kernels"
+              PYTEST_MAX_PROCESSES=4 run_suites triton-kernels "$reports"
               ;;
             rest)
-              suites="matmul,debug,interpreter,tutorial"
-              if [ "${{ inputs.include_proton }}" = "true" ]; then
-                suites="${suites},proton"
-              fi
+              run_suites "${{ inputs.include_proton && 'proton,' || '' }}matmul,debug,interpreter" "$reports"
+              # In two parts, as in build-test-reusable.yml, but without its TRITON_AUTOTUNE_WARMUP_WORKERS:
+              # upstream's core has no warm-up worker pool (#8462)
+              run_suites tutorial "$reports" --tutorial06-run-mode skip
+              run_suites tutorial "$reports/flash-attention" --tutorial06-run-mode fa_only
               ;;
             proton)
-              suites="proton"
+              run_suites proton "$reports"
               ;;
             *)
               echo "Unknown group: ${{ matrix.group }}" >&2
               exit 1
               ;;
           esac
-          rc=0
-          python3 extension/testing/run_tests.py \
-            --suites "$suites" \
-            --skip-list default \
-            --reports "${{ runner.temp }}/reports" || rc=$?
-          for log in "${{ runner.temp }}"/reports/*.log; do
+          for log in "$reports"/*.log "$reports"/flash-attention/*.log; do
             [ -f "$log" ] || continue
-            echo "=== $(basename "$log") (tail) ==="
+            echo "=== ${log#"$reports"/} (tail) ==="
             tail -n 60 "$log"
           done
           exit "$rc"

@@ -2,8 +2,8 @@ from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
 from . import native
 from .native import intel
-from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts,
-                     kernel_cache_dir)
+from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_dp4a_operand_order_fix,
+                     has_spirv_2d_block_io, is_lts, kernel_cache_dir)
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
@@ -87,6 +87,8 @@ class XPUOptions:
     has_spirv_2d_block_io: bool = True
     # Whether bf16 -> f32 can be a plain `fpext`; see `has_bf16_fpext`.
     has_bf16_fpext: bool = False
+    # Whether IGC folds integer mul/add chains into dp4a correctly (#7854); see `has_dp4a_operand_order_fix`.
+    has_dp4a_operand_order_fix: bool = False
     # Whether these SPIR-V extensions are allowed; overwritten with the
     # ground-truth probe result in `parse_options`.
     allow_long_vector: bool = True
@@ -472,6 +474,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                          if ocloc_version else self.properties['jit_has_spirv_2d_block_io'])
         options.has_bf16_fpext = (has_bf16_fpext(ocloc_version)
                                   if ocloc_version else self.properties['jit_has_bf16_fpext'])
+        # No fallback to the driver's version here: an unknown `ocloc` version keeps the dp4a lowering.
+        options.has_dp4a_operand_order_fix = has_dp4a_operand_order_fix(ocloc_version if native else driver_version)
         return options
 
     @staticmethod
@@ -785,6 +789,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
+        intel.set_use_dp4a_integer_fma(mod, not options.has_dp4a_operand_order_fix)
         intel.set_dot_b_load_one_k_step(mod, options.dot_b_load_one_k_step)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
