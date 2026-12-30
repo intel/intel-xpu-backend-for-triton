@@ -601,8 +601,9 @@ static Value rebiasFp8E4M3ToFp16Int(Location loc,
   Value m = b.and_(i16_ty, b.lshr(i16_ty, aligned, b.i16_val(7)), b.i16_val(7));
   Value mBits =
       b.bitcast(LLVM::UIToFPOp::create(rewriter, loc, f16_ty, m), i16_ty);
-  Value subMag = b.select(b.icmp_eq(m, b.i16_val(0)), b.i16_val(0),
-                          b.sub(i16_ty, mBits, b.i16_val(9 << 10)));
+  Value subNonZero = b.sub(i16_ty, mBits, b.i16_val(9 << 10));
+  Value mIsZero = b.icmp_eq(m, b.i16_val(0));
+  Value subMag = b.select(mIsZero, b.i16_val(0), subNonZero);
   Value sub = b.or_(i16_ty, subMag, b.and_(i16_ty, aligned, b.i16_val(0x8000)));
   Value isSub =
       b.icmp_eq(b.and_(i16_ty, aligned, b.i16_val(0x3C00)), b.i16_val(0));

@@ -138,7 +138,8 @@ def test_fp8_upcast_times_scale_fast_math(src, dst, scale_exp, clear_sign, devic
     src_dtype = torch.float8_e4m3fn if src == "e4m3" else torch.float8_e5m2
     dst_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[dst]
     every_byte = torch.arange(256, dtype=torch.int32).to(torch.uint8).view(src_dtype).float()
-    values = every_byte[torch.isfinite(every_byte) & (every_byte.abs() <= 1)]
+    # Every finite byte at scale 1, where no product can overflow; magnitudes up to 1 otherwise.
+    values = every_byte[torch.isfinite(every_byte) & ((every_byte.abs() <= 1) | (scale_exp == 0))]
     scale = 2.0**scale_exp
     out = torch.empty(values.numel(), dtype=torch.float32, device=device)
     fp8_upcast_times_scale_kernel[(1, )](values.to(src_dtype).to(device), out, scale, values.numel(), dst, clear_sign,
