@@ -255,11 +255,16 @@ def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
     assert ccflags == ["-DFLAG"]
 
 
-def test_eventless_submit_off_on_windows(monkeypatch):
-    """Windows launchers keep the event (`driver.c` explains what eventless submit loses on older drivers)."""
+@pytest.mark.parametrize("sycl_compiler", [False, True])
+def test_eventless_submit_on_windows_needs_sycl_compiler(monkeypatch, sycl_compiler):
+    """On Windows a launcher built by MSVC keeps the event, one built by `icpx` does not."""
+    xpu = types.SimpleNamespace(
+        current_device=lambda: 0, get_device_capability=lambda device:
+        {"driver_version": "1.17.40196", "platform_name": "Intel(R) oneAPI Unified Runtime over Level-Zero V2"})
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(xpu=xpu))
     monkeypatch.setattr(intel_driver, "os", types.SimpleNamespace(name="nt"))
-    monkeypatch.setitem(sys.modules, "torch", None)
-    assert intel_driver.XPUUtils._use_eventless_submit(None) is False
+    monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", types.SimpleNamespace(use_sycl_compiler=sycl_compiler))
+    assert intel_driver.XPUUtils._use_eventless_submit(None) is sycl_compiler
 
 
 def test_helper_loads_from_warm_cache_in_fresh_process(tmp_path: pathlib.Path):
@@ -1119,18 +1124,18 @@ def test_inject_pytorch_set_after_another_helper_was_built(monkeypatch, compilat
     assert _helper_build(monkeypatch, "spirv_utils", True) == late
 
 
-def test_msvc_launcher_command(monkeypatch, compilation_helper, tmp_path: pathlib.Path):
-    """`cl` hands everything after `/link` to the linker, so compiler flags go before it and linker flags after."""
-    cl = str(tmp_path / "cl")
-    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: cl if cmd in ("cl", cl) else None)
-    monkeypatch.setenv("CXX", cl)
+def _windows_launcher_command(monkeypatch, cxx: str, sycl_compiler: bool) -> list[str]:
+    """The command that builds `spirv_utils` with `INJECT_PYTORCH=True` on Windows."""
+    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: cxx
+                        if cmd in (os.path.basename(cxx), cxx) else None)
+    monkeypatch.setenv("CXX", cxx)
     monkeypatch.setenv("INJECT_PYTORCH", "True")
     monkeypatch.delenv("TRITON_SUPPRESS_SYCL_DISABLE_FSYCL_SYCLHPP_WARNING", raising=False)
     monkeypatch.delenv("TRITON_SUPPRESS_GCC_HOST_CODE_DEPRECATION_WARNINGS", raising=False)
     windows = types.SimpleNamespace(**{**vars(os), "name": "nt"})
     monkeypatch.setattr(intel_driver, "os", windows)
     monkeypatch.setattr(intel_build, "os", windows)
-    monkeypatch.setattr(intel_driver, "find_sycl", lambda include_dir: (include_dir, ["sycl_lib"], False))
+    monkeypatch.setattr(intel_driver, "find_sycl", lambda include_dir: (include_dir, ["sycl_lib"], sycl_compiler))
     monkeypatch.setattr(intel_driver, "get_cache_manager",
                         lambda key: types.SimpleNamespace(get_file=lambda filename: None))
     cmds = []
@@ -1143,12 +1148,25 @@ def test_msvc_launcher_command(monkeypatch, compilation_helper, tmp_path: pathli
     monkeypatch.setattr(intel_build, "subprocess", types.SimpleNamespace(**{**vars(subprocess), "run": run}))
     with pytest.raises(_HelperBuilt):
         intel_driver.compile_module_from_src("int launcher;\n", "spirv_utils", eventless_submit=False)
-    link = cmds[0].index("/link")
-    compiler_args, linker_args = cmds[0][:link], cmds[0][link:]
-    assert {"/DTRITON_INTEL_INJECT_PYTORCH=1", "-DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING"} <= set(compiler_args), cmds
-    assert {"/LIBPATH:sycl_lib", "torch.lib", "torch_cpu.lib", "c10.lib"} <= set(linker_args), cmds
-    assert "/LIBPATH:sycl_lib" not in compiler_args, cmds
-    assert "-Wno-deprecated-declarations" not in cmds[0], cmds  # `cl` has `/wd4996` instead
+    return cmds[0]
+
+
+def test_msvc_launcher_command(monkeypatch, compilation_helper, tmp_path: pathlib.Path):
+    """`cl` hands everything after `/link` to the linker, so compiler flags go before it and linker flags after."""
+    cmd = _windows_launcher_command(monkeypatch, str(tmp_path / "cl"), False)
+    link = cmd.index("/link")
+    compiler_args, linker_args = cmd[:link], cmd[link:]
+    assert {"-DTRITON_INTEL_INJECT_PYTORCH=1", "-DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING"} <= set(compiler_args), cmd
+    assert {"/LIBPATH:sycl_lib", "torch.lib", "torch_cpu.lib", "c10.lib"} <= set(linker_args), cmd
+    assert "/LIBPATH:sycl_lib" not in compiler_args, cmd
+    assert not {"-Wno-deprecated-declarations", "-std=c++20"} & set(cmd), cmd  # `cl` has its own flags for these
+
+
+def test_icpx_launcher_command_on_windows(monkeypatch, compilation_helper, tmp_path: pathlib.Path):
+    """`icpx` stops on MSVC's `/std:c++20`."""
+    cmd = _windows_launcher_command(monkeypatch, str(tmp_path / "icpx"), True)
+    assert {"-DTRITON_INTEL_INJECT_PYTORCH=1", "-std=c++20", "-fsycl", "-ltorch_cpu", "-lc10"} <= set(cmd), cmd
+    assert not [arg for arg in cmd if arg.startswith(("/D", "/std:", "/LIBPATH:"))], cmd
 
 
 def test_probed_options_unchanged_by_inject_pytorch(device, tmp_path):

@@ -424,16 +424,13 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
                 extra_compiler_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
 
             if inject_pytorch:
-                if os.name == "nt":
-                    extra_compiler_args += ["/DTRITON_INTEL_INJECT_PYTORCH=1", "/std:c++20"]
-                else:
-                    extra_compiler_args += ["-DTRITON_INTEL_INJECT_PYTORCH=1", "-std=c++20"]
+                extra_compiler_args += ["-DTRITON_INTEL_INJECT_PYTORCH=1"]
+                # `_build` already gives MSVC `/std:c++20`.
+                if os.name != "nt" or COMPILATION_HELPER.use_sycl_compiler:
+                    extra_compiler_args += ["-std=c++20"]
 
             if name == "spirv_utils" and eventless_submit:
-                if os.name == "nt":
-                    extra_compiler_args += ["/DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
-                else:
-                    extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
+                extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
 
             try:
                 so = _build(name, src_path, tmpdir, library_dirs, include_dirs, libraries, ccflags=extra_compiler_args,
@@ -536,8 +533,8 @@ class XPUUtils(object):
         return torch.xpu.current_stream().sycl_queue
 
     def _use_eventless_submit(self):
-        # Not on Windows yet: device_assert and device_print without the event (driver.c) are untested there.
-        if os.name == "nt":
+        # Not with MSVC yet: a launcher built by it has not been tested without the event.
+        if os.name == "nt" and not COMPILATION_HELPER.use_sycl_compiler:
             return False
         import torch
         properties = torch.xpu.get_device_capability(torch.xpu.current_device())
