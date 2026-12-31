@@ -1,1 +1,17 @@
-[]
+[
+  {
+    "issue_number": 9365,
+    "issue_title": "E2E accuracy: remaining failures after explicit amp dtype (convmixer_768_32, fbnetv3_b, timm_efficientnet)",
+    "labels": [],
+    "table_rows": [
+      [
+        "timm_models",
+        "amp_bf16",
+        "training",
+        "convmixer_768_32",
+        "fail_accuracy",
+        "intel/intel-xpu-backend-for-triton#9365"
+      ]
+    ]
+  }
+]
