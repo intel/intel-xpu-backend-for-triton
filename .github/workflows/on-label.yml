@@ -105,4 +105,5 @@ jobs:
     uses: ./.github/workflows/sglang-benchmarks.yml
     with:
       runner_label: b580
+      install_sgl_kernel_xpu: true
     secrets: inherit

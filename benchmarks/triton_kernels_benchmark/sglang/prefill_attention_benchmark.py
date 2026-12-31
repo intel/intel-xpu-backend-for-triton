@@ -4,8 +4,11 @@ import torch
 
 import triton_kernels_benchmark as benchmark_suite
 from triton_kernels_benchmark.sglang.attention_utils import repeat_kv_heads
+from triton_kernels_benchmark.sglang.sycl_tla import import_sycl_tla
 
 from sglang.kernels.ops.attention.prefill_attention import context_attention_fwd
+
+sycl_tla_attention = import_sycl_tla('sgl_kernel.flash_attn.flash_attn_varlen_func')
 
 VALIDATION_ATOL = 3e-2
 VALIDATION_RTOL = 3e-2
@@ -47,6 +50,23 @@ def _prefill_attention_torch_ref(q, k, v, b_start_loc, b_seq_len, is_causal):
     return output
 
 
+def _prefill_attention_triton(q, k, v, o, b_start_loc, b_seq_len, max_seq_len, is_causal):
+    # The kernel writes into o in place and returns None; return the output for comparison.
+    context_attention_fwd(q, k, v, o, b_start_loc, b_seq_len, max_seq_len, is_causal=is_causal)
+    return o
+
+
+def _prefill_attention_sycl_tla(q, k, v, o, b_start_loc, b_seq_len, max_seq_len, is_causal):  # pylint: disable=unused-argument
+    # b_start_loc holds the B + 1 cumulative offsets of the flattened layout, which is cu_seqlens.
+    return sycl_tla_attention(q, k, v, b_start_loc, b_start_loc, max_seq_len, max_seq_len, causal=is_causal)
+
+
+PROVIDER_FNS = {
+    'triton': _prefill_attention_triton,
+    'sycl-tla': _prefill_attention_sycl_tla,
+}
+
+
 def get_dtype(dtype_str: str):
     if dtype_str == 'bfloat16':
         return torch.bfloat16
@@ -70,6 +90,8 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
     supported_providers = {
         'triton': 'triton',
     }
+    if sycl_tla_attention is not None:
+        supported_providers['sycl-tla'] = 'sycl-tla'
     providers = benchmark_suite.filter_providers(supported_providers, providers_filter)
 
     # pylint: disable=unused-argument
@@ -95,24 +117,21 @@ def get_benchmark(providers_filter: Optional[list[str]] = None):
         q, k, v, o, b_start_loc, b_seq_len, max_seq_len = gen_args(B, SEQ_LENS, H_Q, H_KV, D, dtype, 'xpu')
 
         quantiles = [0.5, 0.0, 1.0]
-        if provider == 'triton' and MODE == 'fwd':
-            triton_fn = lambda: context_attention_fwd(q, k, v, o, b_start_loc, b_seq_len, max_seq_len, is_causal=CAUSAL)
+        if provider in PROVIDER_FNS and MODE == 'fwd':
+            provider_fn = PROVIDER_FNS[provider]
+            bench_fn = lambda: provider_fn(q, k, v, o, b_start_loc, b_seq_len, max_seq_len, CAUSAL)
             B_val = min(B, VALIDATION_MAX_B)
             SEQ_LENS_val = min(SEQ_LENS, VALIDATION_MAX_SEQ_LENS)
             q_ref, k_ref, v_ref, o_ref, b_start_loc_ref, b_seq_len_ref, max_seq_len_ref = gen_args(
                 B_val, SEQ_LENS_val, H_Q, H_KV, D, dtype, 'xpu')
 
-            def triton_ref_fn():
-                # The kernel writes into o_ref in place and returns None; return the output for comparison.
-                context_attention_fwd(q_ref, k_ref, v_ref, o_ref, b_start_loc_ref, b_seq_len_ref, max_seq_len_ref,
-                                      is_causal=CAUSAL)
-                return o_ref
-
+            provider_ref_fn = lambda: provider_fn(q_ref, k_ref, v_ref, o_ref, b_start_loc_ref, b_seq_len_ref,
+                                                  max_seq_len_ref, CAUSAL)
             torch_ref_fn = lambda: _prefill_attention_torch_ref(q_ref, k_ref, v_ref, b_start_loc_ref, b_seq_len_ref,
                                                                 CAUSAL)
-            benchmark_suite.assert_close(triton_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
-                                         err_msg='prefill_attention')
-            _, min_ms, max_ms, mean_ms, cv = benchmark_suite.do_bench(triton_fn, n_warmup=10, n_repeat=10,
+            benchmark_suite.assert_close(provider_ref_fn, torch_ref_fn, atol=VALIDATION_ATOL, rtol=VALIDATION_RTOL,
+                                         err_msg=f'prefill_attention {provider}')
+            _, min_ms, max_ms, mean_ms, cv = benchmark_suite.do_bench(bench_fn, n_warmup=10, n_repeat=10,
                                                                       quantiles=quantiles)
         else:
             raise NotImplementedError(f'Unsupported provider {provider} and mode {MODE}')
