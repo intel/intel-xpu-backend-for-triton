@@ -482,9 +482,8 @@ static bool needsFastMathReassocBarrier(Operation *op) {
 /// instead, which has no multiply to reassociate. See
 /// https://github.com/intel/intel-xpu-backend-for-triton/issues/9404.
 static bool canUseOpaqueCopy(Operation *op) {
-  auto mod = op->getParentOfType<ModuleOp>();
-  return triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod) < 32 ||
-         mlir::triton::gpu::intel::getGRFRegisterSizeBytes(mod) == 64;
+  return !mlir::triton::gpu::intel::isSIMD32SplitIntoSIMD16Halves(
+      op->getParentOfType<ModuleOp>());
 }
 
 /* ----- FP8E4M3 ------ */

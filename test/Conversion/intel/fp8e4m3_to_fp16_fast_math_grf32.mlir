@@ -61,3 +61,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return %d : tensor<32x32xf16, #blocked>
   }
 }
+
+// -----
+
+// COM: On an LTS driver (ttig.is_lts) too: the integer-domain LTS sequence also goes through the
+// COM: inline asm.
+#blocked = #ttg.blocked<{sizePerThread = [16], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.is_lts, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64", ttig.fast_math, ttig.grf_register_size = 32 : i32} {
+  // CHECK-LABEL: @convert_fp8e4m3_to_fp16_fast_math_lts_simd32_grf32
+  tt.func public @convert_fp8e4m3_to_fp16_fast_math_lts_simd32_grf32(%src: tensor<16xf8E4M3FN, #blocked>) -> tensor<16xf16, #blocked> {
+    // CHECK-COUNT-16: llvm.uitofp {{%.*}} : i16 to f16
+    %dst = tt.fp_to_fp %src : tensor<16xf8E4M3FN, #blocked> -> tensor<16xf16, #blocked>
+    tt.return %dst : tensor<16xf16, #blocked>
+  }
+}

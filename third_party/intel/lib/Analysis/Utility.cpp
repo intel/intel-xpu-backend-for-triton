@@ -257,9 +257,13 @@ unsigned getGRFRegisterSizeBytes(ModuleOp mod) {
   return defaultSizeBytes;
 }
 
+bool isSIMD32SplitIntoSIMD16Halves(ModuleOp mod) {
+  return TritonGPUDialect::getThreadsPerWarp(mod) >= 32 &&
+         getGRFRegisterSizeBytes(mod) != 64;
+}
+
 bool supportsSubGroupBlockIO(ModuleOp mod) {
-  return TritonGPUDialect::getThreadsPerWarp(mod) < 32 ||
-         getGRFRegisterSizeBytes(mod) == 64;
+  return !isSIMD32SplitIntoSIMD16Halves(mod);
 }
 
 unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
