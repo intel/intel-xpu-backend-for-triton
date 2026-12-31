@@ -254,11 +254,40 @@ def _llvm_kernel_prototype(module: str, name: str) -> str:
     raise ValueError("Unterminated LLVM kernel signature")
 
 
+def _validate_replay_zebin(data: bytes, name: str) -> None:
+    import io
+    from elftools.common.exceptions import ELFError
+    from elftools.elf.elffile import ELFFile
+
+    try:
+        elf = ELFFile(io.BytesIO(data))
+        if elf.header["e_type"] != "ET_REL" or elf.header["e_machine"] != "EM_INTEL205":
+            raise ValueError("Replay Zebin must be an Intel GPU relocatable ELF")
+        text = elf.get_section_by_name(f".text.{name}")
+        info = elf.get_section_by_name(".ze_info")
+        if text is None or not text.data_size or info is None or not info.data_size:
+            raise ValueError(f"Replay Zebin must contain nonempty .text.{name} and .ze_info sections")
+    except (ELFError, OSError) as exc:
+        raise ValueError(f"Invalid replay Zebin: {exc}") from exc
+
+
+def _replay_target_matches(cached: GPUTarget, target: GPUTarget, ext: str) -> bool:
+    if cached == target:
+        return True
+    if (ext != "zebin" or cached.backend != "xpu" or target.backend != "xpu" or cached.warp_size != target.warp_size
+            or not isinstance(cached.arch, dict) or not isinstance(target.arch, dict)):
+        return False
+    required = ("architecture", "device_id", "driver_version")
+    return all(key in cached.arch and key in target.arch
+               for key in required) and all(key in target.arch and target.arch[key] == value
+                                            for key, value in cached.arch.items())
+
+
 def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launch_src=None):
     compilation_listener = knobs.compilation.listener
     if compilation_listener:
         timer = CompileTimer()
-    if not isinstance(path, str):
+    if not isinstance(path, (str, os.PathLike)):
         raise TypeError("Cached IR replay requires a file path")
     if options:
         raise ValueError("Cached IR replay uses the original compilation options")
@@ -279,9 +308,8 @@ def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launc
     cached_target = GPUTarget(**metadata["target"])
     if target is None:
         target = driver.active.get_current_target()
-    if target != cached_target:
+    if not _replay_target_matches(cached_target, target, ext):
         raise ValueError("Replay target does not match the cached compilation target")
-    target = cached_target
     backend = make_backend(target)
     context = ir.context()
     source_path = metadata_path.with_suffix(".source")
@@ -302,7 +330,12 @@ def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launc
     compile_options = backend.parse_options(metadata)
     stages = {}
     backend.add_stages(stages, compile_options, launch_src.language)
-    if ext not in stages:
+    native_replay = ext == "zebin" and target.backend == "xpu"
+    if ext == "zebin" and not native_replay:
+        raise ValueError("Zebin replay requires an Intel XPU target")
+    if native_replay:
+        _validate_replay_zebin(data, metadata["name"])
+    elif ext not in stages:
         raise ValueError(f"Replay stage .{ext} is not available in the {target.backend} pipeline")
     original_llir = b""
     if ext == "llir" and target.backend == "xpu":
@@ -318,7 +351,7 @@ def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launc
     key = hashlib.sha256()
     for item in (b"cached-ir-replay-v1", ext.encode(), data, metadata_bytes, source_bytes, original_llir,
                  backend.hash().encode(), compile_options.hash().encode(), triton_key().encode(),
-                 json.dumps(env_vars, sort_keys=True).encode()):
+                 json.dumps(env_vars, sort_keys=True).encode(), json.dumps(vars(target), sort_keys=True).encode()):
         key.update(len(item).to_bytes(8, "little"))
         key.update(item)
     if knobs.runtime.add_stages_inspection_hook is not None:
@@ -341,6 +374,9 @@ def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launc
     metadata["cache_dir"] = manager.cache_dir
     metadata["triton_version"] = __version__
     metadata["replay_ir"] = {"stage": ext, "sha256": hashlib.sha256(data).hexdigest()}
+    if native_replay:
+        metadata["binary_ext"] = "zebin"
+        metadata["generate_native_code"] = True
     source_filename = f"{file_name}.source"
     group[source_filename] = manager.put(source_bytes, source_filename)
     ir_filename = f"{file_name}.{ext}"
@@ -358,7 +394,8 @@ def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launc
     if compilation_listener:
         timer.finished_ir_initialization()
     expected_name = metadata["name"]
-    for next_ext, compile_ir in list(stages.items())[list(stages).index(ext) + 1:]:
+    remaining_stages = [] if native_replay else list(stages.items())[list(stages).index(ext) + 1:]
+    for next_ext, compile_ir in remaining_stages:
         module = compile_ir(module, metadata)
         if metadata["name"] != expected_name:
             raise ValueError("Edited IR changed the cached kernel entry point")
@@ -376,7 +413,7 @@ def _compile_cached_ir(path, target, options, env_vars, cache_metadata, *, launc
 
 
 def compile(src, target=None, options=None, _env_vars=None, *, cache_metadata=None):
-    if cache_metadata is not None or (isinstance(src, str) and Path(src).suffix == ".llir"):
+    if cache_metadata is not None or (isinstance(src, (str, os.PathLike)) and Path(src).suffix in (".llir", ".zebin")):
         return _compile_cached_ir(src, target, options, _env_vars, cache_metadata)
     compilation_listener = knobs.compilation.listener
     if compilation_listener:

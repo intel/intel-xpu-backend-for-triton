@@ -331,8 +331,14 @@ kernel = triton.compile("/path/to/edited.llir", cache_metadata="/path/to/cache/k
 kernel[(grid_x, grid_y, grid_z)](output, input, scalar)
 ```
 
+For an assembled Intel binary, pass its `.zebin` path instead:
+
+```python
+kernel = triton.compile("/path/to/edited.zebin", cache_metadata="/path/to/cache/kernel.json")
+```
+
 The cached `.source` and, for XPU LLVM IR, `.llir` must be beside the JSON.
-For an edited `.llir` beside its matching JSON, `cache_metadata` may be omitted.
+For an edited `.llir` or `.zebin` beside its matching JSON, `cache_metadata` may be omitted.
 Direct launch takes the runtime arguments from the cached source signature,
 not the original Python constexpr arguments; it currently supports scalar and
 pointer arguments only. Benchmark replay retains the original Python launcher,
@@ -345,7 +351,11 @@ use a separate content-addressed cache entry, but editing the original cached
 file changes the baseline, so work on a copy. Do not combine replay with
 `TRITON_KERNEL_OVERRIDE` or an `ir_override` option. Binary stages such as
 `.zebin` accept an already assembled binary; this does not assemble textual
-Intel GPU ISA.
+Intel GPU ISA. A Zebin can replace an XPU specialization cached as SPIR-V or
+native code. Its Intel ELF header and kernel sections are checked, but those
+checks do not establish ABI or resource compatibility. For older XPU cache
+metadata, Zebin replay accepts additional current target properties only when
+all recorded target properties and device identity match.
 
 **Compiler Pipeline Inspection Steps**
 To introspect the pipeline `add_stages`, before running your kernels, simply set

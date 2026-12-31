@@ -321,6 +321,117 @@ def test_cached_ir_replay_direct(fresh_knobs, tmp_path, device):
         triton.compile(str(editable))
 
 
+def test_cached_ir_replay_zebin(fresh_knobs, tmp_path, monkeypatch, device):
+    if triton.runtime.driver.active.get_current_target().backend != "xpu":
+        pytest.skip("Zebin replay requires Intel XPU")
+
+    fresh_knobs.cache.dir = str(tmp_path / "cache")
+    source = triton.compiler.ASTSource(cached_ir_replay_kernel, {"out": "*i32"})
+    baseline = triton.compile(source, options={"generate_native_code": False})
+    native = triton.compile(source, options={"generate_native_code": True})
+    metadata = next(path for name, path in baseline.metadata_group.items() if name.endswith(".json"))
+    native_metadata = next(path for name, path in native.metadata_group.items() if name.endswith(".json"))
+    editable = tmp_path / "edited.llir"
+    llir = native.asm["llir"]
+    assert llir.count("i32 7, i1 ") == 1
+    editable.write_text(llir.replace("i32 7, i1 ", "i32 11, i1 "))
+    edited_native = triton.compile(str(editable), cache_metadata=native_metadata)
+
+    binary = tmp_path / "edited.zebin"
+    binary.write_bytes(edited_native.asm["zebin"])
+    original_group = {name: pathlib.Path(path).read_bytes() for name, path in baseline.metadata_group.items()}
+    replay = triton.compile(binary, cache_metadata=metadata)
+    assert replay.metadata.binary_ext == "zebin"
+    assert replay.metadata.generate_native_code
+    assert replay.kernel == binary.read_bytes()
+    output = torch.empty(1, dtype=torch.int32, device=device)
+    replay[(1, 1, 1)](output)
+    assert output.item() == 11
+    assert triton.compile(binary, cache_metadata=metadata).hash == replay.hash
+
+    monkeypatch.setenv("TRITON_CACHED_IR_KERNEL", cached_ir_replay_kernel.__name__)
+    monkeypatch.setenv("TRITON_CACHED_IR_HASH", baseline.hash)
+    monkeypatch.setenv("TRITON_CACHED_IR_PATH", str(binary))
+    benchmark = triton.compile(source, options={"generate_native_code": False})
+    assert benchmark.kernel == binary.read_bytes()
+    benchmark[(1, 1, 1)](output)
+    assert output.item() == 11
+    binary.write_bytes(native.asm["zebin"])
+    second = triton.compile(source, options={"generate_native_code": False})
+    assert second.hash != benchmark.hash
+    second[(1, 1, 1)](output)
+    assert output.item() == 7
+    assert {name: pathlib.Path(path).read_bytes() for name, path in baseline.metadata_group.items()} == original_group
+
+    copied = tmp_path / "copied.zebin"
+    copied.write_bytes(edited_native.asm["zebin"])
+    shutil.copyfile(metadata, copied.with_suffix(".json"))
+    shutil.copyfile(pathlib.Path(metadata).with_suffix(".source"), copied.with_suffix(".source"))
+    assert triton.compile(copied).kernel == copied.read_bytes()
+    copied.write_bytes(b"not a zebin")
+    with pytest.raises(ValueError, match="Invalid replay Zebin"):
+        triton.compile(copied)
+    invalid_arch = bytearray(edited_native.asm["zebin"])
+    invalid_arch[18:20] = b"\x3e\x00"
+    copied.write_bytes(invalid_arch)
+    with pytest.raises(ValueError, match="Intel GPU relocatable ELF"):
+        triton.compile(copied)
+
+    @triton.jit
+    def different_kernel(out):
+        tl.store(out, 11)
+
+    other_source = triton.compiler.ASTSource(different_kernel, {"out": "*i32"})
+    other_native = triton.compile(other_source, options={"generate_native_code": True})
+    copied.write_bytes(other_native.asm["zebin"])
+    with pytest.raises(ValueError, match="nonempty .text"):
+        triton.compile(copied)
+
+
+def test_cached_ir_replay_zebin_target_compatibility():
+    from triton.backends.compiler import GPUTarget
+    from triton.compiler.compiler import _replay_target_matches
+
+    arch = {"architecture": 123, "device_id": 456, "driver_version": "1.2"}
+    cached = GPUTarget("xpu", arch, 32)
+    current = GPUTarget("xpu", {**arch, "derived": True}, 32)
+    assert _replay_target_matches(cached, current, "zebin")
+    assert not _replay_target_matches(cached, current, "llir")
+    assert not _replay_target_matches(cached, GPUTarget("xpu", {**arch, "device_id": 789}, 32), "zebin")
+    assert not _replay_target_matches(GPUTarget("xpu", {"device_id": 456}, 32), current, "zebin")
+    assert not _replay_target_matches(cached, GPUTarget("xpu", current.arch, 16), "zebin")
+
+
+def test_cached_ir_replay_zebin_jit(fresh_knobs, tmp_path, monkeypatch, device):
+    if triton.runtime.driver.active.get_current_target().backend != "xpu":
+        pytest.skip("Zebin replay requires Intel XPU")
+
+    @triton.jit
+    def replay_kernel(out, value: tl.constexpr):
+        tl.store(out, value)
+
+    fresh_knobs.cache.dir = str(tmp_path / "cache")
+    output = torch.empty(1, dtype=torch.int32, device=device)
+    baseline = replay_kernel[(1, )](output, 7)
+    assert output.item() == 7
+    native = triton.compile(baseline.src, options={"generate_native_code": True})
+    metadata = next(path for name, path in native.metadata_group.items() if name.endswith(".json"))
+    llir = native.asm["llir"]
+    assert llir.count("i32 7, i1 ") == 1
+    editable = tmp_path / "edited.llir"
+    editable.write_text(llir.replace("i32 7, i1 ", "i32 11, i1 "))
+    edited = triton.compile(editable, cache_metadata=metadata)
+    binary = tmp_path / "edited.zebin"
+    binary.write_bytes(edited.asm["zebin"])
+    monkeypatch.setenv("TRITON_CACHED_IR_KERNEL", replay_kernel.__name__)
+    monkeypatch.setenv("TRITON_CACHED_IR_HASH", baseline.hash)
+    monkeypatch.setenv("TRITON_CACHED_IR_PATH", str(binary))
+    replay_kernel.device_caches.clear()
+    result = replay_kernel[(1, )](output, 7)
+    assert result.kernel == binary.read_bytes()
+    assert output.item() == 11
+
+
 def test_cached_ir_replay_invalid_llvm(fresh_knobs, tmp_path, device):
     if triton.runtime.driver.active.get_current_target().backend != "xpu":
         pytest.skip("LLVM IR replay integration test requires Intel XPU")
