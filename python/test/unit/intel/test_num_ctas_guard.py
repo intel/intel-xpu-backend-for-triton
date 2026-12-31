@@ -3,11 +3,11 @@
 https://github.com/intel/intel-xpu-backend-for-triton/issues/6719
 
 Nothing in the backend implements CTA clusters: `getClusterCTAId` returns 0,
-`clusterBarrier` lowers to a workgroup barrier, and `loadDShared`/`storeDShared`
+`clusterBarrier` rejects cluster synchronization, and `loadDShared`/`storeDShared`
 ignore the `ctaId` they are handed. `num_ctas` was nevertheless settable — it is
 only a dataclass default, and `parse_options` copies through whatever the user
-passes — so a kernel that communicates across CTAs compiled to code that reduced
-within one CTA and returned a wrong answer.
+passes — so a kernel that communicates across CTAs could compile to code that
+reduced within one CTA and returned a wrong answer.
 
 This surfaced while removing the Intel-specific reduce lowering: that lowering
 happened to *reject* a non-CTA-local `tt.reduce`, so deleting it in favour of the

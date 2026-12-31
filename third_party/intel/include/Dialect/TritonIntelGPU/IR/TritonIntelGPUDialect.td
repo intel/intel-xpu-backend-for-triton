@@ -140,9 +140,34 @@ def TritonIntelGPU_Dialect : Dialect {
     /// the pitch of a `ttig.block_io` load that LowerTo2DBlockLoad need not
     /// check: MaterializeBlockPointer checked it before the loop nest the load
     /// is in (and versioned the nest on the check), or proved it valid at
-    /// compile time (`tl.multiple_of` and `tl.assume`).
+    /// compile time (`tl.multiple_of` and `tl.assume`, or the launch facts on
+    /// the kernel arguments of a pitch variant: `ttig.launch_min`,
+    /// `ttig.launch_max`, `ttig.launch_multiple_of`).
     static constexpr llvm::StringRef getBlockIOCheckedPitchDimAttrName() {
       return "ttig.block_io_checked_pitch_dim";
+    }
+
+    /// Get the name of the module attribute listing the kernel arguments
+    /// used as the runtime pitch of a block IO load, with what each must
+    /// satisfy for the pitch to be valid: flat (argument number, min, max,
+    /// multiple) entries, in elements. MaterializeBlockPointer sets it for
+    /// the launcher, which checks the arguments of each launch against it.
+    static constexpr llvm::StringRef getRuntimePitchArgsAttrName() {
+      return "ttig.runtime_pitch_args";
+    }
+
+    /// Get the names of the kernel argument attributes with which the
+    /// launcher states what it checked on an integer argument before the
+    /// launch: its value is at least `ttig.launch_min`, at most
+    /// `ttig.launch_max` and a multiple of `ttig.launch_multiple_of`.
+    static constexpr llvm::StringRef getLaunchMinAttrName() {
+      return "ttig.launch_min";
+    }
+    static constexpr llvm::StringRef getLaunchMaxAttrName() {
+      return "ttig.launch_max";
+    }
+    static constexpr llvm::StringRef getLaunchMultipleOfAttrName() {
+      return "ttig.launch_multiple_of";
     }
 
     /// Get the name of the attribute marking a `ttig.2d_block_load_from_ptr`
@@ -177,6 +202,12 @@ def TritonIntelGPU_Dialect : Dialect {
     /// GenISA interface instead of the SPIR-V builtins (set for IGC < 2.38).
     static constexpr llvm::StringRef getUseGenISA2DBlockIOAttrName() {
       return "ttig.use_genisa_2d_block_io";
+    }
+
+    /// Get the name of the attribute that lowers integer FMA dots to explicit
+    /// dp4a instructions (set for IGC < 2.42, issue #7854).
+    static constexpr llvm::StringRef getUseDp4aIntegerFMAAttrName() {
+      return "ttig.use_dp4a_integer_fma";
     }
 
     /// Name of the module attribute that lets narrow 2D block-store rows be

@@ -232,10 +232,15 @@ struct ConvertTritonGPUToLLVM
     mod.walk([](LLVM::AssumeOp assumeOp) { assumeOp.erase(); });
 
     mod.walk([&](LLVM::LLVMFuncOp funcOp) {
+      using triton::gpu::intel::TritonIntelGPUDialect;
       for (unsigned i = 0; i < funcOp.getNumArguments(); ++i) {
         funcOp.removeArgAttr(i, "tt.divisibility");
         funcOp.removeArgAttr(i, "tt.constancy");
         funcOp.removeArgAttr(i, "tt.contiguity");
+        funcOp.removeArgAttr(i, TritonIntelGPUDialect::getLaunchMinAttrName());
+        funcOp.removeArgAttr(i, TritonIntelGPUDialect::getLaunchMaxAttrName());
+        funcOp.removeArgAttr(
+            i, TritonIntelGPUDialect::getLaunchMultipleOfAttrName());
       }
     });
   }

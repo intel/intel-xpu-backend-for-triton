@@ -2,8 +2,8 @@ from triton.backends.compiler import BaseBackend, GPUTarget, Language
 from triton._C.libtriton import ir, passes, llvm
 from . import native
 from .native import intel
-from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_spirv_2d_block_io, is_lts,
-                     kernel_cache_dir)
+from .driver import (compile_module_from_src, get_ocloc_version, has_bf16_fpext, has_dp4a_operand_order_fix,
+                     has_spirv_2d_block_io, is_lts, kernel_cache_dir)
 from .track import track
 from .errors import IntelGPUError, WorkGroupSizeOutOfResources
 from .extension_utils import query_device_facts
@@ -67,6 +67,9 @@ class XPUOptions:
     prefetch_cost_model: bool = False
     # Opt-in (TRITON_INTEL_OPTIMIZE_REDUCTION_LOCALITY when unset); a kernel option, so a triton.Config can autotune it.
     optimize_reduction_locality: bool = False
+    # Opt-in (TRITON_INTEL_PITCH_VARIANT when unset); a kernel option, so a triton.Config can set it. The launcher
+    # reads it from the kernel's metadata (`_PitchVariant` in driver.py).
+    pitch_variant: bool = False
     # Opt-in (TRITON_INTEL_DOT_B_LOAD_ONE_K_STEP when unset); a kernel option, so a triton.Config can autotune it.
     # Loads a DPAS B operand one DPAS K step of rows per 2D block load (16 rows for 16-bit types instead of 32).
     dot_b_load_one_k_step: bool = False
@@ -87,6 +90,8 @@ class XPUOptions:
     has_spirv_2d_block_io: bool = True
     # Whether bf16 -> f32 can be a plain `fpext`; see `has_bf16_fpext`.
     has_bf16_fpext: bool = False
+    # Whether IGC folds integer mul/add chains into dp4a correctly (#7854); see `has_dp4a_operand_order_fix`.
+    has_dp4a_operand_order_fix: bool = False
     # Whether these SPIR-V extensions are allowed; overwritten with the
     # ground-truth probe result in `parse_options`.
     allow_long_vector: bool = True
@@ -145,6 +150,7 @@ GRF_MODE_BUILD_FLAGS = {
 }
 
 SPILL_SIZE_RE = re.compile(r'spill_size\s*[:=]\s*(\d+)')
+GRF_COUNT_RE = re.compile(r'grf_count\s*[:=]\s*(\d+)')
 PTSS_OVERFLOW_RE = re.compile(
     r'total scratch space.*?(\d+)\s*bytes.*?max permitted PTSS\s*(\d+)\s*bytes'
     r'|scratch space exceeds.*?limit'
@@ -179,6 +185,14 @@ def extract_spill_size_from_zebin(file):
         if match is not None:
             return int(match.group(1))
     return 0
+
+
+def extract_grf_count_from_zebin(file) -> int:
+    """GRF count IGC compiled the kernel with, or 0 if the zebin does not say."""
+    with open(file, 'rb') as f:
+        zeinfo = ELFFile(f).get_section_by_name(".ze_info")
+        match = GRF_COUNT_RE.search(zeinfo.data().decode('utf-8')) if zeinfo is not None else None
+    return int(match.group(1)) if match is not None else 0
 
 
 # The explicit `grf_mode` register counts each `device_arch` accepts besides 'default' and 'auto'; the largest is
@@ -448,6 +462,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             args["prefetch_cost_model"] = knobs.intel.enable_prefetch_cost_model
         if "optimize_reduction_locality" not in args:
             args["optimize_reduction_locality"] = knobs.intel.opt_reduction_locality
+        if "pitch_variant" not in args:
+            args["pitch_variant"] = knobs.intel.pitch_variant
         if "dot_b_load_one_k_step" not in args:
             args["dot_b_load_one_k_step"] = knobs.intel.dot_b_load_one_k_step
         if "tile_barrier" not in args:
@@ -472,6 +488,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                                          if ocloc_version else self.properties['jit_has_spirv_2d_block_io'])
         options.has_bf16_fpext = (has_bf16_fpext(ocloc_version)
                                   if ocloc_version else self.properties['jit_has_bf16_fpext'])
+        # No fallback to the driver's version here: an unknown `ocloc` version keeps the dp4a lowering.
+        options.has_dp4a_operand_order_fix = has_dp4a_operand_order_fix(ocloc_version if native else driver_version)
         return options
 
     @staticmethod
@@ -565,7 +583,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             raise WorkGroupSizeOutOfResources(opt.num_warps, opt.warp_size, max_work_group_size, smaller_warp_size,
                                               opt.sub_32_dpas)
         # The backend has no CTA cluster support: getClusterCTAId is hardwired to
-        # 0, clusterBarrier is a plain workgroup barrier, and loadDShared /
+        # 0, clusterBarrier rejects cluster synchronization, and loadDShared /
         # storeDShared ignore the ctaId they are given. Accepting num_ctas > 1
         # would silently miscompile any cross-CTA communication.
         if opt.num_ctas != 1:
@@ -741,6 +759,8 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             passes.common.add_canonicalizer(pm)
             passes.common.add_cse(pm)
         pm.run(mod, 'make_ttgir')
+        # Integer arguments used as a runtime block IO pitch, for the launcher's valid pitch variant.
+        metadata["runtime_pitch_args"] = intel.get_runtime_pitch_args(mod)
         return mod
 
     def gluon_to_ttgir(self, src, metadata, options):
@@ -785,6 +805,7 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         intel.set_use_genisa_2d_block_io(mod, not options.has_spirv_2d_block_io)
         intel.set_fast_math_attr(mod, knobs.intel.fast_math)
         intel.set_use_bf16_fpext(mod, options.has_bf16_fpext)
+        intel.set_use_dp4a_integer_fma(mod, not options.has_dp4a_operand_order_fix)
         intel.set_dot_b_load_one_k_step(mod, options.dot_b_load_one_k_step)
 
         # `getGlobalTimer` counts core clock cycles and needs the rate to report
@@ -988,6 +1009,13 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
                     if options.grf_mode == "default":
                         spill_size = extract_spill_size_from_zebin(fbin)
                         if accepts_default_grf(spill_size, options.is_lts):
+                            break
+                        # IGC can pick the retry's GRF mode by itself (512 on CRI, issue #9377). The rebuild would
+                        # use the same GRF mode, so skip it and report the flags it would have settled on.
+                        if extract_grf_count_from_zebin(fbin) == int(metadata['max_grf_mode']):
+                            metadata["zebin_build_flags"] = " ".join(flags for flags in (build_flags,
+                                                                                         retry_grf_mode_list[-1])
+                                                                     if flags)
                             break
                 except (subprocess.CalledProcessError, IntelGPUError) as e:
                     # If GRF mode was not last yet, retry with different GRF mode
