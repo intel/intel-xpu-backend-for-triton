@@ -1,5 +1,6 @@
 from __future__ import annotations, division
 import ast
+import contextvars
 import copy
 import hashlib
 import importlib
@@ -478,6 +479,11 @@ def get_full_name(fn):
     return f"{fn.__module__}.{fn.__qualname__}"
 
 
+# The bound arguments (by parameter name, defaults included) of the launch that is compiling a kernel, while
+# `knobs.runtime.jit_cache_hook` runs for it: CI's compile warmup reads the integer arguments there.
+compiling_launch_args = contextvars.ContextVar("compiling_launch_args", default=None)
+
+
 class JITCallable:
 
     def __init__(self, fn):
@@ -773,7 +779,11 @@ class JITFunction(JITCallable, KernelInterface[T]):
         if kernel is None:
             options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization)
 
-            kernel = self._do_compile(key, signature, device, constexprs, options, attrs, warmup)
+            token = compiling_launch_args.set(bound_args)
+            try:
+                kernel = self._do_compile(key, signature, device, constexprs, options, attrs, warmup)
+            finally:
+                compiling_launch_args.reset(token)
             if kernel is None:
                 return None
 
@@ -784,7 +794,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 raise RuntimeError(
                     f"Global variable {name} has changed since we compiled this kernel, from {val} to {newVal}")
 
-        if not warmup:
+        if warmup:
+            # A backend whose launcher compiles more at the first launch (a variant picked from the argument
+            # values) compiles it now.
+            # Not for an asynchronous compile: the kernel is not there yet.
+            warmup_launch_variants = getattr(backend, "warmup_launch_variants", None)
+            if warmup_launch_variants is not None and _async_compile.active_mode.get() is None:
+                warmup_launch_variants(kernel.src, kernel.metadata, tuple(bound_args.values()))
+        else:
             # canonicalize grid
             if callable(grid):
                 grid = grid(bound_args)

@@ -781,3 +781,98 @@ def test_valid_pitch_variant_not_needed(device):
                                                                             num_warps=4, pitch_variant=True)
     assert not kernel.metadata.runtime_pitch_args
     assert kernel.run.pitch_variant is None
+
+
+def _compile_events(fresh_knobs):
+    """Record `(is the valid pitch variant, cache hit)` for every compile from now on."""
+    events = []
+    fresh_knobs.compilation.listener = lambda src, cache_hit, **_: events.append(
+        (bool(getattr(src, "_intel_pitch_variant", False)), cache_hit))
+    return events
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+@pytest.mark.parametrize("sam, options, compiles_variant", [
+    (256, {"pitch_variant": True}, True),
+    (0, {"pitch_variant": True}, False),
+    (256, {"pitch_variant": False}, False),
+])
+def test_valid_pitch_variant_warmup(device, fresh_knobs, tmp_path, sam, options, compiles_variant):
+    """`warmup()` with a valid stride also compiles the variant, so that the launch compiles nothing (issue #9367).
+    With a stride of 0, or without the option, it compiles the checked kernel only."""
+    fresh_knobs.cache.dir = str(tmp_path)
+    events = _compile_events(fresh_knobs)
+    gemm = triton.jit(_gemm.fn)
+    f16 = torch.float16
+    gemm.warmup(f16, f16, f16, 16, 64, 256, sam, 1, 64, 1, 64, 1, BM=16, BN=64, BK=32, MASK=False, num_warps=4,
+                grid=(1, 1), **options)
+    assert events == [(False, False)] + ([(True, False)] if compiles_variant else [])
+    if not sam:
+        return
+    del events[:]
+    kernel = launched_kernel(_run_gemm(gemm, "valid", device, **options))
+    # The checked kernel comes from the function's own cache, the variant from the cache `warmup()` filled.
+    assert events == ([(True, True)] if compiles_variant else [])
+    assert ("scf.if" not in kernel.asm["ttgir"]) == compiles_variant
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-specific test")
+@pytest.mark.xfail(not xpu_properties()['has_2d_block_io'], reason="Block loads not supported on this architecture",
+                   run=False)
+def test_valid_pitch_variant_compile_warmup_pool(device, fresh_knobs, tmp_path):
+    """CI's compile warmup captures a launch's integer arguments for a kernel with the option on, and its worker
+    compiles the variant such a launch runs: the launch then compiles nothing (issue #9367). The same kernel is
+    captured again for other integer arguments, and only once without the option."""
+    import cloudpickle
+    from triton._compile_warmup_pool import (ProcessPoolWarmupDispatcher, _cache_invalidating_env_vars,
+                                             _plain_launch_values, _preload_with_compile_context)
+
+    fresh_knobs.cache.dir = str(tmp_path)
+    gemm = triton.jit(_gemm.fn)
+    M, N, K = 16, 64, 256
+    a = torch.randn(M, K, device=device, dtype=torch.float16)
+    b = torch.randn(K, N, device=device, dtype=torch.float16)
+    c = torch.empty(M, N, device=device, dtype=torch.float16)
+    constexprs = dict(BM=16, BN=64, BK=32, MASK=False)
+    launch = lambda sam: (a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride())
+
+    # The values come from the JIT launch's bound arguments: a tuple (a tuple or variadic parameter) stays a tuple, a
+    # bool or a tensor is no integer argument, and outside a launch there are none.
+    assert _plain_launch_values(None) is None
+    assert _plain_launch_values(dict(ptr=a, shape=(M, K), strides=[256, 1], masked=True,
+                                     n=3)) == dict(shape=(M, K), strides=(256, 1), n=3)
+
+    dispatcher = ProcessPoolWarmupDispatcher(max_workers=1, trace_directory=None, phase="warmup")
+    try:
+        capture = lambda sam, **options: dispatcher._capture_preloads(
+            triton.knobs.compilation.instrumentation_mode, _cache_invalidating_env_vars(), gemm, launch(sam),
+            (1, 1), dict(constexprs, num_warps=4, **options), "test")
+        captures = capture(256, pitch_variant=True)
+        assert len(captures) == 1
+        assert len(capture(256, pitch_variant=True)) == 0  # the same launch again
+        assert len(capture(0, pitch_variant=True)) == 1  # other integer arguments: the worker decides again
+        assert len(capture(256, pitch_variant=False)) == 1
+        assert len(capture(0, pitch_variant=False)) == 0  # no variant asked for: one capture per kernel
+        # A value that a heuristic (or an autotune config) supplies is the one captured.
+        names = ("a_ptr", "b_ptr", "c_ptr", "M", "N", "K", "sam", "sak", "sbk", "sbn", "scm", "scn")
+        with_sam = triton.heuristics(values={"sam": lambda args: 320})(gemm)
+        launch_kwargs = {**dict(zip(names, launch(0))), **constexprs, "num_warps": 4, "pitch_variant": True}
+        del launch_kwargs["sam"]
+        heuristic_captures = dispatcher._capture_preloads(triton.knobs.compilation.instrumentation_mode,
+                                                          _cache_invalidating_env_vars(), with_sam, (), (1, 1),
+                                                          launch_kwargs, "test")
+        assert len(heuristic_captures) == 1
+        assert cloudpickle.loads(heuristic_captures[0].compile_context_bytes)[-1]["sam"] == 320
+    finally:
+        dispatcher.finish()
+
+    # What the worker does with the capture.
+    events = _compile_events(fresh_knobs)
+    _preload_with_compile_context(gemm, *cloudpickle.loads(captures[0].compile_context_bytes))
+    assert events == [(False, False), (True, False)]
+    del events[:]
+    kernel = launched_kernel(_run_gemm(gemm, "valid", device))
+    assert events and all(hit for _, hit in events)
+    assert "scf.if" not in kernel.asm["ttgir"]

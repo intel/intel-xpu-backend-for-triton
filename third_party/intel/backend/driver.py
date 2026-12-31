@@ -695,10 +695,10 @@ _MISSING = object()
 _COMPILING = object()  # `_PitchVariant.variant` while one launch compiles it
 
 
-def _compile_variant(src, metadata, attrs, markers, what):
+def _compile_variant(src, metadata, attrs, markers, what, load=True):
     """Compile `src` again with the argument attributes `attrs` and the options of the kernel that `metadata`
     describes, its source carrying the `markers` attributes. None if the variant fails to compile or load: the
-    caller's kernel runs instead."""
+    caller's kernel runs instead. Without `load` the binary is only compiled into the cache, which needs no device."""
     from triton.compiler import compile as triton_compile
     from .compiler import XPUOptions
     variant_src = type(src)(src.fn, src.signature, src.constants, attrs)
@@ -713,7 +713,8 @@ def _compile_variant(src, metadata, attrs, markers, what):
     }
     try:
         variant = triton_compile(variant_src, target=metadata.target, options=options)
-        variant.run  # noqa: B018 - loads the binary now, so that a load failure falls back here too
+        if load:
+            variant.run  # noqa: B018 - loads the binary now, so that a load failure falls back here too
     except Exception as e:  # noqa: BLE001 - whatever fails, the caller's kernel is already loaded and runs instead
         warnings.warn(f"triton_intel: {metadata.name}: no {what} ({type(e).__name__}: {e}), "
                       "running the generic kernel")
@@ -830,8 +831,9 @@ class _PitchVariant:
     compiles a variant that states these facts on the arguments (`ttig.launch_min`, `ttig.launch_max`,
     `ttig.launch_multiple_of`), so that its loads need no check and no copy; later launches run the variant when
     their arguments satisfy the facts and the checked kernel otherwise, as do launches while the variant compiles
-    (from any thread, e.g. from a compile or load hook). As for `_HostDescriptorVariants`, a variant
-    that fails to compile or load is not retried, `warmup()` does not precompile it, consumers that load the
+    (from any thread, e.g. from a compile or load hook). `warmup()` with such arguments compiles the variant into
+    the cache (`precompile_pitch_variant`). As for `_HostDescriptorVariants`, a variant
+    that fails to compile or load is not retried, consumers that load the
     kernel's binary themselves get the checked kernel, and the variant's compile bypasses
     `knobs.runtime.jit_cache_hook` and `jit_post_compile_hook`. Opt-in: the `pitch_variant` kernel option, whose
     default is TRITON_INTEL_PITCH_VARIANT.
@@ -875,12 +877,18 @@ class _PitchVariant:
             checks.append((path, (name_to_fn_idx.get(names[path[0]], path[0]), *path[1:]), lo, hi, multiple))
         return checks
 
-    def select(self, args):
+    def matches(self, args):
+        """Whether every recorded argument of a launch with `args` gives a valid pitch."""
         for arg_path, _, lo, hi, multiple in self.checks:
             value = get_iterable_path(args, arg_path)
             if not isinstance(value, int) or not lo <= value <= hi or value % multiple:
-                self._last.variant = None
-                return None
+                return False
+        return True
+
+    def select(self, args):
+        if not self.matches(args):
+            self._last.variant = None
+            return None
         variant = self.variant
         if variant is _MISSING:
             with self.lock:
@@ -899,7 +907,7 @@ class _PitchVariant:
         self._last.variant = variant
         return variant
 
-    def _compile(self):
+    def _compile(self, load=True):
         attrs = dict(self.src.attrs or {})
         for _, attr_path, lo, hi, multiple in self.checks:
             attrs[attr_path] = list(attrs.get(attr_path) or ()) + [["ttig.launch_min", lo], ["ttig.launch_max", hi],
@@ -907,7 +915,19 @@ class _PitchVariant:
         # Also marked as a descriptor variant: it runs only when no host descriptor variant does (there is none, or
         # it failed), so its own launcher must not look for one again.
         return _compile_variant(self.src, self.metadata, attrs, ("_intel_pitch_variant", "_intel_desc_variant"),
-                                "valid pitch variant")
+                                "valid pitch variant", load)
+
+
+def precompile_pitch_variant(src, metadata, args):
+    """Compile into the cache, without loading it, the valid pitch variant that a launch of the kernel `src` with
+    `args` would run, so that this launch compiles nothing (`warmup()`, CI's compile warmup; issue #9367). `args` are
+    the kernel's arguments in signature order; only the integers among them are read. Needs no device. None when
+    such a launch runs the checked kernel, or the variant fails to compile."""
+    checks = _PitchVariant.find(src, metadata)
+    if not checks:
+        return None
+    variant = _PitchVariant(src, metadata, checks)
+    return variant._compile(load=False) if variant.matches(args) else None
 
 
 def launched_kernel(kernel):

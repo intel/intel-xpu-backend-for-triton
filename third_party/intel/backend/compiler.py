@@ -535,6 +535,13 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
             key += f"S{i}D{XPUBackend._get_max_divisibility(shape_val, cap)}"
         return key
 
+    def warmup_launch_variants(self, src, metadata, args):
+        """Compile what the launcher would compile at a launch of the kernel `src` with `args` (its arguments in
+        signature order, tensors as any placeholder): the valid pitch variant. Called by `warmup()` and by CI's
+        compile warmup after they compile the kernel; needs no device."""
+        from .driver import precompile_pitch_variant
+        precompile_pitch_variant(src, metadata, args)
+
     def pack_metadata(self, metadata):
         return metadata
 
