@@ -113,6 +113,11 @@ X_VALS = [[bs, *sizes, mode, dtype]
           for bs in [1, 16, 32, 64, 128]
           for mode in ['fwd']
           for dtype in ['bfloat16']]
+# Prefill with no prefix, as in https://github.com/intel/intel-xpu-backend-for-triton/issues/8803: the heads and head dim
+# of Qwen2.5-1.5B, Qwen3-8B and Qwen3.5-4B.
+X_VALS += [[bs, *sizes, 'fwd', 'bfloat16'] for sizes in [(1024, 0, 12, 2, 128),  #
+                                                         (1024, 0, 32, 8, 128),  #
+                                                         (1024, 0, 16, 4, 256)] for bs in [1, 16]]
 
 
 def get_benchmark(providers_filter: Optional[list[str]] = None):

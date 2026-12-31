@@ -5,12 +5,25 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
 ## Scripts
 
 - `install-sglang.sh` - clones SGLang at `sglang-pin.txt`, applies
-  `sglang-test-fix.patch`, uses `python/pyproject_xpu.toml`, drops
+  the patches below in order, uses `python/pyproject_xpu.toml`, drops
   `torch*`/`triton*`/`sglang-kernel-xpu`/`timm` from the requirements so the
   local torch and Triton survive, installs SGLang editable into
   `$TRITON_PROJ/sglang` without its Rust extensions.
 - `sglang-pin.txt` - upstream commit.
 - `sglang-test-fix.patch` - XPU fixes on top of the pin.
+- `sglang-xpu-extend-attention.patch` - applied after it: on XPU, SGLang's
+  extend attention kernel (`_fwd_kernel`) loads Q, K and V of the current chunk
+  and stores O through tensor descriptors (2D block IO), with an unmasked loop
+  off the diagonal and exp2, in the common causal case with no prefix or a short
+  one: at least 2 new tokens per prefix token, 16 with head dim 256 (#8803).
+  Head dims are multiples of 8 above 64 and up to 256, except 192. With one KV
+  head, rows must also be multiples of 64 bytes.
+  Before Xe2 (Data Center GPU Max), calls with a prefix at head dims 104 to 128
+  also need at least 16384 query heads * new tokens in the batch. Every other
+  call keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`. It
+  adds `test_extend_attention_no_prefix`,
+  `test_extend_attention_xpu_unpaged_prefix`, `test_tensor_desc_row_pitch`,
+  `test_use_tensor_desc_conditions` and `test_xpu_before_xe2`.
 - `install-sgl-kernel-xpu.sh` - builds `sgl-kernel-xpu` at
   `sgl-kernel-xpu-pin.txt` and installs the wheel, providing the `sgl_kernel`
   module. **BMG/Xe2 only**; see `sgl_kernel` below.
@@ -263,7 +276,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 35 passed, 3 skipped upstream | 318s |
+| `--sglang-attention` | 40 passed, 3 skipped upstream | 318s |
 | `--sglang-quant` | 4 passed, 173 subtests | 59s |
 | `--sglang-moe` | 10 passed, 408 subtests | 150s |
 | `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |
