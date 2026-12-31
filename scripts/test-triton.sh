@@ -653,8 +653,11 @@ run_intel_tests() {
 
   cd $TRITON_PROJ/python/test/unit
 
+  # A test stuck in a native call after a GPU hang never returns (#9404). The faulthandler watchdog dumps the stack and
+  # ends the xdist worker, which fails that test and lets the suite go on, instead of blocking the job for 12 h.
   TRITON_DISABLE_LINE_INFO=1 TRITON_TEST_SUITE=intel \
-    run_pytest_command -vvv -n ${PYTEST_MAX_PROCESSES:-8} --device xpu intel/
+    run_pytest_command -vvv -n ${PYTEST_MAX_PROCESSES:-8} --device xpu intel/ \
+    -o faulthandler_timeout=600 -o faulthandler_exit_on_timeout=true
 
   cd $TRITON_PROJ/third_party/intel/python/test
   TRITON_DISABLE_LINE_INFO=1 TRITON_TEST_SUITE=third_party \
