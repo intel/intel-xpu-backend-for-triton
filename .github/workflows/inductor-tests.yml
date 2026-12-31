@@ -1,5 +1,5 @@
 name: PyTorch inductor tests on Linux
-run-name: ${{ inputs.run_name }}
+run-name: ${{ inputs.out_of_tree && '[ext] ' || '' }}${{ inputs.run_name }}
 
 on:
   workflow_dispatch:
@@ -28,6 +28,10 @@ on:
         description: Custom run name
         type: string
         default: "PyTorch inductor tests on Linux"
+      out_of_tree:
+        description: Build and test out-of-tree triton-intel extension instead of in-tree fork
+        type: boolean
+        default: false
 
   pull_request:
     branches:
@@ -69,3 +73,4 @@ jobs:
       runner_label: ${{ inputs.runner_label || '' }}
       suite: ${{ needs.compute-params.outputs.suite }}
       pytorch_ref: ${{ inputs.pytorch_ref || '' }}
+      out_of_tree: ${{ inputs.out_of_tree || false }}

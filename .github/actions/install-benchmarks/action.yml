@@ -8,6 +8,9 @@ inputs:
   github-token:
     description: GitHub token for artifact download
     required: true
+  out-of-tree:
+    description: Accept a wheel only if it reports results of the installed out-of-tree extension as such
+    default: "false"
 
 runs:
   using: composite
@@ -38,7 +41,7 @@ runs:
       id: same-run-validate
       if: steps.same-run-install.outcome == 'success'
       shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
-      run: triton-benchmarks describe ALL
+      run: triton-benchmarks describe ALL${{ inputs.out-of-tree == 'true' && ' && python3 .github/actions/setup-triton-ext/verify.py' || '' }}
       continue-on-error: true
 
     - name: Detect benchmark source changes
@@ -78,7 +81,7 @@ runs:
       id: main-validate
       if: steps.main-wheel.outcome == 'success'
       shell: bash -noprofile --norc -eo pipefail -c "source /opt/intel/oneapi/setvars.sh > /dev/null; source {0}"
-      run: triton-benchmarks describe ALL
+      run: triton-benchmarks describe ALL${{ inputs.out-of-tree == 'true' && ' && python3 .github/actions/setup-triton-ext/verify.py' || '' }}
       continue-on-error: true
 
     - name: Report wheel installation success
