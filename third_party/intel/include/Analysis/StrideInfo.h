@@ -154,6 +154,10 @@ private:
   ModuleAxisInfoAnalysis &axisInfo;
 };
 
+/// Whether the cast \p op keeps its operand's value: an extension, or an
+/// `index_cast` to a type at least as wide.
+bool isWideningCast(Operation *op);
+
 } // namespace mlir::triton::intel
 
 #endif // TRITON_INTEL_ANALYSIS_STRIDEINFO_H
