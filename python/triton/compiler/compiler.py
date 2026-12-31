@@ -436,6 +436,14 @@ def _raise_error(err, *args, **kwargs):
 
 
 class CompiledKernel:
+    # PyTorch pickles `__dict__` and rebuilds the kernel with `__new__`, so the lock must not be in
+    # `__dict__` (it does not pickle) and must exist without `__init__`.
+    __slots__ = ("_init_lock", "__dict__", "__weakref__")
+
+    def __new__(cls, *args, **kwargs):
+        self = super().__new__(cls)
+        self._init_lock = threading.RLock()
+        return self
 
     def __init__(self, src, metadata_group, hash):
         from collections import namedtuple
@@ -465,7 +473,6 @@ class CompiledKernel:
         self._module_pid = None
         self.function = None
         self._run = None
-        self._init_lock = threading.RLock()
         self._launcher = None
 
     def __del__(self):

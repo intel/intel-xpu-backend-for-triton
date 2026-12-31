@@ -1,4 +1,5 @@
 import gc
+import pickle
 import tracemalloc
 import pytest
 import pathlib
@@ -239,6 +240,22 @@ def test_concurrent_kernel_load() -> None:
         hooks.remove(on_load_start)
     assert compiled.function is not None
     assert launchers == [launcher]
+
+
+def test_rebuild_kernel_from_pickled_dict() -> None:
+    # This is how torch.compile returns a kernel from a compile worker process.
+    @triton.jit
+    def kernel():
+        pass
+
+    compiled = kernel.warmup(grid=(1, ))
+    # These do not pickle as they are; PyTorch converts them first.
+    kept = {name: getattr(compiled, name) for name in ("src", "metadata", "packed_metadata")}
+    state = pickle.dumps({name: value for name, value in compiled.__dict__.items() if name not in kept})
+    rebuilt = type(compiled).__new__(type(compiled))
+    rebuilt.__dict__.update(pickle.loads(state), **kept)
+    assert rebuilt.run is not None
+    assert rebuilt.function is not None
 
 
 def test_kernel_load_end_hook_failure() -> None:
