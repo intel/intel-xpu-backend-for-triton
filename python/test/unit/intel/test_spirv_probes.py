@@ -4,6 +4,7 @@ All targets are synthetic and subprocess / `ocloc` calls are monkeypatched, exce
 missing library and where the LLVM IR probes are translated to SPIR-V.
 """
 
+import functools
 import hashlib
 import os
 import re
@@ -11,11 +12,13 @@ import runpy
 import signal
 import struct
 import subprocess
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 import triton.backends.intel.compiler as compiler
+import triton.backends.intel.driver as intel_driver
 import triton.backends.intel.spirv_probes as spirv_probes
 from triton.backends.compiler import GPUTarget
 from triton.backends.intel.driver import is_lts
@@ -30,8 +33,13 @@ TARGET_PROBES = {
     "has_f8_conversions": "accepts_f8_conversions",
     "has_f4_conversions": "accepts_f4_conversions",
 }
-PROBED_KEYS = (*TARGET_PROBES, "has_256b_prefetch")
+ALL_TARGET_PROBES = {**TARGET_PROBES, "has_256b_prefetch": "accepts_256b_prefetch"}
+PROBED_KEYS = tuple(ALL_TARGET_PROBES)
 OPTION_PROBES = ("accepts_long_vector", "accepts_maximum_registers", "accepts_subgroup_bitcast_shuffle")
+# The module attributes `annotate_module` sets from `PROBED_KEYS`, in that order.
+PROBED_ATTRS = ("support_16bit_atomics", "support_subgroup_scaled_matrix_multiply_accumulate",
+                "support_subgroup_matrix_multiply_accumulate_bf8", "support_f8_conversion", "support_f4_conversion",
+                "support_256b_prefetch")
 
 
 def _clear_all_probe_caches():
@@ -70,8 +78,7 @@ def _probe_target(tgt_prop, native=False, device_arch="no_such_chip"):
 def _stub_probes(monkeypatch):
     """Replace every probe, where its caller looks it up, with one that records its name and returns True."""
     calls = []
-    for module, names in [(spirv_probes, (*TARGET_PROBES.values(), "accepts_256b_prefetch")),
-                          (compiler, OPTION_PROBES)]:
+    for module, names in [(spirv_probes, ALL_TARGET_PROBES.values()), (compiler, OPTION_PROBES)]:
         for name in names:
             monkeypatch.setattr(module, name, lambda *args, name=name: calls.append(name) or True)
     monkeypatch.setattr(spirv_probes, "warm_jit_probes", lambda *args: None)
@@ -174,13 +181,14 @@ def test_parse_target_reads_each_probed_key(monkeypatch, key):
 
 def test_parse_target_passes_the_knobs_and_its_arch_to_the_probes(monkeypatch):
     seen, warmed = [], []
-    for name in TARGET_PROBES.values():
+    for name in ALL_TARGET_PROBES.values():
         monkeypatch.setattr(spirv_probes, name, lambda native, arch, *args: seen.append((native, arch)) or True)
     monkeypatch.setattr(spirv_probes, "warm_jit_probes", lambda *args: warmed.append(args))
     compiler.XPUBackend(_make_target(ROLLING))
     monkeypatch.setenv("TRITON_XPU_GEN_NATIVE_CODE", "1")
     compiler.XPUBackend(_make_target(ROLLING))
-    assert seen == [(native, "no_such_chip") for native in (False, True) for _ in TARGET_PROBES]
+    # On this driver only AOT asks for the 256B prefetch, too.
+    assert seen == [(False, "no_such_chip")] * len(TARGET_PROBES) + [(True, "no_such_chip")] * len(ALL_TARGET_PROBES)
     assert len(warmed) == 1  # the JIT batch helper is not started for an AOT target
 
 
@@ -191,17 +199,24 @@ def test_parse_target_passes_the_knobs_and_its_arch_to_the_probes(monkeypatch):
         (ROLLING, False, None, False),
         (SHAPE_CHECKED, False, None, True),
         (SHAPE_CHECKED, False, False, False),
-        (SHAPE_CHECKED, True, None, False),
+        (ROLLING, True, None, True),
         (SHAPE_CHECKED, True, True, False),
     ], ids=["lts", "unknown_version", "igc_before_2_38", "igc_2_38", "reported_false", "aot", "aot_reported_true"])
 def test_256b_prefetch_probed_only_where_igc_checks_the_shape(monkeypatch, driver_version, native, reported, probed):
-    # Before 2.38, IGC builds a 256B prefetch even for parts without it. With the AOT knobs on, the target's value is
-    # kept.
+    # Before 2.38, IGC builds a 256B prefetch even for parts without it. For AOT the version of `ocloc` counts, not the
+    # driver's; see the next test.
     calls = _stub_probes(monkeypatch)
     extra = {} if reported is None else {"has_256b_prefetch": reported}
     values = _probe_target({"driver_version": driver_version, **extra}, native)
     assert ("accepts_256b_prefetch" in calls) is probed
     assert values.get("has_256b_prefetch") is (probed if reported is None else None)
+
+
+@pytest.mark.parametrize("ocloc_version, expected", [(None, False), ("26.18.38308.1", False), ("26.27.39122.1", True)])
+def test_ocloc_256b_prefetch_needs_an_ocloc_that_checks_the_shape(monkeypatch, ocloc_version, expected):
+    monkeypatch.setattr(intel_driver, "get_ocloc_version", lambda: ocloc_version)
+    monkeypatch.setattr(spirv_probes, "_builds", lambda *args: True)
+    assert spirv_probes.accepts_256b_prefetch(True, "no_such_chip", None) is expected
 
 
 def test_target_probe_memo_probes_only_what_is_missing(monkeypatch):
@@ -231,7 +246,69 @@ def test_target_probe_memo_key_separates_native_arch_device_driver(monkeypatch):
                                                            (True, "no_such_chip", 1, ROLLING)]:
         calls.clear()
         _probe_target({"driver_version": driver_version, "device_id": device_id}, native, device_arch)
-        assert len(calls) == len(TARGET_PROBES), (native, device_arch, device_id, driver_version)
+        # On this driver only AOT asks for the 256B prefetch, too.
+        assert len(calls) == len(TARGET_PROBES) + native, (native, device_arch, device_id, driver_version)
+
+
+BF8_DPAS = "has_subgroup_matrix_multiply_accumulate_bfloat8"
+
+
+def _stub_disagreeing_probes(monkeypatch):
+    """Only `ocloc` accepts BF8 DPAS, and only the JIT the other target probes; each call records (probe, native)."""
+    calls = []
+
+    def probe(native, arch, *args, name):
+        assert arch == "no_such_chip"
+        calls.append((name, native))
+        return native if name == TARGET_PROBES[BF8_DPAS] else not native
+
+    for name in ALL_TARGET_PROBES.values():
+        monkeypatch.setattr(spirv_probes, name, functools.partial(probe, name=name))
+    for name in OPTION_PROBES:
+        monkeypatch.setattr(compiler, name, lambda *args: True)
+    monkeypatch.setattr(spirv_probes, "warm_jit_probes", lambda *args: None)
+    monkeypatch.setattr(compiler, "get_ocloc_version", lambda: None)
+    return calls
+
+
+def _annotated(backend, options):
+    """The `PROBED_KEYS` whose module attribute `annotate_module` turns on."""
+    module_opts = SimpleNamespace()
+    compiler.XPUBackend.annotate_module(module_opts, backend.properties, options)
+    return [key for key, attr in zip(PROBED_KEYS, PROBED_ATTRS) if getattr(module_opts, attr)]
+
+
+@pytest.mark.parametrize("reported", [("has_f8_conversions", ), ("has_f4_conversions", "has_256b_prefetch")])
+def test_native_code_kernel_takes_the_ocloc_verdicts(monkeypatch, reported):
+    # With the AOT knobs off, `parse_target` asks the JIT, but `ocloc` builds a `generate_native_code` kernel (#9168).
+    calls = _stub_disagreeing_probes(monkeypatch)
+    backend = compiler.XPUBackend(_make_target(SHAPE_CHECKED, device_id=1, **dict.fromkeys(reported, True)))
+    calls.clear()
+    assert _annotated(backend, backend.parse_options({})) == [key for key in PROBED_KEYS if key != BF8_DPAS]
+    assert calls == []
+    # The target's values win. Memoized: the second kernel probes nothing.
+    for _ in range(2):
+        native = _annotated(backend, backend.parse_options({"generate_native_code": True}))
+        assert native == [key for key in PROBED_KEYS if key in (BF8_DPAS, *reported)]
+    assert sorted(calls) == sorted((name, True) for key, name in ALL_TARGET_PROBES.items() if key not in reported)
+
+
+def test_native_code_kernel_probes_nothing_on_lts(monkeypatch):
+    calls = _stub_disagreeing_probes(monkeypatch)
+    backend = compiler.XPUBackend(_make_target(LTS, device_id=1))
+    assert _annotated(backend, backend.parse_options({"generate_native_code": True})) == []
+    assert calls == []
+
+
+@pytest.mark.parametrize("knob", ["TRITON_XPU_GEN_NATIVE_CODE", "TRITON_INTEL_ENABLE_IGC_SHADER_DUMP"])
+def test_knob_kernel_keeps_the_backend_properties(monkeypatch, knob):
+    monkeypatch.setenv(knob, "1")
+    calls = _stub_disagreeing_probes(monkeypatch)
+    backend = compiler.XPUBackend(_make_target(SHAPE_CHECKED, device_id=1))
+    backend.properties["has_f8_conversions"] = True  # as a backend subclass's `parse_target` may set it
+    calls.clear()
+    assert _annotated(backend, backend.parse_options({})) == [BF8_DPAS, "has_f8_conversions"]
+    assert calls == []
 
 
 def test_builds_memo_skips_disk_reads_on_repeat(monkeypatch):
@@ -465,7 +542,8 @@ def test_aot_new_probes_fail_closed_and_main_probes_fail_open(monkeypatch, ocloc
         return subprocess.CompletedProcess(cmd, 0 if ocloc == "builds" else 1, stdout="", stderr="")
 
     monkeypatch.setattr(spirv_probes.subprocess, "run", fake_run)
-    for name in TARGET_PROBES.values():
+    monkeypatch.setattr(intel_driver, "get_ocloc_version", lambda: "26.27.39122.11")
+    for name in ALL_TARGET_PROBES.values():
         assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is new_probes, name
     for name in OPTION_PROBES:  # As on main, so that `make_zebin` reports a missing or broken `ocloc`.
         assert getattr(spirv_probes, name)(True, "no_such_chip", 1, ROLLING) is True, name
