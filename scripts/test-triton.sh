@@ -1045,12 +1045,17 @@ run_sglang_attention_tests() {
   # test_fp4_indexer.py is left out: it imports sgl_kernel, which is not installed.
   # test_compute_position.py is added by sglang-test-fix.patch: no SGLang test
   # checks compute_position_kernel.
+  # TestTritonMLAXPUPagedDecode is added by sglang-xpu-mla-decode-attention.patch.
+  # test_xpu_triton_page_size.py is added by sglang-xpu-extend-attention-paged.patch:
+  # the default page size that lets the paged kernel run.
   TRITON_TEST_SUITE=sglang_attention \
     run_pytest_command -vvv \
       test/registered/attention/test_create_kvindices.py \
       test/registered/attention/test_triton_attention_kernels.py \
       test/registered/attention/unittests/dense/test_triton.py \
-      test/registered/kernels/ops/attention/test_compute_position.py
+      test/registered/attention/unittests/mla/test_triton.py::TestTritonMLAXPUPagedDecode \
+      test/registered/kernels/ops/attention/test_compute_position.py \
+      test/registered/unit/server_args/test_xpu_triton_page_size.py
 }
 
 run_sglang_quant_tests() {

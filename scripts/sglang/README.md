@@ -5,12 +5,79 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
 ## Scripts
 
 - `install-sglang.sh` - clones SGLang at `sglang-pin.txt`, applies
-  `sglang-test-fix.patch`, uses `python/pyproject_xpu.toml`, drops
+  the patches below in order, uses `python/pyproject_xpu.toml`, drops
   `torch*`/`triton*`/`sglang-kernel-xpu`/`timm` from the requirements so the
   local torch and Triton survive, installs SGLang editable into
   `$TRITON_PROJ/sglang` without its Rust extensions.
 - `sglang-pin.txt` - upstream commit.
 - `sglang-test-fix.patch` - XPU fixes on top of the pin.
+- `sglang-xpu-extend-attention.patch` - applied after it: on XPU, SGLang's
+  extend attention kernel (`_fwd_kernel`) loads Q, K and V of the current chunk
+  and stores O through tensor descriptors (2D block IO), with an unmasked loop
+  off the diagonal and exp2, in the common causal case with no prefix or a short
+  one: at least 2 new tokens per prefix token, 16 with head dim 256 (#8803).
+  Head dims are multiples of 8 above 64 and up to 256, except 192. With one KV
+  head, rows must also be multiples of 64 bytes.
+  Before Xe2 (Data Center GPU Max), calls with a prefix at head dims 104 to 128
+  also need at least 16384 query heads * new tokens in the batch. Every other
+  call keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`. It
+  adds `test_extend_attention_no_prefix`,
+  `test_extend_attention_xpu_unpaged_prefix`, `test_tensor_desc_row_pitch`,
+  `test_use_tensor_desc_conditions` and `test_xpu_before_xe2`.
+- `sglang-xpu-extend-attention-paged.patch` - applied after it: when the caller
+  also passes the new tokens' KV slots (the Triton attention backend does, on
+  XPU) and the page size is a multiple of 16, a separate kernel
+  (`_fwd_kernel_xpu_paged`) reads every key, prefix and extend, from the paged KV
+  pool through tensor descriptors, whatever the prefix length (#8803). Each warp
+  ends its loops at its own last row, so none computes keys that the causal mask
+  drops for all its rows. The kernel runs 256-row programs from 256 new tokens
+  and 768 tokens in all per sequence, on average, if the page size is a multiple
+  of 32 (64 with head dim 96), else 128-row ones. It adds
+  `test_extend_attention_xpu_paged_pool`,
+  `test_extend_attention_xpu_paged_256_rows`, `test_xpu_paged_config`,
+  `test_extend_attention_xpu_paged_fallback`, and in the dense backend tests
+  `test_xpu_extend_reads_the_paged_pool` and
+  `test_xpu_extend_without_saved_kv_keeps_today_path`.
+  The patch also changes SGLang's default `--page-size` on XPU from 1 to 64 when
+  the prefill attention backend is Triton, because the kernel cannot run at 1
+  (#9403). An explicit `--page-size` wins. The default stays 1, with a warning,
+  for settings that do not work with 64: a `--chunked-prefill-size` that is not a
+  multiple of 64, NGRAM speculative decoding with
+  `--speculative-ngram-max-bfs-breadth` above 1 (its default is 10), and the Mamba
+  radix cache in `no_buffer` mode or with a `--mamba-track-interval` that is not a
+  multiple of 64. The prefix cache reuses whole pages, so with 64 up to 63
+  matching tokens per request are computed again. `test_xpu_triton_page_size.py`
+  checks these rules.
+- `sglang-xpu-extend-attention-max.patch` - applied after it: settings of that
+  kernel for GPUs before Xe2 (Data Center GPU Max, #8803). It runs 256-row
+  programs from 256 new tokens (and 1536 tokens in all with head dim 128) per
+  sequence, else 128-row ones that keep 32-key tiles if the page fits them. Head
+  dim 256 has no early end per warp, and nothing uses `dot_b_load_one_k_step`. It
+  adds `test_extend_attention_xpu_paged_before_xe2`.
+- `sglang-xpu-decode-attention.patch` - applied after it: on Xe2 and newer, decode
+  attention with a page size that is a multiple of 64 runs as one kernel launch per
+  layer (`_decode_kernel_xpu_paged` in `decode_attention_xpu.py`) that reads 64 KV
+  slots at a time through tensor descriptors, instead of the two launches of
+  `decode_attention.py`. When a request is longer than 1536 tokens and the batch
+  leaves at least half of the Xe-cores idle, each request is split over 8
+  work-groups, which `_fwd_kernel_stage2` merges. It covers grouped-query attention
+  (2 to 16 query heads per KV head) with head dim 64, 128 or 256 in bf16 or fp16 and
+  no sliding window; everything else, and `SGLANG_TRITON_XPU_TENSOR_DESC=0`, keeps
+  the two launches. It adds `test_decode_attention_xpu_paged`,
+  `test_xpu_paged_decode_num_splits`, `test_xpu_paged_decode_applies`, and in the
+  dense backend tests `test_xpu_decode_reads_the_paged_pool`,
+  `test_xpu_decode_keeps_today_path` and `test_xpu_decode_conditions`.
+- `sglang-xpu-mla-decode-attention.patch` - applied after it: on Xe2 and newer, MLA
+  decode attention of DeepSeek V2, V3 and R1 (512 latent and 64 rotary columns) with
+  a page size that is a multiple of 64 runs in `_decode_kernel_xpu_paged_mla`
+  (`decode_attention_xpu_mla.py`), which reads 64 KV slots at a time through tensor
+  descriptors and the latent in four chunks of columns (#8909). It splits each request
+  over up to 16 work-groups, fewer in larger batches, which `_fwd_kernel_stage2`
+  merges. It takes bf16 and fp16; everything else, and
+  `SGLANG_TRITON_XPU_TENSOR_DESC=0`, keeps the kernels of `decode_attention.py`. It
+  adds `test_decode_attention_xpu_paged_mla`, `test_xpu_paged_mla_decode_applies`,
+  `test_xpu_paged_mla_num_splits` and, in `unittests/mla/test_triton.py`,
+  `TestTritonMLAXPUPagedDecode`.
 - `install-sgl-kernel-xpu.sh` - builds `sgl-kernel-xpu` at
   `sgl-kernel-xpu-pin.txt` and installs the wheel, providing the `sgl_kernel`
   module. **BMG/Xe2 only**; see `sgl_kernel` below.
@@ -26,7 +93,7 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 
 | Flag | Test files, relative to `sglang/test/` |
 |---|---|
-| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py`, `registered/kernels/ops/attention/test_compute_position.py` |
+| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py`, `registered/attention/unittests/mla/test_triton.py::TestTritonMLAXPUPagedDecode`, `registered/kernels/ops/attention/test_compute_position.py`, `registered/unit/server_args/test_xpu_triton_page_size.py` |
 | `--sglang-quant` | `registered/kernels/ops/quantization/test_fp8_kernel.py`, `test_awq_dequant.py`, `registered/kernels/ops/gemm/test_triton_scaled_mm.py` |
 | `--sglang-moe` | `registered/moe/test_fused_moe.py`, `registered/kernels/ops/lora/test_fused_moe_lora_kernel.py` |
 | `--sglang-mamba` | `registered/layers/mamba/test_causal_conv1d.py`, `test_mamba_ssm.py`, `test_mamba_ssm_ssd.py` |
@@ -49,25 +116,28 @@ Two things to know before editing this:
 Kernel paths are relative to `sglang/python/sglang/`. SGLang moved all Triton
 kernels to `kernels/ops/` (RFC #29630), so recheck them after a pin bump.
 
-`--sglang-attention`, the highest-value suite - the first four rows are what
+`--sglang-attention`, the highest-value suite - the first six rows are what
 `srt/layers/attention/triton_backend.py` imports:
 
 | Kernels | Source |
 |---|---|
 | `decode_attention_fwd`, `_normal`, `_grouped` | `kernels/ops/attention/decode_attention.py` |
+| `decode_attention_fwd_xpu_paged` | `kernels/ops/attention/decode_attention_xpu.py` |
+| `decode_attention_fwd_xpu_paged_mla` | `kernels/ops/attention/decode_attention_xpu_mla.py` |
 | `extend_attention_fwd`, `_unified`, `build_unified_kv_indices` | `kernels/ops/attention/extend_attention.py` |
 | `context_attention_fwd` | `kernels/ops/attention/prefill_attention.py` |
 | `create_flashinfer_kv_indices_triton` | `kernels/ops/attention/kv_indices.py` |
 | `get_num_kv_splits_triton` | `kernels/ops/attention/metadata.py` |
 | `compute_position_kernel` | `kernels/ops/attention/position.py` |
 
-`unittests/dense/test_triton.py` is the second source of coverage for the
-first five rows and the only one that reaches `get_num_kv_splits_triton`. Instead of
-calling the kernels directly it drives `RadixAttention` through the real
-`TritonAttnBackend` and compares against HF-style torch reference modules, so it
-also covers the metadata builders, page sizes 1/16/32, CUDA-graph decode,
-split-op extend and spec-verify. Measured launches for one run: `_fwd_kernel` 55,
-`_fwd_kernel_stage2` 41, `_fwd_kernel_stage1` 34, `create_flashinfer_kv_indices_triton` 70,
+`unittests/dense/test_triton.py` is the second source of coverage for the first
+seven rows, except the MLA one, and the only one that reaches
+`get_num_kv_splits_triton`. Instead of calling the kernels directly it drives
+`RadixAttention` through the real `TritonAttnBackend` and compares against
+HF-style torch reference modules, so it also covers the metadata builders, page
+sizes 1/16/32, CUDA-graph decode, split-op extend and spec-verify. Measured
+launches for one run: `_fwd_kernel` 55, `_fwd_kernel_stage2` 41,
+`_fwd_kernel_stage1` 34, `create_flashinfer_kv_indices_triton` 70,
 `get_num_kv_splits_triton` 22, `_fwd_grouped_kernel_stage1` 7.
 
 Upstream gates it on `torch.cuda.is_available()` and registers it for CUDA and
@@ -263,7 +333,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 35 passed, 3 skipped upstream | 318s |
+| `--sglang-attention` | 63 passed, 3 skipped upstream | 318s |
 | `--sglang-quant` | 4 passed, 173 subtests | 59s |
 | `--sglang-moe` | 10 passed, 408 subtests | 150s |
 | `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |

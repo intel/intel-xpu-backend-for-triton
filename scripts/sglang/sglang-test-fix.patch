@@ -293,6 +293,232 @@ index d8d47b8518..e9a8c01e38 100644
          topk_weight, topk_ids, _ = topk_output
          topk_weight, topk_ids = route_dropped_experts_to_local(
              topk_weights=topk_weight, topk_ids=topk_ids
+diff --git a/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py b/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py
+index 9742341706..f880604b0e 100644
+--- a/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py
++++ b/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton.py
+@@ -32,6 +32,7 @@ from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe_triton_config impor
+     get_moe_configs,
+ )
+ from sglang.srt.layers.moe.topk import TopKConfig, select_experts
++from sglang.srt.layers.moe.utils import initialize_moe_config
+ from sglang.srt.server_args import (
+     ServerArgs,
+     set_global_server_args_for_scheduler,
+@@ -261,6 +262,7 @@ class BenchmarkWorker:
+         # device ordinal.
+         self.device_id = 0 if (is_hip() or _is_xpu) else int(ray.get_gpu_ids()[0])
+         set_global_server_args_for_scheduler(server_args)
++        initialize_moe_config()
+ 
+     def benchmark(
+         self,
+@@ -391,8 +393,13 @@ class BenchmarkWorker:
+ 
+ 
+ def main(args: argparse.Namespace):
++    # The tuned kernel is the Triton one; on XPU fused_moe() otherwise routes
++    # to sgl-kernel's fused_experts, which ignores the config under test.
+     server_args = ServerArgs(
+-        model_path=args.model, tp_size=args.tp_size, ep_size=args.ep_size
++        model_path=args.model,
++        tp_size=args.tp_size,
++        ep_size=args.ep_size,
++        moe_runner_backend="triton",
+     )
+ 
+     model_config = get_model_config(
+@@ -421,7 +428,11 @@ def main(args: argparse.Namespace):
+     else:
+         batch_sizes = get_default_batch_sizes()
+ 
+-    ray.init()
++    if _is_xpu:
++        # Ray only detects Intel GPUs through dpctl, so pass the count.
++        ray.init(num_gpus=torch.xpu.device_count())
++    else:
++        ray.init()
+     num_gpus = int(ray.available_resources()["GPU"])
+     workers = [BenchmarkWorker.remote(args.seed, server_args) for _ in range(num_gpus)]
+ 
+diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=64,N=1408,device_name=Intel(R)_Arc(TM)_Pro_B60_Graphics,dtype=fp8_w8a8,block_shape=[128, 128].json b/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=64,N=1408,device_name=Intel(R)_Arc(TM)_Pro_B60_Graphics,dtype=fp8_w8a8,block_shape=[128, 128].json
+new file mode 100644
+index 0000000000..26f58f9344
+--- /dev/null
++++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/configs/triton_3_9_0/E=64,N=1408,device_name=Intel(R)_Arc(TM)_Pro_B60_Graphics,dtype=fp8_w8a8,block_shape=[128, 128].json	
+@@ -0,0 +1,146 @@
++{
++    "1": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "2": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 128,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 8,
++        "num_stages": 2
++    },
++    "4": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "8": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "16": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "24": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "32": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "48": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "64": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "96": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "128": {
++        "BLOCK_SIZE_M": 16,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "256": {
++        "BLOCK_SIZE_M": 32,
++        "BLOCK_SIZE_N": 128,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 8,
++        "num_stages": 2
++    },
++    "512": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "1024": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "1536": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "2048": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "3072": {
++        "BLOCK_SIZE_M": 64,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 4,
++        "num_stages": 2
++    },
++    "4096": {
++        "BLOCK_SIZE_M": 128,
++        "BLOCK_SIZE_N": 64,
++        "BLOCK_SIZE_K": 64,
++        "GROUP_SIZE_M": 1,
++        "num_warps": 8,
++        "num_stages": 2
++    }
++}
+diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py
+index 03858a0f40..932ae4b089 100644
+--- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py
++++ b/python/sglang/srt/layers/moe/moe_runner/triton_utils/fused_moe_triton_config.py
+@@ -235,16 +235,17 @@ def get_default_config(
+                         "num_stages": 2 if _is_hip else 4,
+                     }
+         else:
+-            # Block-wise quant: BLOCK_SIZE_K must be divisible by block_shape[1]
++            # Block-wise quant: block_shape[1] must be divisible by BLOCK_SIZE_K.
++            # On XPU the 64x128x128 tile spills registers.
+             # XPU dot requires at least 16 columns, even for one-row MXFP8 groups.
+             config = {
+-                "BLOCK_SIZE_M": 64,
++                "BLOCK_SIZE_M": 32 if _is_xpu else 64,
+                 "BLOCK_SIZE_N": (
+                     max(16, block_shape[0]) if _is_xpu else block_shape[0]
+                 ),
+-                "BLOCK_SIZE_K": block_shape[1],
++                "BLOCK_SIZE_K": block_shape[1] // 2 if _is_xpu else block_shape[1],
+                 "GROUP_SIZE_M": 32,
+-                "num_warps": 4,
++                "num_warps": 8 if _is_xpu else 4,
+                 "num_stages": 2 if _is_hip else 3,
+             }
+     else:
 diff --git a/python/sglang/srt/layers/moe/moe_runner/triton_utils/moe_align_block_size.py b/python/sglang/srt/layers/moe/moe_runner/triton_utils/moe_align_block_size.py
 index 1c7b31b054..df39754fa8 100644
 --- a/python/sglang/srt/layers/moe/moe_runner/triton_utils/moe_align_block_size.py

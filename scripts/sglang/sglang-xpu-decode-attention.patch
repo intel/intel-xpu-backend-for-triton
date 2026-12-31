@@ -1,0 +1,617 @@
+XPU: one kernel launch per layer for SGLang's decode attention over a paged KV pool (_decode_kernel_xpu_paged).
+Applied by install-sglang.sh after sglang-xpu-extend-attention-max.patch. See scripts/sglang/README.md.
+
+diff --git a/python/sglang/kernels/ops/attention/decode_attention_xpu.py b/python/sglang/kernels/ops/attention/decode_attention_xpu.py
+new file mode 100644
+index 0000000..9625354
+--- /dev/null
++++ b/python/sglang/kernels/ops/attention/decode_attention_xpu.py
+@@ -0,0 +1,214 @@
++"""Grouped decode attention for XPU over a paged KV pool.
++
++The two kernels of decode_attention.py gather one KV slot at a time, and launching
++both per layer makes decode wait for the host. When the page size is a multiple of
++BLOCK_N, BLOCK_N keys are consecutive slots, so they load as one 2D block and a single
++work-group is fast enough to finish a request and KV head alone: one launch per layer.
++"""
++
++import torch
++import triton
++import triton.language as tl
++
++from sglang.kernels.ops.attention.decode_attention import (
++    _device_core_count,
++    _fwd_kernel_stage2,
++)
++from sglang.kernels.ops.attention.extend_attention import (
++    _XPU_PAGED_MAX_SLOTS,
++    _xpu_before_xe2,
++)
++from sglang.srt.environ import envs
++
++BLOCK_N = 64
++_HEAD_DIMS = (64, 128, 256)
++_MAX_GROUP = 16
++# A long request is split over this many work-groups, merged by _fwd_kernel_stage2,
++# when the batch leaves at least half of the device's cores idle.
++_SPLITS = 8
++_SPLIT_MIN_TOKENS = 1536
++
++
++@triton.jit
++def _decode_kernel_xpu_paged(
++    Q,
++    K_Buffer,
++    V_Buffer,
++    Out,
++    Out_Lse,
++    kv_indptr,
++    kv_indices,
++    sm_scale,
++    stride_qb,
++    stride_qh,
++    stride_kn,
++    stride_kh,
++    stride_vn,
++    stride_vh,
++    stride_ob,
++    stride_oh,
++    stride_os,
++    num_slots,
++    GROUP: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_H: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    SPLITS: tl.constexpr,
++):
++    # int64: a flat offset into Out can exceed 2**31.
++    batch = tl.program_id(0).to(tl.int64)
++    kv_head = tl.program_id(1)
++    split = tl.program_id(2)
++    in_group = tl.arange(0, BLOCK_H)
++    mask_h = in_group < GROUP
++    heads = kv_head * GROUP + in_group
++    offs_d = tl.arange(0, HEAD_DIM)
++
++    first = tl.load(kv_indptr + batch)
++    seq_len = tl.load(kv_indptr + batch + 1) - first
++    # The formula of _fwd_kernel_stage2 with MIN_BLOCK_KV = BLOCK_N.
++    len_per_split = tl.cdiv(tl.cdiv(seq_len, SPLITS), BLOCK_N) * BLOCK_N
++    start = len_per_split * split
++    end = tl.minimum(start + len_per_split, seq_len)
++
++    q = tl.load(
++        Q + batch * stride_qb + heads[:, None] * stride_qh + offs_d[None, :],
++        mask=mask_h[:, None],
++        other=0.0,
++    )
++    k_desc = tl.make_tensor_descriptor(
++        K_Buffer + kv_head * stride_kh,
++        shape=[num_slots, HEAD_DIM],
++        strides=[stride_kn, 1],
++        block_shape=[BLOCK_N, HEAD_DIM],
++    )
++    v_desc = tl.make_tensor_descriptor(
++        V_Buffer + kv_head * stride_vh,
++        shape=[num_slots, HEAD_DIM],
++        strides=[stride_vn, 1],
++        block_shape=[BLOCK_N, HEAD_DIM],
++    )
++
++    e_max = tl.full([BLOCK_H], float("-inf"), tl.float32)
++    e_sum = tl.zeros([BLOCK_H], tl.float32)
++    acc = tl.zeros([BLOCK_H, HEAD_DIM], tl.float32)
++    for n in tl.range(start, end, BLOCK_N):
++        # The tile is BLOCK_N consecutive slots of one page. Slots past the sequence
++        # may hold anything, NaN too, so they are dropped from both K and V.
++        slot = tl.load(kv_indices + first + n).to(tl.int32)
++        valid = n + tl.arange(0, BLOCK_N) < end
++        k = k_desc.load([slot, 0])
++        v = v_desc.load([slot, 0])
++        qk = tl.dot(q, tl.trans(k)) * sm_scale
++        qk = tl.where(valid[None, :], qk, float("-inf"))
++        v = tl.where(valid[:, None], v, 0.0)
++        new_max = tl.maximum(e_max, tl.max(qk, 1))
++        rescale = tl.exp(e_max - new_max)
++        p = tl.exp(qk - new_max[:, None])
++        e_sum = e_sum * rescale + tl.sum(p, 1)
++        acc = tl.dot(p.to(v.dtype), v, acc * rescale[:, None])
++        e_max = new_max
++
++    if end > start:
++        offs_o = batch * stride_ob + heads * stride_oh + split * stride_os
++        tl.store(
++            Out + offs_o[:, None] + offs_d[None, :],
++            (acc / e_sum[:, None]).to(Out.dtype.element_ty),
++            mask=mask_h[:, None],
++        )
++        if SPLITS > 1:
++            tl.store(Out_Lse + offs_o // HEAD_DIM, e_max + tl.log(e_sum), mask=mask_h)
++
++
++def xpu_paged_decode_applies(q, k_buffer, v_buffer, o, page_size) -> bool:
++    """Whether decode_attention_fwd_xpu_paged takes these tensors: q and o are
++    [batch, heads, head_dim], the KV buffers [slots, kv_heads, head_dim]."""
++    head_dim = q.shape[-1]
++    group = q.shape[1] // k_buffer.shape[1]
++    return (
++        envs.SGLANG_TRITON_XPU_TENSOR_DESC.get()
++        and page_size % BLOCK_N == 0
++        and head_dim in _HEAD_DIMS
++        and k_buffer.shape[-1] == v_buffer.shape[-1] == o.shape[-1] == head_dim
++        and 1 < group <= _MAX_GROUP
++        and q.dtype == k_buffer.dtype == v_buffer.dtype
++        and q.dtype in (torch.bfloat16, torch.float16)
++        and k_buffer.shape[0] < _XPU_PAGED_MAX_SLOTS
++        and not _xpu_before_xe2(q.device.index)
++    )
++
++
++def _num_splits(batch, kv_heads, max_seq_len, cores) -> int:
++    """Work-groups per request and KV head."""
++    if max_seq_len <= _SPLIT_MIN_TOKENS or 2 * batch * kv_heads > cores:
++        return 1
++    return _SPLITS
++
++
++def decode_attention_fwd_xpu_paged(
++    q, k_buffer, v_buffer, o, kv_indptr, kv_indices, sm_scale, max_seq_len
++):
++    """Decode attention in one launch, or two for a long request in a small batch.
++
++    kv_indices must hold whole pages in order, as the backend's do without a sliding
++    window: every BLOCK_N-th entry starts BLOCK_N consecutive slots. max_seq_len only
++    picks the number of launches; 0 if unknown."""
++    batch, num_heads, head_dim = q.shape
++    kv_heads = k_buffer.shape[1]
++    group = num_heads // kv_heads
++    splits = _num_splits(
++        batch, kv_heads, max_seq_len, _device_core_count(q.device.index or 0)
++    )
++    out, lse, stride_os = o, None, 0
++    if splits > 1:
++        out = q.new_empty((batch, num_heads, splits, head_dim), dtype=torch.float32)
++        lse = q.new_empty((batch, num_heads, splits), dtype=torch.float32)
++        stride_os = head_dim
++    _decode_kernel_xpu_paged[(batch, kv_heads, splits)](
++        q,
++        k_buffer,
++        v_buffer,
++        out,
++        lse,
++        kv_indptr,
++        kv_indices,
++        sm_scale,
++        q.stride(0),
++        q.stride(1),
++        k_buffer.stride(0),
++        k_buffer.stride(1),
++        v_buffer.stride(0),
++        v_buffer.stride(1),
++        out.stride(0),
++        out.stride(1),
++        stride_os,
++        k_buffer.shape[0],
++        GROUP=group,
++        HEAD_DIM=head_dim,
++        BLOCK_H=max(8, triton.next_power_of_2(group)),
++        BLOCK_N=BLOCK_N,
++        SPLITS=splits,
++        num_warps=8,
++        num_stages=2,
++    )
++    if splits > 1:
++        _fwd_kernel_stage2[(batch, num_heads)](
++            out,
++            lse,
++            o,
++            1.0,
++            kv_indptr,
++            None,
++            None,
++            out.stride(0),
++            out.stride(1),
++            stride_os,
++            o.stride(0),
++            o.stride(1),
++            MAX_KV_SPLITS=splits,
++            MIN_BLOCK_KV=BLOCK_N,
++            BLOCK_DV=head_dim,
++            Lv=head_dim,
++            HAS_SINK=False,
++            FORCED_KV_SPLITS=splits,
++        )
+diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
+index 4617ffe..12a318f 100644
+--- a/python/sglang/srt/layers/attention/triton_backend.py
++++ b/python/sglang/srt/layers/attention/triton_backend.py
+@@ -9,6 +9,10 @@ import msgspec
+ import torch
+ import triton
+ 
++from sglang.kernels.ops.attention.decode_attention_xpu import (
++    decode_attention_fwd_xpu_paged,
++    xpu_paged_decode_applies,
++)
+ from sglang.kernels.ops.attention.metadata import get_num_kv_splits_triton
+ from sglang.kernels.ops.attention.metadata_hip import (
+     get_num_kv_splits_by_length_triton,
+@@ -183,6 +187,8 @@ class ForwardMetadata:
+     # Per-sequence block-bidirectional (state end, question end) int32 pairs,
+     # (-1, -1) = causal; extend only
+     block_boundaries: Optional[torch.Tensor] = None
++    # XPU decode only: the longest request, 0 if the host does not know.
++    max_seq_len: int = 0
+ 
+     @property
+     def swa_out_cache_loc(self) -> Optional[torch.Tensor]:
+@@ -378,6 +384,8 @@ class TritonAttnBackend(AttentionBackend):
+         self.lean_block_m = _LEAN_BLOCK_M
+         self.static_kv_splits = envs.SGLANG_TRITON_DECODE_ATTN_STATIC_KV_SPLITS.get()
+         self.max_kv_splits = get_exec().kernel.triton_attention_num_kv_splits
++        # Whether a layer's decode takes the XPU paged kernel, by layer id.
++        self._xpu_paged_decode_layers: Dict[int, bool] = {}
+         if self.use_mla and not _is_xpu:
+             self.max_kv_splits = _mla_decode_kv_splits_cap(
+                 self.max_kv_splits,
+@@ -1304,6 +1312,14 @@ class TritonAttnBackend(AttentionBackend):
+ 
+         self._set_window_write_ids(forward_batch, windows)
+ 
++        max_seq_len = 0
++        if (
++            _is_xpu
++            and forward_batch.forward_mode.is_decode()
++            and forward_batch.seq_lens_cpu is not None
++        ):
++            max_seq_len = int(forward_batch.seq_lens_cpu.max())
++
+         block_boundaries = None
+         if (
+             forward_batch.forward_mode.is_extend_without_speculative()
+@@ -1331,6 +1347,7 @@ class TritonAttnBackend(AttentionBackend):
+             lean_locks=lean_locks,
+             uneven_batch=uneven_batch,
+             block_boundaries=block_boundaries,
++            max_seq_len=max_seq_len,
+         )
+ 
+     def init_cuda_graph_state(
+@@ -2722,6 +2739,51 @@ class TritonAttnBackend(AttentionBackend):
+             kv_indptr = self.forward_metadata.kv_indptr
+             kv_indices = self.forward_metadata.kv_indices
+ 
++        # XPU: with whole pages in kv_indices one launch per layer is enough, which
++        # matters because the host is what limits decode there.
++        if (
++            _is_xpu
++            and forward_batch.spec_info is None
++            and sinks is None
++            and score_mod is None
++            and gate_sink is None
++            and not return_lse
++        ):
++            kv = self.kv_layers.read(layer.layer_id)
++            k_buffer, v_buffer = kv.key(), kv.value()
++            xpu_q = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
++            xpu_o = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
++            applies = self._xpu_paged_decode_layers.get(layer.layer_id)
++            if applies is None:
++                applies = self._xpu_paged_decode_layers[layer.layer_id] = (
++                    not self.use_mla
++                    and not self.enable_deterministic
++                    and self.dcp_size == 1
++                    and layer.sliding_window_size in (None, -1)
++                    and logits_soft_cap == 0
++                    and layer.xai_temperature_len <= 0
++                    and (
++                        layer.k_scale is None
++                        or layer.v_scale is None
++                        or layer.k_scale_float == layer.v_scale_float == 1.0
++                    )
++                    and xpu_paged_decode_applies(
++                        xpu_q, k_buffer, v_buffer, xpu_o, self.page_size
++                    )
++                )
++            if applies:
++                decode_attention_fwd_xpu_paged(
++                    xpu_q,
++                    k_buffer,
++                    v_buffer,
++                    xpu_o,
++                    kv_indptr,
++                    kv_indices,
++                    layer.scaling,
++                    self.forward_metadata.max_seq_len,
++                )
++                return o
++
+         if _is_hip and self.enable_deterministic and rel_bias is not None:
+             return _hip.forward_decode_unified(
+                 self,
+diff --git a/test/registered/attention/test_triton_attention_kernels.py b/test/registered/attention/test_triton_attention_kernels.py
+index 39305fb..8b524b9 100644
+--- a/test/registered/attention/test_triton_attention_kernels.py
++++ b/test/registered/attention/test_triton_attention_kernels.py
+@@ -1,10 +1,13 @@
+ import itertools
+ import random
+ import unittest
++import unittest.mock
+ 
+ import torch
+ import torch.nn.functional as F
++import triton
+ 
++from sglang.kernels.ops.attention import decode_attention_xpu
+ from sglang.kernels.ops.attention.decode_attention import (
+     decode_attention_fwd,
+     decode_attention_fwd_grouped,
+@@ -20,6 +23,7 @@ from sglang.kernels.ops.attention.extend_attention import (
+ from sglang.kernels.ops.attention.prefill_attention import (
+     context_attention_fwd,
+ )
++from sglang.srt.environ import envs
+ from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.utils import (
+@@ -40,6 +44,10 @@ register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
+ _XPU_PAGED_TEST_DTYPES = (torch.bfloat16, torch.float16)
+ 
+ 
++def _before_xe2():
++    return decode_attention_xpu._xpu_before_xe2(torch.xpu.current_device())
++
++
+ def extend_attention_fwd_torch(
+     q: torch.Tensor,  # [extend_tokens, H_Q, D]
+     k: torch.Tensor,  # [extend_tokens, H_KV, D]
+@@ -1674,6 +1682,109 @@ class TestTritonAttention(CustomTestCase):
+             msg=f"decode_attention mismatch, max_abs_err={max_abs_err}",
+         )
+ 
++    def _run_decode_attention_xpu_paged(self, H_Q, H_KV, D, seq_lens, splits):
++        device = get_device()
++        B, page_size = len(seq_lens), 128
++        pages = [triton.cdiv(n, page_size) for n in seq_lens]
++        # Shuffled pages in a pool with spare ones: only slots of one page are consecutive.
++        order = torch.randperm(sum(pages) + 3)[: sum(pages)].split(pages)
++        kv_indices = torch.cat(
++            [
++                (p[:, None] * page_size + torch.arange(page_size)).flatten()[:n]
++                for p, n in zip(order, seq_lens)
++            ]
++        ).to(device)
++        kv_indptr = torch.tensor([0] + seq_lens, device=device).cumsum(0).int()
++        # NaN in every slot no request owns, those after a request's last token included.
++        shape = ((sum(pages) + 3) * page_size, H_KV, D)
++        k_buffer, v_buffer = (
++            torch.full(shape, float("nan"), dtype=torch.bfloat16, device=device)
++            for _ in range(2)
++        )
++        shape = (kv_indices.numel(), H_KV, D)
++        k_buffer[kv_indices] = torch.randn(shape, dtype=torch.bfloat16, device=device)
++        v_buffer[kv_indices] = torch.randn(shape, dtype=torch.bfloat16, device=device)
++        # Models split q off a wider qkv row, so its rows are not H_Q * D apart.
++        qkv = torch.randn(B, (H_Q + 2) * D, dtype=torch.bfloat16, device=device)
++        q = qkv[:, : H_Q * D].view(B, H_Q, D)
++        o = torch.full((B, H_Q, D), float("nan"), dtype=q.dtype, device=device)
++        self.assertTrue(
++            decode_attention_xpu.xpu_paged_decode_applies(
++                q, k_buffer, v_buffer, o, page_size
++            )
++        )
++        with unittest.mock.patch.object(
++            decode_attention_xpu, "_num_splits", return_value=splits
++        ):
++            decode_attention_xpu.decode_attention_fwd_xpu_paged(
++                q, k_buffer, v_buffer, o, kv_indptr, kv_indices, D**-0.5, max(seq_lens)
++            )
++        o_ref = decode_attention_fwd_torch(
++            q, k_buffer, v_buffer, kv_indptr, kv_indices, D**-0.5
++        )
++        torch.testing.assert_close(o.float(), o_ref, atol=1e-2, rtol=1e-2)
++
++    @unittest.skipIf(not is_xpu() or _before_xe2(), "Xe2 or newer only")
++    def test_decode_attention_xpu_paged(self):
++        # Lengths on and off the tile, page and split boundaries. With 8 splits the
++        # short requests leave the last ones empty.
++        seq_lens = [1, 63, 64, 65, 200, 1100]
++        for H_Q, H_KV, D in ((12, 2, 128), (32, 8, 128), (8, 4, 64), (16, 1, 256)):
++            for splits in (1, 8):
++                with self.subTest(H_Q=H_Q, H_KV=H_KV, D=D, splits=splits):
++                    self._run_decode_attention_xpu_paged(
++                        H_Q, H_KV, D, seq_lens, splits
++                    )
++
++    def test_xpu_paged_decode_num_splits(self):
++        num_splits = decode_attention_xpu._num_splits
++        self.assertEqual(num_splits(1, 2, 1536, 20), 1)
++        self.assertEqual(num_splits(1, 2, 1537, 20), 8)
++        self.assertEqual(num_splits(5, 2, 8192, 20), 8)
++        self.assertEqual(num_splits(6, 2, 8192, 20), 1)
++        self.assertEqual(num_splits(1, 2, 0, 20), 1)  # length unknown
++
++    @unittest.skipIf(not is_xpu() or _before_xe2(), "Xe2 or newer only")
++    def test_xpu_paged_decode_applies(self):
++        def applies(
++            page_size=64,
++            H_Q=8,
++            H_KV=2,
++            D=128,
++            Dv=None,
++            dtype=torch.bfloat16,
++            kv_dtype=None,
++        ):
++            kv_dtype = kv_dtype or dtype
++            q = torch.empty(1, H_Q, D, dtype=dtype, device=get_device())
++            k = torch.empty(64, H_KV, D, dtype=kv_dtype, device=get_device())
++            v = torch.empty(64, H_KV, Dv or D, dtype=kv_dtype, device=get_device())
++            return decode_attention_xpu.xpu_paged_decode_applies(
++                q, k, v, q.new_empty(1, H_Q, Dv or D), page_size
++            )
++
++        self.assertTrue(applies())
++        self.assertTrue(applies(page_size=128))
++        self.assertFalse(applies(page_size=1))
++        self.assertFalse(applies(page_size=32))
++        self.assertFalse(applies(H_KV=8))  # MHA
++        self.assertFalse(applies(H_Q=32, H_KV=1))
++        self.assertFalse(applies(D=96))
++        self.assertFalse(applies(Dv=64))
++        self.assertTrue(applies(dtype=torch.float16))
++        self.assertFalse(applies(dtype=torch.float32))
++        self.assertFalse(applies(kv_dtype=torch.float16))
++        with unittest.mock.patch.object(
++            decode_attention_xpu, "_xpu_before_xe2", return_value=True
++        ):
++            self.assertFalse(applies())
++        with unittest.mock.patch.object(
++            decode_attention_xpu, "_XPU_PAGED_MAX_SLOTS", 64
++        ):
++            self.assertFalse(applies())
++        with envs.SGLANG_TRITON_XPU_TENSOR_DESC.override(False):
++            self.assertFalse(applies())
++
+     def test_decode_attention(self):
+         # Test configurations
+         configs = [
+diff --git a/test/registered/attention/unittests/dense/test_triton.py b/test/registered/attention/unittests/dense/test_triton.py
+index 3323bd3..ad53640 100644
+--- a/test/registered/attention/unittests/dense/test_triton.py
++++ b/test/registered/attention/unittests/dense/test_triton.py
+@@ -3,7 +3,8 @@ import unittest.mock
+ 
+ import torch
+ 
+-from sglang.kernels.ops.attention import extend_attention
++from sglang.kernels.ops.attention import decode_attention_xpu, extend_attention
++from sglang.srt.layers.attention import triton_backend
+ from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+ from sglang.srt.model_executor.forward_mode import ForwardMode
+ from sglang.srt.utils import get_device_module, is_hip, is_xpu
+@@ -493,6 +494,124 @@ class TestTritonDenseAttentionBackendCorrectness(CustomTestCase):
+             wraps=extend_attention._extend_attention_fwd_xpu_paged,
+         )
+ 
++    def _run_xpu_decode_case(self, expect_paged, **case_kwargs):
++        kwargs = dict(
++            name="xpu_paged_decode",
++            backend="triton",
++            forward_mode=ForwardMode.DECODE,
++            num_heads=8,
++            num_kv_heads=2,
++            page_size=64,
++            prefix_lens=(1, 63, 64, 130),
++        )
++        case = DenseAttentionCase(**(kwargs | case_kwargs))
++        with unittest.mock.patch.object(
++            triton_backend,
++            "decode_attention_fwd_xpu_paged",
++            wraps=decode_attention_xpu.decode_attention_fwd_xpu_paged,
++        ) as paged:
++            run_dense_attention_case(
++                self,
++                case,
++                head_dim=128,
++                max_context_len=192,
++            )
++        self.assertEqual(paged.call_count > 0, expect_paged)
++        return paged
++
++    @unittest.skipIf(not is_xpu(), "XPU only")
++    def test_xpu_decode_reads_the_paged_pool(self):
++        if decode_attention_xpu._xpu_before_xe2(torch.xpu.current_device()):
++            self.skipTest("Xe2 or newer only")
++        paged = self._run_xpu_decode_case(True)
++        # The longest request, its new token included, decides about splitting.
++        self.assertEqual(paged.call_args.args[-1], 131)
++
++    @unittest.skipIf(not is_xpu(), "XPU only")
++    def test_xpu_decode_keeps_today_path(self):
++        for name, kwargs in (
++            ("page_size", dict(page_size=16)),
++            ("sliding_window", dict(sliding_window_size=70)),
++        ):
++            with self.subTest(name):
++                self._run_xpu_decode_case(False, **kwargs)
++
++    @unittest.skipIf(not is_xpu(), "XPU only")
++    def test_xpu_decode_conditions(self):
++        # Each setting that the one-launch kernel does not implement keeps the two
++        # launches. The kernels do not run: the paged one is a mock, and every other
++        # path looks up its attn_logits buffer first, which raises here.
++        if decode_attention_xpu._xpu_before_xe2(torch.xpu.current_device()):
++            self.skipTest("Xe2 or newer only")
++
++        class TodayPath(Exception):
++            pass
++
++        case = DenseAttentionCase(
++            name="xpu_decode_conditions",
++            backend="triton",
++            forward_mode=ForwardMode.DECODE,
++            num_heads=8,
++            num_kv_heads=2,
++            page_size=64,
++            prefix_lens=(1, 63),
++        )
++        fixture = build_dense_attention_fixture(self, case, head_dim=128)
++        backend, batch = fixture.backend, fixture.forward_batch
++        layer = fixture.actual_module.attn
++        q, k, v = fixture.actual_module.project_qkv(fixture.input_hidden)
++        backend.init_forward_metadata(batch)
++        backend.forward_metadata.extra_attn_logits = unittest.mock.Mock(
++            get=unittest.mock.Mock(side_effect=TodayPath)
++        )
++
++        def paged(target=backend, attrs=dict(use_mla=False), **kwargs):
++            backend._xpu_paged_decode_layers.clear()
++            with (
++                unittest.mock.patch.object(
++                    triton_backend, "decode_attention_fwd_xpu_paged"
++                ) as kernel,
++                unittest.mock.patch.multiple(target, **attrs),
++            ):
++                try:
++                    backend.forward_decode(
++                        q, k, v, layer, batch, save_kv_cache=False, **kwargs
++                    )
++                except TodayPath:
++                    self.assertEqual(kernel.call_count, 0)
++                    return False
++            self.assertEqual(kernel.call_count, 1)
++            return True
++
++        scale = dict(k_scale_float=2.0, v_scale_float=2.0)
++        one = torch.ones(1)
++        self.assertTrue(paged())
++        self.assertTrue(paged(layer, dict(scale, k_scale=one, v_scale=None)))
++        # fp8 checkpoints without calibrated scales load 1.0.
++        unit = dict(k_scale_float=1.0, v_scale_float=1.0, k_scale=one, v_scale=one)
++        self.assertTrue(paged(layer, unit))
++        self.assertFalse(paged(layer, unit | dict(k_scale_float=2.0)))
++        self.assertFalse(paged(layer, unit | dict(v_scale_float=2.0)))
++        for name, target, attrs in (
++            ("mla", backend, dict(use_mla=True)),
++            ("deterministic", backend, dict(enable_deterministic=True)),
++            ("dcp", backend, dict(dcp_size=2)),
++            ("speculative", batch, dict(spec_info=object())),
++            ("logit_cap", layer, dict(logit_cap=30.0)),
++            ("xai_temperature", layer, dict(xai_temperature_len=1)),
++            ("kv_scale", layer, dict(scale, k_scale=one, v_scale=one)),
++        ):
++            with self.subTest(name):
++                self.assertFalse(paged(target, attrs))
++        for name, value in (
++            ("sinks", object()),
++            ("score_mod", object()),
++            ("gate_sink", (object(), object())),
++            ("return_lse", True),
++        ):
++            with self.subTest(name):
++                self.assertFalse(paged(**{name: value}))
++
+     @unittest.skipIf(not is_xpu(), "XPU only")
+     def test_xpu_extend_reads_the_paged_pool(self):
+         with self._spy_xpu_paged() as paged:
