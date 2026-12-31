@@ -84,6 +84,53 @@ def test_exp2_native_lowering(dtype_str, device):
     assert "__imf_exp2" not in llir
 
 
+@triton.jit
+def exp_kernel(x_ptr, y_ptr, n, BLOCK: tl.constexpr, FAST_MATH: tl.constexpr):
+    # FAST_MATH is unused: it only gives each mode its own entry in the in-memory kernel cache, which does not
+    # key on TRITON_INTEL_FAST_MATH.
+    off = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n
+    x = tl.load(x_ptr + off, mask=mask)
+    tl.store(y_ptr + off, libdevice.exp(x), mask=mask)
+
+
+@pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_exp_fp32_hw_lowering(fast_math, device, monkeypatch):
+    # Fast math must not change the result: libdevice.exp is the precise path.
+    if fast_math:
+        monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "1")
+    torch.manual_seed(0)
+    nan, inf, flt_max = float("nan"), float("inf"), torch.finfo(torch.float32).max
+    specials = [nan, -nan, inf, -inf, 0.0, -0.0, 1e-30, -1e-30, -104.0, -150.0, 89.0, 1e10, -1e10, 1e30, -1e30]
+    specials += [flt_max, -flt_max]
+    # The largest x with a finite result, the smallest x that overflows, and x whose results are near the
+    # smallest normal, subnormal, and near the smallest subnormal.
+    edges = [88.72283172607421875, 88.72283935546875, -87.33654022216797, -100.0, -103.97207641601562]
+    x = torch.cat([torch.tensor(specials + edges), torch.rand(1 << 20) * 193 - 104]).to(device)
+    y = torch.empty_like(x)
+    h = exp_kernel[(triton.cdiv(x.numel(), 1024), )](x, y, x.numel(), BLOCK=1024, FAST_MATH=fast_math)
+
+    # fp64 reference on the CPU: A770 has no fp64.
+    ref = torch.exp(x.cpu().double())
+    y = y.cpu()
+    finite = ref.abs() <= torch.finfo(torch.float32).max
+    assert torch.equal(torch.isnan(y), torch.isnan(ref))
+    assert torch.equal(torch.isinf(y), torch.isinf(ref) | (~finite & ~torch.isnan(ref)))
+    # Error in fp32 ulps of the exact result. Exhaustively over all fp32 inputs the max is 2.21 ulp on PVC,
+    # the error of the hardware exp2 near x = 0.
+    _, e = torch.frexp(ref[finite])
+    ulp = torch.ldexp(torch.ones_like(ref[finite]), torch.clamp(e - 24, min=-149))
+    max_ulp = ((y[finite].double() - ref[finite]).abs() / ulp).max().item()
+    assert max_ulp <= 2.25, f"max error {max_ulp} ulp"
+
+    # The fmas and exp2 are OpenCL built-in calls, which no compiler pass rewrites.
+    llir = h.asm["llir"]
+    assert "__spirv_ocl_exp2f" in llir and "__spirv_ocl_fmafff" in llir
+    assert "llvm.exp2" not in llir and "llvm.fma" not in llir
+    assert "__imf_expf" not in llir and "__spirv_ocl_expf" not in llir
+
+
 @pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
 @pytest.mark.parametrize("N", [256, 1024])
 def test_fast_cos(N, device):
