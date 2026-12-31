@@ -20,9 +20,11 @@ shipped `nightly-b580-micro` scope selects `client`. The benchmark workflows tag
   ci-b580-micro: {source: micro, platform: b580, tags: [ci], benchmarks: ["*"]}
 ```
 
-Other flags: `--nights N` (nights to report, default 30; the pipeline also gates hidden warm-up nights
-before them, `max(flip_days, coverage_history)` + `max_gap_days` + `confirm_nights`, so the first reported night has
-its full suppression look-back), `--history-days N` (calendar days read before the first gated night, warm-up
+Other flags: `--nights N` (nights of verdict history to evaluate and suppress over, 1 to 366, default 30; the report
+itself covers only `--as-of`'s night. The pipeline also gates hidden warm-up nights before the span,
+`max(flip_days, coverage_history)` + `max_gap_days` + `confirm_nights` calendar nights, so the first night of the
+span has its full suppression look-back. For a sparse source that is `coverage_history` + `max_gap_days` +
+`confirm_nights` data nights of the source if that reaches further back, as far as it has data), `--history-days N` (calendar days read before the first gated night, warm-up
 included; default 3 x the largest catalog window, 0 = all history, negative is rejected; the gate's `window` counts
 points, so gaps need a wider span), `--format md|json`, `--out PATH` and `--catalog PATH` (default: the shipped
 catalog). A file that is not a known report format, lacks an identity column

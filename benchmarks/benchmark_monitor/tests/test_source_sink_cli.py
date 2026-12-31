@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from benchmark_monitor import SeriesKey, Status, Thresholds, Verdict, load_catalog
-from benchmark_monitor.__main__ import main
+from benchmark_monitor.__main__ import MAX_NIGHTS, main
 from benchmark_monitor.pipeline import history_start
 from benchmark_monitor.report import Report
 from benchmark_monitor.sink import JsonSink, MarkdownSink, _by_case
@@ -287,6 +287,18 @@ def test_case_order_is_deterministic():
     ]
 
 
+def test_by_case_lists_the_worst_case_first_and_the_worst_metric_first():
+
+    def v(bench, metric, drop):
+        key = SeriesKey("micro", "b580", "client", bench, "triton", metric, "{}")
+        return Verdict(key, D1, Status.REGRESSION, drop, -5.0, 10.0, 0.1, 9, _th())
+
+    # by name "a" < "b" and "gbps" < "tflops": only the drop puts "b" and "tflops" first
+    got = _by_case([v("a", "gbps", 5.0), v("a", "tflops", 20.0), v("b", "gbps", 30.0), v("c", "gbps", 10.0)])
+    assert [label.split(" / ")[0] for label, _ in got] == ["b", "a", "c"]
+    assert [m.key.metric for m in got[1][1]] == ["tflops", "gbps"]
+
+
 def test_markdown_table_identifies_series_and_escapes_cells():
     key = SeriesKey("third_party", "b580", "ci|x", "moe", "triton-td", "tflops", '{"label":"a|b`c\nd"}')
     th = Thresholds(5.0, 3.0, 8, 20, 15.0, 0.05, True)
@@ -517,6 +529,7 @@ def test_cli_rejects_huge_nights_and_clamps_huge_history(tmp_path, capsys):
     base = ["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro"]
     assert main(base + ["--nights", "99999999"]) == 2
     assert capsys.readouterr().err.startswith("error:")
+    assert main(base + ["--nights", "99999999"]) == 2  # no int overflow either
     assert main(base + ["--history-days", "99999999999"]) == 0  # beyond year 1 reads everything, no traceback
 
 
@@ -654,3 +667,17 @@ def test_benchmark_glob_and_run_id_are_applied(tmp_path, cat):
     p = write(tmp_path / "h-report.csv", [long(run_uuid="x")])
     obs = list(CsvReportSource([p], cat).observations(scope(cat, "nightly-b580-vllm"), D1, D2))
     assert [o.run_id for o in obs] == ["x"]
+
+
+def test_cli_nights_has_an_upper_bound(tmp_path, capsys):
+    base = ["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--as-of", "2026-11-20"]
+    assert main(base + ["--nights", str(MAX_NIGHTS + 1)]) == 2
+    assert f"--nights must be at most {MAX_NIGHTS}, got {MAX_NIGHTS + 1}" in capsys.readouterr().err
+    assert main(base + ["--nights", str(MAX_NIGHTS)]) == 0
+
+
+@pytest.mark.parametrize("as_of", ["0001-02-03", "0001-02-02", "0001-03-02"])
+def test_cli_near_year_one_is_an_error_or_a_report_never_a_traceback(tmp_path, capsys, as_of):
+    code = main(["--artifacts", str(tmp_path), "--scope", "nightly-b580-micro", "--nights", "1", "--as-of", as_of])
+    assert code in (0, 2)
+    assert code == 0 or capsys.readouterr().err.startswith("error:")
