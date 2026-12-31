@@ -838,17 +838,11 @@ def test_valid_pitch_variant_compile_warmup_pool(device, fresh_knobs, tmp_path):
     constexprs = dict(BM=16, BN=64, BK=32, MASK=False)
     launch = lambda sam: (a, b, c, M, N, K, sam, 1, *b.stride(), *c.stride())
 
-    values = _plain_launch_values(gemm, launch(256), dict(constexprs, num_warps=4))
-    assert values == dict(M=M, N=N, K=K, sam=256, sak=1, sbk=64, sbn=1, scm=64, scn=1, BM=16, BN=64, BK=32)
-
-    # A default is the value the launch passes; a keyword overrides it; a bool or a tensor is no integer argument.
-    @triton.jit
-    def with_defaults(ptr, shape, stride=64, masked=True):
-        pass
-
-    assert _plain_launch_values(with_defaults, (a, (M, K)), {}) == dict(shape=(M, K), stride=64)
-    assert _plain_launch_values(with_defaults, (a, (M, K)), dict(stride=128,
-                                                                 masked=1)) == dict(shape=(M, K), stride=128, masked=1)
+    # The values come from the JIT launch's bound arguments: a tuple (a tuple or variadic parameter) stays a tuple, a
+    # bool or a tensor is no integer argument, and outside a launch there are none.
+    assert _plain_launch_values(None) is None
+    assert _plain_launch_values(dict(ptr=a, shape=(M, K), strides=[256, 1], masked=True,
+                                     n=3)) == dict(shape=(M, K), strides=(256, 1), n=3)
 
     dispatcher = ProcessPoolWarmupDispatcher(max_workers=1, trace_directory=None, phase="warmup")
     try:
@@ -861,6 +855,16 @@ def test_valid_pitch_variant_compile_warmup_pool(device, fresh_knobs, tmp_path):
         assert len(capture(0, pitch_variant=True)) == 1  # other integer arguments: the worker decides again
         assert len(capture(256, pitch_variant=False)) == 1
         assert len(capture(0, pitch_variant=False)) == 0  # no variant asked for: one capture per kernel
+        # A value that a heuristic (or an autotune config) supplies is the one captured.
+        names = ("a_ptr", "b_ptr", "c_ptr", "M", "N", "K", "sam", "sak", "sbk", "sbn", "scm", "scn")
+        with_sam = triton.heuristics(values={"sam": lambda args: 320})(gemm)
+        launch_kwargs = {**dict(zip(names, launch(0))), **constexprs, "num_warps": 4, "pitch_variant": True}
+        del launch_kwargs["sam"]
+        heuristic_captures = dispatcher._capture_preloads(triton.knobs.compilation.instrumentation_mode,
+                                                          _cache_invalidating_env_vars(), with_sam, (), (1, 1),
+                                                          launch_kwargs, "test")
+        assert len(heuristic_captures) == 1
+        assert cloudpickle.loads(heuristic_captures[0].compile_context_bytes)[-1]["sam"] == 320
     finally:
         dispatcher.finish()
 

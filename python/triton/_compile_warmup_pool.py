@@ -2,7 +2,6 @@ import ast
 import atexit
 import hashlib
 import importlib
-import inspect
 import io
 import json
 import linecache
@@ -231,17 +230,13 @@ def _plain_launch_value(value):
     return None
 
 
-def _plain_launch_values(function, args, kwargs):
-    """The integer arguments of a launch `function[grid](*args, **kwargs)` by parameter name, defaults included:
-    what a backend needs to compile the variant its launcher would pick for this launch."""
-    values = {
-        name: parameter.default
-        for name, parameter in function.signature.parameters.items()
-        if parameter.default is not inspect.Parameter.empty
-    }
-    values.update(zip(function.arg_names, args))
-    values.update((name, value) for name, value in kwargs.items() if name in function.signature.parameters)
-    plain = {name: _plain_launch_value(value) for name, value in values.items()}
+def _plain_launch_values(bound_args):
+    """The integer arguments of a launch by parameter name, from the bound arguments of the JIT launch (defaults,
+    variadic tuples and the values of autotune configs and heuristics included): what a backend needs to compile the
+    variant its launcher would pick for this launch. None outside a launch."""
+    if bound_args is None:
+        return None
+    plain = {name: _plain_launch_value(value) for name, value in bound_args.items()}
     return {name: value for name, value in plain.items() if value is not None}
 
 
@@ -593,7 +588,7 @@ class ProcessPoolWarmupDispatcher:
                 compile["constants"] or {},
                 compile.get("configs", [{}])[0],
                 # Only a kernel that asks for a launch-time variant is captured once per set of integer arguments.
-                _plain_launch_values(fn.jit_function, args, kwargs) if options.get("pitch_variant") else None,
+                _plain_launch_values(jit.compiling_launch_args.get()) if options.get("pitch_variant") else None,
             ))
             return True
 
