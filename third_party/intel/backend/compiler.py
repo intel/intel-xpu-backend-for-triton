@@ -426,8 +426,9 @@ class XPUBackend(BaseBackend, metaclass=XPUBackendMeta):
         # Width in bytes of one GRF register on this target; see
         # `grf_register_size_for`. A driver- or out-of-tree arch-module-supplied
         # override wins, as for `max_grf_mode`, and is validated here for the
-        # same reason: `RegisterPressureAnalysis` and `supportsSubGroupBlockIO`
-        # silently fall back to 32 for anything other than 32 or 64.
+        # same reason: `RegisterPressureAnalysis` and `isSIMD32SplitIntoSIMD16Halves`
+        # (sub-group block IO, the fast-math fp8 upcast) silently fall back to 32
+        # for anything other than 32 or 64.
         if (grf_register_size := tgt_prop.get('grf_register_size')) is None:
             grf_register_size = grf_register_size_for(dev_prop['sub_group_sizes'])
         dev_prop['grf_register_size'] = grf_register_size

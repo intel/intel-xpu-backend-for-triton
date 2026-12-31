@@ -138,7 +138,8 @@ def test_fp8_upcast_times_scale_fast_math(src, dst, scale_exp, clear_sign, devic
     src_dtype = torch.float8_e4m3fn if src == "e4m3" else torch.float8_e5m2
     dst_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[dst]
     every_byte = torch.arange(256, dtype=torch.int32).to(torch.uint8).view(src_dtype).float()
-    values = every_byte[torch.isfinite(every_byte) & (every_byte.abs() <= 1)]
+    # Every finite byte at scale 1, where no product can overflow; magnitudes up to 1 otherwise.
+    values = every_byte[torch.isfinite(every_byte) & ((every_byte.abs() <= 1) | (scale_exp == 0))]
     scale = 2.0**scale_exp
     out = torch.empty(values.numel(), dtype=torch.float32, device=device)
     fp8_upcast_times_scale_kernel[(1, )](values.to(src_dtype).to(device), out, scale, values.numel(), dst, clear_sign,
@@ -178,24 +179,28 @@ def test_gluon_fp8_upcast_times_scale_fast_math(scale_exp, device, monkeypatch):
 
 
 @triton.jit
-def fp8_range_limited_upcast_times_scale_kernel(raw_ptr, out_ptr, scale, BLOCK: tl.constexpr):
+def fp8_range_limited_upcast_times_scale_kernel(raw_ptr, out_ptr, scale, BLOCK: tl.constexpr, DTYPE: tl.constexpr):
     offsets = tl.arange(0, BLOCK)
-    # Exponent and mantissa limited to values of magnitude <= 1: LLVM can tell that no byte is a reserved one.
+    # Exponent and mantissa limited to values of magnitude <= 1, sign bit clear: LLVM can tell that no byte is a
+    # reserved one and that no sign has to be restored.
     raw = tl.load(raw_ptr + offsets) & 0x38
     x = raw.to(tl.float8e4nv, bitcast=True)
-    tl.store(out_ptr + offsets, (x.to(tl.float16) * scale.to(tl.float16)).to(tl.float32))
+    tl.store(out_ptr + offsets, (x.to(DTYPE) * scale.to(DTYPE)).to(tl.float32))
 
 
 @pytest.mark.skipif(not is_xpu(), reason="XPU-only test")
-def test_fp8_range_limited_upcast_times_scale_fast_math(device, monkeypatch):
+@pytest.mark.parametrize("dtype, scale_exp", [("float16", 8), ("bfloat16", 8), ("bfloat16", 100)])
+def test_fp8_range_limited_upcast_times_scale_fast_math(dtype, scale_exp, device, monkeypatch):
     # The separation of the rebias multiply from the multiply by the scale must not depend on what LLVM can prove
-    # about the input.
+    # about the input. The bf16 upcast rebiases by 2^120, so a merged multiply would overflow at these scales.
     monkeypatch.setenv("TRITON_INTEL_FAST_MATH", "1")
     raw = torch.arange(256, dtype=torch.int32).to(torch.uint8)
     out = torch.empty(256, dtype=torch.float32, device=device)
-    fp8_range_limited_upcast_times_scale_kernel[(1, )](raw.to(device), out, 256.0, BLOCK=256)
-    values = (raw & 0x38).view(torch.float8_e4m3fn).to(torch.float16)
-    ref = (values * torch.tensor(256.0, dtype=torch.float16)).float()
+    scale = 2.0**scale_exp
+    fp8_range_limited_upcast_times_scale_kernel[(1, )](raw.to(device), out, scale, BLOCK=256, DTYPE=getattr(tl, dtype))
+    torch_dtype = getattr(torch, dtype)
+    values = (raw & 0x38).view(torch.float8_e4m3fn).to(torch_dtype)
+    ref = (values * torch.tensor(scale, dtype=torch_dtype)).float()
     torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
 
 

@@ -58,6 +58,9 @@ unsigned getSubGroupTransposeRowLength(unsigned threadsPerWarp,
 /// invalid (e.g. a hand-written test module that never went through
 /// TritonAnnotateModule).
 unsigned getGRFRegisterSizeBytes(ModuleOp mod);
+/// Return whether IGC compiles the kernels of `mod` as two SIMD16 halves:
+/// 32 threads per warp on a target whose GRF register is 32 bytes wide.
+bool isSIMD32SplitIntoSIMD16Halves(ModuleOp mod);
 /// Return whether sub-group block reads and writes can be emitted for `mod`.
 /// IGC rejects them in SIMD32 unless the GRF register is 64 bytes wide.
 bool supportsSubGroupBlockIO(ModuleOp mod);
