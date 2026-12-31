@@ -5,12 +5,55 @@ Install SGLang and run its Triton kernel tests on Intel XPU.
 ## Scripts
 
 - `install-sglang.sh` - clones SGLang at `sglang-pin.txt`, applies
-  `sglang-test-fix.patch`, uses `python/pyproject_xpu.toml`, drops
+  the patches below in order, uses `python/pyproject_xpu.toml`, drops
   `torch*`/`triton*`/`sglang-kernel-xpu`/`timm` from the requirements so the
   local torch and Triton survive, installs SGLang editable into
   `$TRITON_PROJ/sglang` without its Rust extensions.
 - `sglang-pin.txt` - upstream commit.
 - `sglang-test-fix.patch` - XPU fixes on top of the pin.
+- `sglang-xpu-extend-attention.patch` - applied after it: on XPU, SGLang's
+  extend attention kernel (`_fwd_kernel`) loads Q, K and V of the current chunk
+  and stores O through tensor descriptors (2D block IO), with an unmasked loop
+  off the diagonal and exp2, in the common causal case with no prefix or a short
+  one: at least 2 new tokens per prefix token, 16 with head dim 256 (#8803).
+  Head dims are multiples of 8 above 64 and up to 256, except 192. With one KV
+  head, rows must also be multiples of 64 bytes.
+  Before Xe2 (Data Center GPU Max), calls with a prefix at head dims 104 to 128
+  also need at least 16384 query heads * new tokens in the batch. Every other
+  call keeps the pointer path, and so does `SGLANG_TRITON_XPU_TENSOR_DESC=0`. It
+  adds `test_extend_attention_no_prefix`,
+  `test_extend_attention_xpu_unpaged_prefix`, `test_tensor_desc_row_pitch`,
+  `test_use_tensor_desc_conditions` and `test_xpu_before_xe2`.
+- `sglang-xpu-extend-attention-paged.patch` - applied after it: when the caller
+  also passes the new tokens' KV slots (the Triton attention backend does, on
+  XPU) and the page size is a multiple of 16, a separate kernel
+  (`_fwd_kernel_xpu_paged`) reads every key, prefix and extend, from the paged KV
+  pool through tensor descriptors, whatever the prefix length (#8803). Each warp
+  ends its loops at its own last row, so none computes keys that the causal mask
+  drops for all its rows. The kernel runs 256-row programs from 256 new tokens
+  and 768 tokens in all per sequence, on average, if the page size is a multiple
+  of 32 (64 with head dim 96), else 128-row ones. It adds
+  `test_extend_attention_xpu_paged_pool`,
+  `test_extend_attention_xpu_paged_256_rows`, `test_xpu_paged_config`,
+  `test_extend_attention_xpu_paged_fallback`, and in the dense backend tests
+  `test_xpu_extend_reads_the_paged_pool` and
+  `test_xpu_extend_without_saved_kv_keeps_today_path`.
+  The patch also changes SGLang's default `--page-size` on XPU from 1 to 64 when
+  the prefill attention backend is Triton, because the kernel cannot run at 1
+  (#9403). An explicit `--page-size` wins. The default stays 1, with a warning,
+  for settings that do not work with 64: a `--chunked-prefill-size` that is not a
+  multiple of 64, NGRAM speculative decoding with
+  `--speculative-ngram-max-bfs-breadth` above 1 (its default is 10), and the Mamba
+  radix cache in `no_buffer` mode or with a `--mamba-track-interval` that is not a
+  multiple of 64. The prefix cache reuses whole pages, so with 64 up to 63
+  matching tokens per request are computed again. `test_xpu_triton_page_size.py`
+  checks these rules.
+- `sglang-xpu-extend-attention-max.patch` - applied after it: settings of that
+  kernel for GPUs before Xe2 (Data Center GPU Max, #8803). It runs 256-row
+  programs from 256 new tokens (and 1536 tokens in all with head dim 128) per
+  sequence, else 128-row ones that keep 32-key tiles if the page fits them. Head
+  dim 256 has no early end per warp, and nothing uses `dot_b_load_one_k_step`. It
+  adds `test_extend_attention_xpu_paged_before_xe2`.
 - `install-sgl-kernel-xpu.sh` - builds `sgl-kernel-xpu` at
   `sgl-kernel-xpu-pin.txt` and installs the wheel, providing the `sgl_kernel`
   module. **BMG/Xe2 only**; see `sgl_kernel` below.
@@ -26,7 +69,7 @@ One flag per kernel family, each with its own `TRITON_TEST_SUITE` and skip list
 
 | Flag | Test files, relative to `sglang/test/` |
 |---|---|
-| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py`, `registered/kernels/ops/attention/test_compute_position.py` |
+| `--sglang-attention` | `registered/attention/test_create_kvindices.py`, `registered/attention/test_triton_attention_kernels.py`, `registered/attention/unittests/dense/test_triton.py`, `registered/kernels/ops/attention/test_compute_position.py`, `registered/unit/server_args/test_xpu_triton_page_size.py` |
 | `--sglang-quant` | `registered/kernels/ops/quantization/test_fp8_kernel.py`, `test_awq_dequant.py`, `registered/kernels/ops/gemm/test_triton_scaled_mm.py` |
 | `--sglang-moe` | `registered/moe/test_fused_moe.py`, `registered/kernels/ops/lora/test_fused_moe_lora_kernel.py` |
 | `--sglang-mamba` | `registered/layers/mamba/test_causal_conv1d.py`, `test_mamba_ssm.py`, `test_mamba_ssm_ssd.py` |
@@ -263,7 +306,7 @@ Local run at the current pin, one suite at a time. The skip lists come from it.
 
 | Suite | Result | Time |
 |---|---|---|
-| `--sglang-attention` | 35 passed, 3 skipped upstream | 318s |
+| `--sglang-attention` | 52 passed, 3 skipped upstream | 318s |
 | `--sglang-quant` | 4 passed, 173 subtests | 59s |
 | `--sglang-moe` | 10 passed, 408 subtests | 150s |
 | `--sglang-mamba` | 1091 passed, 18 skipped upstream | 1501s |
