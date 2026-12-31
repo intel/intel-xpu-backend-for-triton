@@ -11,7 +11,7 @@ import sysconfig
 from triton import knobs
 
 
-def _find_cxx(use_sycl_compiler: bool) -> tuple[str, bool]:
+def _find_cxx(use_sycl_compiler: bool) -> tuple[str | None, bool]:
     """The C++ compiler to build with, and whether it is the SYCL compiler."""
     csycl = knobs.intel.sycl_compiler and shutil.which(knobs.intel.sycl_compiler)
     csycl = csycl or shutil.which("icpx") or shutil.which("dpclang++")
@@ -26,7 +26,7 @@ def _find_cxx(use_sycl_compiler: bool) -> tuple[str, bool]:
         else:
             cxx = csycl or shutil.which("clang++") or shutil.which("g++")
         if not cxx:
-            raise RuntimeError("Failed to find C++ compiler. Please specify via CXX environment variable.")
+            return None, False
     return cxx, csycl is not None and os.path.normcase(cxx) == os.path.normcase(csycl)
 
 
@@ -39,6 +39,8 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
     if impl := knobs.build.impl:
         return impl(name, src, srcdir, library_dirs, include_dirs, libraries)
     cxx, is_sycl = _find_cxx(use_sycl_compiler)
+    if not cxx:
+        raise RuntimeError("Failed to find C++ compiler. Please specify via CXX environment variable.")
     so = os.path.join(srcdir, f"{name}{sysconfig.get_config_var('EXT_SUFFIX')}")
     scheme = sysconfig.get_default_scheme()
     # Debian's custom scheme, see `triton.runtime.build._build`.
@@ -49,13 +51,17 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
     if os.name == "nt":
         library_dirs = [*library_dirs, os.path.abspath(os.path.join(paths["stdlib"], "..", "libs"))]
 
-    if _is_msvc(cxx):
+    msvc = _is_msvc(cxx)
+    link = []
+    if msvc:
         out = os.path.join(srcdir, "main")
         cmd = [cxx, "/Zc:__cplusplus", "/std:c++20", src, "/nologo", "/O2", "/LD", "/wd4996", "/MD", "/EHsc"]
         cmd += [f"/I{dir}" for dir in include_dirs]
-        cmd += [f"/Fo{out}.obj", "/link", f"/OUT:{so}", f"/IMPLIB:{out}.lib", f"/PDB:{out}.pdb"]
-        cmd += [f"/LIBPATH:{dir}" for dir in library_dirs]
-        cmd += [f"{lib}.lib" for lib in libraries]
+        cmd += [f"/Fo{out}.obj"]
+        # Everything after `/link` goes to the linker, so it comes last, after the compiler flags.
+        link = ["/link", f"/OUT:{so}", f"/IMPLIB:{out}.lib", f"/PDB:{out}.pdb"]
+        link += [f"/LIBPATH:{dir}" for dir in library_dirs]
+        link += [f"{lib}.lib" for lib in libraries]
     else:
         # for -Wno-psabi, see https://gcc.gnu.org/bugzilla/show_bug.cgi?id=111047
         cmd = [cxx, src, "-O3", "-shared", "-Wno-psabi"]
@@ -70,10 +76,12 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
     else:
         if os.name != "nt":
             cmd += ["--std=c++20"]
-        if os.environ.get("TRITON_SUPPRESS_GCC_HOST_CODE_DEPRECATION_WARNINGS", "1") == "1":
+        # MSVC has `/wd4996` instead.
+        if not msvc and os.environ.get("TRITON_SUPPRESS_GCC_HOST_CODE_DEPRECATION_WARNINGS", "1") == "1":
             cmd += ["-Wno-deprecated-declarations"]
         if os.environ.get("TRITON_SUPPRESS_SYCL_DISABLE_FSYCL_SYCLHPP_WARNING", "1") == "1":
             cmd += ["-DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING"]
+    cmd += link
 
     if os.getenv("VERBOSE"):
         print(" ".join(cmd))

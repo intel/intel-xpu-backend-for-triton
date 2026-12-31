@@ -262,6 +262,14 @@ def test_build_cxx_naming_sycl_compiler(monkeypatch, tmp_path: pathlib.Path):
     assert ccflags == ["-DFLAG"]
 
 
+def _eventless_on_v2(monkeypatch):
+    xpu = types.SimpleNamespace(
+        current_device=lambda: 0, get_device_capability=lambda device:
+        {"driver_version": "1.17.40196", "platform_name": "Intel(R) oneAPI Unified Runtime over Level-Zero V2"})
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(xpu=xpu, utils=torch.utils))
+    return intel_driver.XPUUtils._use_eventless_submit(None)
+
+
 def test_helper_loads_from_warm_cache_in_fresh_process(tmp_path: pathlib.Path):
     """A helper loads in a process that hasn't imported torch, from a cold and then a warm cache. On Windows, with
     `icpx` or `ONEAPI_ROOT`, only PyTorch makes the SYCL runtime DLL loadable, and a warm cache skips the build."""
@@ -1092,7 +1100,8 @@ def test_only_spirv_utils_links_libtorch(monkeypatch, compilation_helper, name):
     """
     with_torch = _helper_build(monkeypatch, "spirv_utils", True)
     helper = _helper_build(monkeypatch, name, True)
-    assert with_torch["libraries"] == helper["libraries"] + ["torch"]
+    libtorch = ["torch", "torch_cpu", "c10"] if os.name == "nt" else ["torch"]
+    assert with_torch["libraries"] == helper["libraries"] + libtorch
     assert "torch" not in helper["libraries"]
     assert _helper_build(monkeypatch, name, False) == helper
     compilation_helper.libraries = compilation_helper.libraries + ["extra"]
@@ -1116,6 +1125,55 @@ def test_inject_pytorch_set_after_another_helper_was_built(monkeypatch, compilat
 
     monkeypatch.setattr(intel_driver, "COMPILATION_HELPER", CompilationHelper())
     assert _helper_build(monkeypatch, "spirv_utils", True) == late
+
+
+def _windows_launcher_command(monkeypatch, cxx: str, sycl_compiler: bool) -> list[str]:
+    """The command that builds `spirv_utils` with `INJECT_PYTORCH=True` on Windows."""
+    found = {"icpx": "icpx"} if sycl_compiler else {}
+    found.update({cxx: cxx, os.path.basename(cxx): cxx})
+    monkeypatch.setattr(shutil, "which", lambda cmd, *args, **kwargs: found.get(cmd))
+    monkeypatch.setenv("CXX", cxx)
+    monkeypatch.setenv("INJECT_PYTORCH", "True")
+    monkeypatch.delenv("TRITON_SUPPRESS_SYCL_DISABLE_FSYCL_SYCLHPP_WARNING", raising=False)
+    monkeypatch.delenv("TRITON_SUPPRESS_GCC_HOST_CODE_DEPRECATION_WARNINGS", raising=False)
+    windows = types.SimpleNamespace(**{**vars(os), "name": "nt"})
+    monkeypatch.setattr(intel_driver, "os", windows)
+    monkeypatch.setattr(intel_build, "os", windows)
+    monkeypatch.setattr(intel_driver, "find_sycl", lambda include_dir: (include_dir, ["sycl_lib"], sycl_compiler))
+    monkeypatch.setattr(intel_driver, "get_cache_manager",
+                        lambda key: types.SimpleNamespace(get_file=lambda filename: None))
+    cmds = []
+
+    def run(cmd, **kwargs):
+        cmds.append(cmd)
+        raise _HelperBuilt
+
+    # Only the build's own `subprocess`: `platform.architecture` also runs a command.
+    monkeypatch.setattr(intel_build, "subprocess", types.SimpleNamespace(**{**vars(subprocess), "run": run}))
+    with pytest.raises(_HelperBuilt):
+        intel_driver.compile_module_from_src("int launcher;\n", "spirv_utils", _eventless_on_v2(monkeypatch))
+    return cmds[0]
+
+
+@pytest.mark.parametrize("compiler, sycl", [("cl", False), ("cl", True), ("clang-cl", True), ("icx-cl", True)])
+def test_msvc_launcher_command(monkeypatch, compilation_helper, tmp_path: pathlib.Path, compiler, sycl):
+    """`cl` hands everything after `/link` to the linker, so compiler flags go before it and linker flags after."""
+    cmd = _windows_launcher_command(monkeypatch, str(tmp_path / compiler), sycl)
+    assert "-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT" not in cmd, cmd
+    link = cmd.index("/link")
+    compiler_args, linker_args = cmd[:link], cmd[link:]
+    assert {"-DTRITON_INTEL_INJECT_PYTORCH=1", "-DSYCL_DISABLE_FSYCL_SYCLHPP_WARNING"} <= set(compiler_args), cmd
+    assert {"/LIBPATH:sycl_lib", "torch.lib", "torch_cpu.lib", "c10.lib"} <= set(linker_args), cmd
+    assert "/LIBPATH:sycl_lib" not in compiler_args, cmd
+    assert not {"-Wno-deprecated-declarations", "-std=c++20"} & set(cmd), cmd  # `cl` has its own flags for these
+
+
+def test_icpx_launcher_command_on_windows(monkeypatch, compilation_helper, tmp_path: pathlib.Path):
+    """`icpx` stops on MSVC's `/std:c++20`."""
+    cmd = _windows_launcher_command(monkeypatch, str(tmp_path / "icpx"), True)
+    assert "-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT" in cmd, cmd
+    assert {"-DTRITON_INTEL_INJECT_PYTORCH=1", "-std=c++20", "-fsycl", "-ltorch_cpu", "-lc10"} <= set(cmd), cmd
+    assert not [arg for arg in cmd if arg.startswith(("/D", "/std:", "/LIBPATH:"))], cmd
 
 
 def test_probed_options_unchanged_by_inject_pytorch(device, tmp_path):

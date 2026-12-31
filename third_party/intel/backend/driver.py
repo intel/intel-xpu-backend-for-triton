@@ -20,7 +20,7 @@ from triton._utils import get_iterable_path
 import triton
 from triton.runtime import _allocation
 from triton.runtime.build import platform_key, _load_module_from_path
-from .build import _build
+from .build import _build, _find_cxx, _is_msvc
 from triton.runtime.cache import get_cache_manager
 from triton.backends.compiler import GPUTarget
 from triton.backends.driver import DriverBase, TensorDescABI, decompose_descriptor
@@ -386,6 +386,12 @@ def get_hasher_common(eventless_submit: bool = True):
 
 
 def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
+    msvc = False
+    if os.name == "nt" and name == "spirv_utils":
+        cxx, is_sycl = _find_cxx(COMPILATION_HELPER.use_sycl_compiler)
+        msvc = cxx is not None and _is_msvc(cxx)
+        # Not with MSVC yet: a launcher built by it has not been tested without the event.
+        eventless_submit = eventless_submit and is_sycl
     hasher = get_hasher_common(eventless_submit).copy()
     hasher.update(src.encode("utf-8"))
     library_dirs, include_dirs = COMPILATION_HELPER.library_dir, COMPILATION_HELPER.include_dir
@@ -405,6 +411,9 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
         ]
         library_dirs = library_dirs + [os.path.join(torch_path, "../../lib")]
         libraries = libraries + ["torch"]
+        if os.name == "nt":
+            # A DLL resolves all its imports at link time; the RECORD_FUNCTION scope needs c10 and torch_cpu.
+            libraries = libraries + ["torch_cpu", "c10"]
     # The key holds the libraries, so a build that links others is not reused, e.g. a `spirv_utils` without the scope.
     hasher.update(f"libraries={libraries}".encode("utf-8"))
     key = hasher.hexdigest()
@@ -417,23 +426,18 @@ def compile_module_from_src(src: str, name: str, eventless_submit: bool = True):
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(src)
             extra_compiler_args = []
-            if COMPILATION_HELPER.libsycl_dir:
-                if os.name == "nt":
-                    extra_compiler_args += ["/LIBPATH:" + dir for dir in COMPILATION_HELPER.libsycl_dir]
-                else:
-                    extra_compiler_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
+            # Windows needs only the search path, which `library_dirs` already has.
+            if COMPILATION_HELPER.libsycl_dir and os.name != "nt":
+                extra_compiler_args += ["-Wl,-rpath," + dir for dir in COMPILATION_HELPER.libsycl_dir]
 
             if inject_pytorch:
-                if os.name == "nt":
-                    extra_compiler_args += ["/DTRITON_INTEL_INJECT_PYTORCH=1", "/std:c++20"]
-                else:
-                    extra_compiler_args += ["-DTRITON_INTEL_INJECT_PYTORCH=1", "-std=c++20"]
+                extra_compiler_args += ["-DTRITON_INTEL_INJECT_PYTORCH=1"]
+                # `_build` already gives MSVC `/std:c++20`.
+                if not msvc:
+                    extra_compiler_args += ["-std=c++20"]
 
             if name == "spirv_utils" and eventless_submit:
-                if os.name == "nt":
-                    extra_compiler_args += ["/DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
-                else:
-                    extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
+                extra_compiler_args += ["-DENABLE_EXPERIMENTAL_EVENTLESS_SUBMIT"]
 
             try:
                 so = _build(name, src_path, tmpdir, library_dirs, include_dirs, libraries, ccflags=extra_compiler_args,
