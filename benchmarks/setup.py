@@ -109,7 +109,7 @@ def get_git_commit_hash(length=8):
 
 setup(
     name="triton-kernels-benchmark",
-    version="3.9.1" + get_git_commit_hash(),
+    version="3.10.0" + get_git_commit_hash(),
     packages=find_packages(),
     install_requires=[
         "torch>=2.6",

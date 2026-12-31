@@ -43,14 +43,6 @@ using namespace mlir::triton;
 
 namespace ttg = mlir::triton::gpu;
 
-void mlir::triton::NVIDIA::createFenceMBarrierInitReleaseCluster(
-    OpBuilder &builder, Location loc, Value pred) {
-  PTXBuilder ptxBuilder;
-  auto &fence = *ptxBuilder.create("fence.mbarrier_init.release.cluster");
-  fence().predicate(pred);
-  ptxBuilder.launch(builder, loc, void_ty(builder.getContext()));
-}
-
 namespace {
 constexpr int kMaxMbarV1InitCount = (1 << 9) - 1;
 
@@ -186,6 +178,52 @@ struct FenceAsyncSharedOpConversion
   }
 };
 
+struct FenceSyncRestrictOpConversion
+    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceSyncRestrictOp> {
+  const NVIDIA::TargetInfo &targetInfo;
+  FenceSyncRestrictOpConversion(LLVMTypeConverter &typeConverter,
+                                PatternBenefit benefit,
+                                const NVIDIA::TargetInfo &targetInfo)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
+  }
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::FenceSyncRestrictOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    using Kind = triton::nvidia_gpu::FenceSyncRestrictKind;
+    Kind kind = op.getKind();
+    if (targetInfo.getComputeCapability() < 90)
+      return op.emitOpError("requires SM90 or newer");
+    if (targetInfo.getPtxVersion() < 86)
+      return op.emitOpError("requires PTX 8.6 or newer");
+    if (kind == Kind::ASYNC_RELEASE_READ && targetInfo.getPtxVersion() < 94)
+      return op.emitOpError("async_release_read requires PTX 9.4 or newer");
+
+    PTXBuilder ptxBuilder;
+    auto &fence = *ptxBuilder.create("fence");
+    fence.o("proxy.async::generic", kind == Kind::ASYNC_ACQUIRE ||
+                                        kind == Kind::ASYNC_RELEASE ||
+                                        kind == Kind::ASYNC_RELEASE_READ);
+    switch (kind) {
+    case Kind::ACQUIRE:
+    case Kind::ASYNC_ACQUIRE:
+      fence.o("acquire.sync_restrict::shared::cluster");
+      break;
+    case Kind::RELEASE:
+    case Kind::ASYNC_RELEASE:
+      fence.o("release.sync_restrict::shared::cta");
+      break;
+    case Kind::ASYNC_RELEASE_READ:
+      fence.o("release.sync_restrict::shared::cluster::read");
+      break;
+    }
+    fence.o("cluster")();
+    ptxBuilder.launch(rewriter, op.getLoc(), void_ty(rewriter.getContext()));
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct FenceMBarrierInitReleaseClusterOpConversion
     : public ConvertOpToLLVMPattern<
           triton::nvidia_gpu::FenceMBarrierInitReleaseClusterOp> {
@@ -197,14 +235,9 @@ struct FenceMBarrierInitReleaseClusterOpConversion
   matchAndRewrite(triton::nvidia_gpu::FenceMBarrierInitReleaseClusterOp op,
                   OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-
     // The fence only orders initializations issued by the same thread.
-    Value pred = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
-
-    NVIDIA::createFenceMBarrierInitReleaseCluster(rewriter, loc, pred);
-
-    rewriter.eraseOp(op);
+    // Cover the initializer without a second election.
+    rewriter.replaceOpWithNewOp<NVVM::FenceMbarrierInitOp>(op);
     return success();
   }
 };
@@ -243,25 +276,8 @@ struct InitBarrierOpConversion
     // the same barrier.
     initCount *= numCTAs / barrierTy.getNumElements();
 
-    ::mlir::triton::PTXBuilder ptxBuilder;
-    std::string ptx;
-    // The expected arrival count has only 9 bits in the v1 layout. Preserve
-    // v0 for barriers whose count cannot be represented by v1.
-    // The v1 layout is only needed when the conditonal phase is queried.
-    // But for simplicity we always use it when possible.
-    if (supportsMbarV1Layout(*targetInfo) && initCount <= kMaxMbarV1InitCount) {
-      ptx = "@$0 mbarrier.init.layout::v1.shared::cta.b64 [$1], " +
-            std::to_string(initCount) + ";";
-    } else {
-      ptx = "@$0 mbarrier.init.shared::cta.b64 [$1], " +
-            std::to_string(initCount) + ";";
-    }
-    auto &barSyncOp = *ptxBuilder.create(ptx);
-    barSyncOp({ptxBuilder.newOperand(pred, "b"),
-               ptxBuilder.newOperand(smemObj.getBase(), "r")},
-              /*onlyAttachMLIRArgs=*/true);
-    auto voidTy = void_ty(op->getContext());
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    NVIDIA::createMBarrierInit(rewriter, loc, smemObj.getBase(), initCount,
+                               pred, *targetInfo);
     rewriter.eraseOp(op);
     return success();
   }
@@ -815,6 +831,17 @@ struct CLCGetProgramIdOpConversion
 };
 } // namespace
 
+void mlir::triton::NVIDIA::createMBarrierInit(OpBuilder &builder, Location loc,
+                                              Value barrierPtr, int count,
+                                              Value pred,
+                                              const TargetInfo &targetInfo) {
+  // The expected arrival count has only 9 bits in the v1 layout.
+  bool useV1 = supportsMbarV1Layout(targetInfo) && count <= kMaxMbarV1InitCount;
+  auto b = TritonLLVMOpBuilder(loc, builder);
+  NVVM::MBarrierInitOp::create(builder, loc, barrierPtr, b.i32_val(count),
+                               useV1, pred);
+}
+
 void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     PatternBenefit benefit, NVIDIA::TargetInfo &targetInfo) {
@@ -828,8 +855,8 @@ void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
       typeConverter, benefit);
   patterns.add<FenceMBarrierInitReleaseClusterOpConversion>(typeConverter,
                                                             benefit);
-  patterns.add<InitBarrierOpConversion, InvalBarrierOpConversion>(
-      typeConverter, benefit, targetInfo);
+  patterns.add<FenceSyncRestrictOpConversion, InitBarrierOpConversion,
+               InvalBarrierOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<WaitBarrierOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<BarrierTestWaitReportOpConversion>(typeConverter, benefit,
                                                   targetInfo);
