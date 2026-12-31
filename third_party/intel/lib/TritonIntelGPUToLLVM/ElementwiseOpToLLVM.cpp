@@ -573,10 +573,10 @@ static Value opaqueCopy(Location loc, ConversionPatternRewriter &rewriter,
 //   exponent != 0       add 8 to the exponent field (0x2000), the rebias the
 //                       multiply by 256.0 does
 //   exponent == 0       the subnormal m * 2^-9 (m = the 3 mantissa bits) is
-//                       uitofp(m) with 9 subtracted from its exponent; zero
-//                       for m == 0
-// The reserved bytes come out as +-480.0, as from the multiply, and get the
-// same compare and select.
+//                       uitofp(m) with 9 subtracted from its exponent; the
+//                       umax makes that zero for m == 0 and leaves m >= 1
+//                       (uitofp(m) >= 1.0) unchanged
+// The reserved bytes come out as +-480.0, as from the multiply.
 static Value rebiasFp8E4M3ToFp16Int(Location loc,
                                     ConversionPatternRewriter &rewriter,
                                     Value aligned) {
@@ -585,16 +585,12 @@ static Value rebiasFp8E4M3ToFp16Int(Location loc,
   Value m = b.and_(i16_ty, b.lshr(i16_ty, aligned, b.i16_val(7)), b.i16_val(7));
   Value mBits =
       b.bitcast(LLVM::UIToFPOp::create(rewriter, loc, f16_ty, m), i16_ty);
-  Value subNonZero = b.sub(i16_ty, mBits, b.i16_val(9 << 10));
-  Value mIsZero = b.icmp_eq(m, b.i16_val(0));
-  Value subMag = b.select(mIsZero, b.i16_val(0), subNonZero);
+  Value nineExp = b.i16_val(9 << 10);
+  Value subMag = b.sub(i16_ty, b.umax(i16_ty, mBits, nineExp), nineExp);
   Value sub = b.or_(i16_ty, subMag, b.and_(i16_ty, aligned, b.i16_val(0x8000)));
   Value isSub =
       b.icmp_eq(b.and_(i16_ty, aligned, b.i16_val(0x3C00)), b.i16_val(0));
-  Value h = b.bitcast(b.select(isSub, sub, normal), f16_ty);
-  Value mag = LLVM::FAbsOp::create(rewriter, loc, f16_ty, h);
-  Value isReserved = b.fcmp_ogt(mag, b.f16_val(448.0f));
-  return b.select(isReserved, b.bitcast(b.i16_val(0x7E00), f16_ty), h);
+  return b.bitcast(b.select(isSub, sub, normal), f16_ty);
 }
 
 // With `reassocBarrier` (see needsFastMathReassocBarrier), the product goes
@@ -605,12 +601,15 @@ static Value rebiasFp8E4M3ToFp16(Location loc,
                                  Value aligned, bool reassocBarrier) {
   auto mod =
       rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
-  if (reassocBarrier && !canUseOpaqueCopy(mod))
-    return rebiasFp8E4M3ToFp16Int(loc, rewriter, aligned);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value h = b.fmul(b.bitcast(aligned, f16_ty), b.f16_val(256.0f));
-  if (reassocBarrier)
-    h = b.bitcast(opaqueCopy(loc, rewriter, b.bitcast(h, i16_ty)), f16_ty);
+  Value h;
+  if (reassocBarrier && !canUseOpaqueCopy(mod)) {
+    h = rebiasFp8E4M3ToFp16Int(loc, rewriter, aligned);
+  } else {
+    h = b.fmul(b.bitcast(aligned, f16_ty), b.f16_val(256.0f));
+    if (reassocBarrier)
+      h = b.bitcast(opaqueCopy(loc, rewriter, b.bitcast(h, i16_ty)), f16_ty);
+  }
   Value mag = LLVM::FAbsOp::create(rewriter, loc, f16_ty, h);
   Value isReserved = b.fcmp_ogt(mag, b.f16_val(448.0f));
   return b.select(isReserved, b.bitcast(b.i16_val(0x7E00), f16_ty), h);

@@ -5,7 +5,7 @@
 // COM: inline asm once, for the first half, where a 32-wide mov overwrites the registers after its
 // COM: operands (issue #9404). The rebias is done there without a multiply: 8 is added to the
 // COM: exponent of a normal value, and a subnormal m * 2^-9 is uitofp(m) with 9 subtracted from its
-// COM: exponent.
+// COM: exponent (umax(uitofp(m), 9 << 10) - (9 << 10), which is 0 for m == 0).
 #blocked = #ttg.blocked<{sizePerThread = [16], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.target_arch = "spir64", ttig.fast_math, ttig.grf_register_size = 32 : i32} {
   // CHECK-LABEL: @convert_fp8e4m3_to_fp16_fast_math_simd32_grf32
@@ -27,9 +27,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-NEXT: [[M:%.*]] = llvm.and [[MS]], [[C7]] : i16
     // CHECK-NEXT: [[MF:%.*]] = llvm.uitofp [[M]] : i16 to f16
     // CHECK-NEXT: [[MB:%.*]] = llvm.bitcast [[MF]] : f16 to i16
-    // CHECK-NEXT: [[SUB:%.*]] = llvm.sub [[MB]], [[C9216]] : i16
-    // CHECK-NEXT: [[MZ:%.*]] = llvm.icmp "eq" [[M]], [[C0]] : i16
-    // CHECK-NEXT: [[SM:%.*]] = llvm.select [[MZ]], [[C0]], [[SUB]] : i1, i16
+    // CHECK-NEXT: [[MX:%.*]] = llvm.intr.umax([[MB]], [[C9216]]) : (i16, i16) -> i16
+    // CHECK-NEXT: [[SM:%.*]] = llvm.sub [[MX]], [[C9216]] : i16
     // CHECK-NEXT: [[SG:%.*]] = llvm.and [[A]], [[SIGNMASK]] : i16
     // CHECK-NEXT: [[SV:%.*]] = llvm.or [[SM]], [[SG]] : i16
     // CHECK-NEXT: [[E:%.*]] = llvm.and [[A]], [[EXPMASK]] : i16
