@@ -83,7 +83,8 @@ def TritonIntelGPUMarkFastMathReassocBarriers
     `ttig.fast_math_reassoc_barrier` on each such `tt.fp_to_fp` whose result
     reaches anything other than a DPAS dot, directly or through layout
     conversions and shared memory; the lowering then passes the product through
-    an opaque copy. An upcast that only feeds DPAS dots feeds no such multiply
+    an opaque copy, or, at SIMD32 on 32-byte GRF targets, where the copy cannot
+    be emitted, rebiases without a multiply. An upcast that only feeds DPAS dots feeds no such multiply
     and keeps the faster sequence. The attribute is removed everywhere else.
 
     It runs on TritonGPU IR right before the conversion to LLVM, so that the

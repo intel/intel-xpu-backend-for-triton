@@ -282,7 +282,9 @@ def TritonIntelGPU_Dialect : Dialect {
     /// Get the name of the attribute holding the width in bytes of one GRF
     /// register on the device (32 or 64): the unit RegisterPressureAnalysis
     /// multiplies a GRF mode's register count by to get its byte budget, and
-    /// what supportsSubGroupBlockIO reads to allow SIMD32 sub-group block IO.
+    /// what isSIMD32SplitIntoSIMD16Halves reads (for supportsSubGroupBlockIO,
+    /// which allows SIMD32 sub-group block IO, and for the fast-math fp8 ->
+    /// fp16 upcast, which can use an inline-asm barrier).
     /// Mirrors the backend's `properties['grf_register_size']`. Absent when
     /// unknown (e.g. a hand-written test module, or a
     /// `-triton-annotate-module` invocation that didn't set

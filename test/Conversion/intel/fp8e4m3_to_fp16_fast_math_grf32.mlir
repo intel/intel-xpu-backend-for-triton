@@ -18,8 +18,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-DAG: [[C9216:%.*]] = llvm.mlir.constant(9216 : i16) : i16
     // CHECK-DAG: [[C8192:%.*]] = llvm.mlir.constant(8192 : i16) : i16
     // CHECK-DAG: [[C7:%.*]] = llvm.mlir.constant(7 : i16) : i16
-    // CHECK: [[S:%.*]] = llvm.shl {{%.*}}, [[C7]] : i16
-    // CHECK-NEXT: [[A:%.*]] = llvm.and [[S]], {{%.*}} : i16
+    // CHECK-DAG: [[CLEAR14:%.*]] = llvm.mlir.constant(-16385 : i16) : i16
+    // CHECK: [[X:%.*]] = llvm.sext {{%.*}} : i8 to i16
+    // CHECK-NEXT: [[S:%.*]] = llvm.shl [[X]], [[C7]] : i16
+    // CHECK-NEXT: [[A:%.*]] = llvm.and [[S]], [[CLEAR14]] : i16
     // CHECK-NEXT: [[N:%.*]] = llvm.add [[A]], [[C8192]] : i16
     // CHECK-NEXT: [[MS:%.*]] = llvm.lshr [[A]], [[C7]] : i16
     // CHECK-NEXT: [[M:%.*]] = llvm.and [[MS]], [[C7]] : i16

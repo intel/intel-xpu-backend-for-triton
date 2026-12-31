@@ -473,17 +473,16 @@ static bool needsFastMathReassocBarrier(Operation *op) {
 }
 
 /// True if the barrier of needsFastMathReassocBarrier can be an opaqueCopy in
-/// the module of \p op. Not at SIMD32 on 32-byte GRF targets (DG2, also MTL and
+/// \p mod. Not at SIMD32 on 32-byte GRF targets (DG2, also MTL and
 /// ARL; seen on the A770): IGC compiles such a kernel as two SIMD16 halves and
 /// emits the inline asm once, bound to the variables of the first half, so a
 /// `mov (M1, 32)` reads and writes the register after each operand, overwriting
 /// whatever IGC put there (data or an address: wrong results or a GPU hang),
-/// and leaves lanes 16-31 unset. Those upcasts use rebiasFp8E4M3ToFp16Int
-/// instead, which has no multiply to reassociate. See
+/// and leaves lanes 16-31 unset. rebiasFp8E4M3ToFp16 then rebiases with
+/// rebiasFp8E4M3ToFp16Int, which has no multiply to reassociate. See
 /// https://github.com/intel/intel-xpu-backend-for-triton/issues/9404.
-static bool canUseOpaqueCopy(Operation *op) {
-  return !mlir::triton::gpu::intel::isSIMD32SplitIntoSIMD16Halves(
-      op->getParentOfType<ModuleOp>());
+static bool canUseOpaqueCopy(ModuleOp mod) {
+  return !mlir::triton::gpu::intel::isSIMD32SplitIntoSIMD16Halves(mod);
 }
 
 /* ----- FP8E4M3 ------ */
@@ -568,20 +567,6 @@ static Value opaqueCopy(Location loc, ConversionPatternRewriter &rewriter,
       .getRes();
 }
 
-// With `reassocBarrier` (see needsFastMathReassocBarrier), the product goes
-// through opaqueCopy before the reserved bytes are turned into NaN.
-static Value rebiasFp8E4M3ToFp16(Location loc,
-                                 ConversionPatternRewriter &rewriter,
-                                 Value aligned, bool reassocBarrier) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value h = b.fmul(b.bitcast(aligned, f16_ty), b.f16_val(256.0f));
-  if (reassocBarrier)
-    h = b.bitcast(opaqueCopy(loc, rewriter, b.bitcast(h, i16_ty)), f16_ty);
-  Value mag = LLVM::FAbsOp::create(rewriter, loc, f16_ty, h);
-  Value isReserved = b.fcmp_ogt(mag, b.f16_val(448.0f));
-  return b.select(isReserved, b.bitcast(b.i16_val(0x7E00), f16_ty), h);
-}
-
 // rebiasFp8E4M3ToFp16 without a floating-point multiply, for the upcasts that
 // need the barrier where opaqueCopy cannot be used (see canUseOpaqueCopy).
 // Every operation is exact, so fast math has nothing to reassociate:
@@ -612,18 +597,23 @@ static Value rebiasFp8E4M3ToFp16Int(Location loc,
   return b.select(isReserved, b.bitcast(b.i16_val(0x7E00), f16_ty), h);
 }
 
-// Fp8E4M3Nv_to_Fp16 with rebiasFp8E4M3ToFp16Int.
-static SmallVector<Value>
-Fp8E4M3Nv_to_Fp16IntRebias(Location loc, ConversionPatternRewriter &rewriter,
-                           const SmallVector<Value> &v) {
+// With `reassocBarrier` (see needsFastMathReassocBarrier), the product goes
+// through opaqueCopy before the reserved bytes are turned into NaN, or, where
+// opaqueCopy cannot be used, the rebias is rebiasFp8E4M3ToFp16Int.
+static Value rebiasFp8E4M3ToFp16(Location loc,
+                                 ConversionPatternRewriter &rewriter,
+                                 Value aligned, bool reassocBarrier) {
+  auto mod =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (reassocBarrier && !canUseOpaqueCopy(mod))
+    return rebiasFp8E4M3ToFp16Int(loc, rewriter, aligned);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  SmallVector<Value> ret;
-  for (Value fp8 : v) {
-    Value shifted = b.shl(i16_ty, b.sext(i16_ty, fp8), b.i16_val(7));
-    ret.push_back(rebiasFp8E4M3ToFp16Int(
-        loc, rewriter, b.and_(i16_ty, shifted, b.i16_val(0xBFFF))));
-  }
-  return ret;
+  Value h = b.fmul(b.bitcast(aligned, f16_ty), b.f16_val(256.0f));
+  if (reassocBarrier)
+    h = b.bitcast(opaqueCopy(loc, rewriter, b.bitcast(h, i16_ty)), f16_ty);
+  Value mag = LLVM::FAbsOp::create(rewriter, loc, f16_ty, h);
+  Value isReserved = b.fcmp_ogt(mag, b.f16_val(448.0f));
+  return b.select(isReserved, b.bitcast(b.i16_val(0x7E00), f16_ty), h);
 }
 
 template <bool ReassocBarrier>
@@ -1689,9 +1679,9 @@ struct FpToFpOpConversion
     // ConverterSelector holds: the integer-domain sequence on LTS drivers (see
     // Fp8E4M3Nv_to_Fp16Int for why) and pairs for dot operands with K < 64 and
     // for a B operand that every warp converts in full. Upcasts that need the
-    // fast-math barrier where opaqueCopy cannot be used take
-    // Fp8E4M3Nv_to_Fp16IntRebias before any of these: the others all go
-    // through opaqueCopy.
+    // fast-math barrier where opaqueCopy cannot be used take Fp8E4M3Nv_to_Fp16
+    // before any of these, which use opaqueCopy directly: its
+    // rebiasFp8E4M3ToFp16 then chooses rebiasFp8E4M3ToFp16Int.
     //
     // FIXME: drop the LTS branch and Fp8E4M3Nv_to_Fp16Int once the float
     // sequence (which changed since the LoopSink blowup was measured; it now
@@ -1703,10 +1693,9 @@ struct FpToFpOpConversion
     if (srcTy.getTypeID() == F8E4M3TyID && dstTy.getTypeID() == F16TyID &&
         !HasAttr<SUPPORT_F8_CONV>(op)) {
       bool barrier = needsFastMathReassocBarrier(op);
-      if (barrier && !canUseOpaqueCopy(op)) {
-        static Converter c{Fp8E4M3Nv_to_Fp16IntRebias, 2};
-        return c;
-      }
+      static Converter cElemsBarrier{Fp8E4M3Nv_to_Fp16<true>, 2};
+      if (barrier && !canUseOpaqueCopy(op->getParentOfType<ModuleOp>()))
+        return cElemsBarrier;
       if (HasAttr<IS_LTS>(op)) {
         static Converter c{Fp8E4M3Nv_to_Fp16Int<false>, 2};
         static Converter cBarrier{Fp8E4M3Nv_to_Fp16Int<true>, 2};
@@ -1718,10 +1707,8 @@ struct FpToFpOpConversion
         static Converter cBarrier{Fp8E4M3Nv_to_Fp16Pairs<true>, 2};
         return barrier ? cBarrier : c;
       }
-      if (barrier) {
-        static Converter c{Fp8E4M3Nv_to_Fp16<true>, 2};
-        return c;
-      }
+      if (barrier)
+        return cElemsBarrier;
     }
 
     if (auto it = srcMap.find(key); it != srcMap.end()) {
@@ -1945,11 +1932,8 @@ Fp8ToFp16Lowering::get(FpToFpOp op, Value llSrc,
   Fp8ToFp16Lowering lowering;
   lowering.op = op;
   // The choice of FpToFpOpFromDwordsConversion, which has the higher benefit.
-  // Not where Fp8E4M3Nv_to_Fp16FromHighByte would need opaqueCopy and cannot
-  // use it: those take Fp8E4M3Nv_to_Fp16IntRebias through getConverter.
   if (isa<Float8E4M3FNType>(srcTy) && !HasAttr<SUPPORT_F8_CONV>(op) &&
-      !HasAttr<IS_LTS>(op) && !isDotBInEveryWarp(op) &&
-      (!needsFastMathReassocBarrier(op) || canUseOpaqueCopy(op)))
+      !HasAttr<IS_LTS>(op) && !isDotBInEveryWarp(op))
     if (std::optional<SmallVector<std::pair<Value, int64_t>>> bytes =
             getBytesOfI32Vectors(llSrc))
       lowering.bytes = std::move(*bytes);
