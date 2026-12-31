@@ -163,6 +163,14 @@ the barrier it can read old values.
 `test_fused_split_qk_norm_matches_existing_rounding` allows 1 ULP on XPU, like
 its 198-token variant, because the two kernels sum in a different order.
 
+The patch also changes the settings of three Triton GDN kernels on XPU (#8905):
+`chunk_fwd_o` runs with 8 warps and `BK=64` instead of 4 and 128,
+`recompute_w_u_fwd` with 8 warps instead of 4, and `causal_conv1d_fn` with 4
+instead of 2. With 4 warps the first two spill registers. `recompute_w_u_fwd`
+keeps 4 warps on the Data Center GPU Max series, where 8 are slower. The conv
+setting only matters without sgl-kernel-xpu, whose `causal_conv1d_fn_xpu`
+replaces it.
+
 `test_gdn_decode_fused_proj_conv.py` is left out: the fused decode
 projection/conv kernel needs CUDA tensors, and XPU decode falls back to
 `fused_qkvzba_split_reshape_cat_contiguous`.

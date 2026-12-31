@@ -1845,3 +1845,83 @@ index 0000000000..9be828ffc0
 +    )
 +
 +    torch.testing.assert_close(req_to_token, ref, rtol=0, atol=0)
+diff --git a/python/sglang/kernels/ops/attention/fla/chunk_o.py b/python/sglang/kernels/ops/attention/fla/chunk_o.py
+index 79732c0d91..f400409955 100644
+--- a/python/sglang/kernels/ops/attention/fla/chunk_o.py
++++ b/python/sglang/kernels/ops/attention/fla/chunk_o.py
+@@ -12,7 +12,7 @@ from sglang.kernels.ops.attention.fla.index import prepare_chunk_indices
+ from sglang.kernels.ops.attention.fla.op import exp, safe_exp
+ from sglang.kernels.ops.attention.fla.utils import check_shared_mem, is_nvidia_hopper
+ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+-from sglang.srt.utils import use_gfx115_kernels
++from sglang.srt.utils import is_xpu, use_gfx115_kernels
+ 
+ BKV_LIST = [64, 128] if check_shared_mem() else [32, 64]
+ NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8]
+@@ -317,13 +317,14 @@ def chunk_fwd_o(
+             K=K,
+             V=V,
+             BT=BT,
+-            BK=128,
++            BK=64 if is_xpu() else 128,
+             BV=64,
+             USE_G=g is not None,
+             IS_VARLEN=cu_seqlens is not None,
+             output_indices=output_indices,
+             HAS_OUTPUT_INDICES=output_indices is not None,
+-            num_warps=4,
++            # 4 warps spill registers on XPU.
++            num_warps=8 if is_xpu() else 4,
+             num_stages=2,
+         )
+     return o
+diff --git a/python/sglang/kernels/ops/attention/fla/wy_fast.py b/python/sglang/kernels/ops/attention/fla/wy_fast.py
+index dfcf04c33f..811ad559db 100644
+--- a/python/sglang/kernels/ops/attention/fla/wy_fast.py
++++ b/python/sglang/kernels/ops/attention/fla/wy_fast.py
+@@ -98,6 +98,15 @@ def recompute_w_u_fwd_kernel(
+         tl.store(p_w, b_w.to(p_w.dtype.element_ty), mask=m_k)
+ 
+ 
++def _num_warps(device: torch.device) -> int:
++    # 4 warps spill registers on XPU, but 8 are slower on GPUs older than Xe2, as the
++    # Data Center GPU Max series is. Bits 30 and up of the architecture are the major
++    # IP version, 20 for Xe2.
++    if device.type != "xpu":
++        return 4
++    return 4 if torch.xpu.get_device_properties(device).architecture >> 30 < 20 else 8
++
++
+ def recompute_w_u_fwd(
+     k: torch.Tensor,
+     v: torch.Tensor,
+@@ -139,7 +148,7 @@ def recompute_w_u_fwd(
+         BK=BK,
+         BV=BV,
+         IS_VARLEN=cu_seqlens is not None,
+-        num_warps=4,
++        num_warps=_num_warps(k.device),
+         num_stages=3,
+     )
+     return w, u
+diff --git a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+index af08a3f5e1..5d90d9c58c 100644
+--- a/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
++++ b/python/sglang/kernels/ops/mamba/causal_conv1d_triton.py
+@@ -15,6 +15,7 @@ import triton.language as tl
+ from sglang.kernels.fused_op import BaseFusedOp
+ from sglang.kernels.jit.utils import is_arch_support_pdl
+ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
++from sglang.srt.utils import is_xpu
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -656,7 +657,7 @@ def _causal_conv1d_fn_triton(
+         USE_BLOCK_TABLE=block_table is not None,
+         OUTPUT_SPLIT_SIZE=output_split_size,
+         num_stages=2,
+-        num_warps=2,
++        num_warps=4 if is_xpu() else 2,
+     )
+     return out
+ 
