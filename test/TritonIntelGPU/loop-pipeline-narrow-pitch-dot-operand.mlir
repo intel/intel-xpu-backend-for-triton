@@ -1,8 +1,9 @@
 // RUN: triton-opt %s -split-input-file -tritonintelgpu-pipeline="num-stages=3" | FileCheck %s
 
 // COM: The loop pipeliner stages a `ttig.narrow_pitch_dot_operand` load (#9184) as
-// COM: it does a block IO load: the load is prefetched, and its pointer advances
-// COM: ahead of the gather. B's load below has a narrow constant pitch.
+// COM: it does a block IO load: it gets a `ttig.prefetch` (which lowers to
+// COM: nothing), and its pointer advances ahead of the gather. B's load below
+// COM: has a narrow constant pitch.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [1, 4], order = [1, 0]}>

@@ -304,3 +304,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return %v : tensor<32x16xf16, #blocked>
   }
 }
+
+// -----
+// COM: A 16-byte aligned pitch above the 24-bit maximum is not narrow: not marked.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.support_2d_block_io} {
+  // CHECK-LABEL: @pitch_above_max_operand_a
+  tt.func @pitch_above_max_operand_a(%base: !tt.ptr<f16> {tt.divisibility = 64 : i32}) -> tensor<32x16xf32, #blocked> {
+    %b = arith.constant dense<0.000000e+00> : tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %acc = arith.constant dense<0.000000e+00> : tensor<32x16xf32, #blocked>
+    %s = arith.constant 8388616 : i32
+    %rows = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %cols = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %stride = tt.splat %s : i32 -> tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %rowoff = arith.muli %rows, %stride : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %r = tt.expand_dims %rowoff {axis = 1 : i32} : tensor<32xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<32x1xi32, #blocked>
+    %c = tt.expand_dims %cols {axis = 0 : i32} : tensor<16xi32, #ttg.slice<{dim = 0, parent = #blocked}>> -> tensor<1x16xi32, #blocked>
+    %rb = tt.broadcast %r : tensor<32x1xi32, #blocked> -> tensor<32x16xi32, #blocked>
+    %cb = tt.broadcast %c : tensor<1x16xi32, #blocked> -> tensor<32x16xi32, #blocked>
+    %off = arith.addi %rb, %cb : tensor<32x16xi32, #blocked>
+    %p = tt.splat %base : !tt.ptr<f16> -> tensor<32x16x!tt.ptr<f16>, #blocked>
+    %ptr = tt.addptr %p, %off : tensor<32x16x!tt.ptr<f16>, #blocked>, tensor<32x16xi32, #blocked>
+    // CHECK-NOT: ttig.narrow_pitch_dot_operand
+    %v = tt.load %ptr : tensor<32x16x!tt.ptr<f16>, #blocked>
+    %a = ttg.convert_layout %v : tensor<32x16xf16, #blocked> -> tensor<32x16xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %d = tt.dot %a, %b, %acc : tensor<32x16xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<16x16xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<32x16xf32, #blocked>
+    // CHECK: tt.return
+    tt.return %d : tensor<32x16xf32, #blocked>
+  }
+}

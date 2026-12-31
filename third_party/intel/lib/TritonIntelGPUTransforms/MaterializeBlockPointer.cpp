@@ -621,7 +621,11 @@ private:
           LDBG("Unsupported constant pitch (" << pitchAlignment
                                               << "-byte alignment): stride "
                                               << otherDimStride);
-          if ((otherDimStride * elemSizeInBytes) % pitchAlignment != 0)
+          // Narrow: aligned and below the minimum. A pitch past the maximum,
+          // or an unaligned one, is not.
+          int64_t pitchBytes = otherDimStride * elemSizeInBytes;
+          if (pitchBytes >= ttgi::kMinBlockPitchBytes ||
+              pitchBytes % pitchAlignment != 0)
             return false;
           isNarrow = true;
         }
@@ -1170,30 +1174,9 @@ private:
           dyn_cast<ttg::DotOperandEncodingAttr>(tensorTy.getEncoding());
       return dotOperand && dotOperand.getOpIdx() == 0;
     };
-    if (llvm::any_of(op->getResultTypes(), isA))
-      return true;
-    SmallVector<Value> worklist(op->getResults());
-    SmallPtrSet<Operation *, 8> visited;
-    while (!worklist.empty()) {
-      Value value = worklist.pop_back_val();
-      for (OpOperand &use : value.getUses()) {
-        Operation *user = use.getOwner();
-        if (isa<tt::DotOp, tt::DotScaledOp>(user)) {
-          if (use.getOperandNumber() == 0)
-            return true;
-          continue;
-        }
-        if (llvm::any_of(user->getResultTypes(), isA))
-          return true;
-        if (!isa<ttg::ConvertLayoutOp, tt::FpToFpOp, ttg::Fp4ToFpOp,
-                 tt::TransOp>(user) &&
-            !user->hasTrait<OpTrait::Elementwise>())
-          continue;
-        if (visited.insert(user).second)
-          llvm::append_range(worklist, user->getResults());
-      }
-    }
-    return false;
+    return reachesDot(op, isA, /*matchUserResults=*/true, [](OpOperand &use) {
+      return use.getOperandNumber() == 0;
+    });
   }
 
   /// Whether a dot that \p op feeds (see feedsDotOperand) is lowered to
@@ -1209,31 +1192,11 @@ private:
         encoding = dotOperand.getParent();
       return isa_and_nonnull<ttgi::DpasEncodingAttr>(encoding);
     };
-    if (llvm::any_of(op->getResultTypes(), isDpas))
-      return true;
-    SmallVector<Value> worklist(op->getResults());
-    SmallPtrSet<Operation *, 8> visited;
-    while (!worklist.empty()) {
-      Value value = worklist.pop_back_val();
-      for (OpOperand &use : value.getUses()) {
-        Operation *user = use.getOwner();
-        if (isa<tt::DotOp, tt::DotScaledOp>(user)) {
-          if (use.getOperandNumber() < 2 &&
-              llvm::any_of(user->getResultTypes(), isDpas))
-            return true;
-          continue;
-        }
-        if (llvm::any_of(user->getResultTypes(), isDpas))
-          return true;
-        if (!isa<ttg::ConvertLayoutOp, tt::FpToFpOp, ttg::Fp4ToFpOp,
-                 tt::TransOp>(user) &&
-            !user->hasTrait<OpTrait::Elementwise>())
-          continue;
-        if (visited.insert(user).second)
-          llvm::append_range(worklist, user->getResults());
-      }
-    }
-    return false;
+    return reachesDot(
+        op, isDpas, /*matchUserResults=*/true, [isDpas](OpOperand &use) {
+          return use.getOperandNumber() < 2 &&
+                 llvm::any_of(use.getOwner()->getResultTypes(), isDpas);
+        });
   }
 
   /// Whether the result of \p op has a dot operand layout, or reaches an A or
@@ -1242,12 +1205,25 @@ private:
   /// operand load and the dot when it upcasts the operand), `tt.trans` and
   /// elementwise ops.
   static bool feedsDotOperand(Operation *op) {
-    // Already in a dot operand layout.
-    if (llvm::any_of(op->getResultTypes(), [](Type type) {
-          auto tensorTy = dyn_cast<RankedTensorType>(type);
-          return tensorTy &&
-                 isa<ttg::DotOperandEncodingAttr>(tensorTy.getEncoding());
-        }))
+    auto isDotOperandLayout = [](Type type) {
+      auto tensorTy = dyn_cast<RankedTensorType>(type);
+      return tensorTy &&
+             isa<ttg::DotOperandEncodingAttr>(tensorTy.getEncoding());
+    };
+    return reachesDot(
+        op, isDotOperandLayout, /*matchUserResults=*/false,
+        [](OpOperand &use) { return use.getOperandNumber() < 2; });
+  }
+
+  /// The walk of feedsDotOperand: whether a result type of \p op satisfies
+  /// \p isMatch, or its results reach, through the ops feedsDotOperand lists,
+  /// a use by a `tt.dot` or `tt.dot_scaled` that satisfies \p isDotUse, or,
+  /// with \p matchUserResults, an op with a result type that satisfies
+  /// \p isMatch.
+  static bool reachesDot(Operation *op, function_ref<bool(Type)> isMatch,
+                         bool matchUserResults,
+                         function_ref<bool(OpOperand &)> isDotUse) {
+    if (llvm::any_of(op->getResultTypes(), isMatch))
       return true;
     SmallVector<Value> worklist(op->getResults());
     SmallPtrSet<Operation *, 8> visited;
@@ -1256,10 +1232,12 @@ private:
       for (OpOperand &use : value.getUses()) {
         Operation *user = use.getOwner();
         if (isa<tt::DotOp, tt::DotScaledOp>(user)) {
-          if (use.getOperandNumber() < 2)
+          if (isDotUse(use))
             return true;
           continue;
         }
+        if (matchUserResults && llvm::any_of(user->getResultTypes(), isMatch))
+          return true;
         if (!isa<ttg::ConvertLayoutOp, tt::FpToFpOp, ttg::Fp4ToFpOp,
                  tt::TransOp>(user) &&
             !user->hasTrait<OpTrait::Elementwise>())

@@ -487,13 +487,12 @@ bool isExpensiveLoadOrStore(Operation *op) {
       !isMaskedLoadWithoutDotConsumer(op))
     return false;
 
-  // A dot operand gather whose pitch is too narrow for a 2D block load, in a
-  // kernel that can run with 512 GRFs (see MaterializeBlockPointer): with
-  // that many registers, the gather issued directly in the dot's encoding
-  // beats one copy passed through shared memory. With fewer it spills, and
-  // the load is not marked.
-  if (op->hasAttr(TritonIntelGPUDialect::getNarrowPitchDotOperandAttrName()) &&
-      !isMaskedLoadWithoutDotConsumer(op))
+  // A dot operand gather whose pitch is too narrow for a 2D block load, where
+  // MaterializeBlockPointer measured the gather issued directly in the dot's
+  // encoding to beat one copy passed through shared memory: operand A, and
+  // operand B of a dot without DPAS in a kernel that can run with 512 GRFs.
+  // Only a load that feeds a dot is marked.
+  if (op->hasAttr(TritonIntelGPUDialect::getNarrowPitchDotOperandAttrName()))
     return false;
 
   // Loads or stores that use more threads than elements can be presumed to have

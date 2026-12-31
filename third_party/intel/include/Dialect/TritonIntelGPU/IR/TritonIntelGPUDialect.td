@@ -131,7 +131,9 @@ def TritonIntelGPU_Dialect : Dialect {
     /// the dot's layout (operand A; operand B of a dot without DPAS in a
     /// kernel that can run with 512 GRFs): the load stays a gather, is no
     /// layout anchor for RemoveLayoutConversions, and the loop pipeliner
-    /// stages it as it does a block IO load (#9184).
+    /// stages it as it does a block IO load, so that its pointer advances
+    /// ahead of the gather; the `ttig.prefetch` this creates lowers to
+    /// nothing (#9184).
     static constexpr llvm::StringRef getNarrowPitchDotOperandAttrName() {
       return "ttig.narrow_pitch_dot_operand";
     }

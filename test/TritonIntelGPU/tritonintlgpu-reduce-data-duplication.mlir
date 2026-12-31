@@ -286,8 +286,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-// COM: Not in a kernel that can run with 512 GRFs: the B tile of a BN = 2 FMA
-// COM: dot keeps the source's order there.
+// COM: In a kernel that can run with 512 GRFs the rule is off: the B tile of a
+// COM: BN = 2 FMA dot keeps the source's order.
 #blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 // CHECK-DAG:   #[[$ORDER10:.+]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>

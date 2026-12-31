@@ -243,8 +243,9 @@ public:
       // Each thread holds the whole K extent of its rows of A and columns of B
       // in an FMA dot, so a B tile stored N-contiguous as loaded can be read
       // one element at a time: the B tile of a BN = 2 dot is read down K one
-      // element per load (#9395). Store a B tile K-contiguous instead when
-      // that takes at least 3x fewer shared memory accesses, counting an
+      // element per load (#9395). Store a B tile in the other order
+      // (K-contiguous for a tile loaded N-contiguous) when that takes at
+      // least 3x fewer shared memory accesses, counting an
       // access per bank conflict with 16 banks: on BMG, the kernels this
       // changed ran 3.8-7.1x faster. Counting instructions instead also took
       // tiles whose K-contiguous stores put the lanes of a warp, K elements
