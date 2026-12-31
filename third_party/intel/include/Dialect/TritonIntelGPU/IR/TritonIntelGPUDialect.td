@@ -35,6 +35,10 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.support_16bit_atomics";
     }
 
+    static constexpr llvm::StringRef getSupportNativeAtomicLoadAttrName() {
+      return "ttig.support_native_atomic_load";
+    }
+
     /// Get the name of the attribute used to indicate whether the sigmoid
     /// operation is available.
     static constexpr llvm::StringRef getSupportSigmoidAttrName() {
