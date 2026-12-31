@@ -2991,8 +2991,7 @@ struct DescriptorGatherConversionBase : public BlockIOConversionBase {
       Type valueElemTy, unsigned descriptorAlignment, unsigned bytesPerPtr) {
     MLIRContext *ctx = op->getContext();
     ModuleOp mod = op->getParentOfType<ModuleOp>();
-    // LTS does not implement the GenISA subgroup bitcast shuffle.
-    if (mod->hasAttr(TritonIntelGPUDialect::getIsLTSAttrName()))
+    if (!supportsSubGroupBitcastShuffle(mod))
       return failure();
     StringAttr kRegister = S("register");
     StringAttr kLane = S("lane");

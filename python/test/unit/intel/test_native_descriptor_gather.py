@@ -353,6 +353,12 @@ module attributes {ATTRS} {
 """
 
 
+def _supports_bitcast_shuffle(warp_size):
+    """Whether IGC compiles the bitcast shuffle correctly at `warp_size`: always below SIMD32, else only with 64-byte GRF
+    registers (#9233). Without it the gather loads per lane."""
+    return warp_size < 32 or xpu_properties()["grf_register_size"] == 64
+
+
 @pytest.mark.parametrize("warp_size, y", [(16, 0), (16, 2), (32, 0), (32, 4)])
 def test_gather_dpas_address_width(y, warp_size, device, tmp_path):
     props = xpu_properties()
@@ -375,8 +381,10 @@ def test_gather_dpas_address_width(y, warp_size, device, tmp_path):
     k = triton.compile(str(path), options={"warp_size": warp_size, "num_warps": 4})
     assert k.metadata.threads_per_warp == warp_size
     llir = k.asm["llir"]
-    assert "SubgroupBitcastShuffleINTEL" in llir or "GenISA.SubgroupBitcastShuffle" in llir
-    assert (4 if y == 2 else 8) in _load_widths(llir, masked_only=True)
+    shuffled = "SubgroupBitcastShuffleINTEL" in llir or "GenISA.SubgroupBitcastShuffle" in llir
+    assert shuffled == _supports_bitcast_shuffle(warp_size)
+    if shuffled:
+        assert (4 if y == 2 else 8) in _load_widths(llir, masked_only=True)
     torch.manual_seed(0)
     src = torch.randn(256, 16, device=device, dtype=torch.float16)
     idx = torch.randperm(256, device=device)[:16].to(torch.int32)
@@ -409,8 +417,10 @@ def test_gather_blocked_address_reordering(warp_size, y, device, tmp_path):
     path.write_text(ttgir)
     k = triton.compile(str(path), options={"warp_size": warp_size, "num_warps": 4})
     assert k.metadata.threads_per_warp == warp_size
-    assert "SubgroupBitcastShuffle" in k.asm["llir"]
-    assert 8 in _load_widths(k.asm["llir"], masked_only=True)
+    shuffled = "SubgroupBitcastShuffle" in k.asm["llir"]
+    assert shuffled == _supports_bitcast_shuffle(warp_size)
+    if shuffled:
+        assert 8 in _load_widths(k.asm["llir"], masked_only=True)
     torch.manual_seed(0)
     src = torch.randn(256, 64, device=device, dtype=torch.float16)
     idx = torch.randperm(256, device=device)[:64].to(torch.int32)
