@@ -2,6 +2,7 @@ import ast
 import atexit
 import hashlib
 import importlib
+import inspect
 import io
 import json
 import linecache
@@ -221,10 +222,33 @@ def _jit_dumps(obj):
             cloudpickle.unregister_pickle_by_value(module)
 
 
+def _plain_launch_value(value):
+    """An integer argument as it is, a tuple or list as a tuple of such values, anything else (a tensor) as None."""
+    if type(value) is int:
+        return value
+    if isinstance(value, (tuple, list)):
+        return tuple(_plain_launch_value(item) for item in value)
+    return None
+
+
+def _plain_launch_values(function, args, kwargs):
+    """The integer arguments of a launch `function[grid](*args, **kwargs)` by parameter name, defaults included:
+    what a backend needs to compile the variant its launcher would pick for this launch."""
+    values = {
+        name: parameter.default
+        for name, parameter in function.signature.parameters.items()
+        if parameter.default is not inspect.Parameter.empty
+    }
+    values.update(zip(function.arg_names, args))
+    values.update((name, value) for name, value in kwargs.items() if name in function.signature.parameters)
+    plain = {name: _plain_launch_value(value) for name, value in values.items()}
+    return {name: value for name, value in plain.items() if value is not None}
+
+
 def _preload_with_compile_context(function, name, key, serialized_target, serialized_options, signature, constants,
-                                  attrs):
+                                  attrs, launch_values=None):
     from triton.backends.compiler import GPUTarget
-    from triton.compiler import ASTSource, compile
+    from triton.compiler import ASTSource, compile, make_backend
 
     if name != function._fn_name:
         raise RuntimeError(f"Specialization data is for {name} but trying to preload for {function._fn_name}")
@@ -235,7 +259,12 @@ def _preload_with_compile_context(function, name, key, serialized_target, serial
         source = GluonASTSource(function, signature, constants, attrs)
     else:
         source = ASTSource(function, signature, constants, attrs)
-    return compile(source, target=target, options=serialized_options)
+    kernel = compile(source, target=target, options=serialized_options)
+    # What the backend's launcher would compile at the launch itself (a variant picked from the argument values).
+    warmup_launch_variants = getattr(make_backend(target), "warmup_launch_variants", None)
+    if launch_values is not None and warmup_launch_variants is not None:
+        warmup_launch_variants(kernel.src, kernel.metadata, tuple(launch_values.get(name) for name in signature))
+    return kernel
 
 
 def _warmup_kernel(kernel, args, grid, kwargs):
@@ -563,6 +592,8 @@ class ProcessPoolWarmupDispatcher:
                 compile["signature"],
                 compile["constants"] or {},
                 compile.get("configs", [{}])[0],
+                # Only a kernel that asks for a launch-time variant is captured once per set of integer arguments.
+                _plain_launch_values(fn.jit_function, args, kwargs) if options.get("pitch_variant") else None,
             ))
             return True
 
@@ -585,13 +616,14 @@ class ProcessPoolWarmupDispatcher:
             jit.serialize_specialization_data = previous_serializer
             triton.knobs.runtime.jit_cache_hook = previous_hook
         result = []
-        for function, name, key, target, options, signature, constants, attrs in captures:
+        for function, name, key, target, options, signature, constants, attrs, launch_values in captures:
             # Triton's in-memory cache uses this exact key, which already
             # includes the specialization and compile options. Deduplicate
             # before cloudpickling the function and compile context.
             function_identity = id(function)
             self._serialized_functions[function_identity] = function
-            serialized_key = (instrumentation_mode, tuple(sorted(environment.items())), function_identity, key)
+            serialized_key = (instrumentation_mode, tuple(sorted(environment.items())), function_identity, key,
+                              tuple(sorted(launch_values.items())) if launch_values else None)
             if serialized_key in self._serialized_keys:
                 continue
             self._serialized_keys.add(serialized_key)
@@ -613,7 +645,8 @@ class ProcessPoolWarmupDispatcher:
                     raise _UnsupportedPreloadError(
                         f"Unable to serialize JITFunction {function}: {type(error).__name__}: {error}") from error
             try:
-                compile_context_bytes = _jit_dumps((name, key, target, options, signature, constants, attrs))
+                compile_context_bytes = _jit_dumps(
+                    (name, key, target, options, signature, constants, attrs, launch_values))
             except Exception as error:
                 self._serialized_keys.remove(serialized_key)
                 raise _UnsupportedPreloadError(

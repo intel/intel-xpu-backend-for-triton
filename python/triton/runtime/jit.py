@@ -784,7 +784,14 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 raise RuntimeError(
                     f"Global variable {name} has changed since we compiled this kernel, from {val} to {newVal}")
 
-        if not warmup:
+        if warmup:
+            # A backend whose launcher compiles more at the first launch (a variant picked from the argument
+            # values) compiles it now.
+            # Not for an asynchronous compile: the kernel is not there yet.
+            warmup_launch_variants = getattr(backend, "warmup_launch_variants", None)
+            if warmup_launch_variants is not None and _async_compile.active_mode.get() is None:
+                warmup_launch_variants(kernel.src, kernel.metadata, tuple(bound_args.values()))
+        else:
             # canonicalize grid
             if callable(grid):
                 grid = grid(bound_args)
