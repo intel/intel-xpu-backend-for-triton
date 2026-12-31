@@ -576,7 +576,7 @@ def test_linker_rejects_invalid_algo_id():
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         c_path = os.path.join(tmp_dir, "test_linker_algo_id_bounds.c")
-        exe_path = os.path.join(tmp_dir, "test_linker_algo_id_bounds")
+        exe_path = os.path.join(tmp_dir, "test_linker_algo_id_bounds" + (".exe" if os.name == "nt" else ""))
         with open(c_path, "w") as fp:
             fp.write(f"""
 #include <stdio.h>
@@ -617,7 +617,15 @@ int main(void) {{
 }}
 """)
 
-        subprocess.run(["gcc", "-std=c99", "-DNDEBUG", c_path, "-o", exe_path], check=True)
+        if os.name != "nt":
+            command = ["gcc", "-std=c99", "-DNDEBUG", c_path, "-o", exe_path]
+        else:
+            cc = select_compiler()
+            if "cl.EXE" in cc or "clang-cl" in cc:
+                command = [cc, "/nologo", "/DNDEBUG", c_path, f"/Fe{exe_path}"]
+            else:
+                command = [cc, "-x", "c", "-std=c99", "-DNDEBUG", c_path, "-o", exe_path]
+        subprocess.run(command, check=True, cwd=tmp_dir)
         subprocess.run([exe_path], check=True)
 
 
@@ -960,7 +968,7 @@ int main(void) {{
 def test_compile_link_scalar_float(fresh_knobs, dtype, alpha):
     """Check that AOT scalar argument storage matches the kernel ABI."""
     block = 16
-    exe = "test_scalar_float"
+    exe = "test_scalar_float.exe" if os.name == "nt" else "test_scalar_float"
     fresh_knobs.intel.gen_native_code = False
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -977,9 +985,9 @@ def test_compile_link_scalar_float(fresh_knobs, dtype, alpha):
             kernel_path=kernel_path,
         )
         link_aot_kernels(tmp_dir)
-        gen_kernel_library(tmp_dir, "libkernel.so")
+        gen_kernel_library(tmp_dir, "libkernel.so" if os.name != "nt" else "kernel.dll")
         gen_scalar_float_test_bin(tmp_dir, block, alpha, exe=exe)
 
         env = os.environ.copy()
         env["LD_LIBRARY_PATH"] = tmp_dir + ":" + env.get("LD_LIBRARY_PATH", "")
-        subprocess.run([f"./{exe}"], env=env, check=True, cwd=tmp_dir)
+        subprocess.run([os.path.join(tmp_dir, exe)], env=env, check=True, cwd=tmp_dir)
