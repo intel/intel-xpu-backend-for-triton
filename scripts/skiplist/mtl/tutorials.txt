@@ -1,7 +1,16 @@
-python/test/tutorials/test_tutorials.py::test_02_fused_softmax
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9392
+# test_03_matrix_multiplication, test_06_fused_attention: do_bench hangs in torch.xpu.synchronize with the GPU idle at
+# the larger sizes (FMA path, no DPAS), so the benchmark runs past the 4 h test timeout; 03's correctness check passes
 python/test/tutorials/test_tutorials.py::test_03_matrix_multiplication
-python/test/tutorials/test_tutorials.py::test_03a_matrix_multiplication_tensor_descriptor
 python/test/tutorials/test_tutorials.py::test_06_fused_attention[default]
 python/test/tutorials/test_tutorials.py::test_06_fused_attention[fp8_only]
 python/test/tutorials/test_tutorials.py::test_06_fused_attention[skip_fp8]
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9381
+# test_03a_matrix_multiplication_tensor_descriptor: the bf16 cases keep bf16 data, and the process exits because IGC
+# disables SPV_KHR_bfloat16 on MTL
+python/test/tutorials/test_tutorials.py::test_03a_matrix_multiplication_tensor_descriptor
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9326
+# test_08_grouped_gemm: stalls in benchmark_batches (in do_bench synchronize) until the 4 h test timeout
 python/test/tutorials/test_tutorials.py::test_08_grouped_gemm

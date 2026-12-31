@@ -18,3 +18,7 @@ python/test/unit/language/test_conversions.py::test_typeconvert_upcast_fnuz_nan
 python/test/unit/language/test_conversions.py::test_typeconvert_e5m2_bf16_all_encodings
 # tests NVIDIA saturating FP8 conversion
 python/test/unit/language/test_conversions.py::test_typeconvert_fp8_rounding_edges
+
+# Platform limit on MTL: shared memory over the hardware limit
+python/test/unit/language/test_core.py::test_dot[r"1-64-128-128-[24]-.*-float32-float32-1-None"]@regexp
+python/test/unit/language/test_core.py::test_dot_max_num_imprecise_acc[r".*-128-128-256-256"]@regexp
