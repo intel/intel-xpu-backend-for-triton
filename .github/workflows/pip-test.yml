@@ -37,6 +37,8 @@ jobs:
       - gpu
       - rolling
       - runner-0.0.22
+      # Stop-gap: PVC only. The suite runs without the xe2 skip list, which can hang Xe2 hosts (#9429).
+      - max1100
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
