@@ -581,9 +581,14 @@ private:
     // On success, `runtimeStride` is set to the stride whose pitch is only
     // checked when the kernel runs (see versionOnRuntimePitch).
     unsigned pitchAlignment = ttgi::get2DBlockIOPitchAlignment(op);
+    // `narrowPitch` is set, and false returned, when only a constant pitch
+    // below the lowerings' minimum keeps the load from block IO.
     auto isMajor = [rank, &strideInfo, isDotOperand, ptr, pitchAlignment](
                        RankedTensorType tensorTy, unsigned fastChangeDim,
-                       const tt::AxisInfo &axisInfo, Value &runtimeStride) {
+                       const tt::AxisInfo &axisInfo, Value &runtimeStride,
+                       bool &narrowPitch) {
+      narrowPitch = false;
+      bool isNarrow = false;
       assert((fastChangeDim == rank - 1 || fastChangeDim == rank - 2) &&
              "fastChangeDim is expected to be rank - 1 or rank - 2");
       const unsigned otherDim =
@@ -596,8 +601,10 @@ private:
         return false;
       }
 
-      // A constant stride must give a pitch with the target's alignment. A
-      // runtime one
+      // A constant stride must give a pitch the 2D block lowerings take
+      // (ttgi::isBlockPitchSupported), or the load stays a gather while its
+      // stamp still steers the layout passes (#9184). A zero stride is a
+      // broadcast: the lowerings use a dummy pitch for it. A runtime one
       // (-1) is taken for a dot operand only, and its pitch is checked when
       // the kernel runs.
       int64_t otherDimStride =
@@ -607,10 +614,20 @@ private:
       unsigned elemSizeInBytes = getIntOrFloatOrPtrBitWidth(elemTy) / 8;
       Value checkedStride;
       if (otherDimStride >= 0) {
-        if ((otherDimStride * elemSizeInBytes) % pitchAlignment != 0) {
-          LDBG("Stride fails " << pitchAlignment
-                               << "-byte pitch alignment: " << otherDimStride);
-          return false;
+        if (otherDimStride > 0 &&
+            !ttgi::isBlockPitchSupported(otherDimStride * elemSizeInBytes,
+                                         /*hasRuntimeStride=*/false, 0,
+                                         pitchAlignment)) {
+          LDBG("Unsupported constant pitch (" << pitchAlignment
+                                              << "-byte alignment): stride "
+                                              << otherDimStride);
+          // Narrow: aligned and below the minimum. A pitch past the maximum,
+          // or an unaligned one, is not.
+          int64_t pitchBytes = otherDimStride * elemSizeInBytes;
+          if (pitchBytes >= ttgi::kMinBlockPitchBytes ||
+              pitchBytes % pitchAlignment != 0)
+            return false;
+          isNarrow = true;
         }
       } else if (!isDotOperand) {
         LDBG("Runtime stride for a load that feeds no dot: no block IO");
@@ -643,6 +660,10 @@ private:
         return false;
       }
 
+      if (isNarrow) {
+        narrowPitch = true;
+        return false;
+      }
       runtimeStride = checkedStride;
       return true;
     };
@@ -650,15 +671,40 @@ private:
     // Needed before the mask gate: maskPermitsBlockTile's row-limit bypass
     // checks the mask is bounded along the complementary (pitch) dim.
     Value rowMajorStride, colMajorStride;
+    bool narrowRowPitch, narrowColPitch;
     const bool isRowMajor = isMajor(tensorTy, rank - 1 /*fastChangeDim*/,
-                                    *axisInfo, rowMajorStride);
+                                    *axisInfo, rowMajorStride, narrowRowPitch);
     const bool isColMajor = isMajor(tensorTy, rank - 2 /*fastChangeDim*/,
-                                    *axisInfo, colMajorStride);
+                                    *axisInfo, colMajorStride, narrowColPitch);
     std::optional<unsigned> contiguousDim;
     if (isRowMajor)
       contiguousDim = rank - 1;
     if (isColMajor)
       contiguousDim = rank - 2;
+
+    // A dot operand load that only its narrow constant pitch keeps from block
+    // IO stays a gather. Where the gather is fastest issued directly in the
+    // dot's encoding, the load is marked as no layout anchor, and the
+    // pipeliner stages it; elsewhere it stays an anchor and is staged through
+    // shared memory (#9184):
+    // - Operand A, on every target: as an anchor, A tiles of dots without
+    //   DPAS ran 0.70-0.82x (f16) and 0.91-0.94x (bf16) on BMG, and bf16 A
+    //   tiles of DPAS dots 0.96x on CRI.
+    // - Operand B of a dot without DPAS in a kernel that can run with 512
+    //   GRFs: as an anchor these ran 0.78-0.90x on CRI. With fewer GRFs the
+    //   direct gather is slower (up to 1.8x on BMG), and a DPAS operand B is
+    //   faster through shared memory on both (1.6-3.3x).
+    if constexpr (std::is_same_v<OpType, tt::LoadOp>)
+      if (!contiguousDim && (narrowRowPitch || narrowColPitch) &&
+          isDotOperand && narrowPitchMarkerApplies(op) &&
+          maskPermitsBlockTile(op, axisInfoAnalysis, strideInfo, rank,
+                               narrowColPitch ? rank - 2 : rank - 1)) {
+        LDBG("Narrow pitch dot operand, no layout anchor: " << *op);
+        op->setAttr(
+            ttgi::TritonIntelGPUDialect::getNarrowPitchDotOperandAttrName(),
+            UnitAttr::get(context));
+        return;
+      }
 
     if (!maskPermitsBlockTile(op, axisInfoAnalysis, strideInfo, rank,
                               contiguousDim))
@@ -1105,18 +1151,79 @@ private:
     return buildLoop(builder, 0, allValid);
   }
 
+  /// Whether a dot operand load \p op that only its narrow constant pitch
+  /// keeps from block IO is marked as no layout anchor (#9184).
+  static bool narrowPitchMarkerApplies(Operation *op) {
+    // Operand A: on every target, for a dot with or without DPAS.
+    if (feedsDotOperandA(op))
+      return true;
+    // Operand B: only for a dot without DPAS in a kernel that can run with
+    // 512 GRFs.
+    return ttgi::canRunWith512GRFs(op) && !feedsDpasDot(op);
+  }
+
+  /// Whether the result of \p op has the layout of operand A of a dot, or
+  /// reaches operand A of a `tt.dot` or `tt.dot_scaled` as in
+  /// feedsDotOperand.
+  static bool feedsDotOperandA(Operation *op) {
+    auto isA = [](Type type) {
+      auto tensorTy = dyn_cast<RankedTensorType>(type);
+      if (!tensorTy)
+        return false;
+      auto dotOperand =
+          dyn_cast<ttg::DotOperandEncodingAttr>(tensorTy.getEncoding());
+      return dotOperand && dotOperand.getOpIdx() == 0;
+    };
+    return reachesDot(op, isA, /*matchUserResults=*/true, [](OpOperand &use) {
+      return use.getOperandNumber() == 0;
+    });
+  }
+
+  /// Whether a dot that \p op feeds (see feedsDotOperand) is lowered to
+  /// DPAS.
+  static bool feedsDpasDot(Operation *op) {
+    auto isDpas = [](Type type) {
+      auto tensorTy = dyn_cast<RankedTensorType>(type);
+      if (!tensorTy)
+        return false;
+      Attribute encoding = tensorTy.getEncoding();
+      if (auto dotOperand =
+              dyn_cast_or_null<ttg::DotOperandEncodingAttr>(encoding))
+        encoding = dotOperand.getParent();
+      return isa_and_nonnull<ttgi::DpasEncodingAttr>(encoding);
+    };
+    return reachesDot(
+        op, isDpas, /*matchUserResults=*/true, [isDpas](OpOperand &use) {
+          return use.getOperandNumber() < 2 &&
+                 llvm::any_of(use.getOwner()->getResultTypes(), isDpas);
+        });
+  }
+
   /// Whether the result of \p op has a dot operand layout, or reaches an A or
   /// B operand of a `tt.dot` or `tt.dot_scaled` through layout converts,
   /// `tt.fp_to_fp`, `ttg.fp4_to_fp` (AccelerateMatmul puts one between an fp4
   /// operand load and the dot when it upcasts the operand), `tt.trans` and
   /// elementwise ops.
   static bool feedsDotOperand(Operation *op) {
-    // Already in a dot operand layout.
-    if (llvm::any_of(op->getResultTypes(), [](Type type) {
-          auto tensorTy = dyn_cast<RankedTensorType>(type);
-          return tensorTy &&
-                 isa<ttg::DotOperandEncodingAttr>(tensorTy.getEncoding());
-        }))
+    auto isDotOperandLayout = [](Type type) {
+      auto tensorTy = dyn_cast<RankedTensorType>(type);
+      return tensorTy &&
+             isa<ttg::DotOperandEncodingAttr>(tensorTy.getEncoding());
+    };
+    return reachesDot(
+        op, isDotOperandLayout, /*matchUserResults=*/false,
+        [](OpOperand &use) { return use.getOperandNumber() < 2; });
+  }
+
+  /// The walk of feedsDotOperand: whether a result type of \p op satisfies
+  /// \p isMatch, or its results reach, through the ops feedsDotOperand lists,
+  /// a use by a `tt.dot` or `tt.dot_scaled` that satisfies \p isDotUse, or,
+  /// with \p matchUserResults, an op with a result type that satisfies
+  /// \p isMatch.
+  static bool reachesDot(Operation *op, function_ref<bool(Type)> isMatch,
+                         bool matchUserResults,
+                         function_ref<bool(OpOperand &)> isDotUse) {
+    if (llvm::any_of(op->getResultTypes(), isMatch))
       return true;
     SmallVector<Value> worklist(op->getResults());
     SmallPtrSet<Operation *, 8> visited;
@@ -1125,10 +1232,12 @@ private:
       for (OpOperand &use : value.getUses()) {
         Operation *user = use.getOwner();
         if (isa<tt::DotOp, tt::DotScaledOp>(user)) {
-          if (use.getOperandNumber() < 2)
+          if (isDotUse(use))
             return true;
           continue;
         }
+        if (matchUserResults && llvm::any_of(user->getResultTypes(), isMatch))
+          return true;
         if (!isa<ttg::ConvertLayoutOp, tt::FpToFpOp, ttg::Fp4ToFpOp,
                  tt::TransOp>(user) &&
             !user->hasTrait<OpTrait::Elementwise>())

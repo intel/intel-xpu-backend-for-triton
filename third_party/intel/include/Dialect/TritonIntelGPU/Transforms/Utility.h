@@ -63,6 +63,11 @@ getScatterBlockWriteRuns(RankedTensorType srcTy);
 // Retuns true if the operation is an expensive load or store operation.
 bool isExpensiveLoadOrStore(Operation *op);
 
+// Whether the kernel of `op` can end up with 512 GRFs per thread: the target
+// has that mode, and the kernel no more than 32 warps (a larger mode cannot
+// launch more).
+bool canRunWith512GRFs(Operation *op);
+
 // The target-neutral cache hints carried by a Triton memory operation.
 struct CachePolicy {
   CacheModifier cacheModifier = CacheModifier::NONE;

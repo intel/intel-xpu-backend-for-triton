@@ -160,6 +160,64 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
+// COM: The B tile of an FMA dot is stored K-contiguous when that takes at least
+// COM: 3x fewer shared memory accesses (#9395): the B tile of a BN = 2 dot, read
+// COM: down K one element at a time in the source's order. The B tile of a
+// COM: BN = 8 dot, already read as vectors, keeps the source's order, and so
+// COM: does an A tile.
+#blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked3 = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [8, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked4 = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [8, 2], warpsPerCTA = [1, 4], order = [0, 1]}>
+// CHECK-DAG:   #[[$ORDER01:.+]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
+// CHECK-DAG:   #[[$ORDER10:.+]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
+  // CHECK-LABEL: fma_operand_b_scalar_reads
+  // CHECK:       %[[ALLOC:.*]] = ttg.local_alloc %{{.*}} : {{.*}} -> !ttg.memdesc<64x2xf16, #[[$ORDER01]], #smem>
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
+  tt.func public @fma_operand_b_scalar_reads(%b: tensor<64x2xf16, #blocked>) -> tensor<64x2xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> {
+    %b_cvt = ttg.convert_layout %b : tensor<64x2xf16, #blocked> -> tensor<64x2xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>
+    tt.return %b_cvt : tensor<64x2xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>
+  }
+
+  // CHECK-LABEL: fma_operand_b_vector_reads
+  // CHECK:       %[[ALLOC:.*]] = ttg.local_alloc %{{.*}} : {{.*}} -> !ttg.memdesc<32x8xf16, #[[$ORDER10]], #smem>
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
+  tt.func public @fma_operand_b_vector_reads(%b: tensor<32x8xf16, #blocked2>) -> tensor<32x8xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked3}>> {
+    %b_cvt = ttg.convert_layout %b : tensor<32x8xf16, #blocked2> -> tensor<32x8xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked3}>>
+    tt.return %b_cvt : tensor<32x8xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked3}>>
+  }
+
+  // CHECK-LABEL: fma_operand_a_scalar_reads
+  // CHECK:       %[[ALLOC:.*]] = ttg.local_alloc %{{.*}} : {{.*}} -> !ttg.memdesc<32x64xf32, #[[$ORDER01]], #smem>
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
+  tt.func public @fma_operand_a_scalar_reads(%a: tensor<32x64xf32, #blocked4>) -> tensor<32x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>> {
+    %a_cvt = ttg.convert_layout %a : tensor<32x64xf32, #blocked4> -> tensor<32x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>>
+    tt.return %a_cvt : tensor<32x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked1}>>
+  }
+}
+
+// -----
+
+// COM: A B tile read one element at a time keeps the source's order when
+// COM: storing it K-contiguous puts the lanes of a warp, 64 elements apart, on
+// COM: one bank: that would take fewer instructions, but more accesses.
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
+// CHECK: #[[$ORDER10:.+]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
+  // CHECK-LABEL: fma_operand_b_bank_conflicts
+  // CHECK:       %[[ALLOC:.*]] = ttg.local_alloc %{{.*}} : {{.*}} -> !ttg.memdesc<64x64xf32, #[[$ORDER10]], #smem>
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
+  tt.func public @fma_operand_b_bank_conflicts(%b: tensor<64x64xf32, #blocked>) -> tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> {
+    %b_cvt = ttg.convert_layout %b : tensor<64x64xf32, #blocked> -> tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>
+    tt.return %b_cvt : tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>
+  }
+}
+
+// -----
+
 // COM: A tile of pointers is staged like a tile of values: the layout choice
 // COM: takes the pointer bitwidth.
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 16], warpsPerCTA = [2, 2], order = [1, 0]}>
@@ -223,5 +281,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   tt.func public @above_cutoff_source(%a: tensor<8x128xbf16, #blocked>) -> tensor<8x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> {
     %c = ttg.convert_layout %a : tensor<8x128xbf16, #blocked> -> tensor<8x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
     tt.return %c : tensor<8x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
+  }
+}
+
+// -----
+
+// COM: In a kernel that can run with 512 GRFs the rule is off: the B tile of a
+// COM: BN = 2 FMA dot keeps the source's order.
+#blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+// CHECK-DAG:   #[[$ORDER10:.+]] = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32, ttig.max_grf_mode = "512", ttig.min_sg_size = 16 : i32, ttig.support_subgroup_matrix_multiply_accumulate, ttig.support_2d_block_io} {
+  // CHECK-LABEL: fma_operand_b_scalar_reads_512_grfs
+  // CHECK:       %[[ALLOC:.*]] = ttg.local_alloc %{{.*}} : {{.*}} -> !ttg.memdesc<64x2xf16, #[[$ORDER10]], #smem>
+  // CHECK-NEXT:  ttg.local_load %[[ALLOC]] :
+  tt.func public @fma_operand_b_scalar_reads_512_grfs(%b: tensor<64x2xf16, #blocked>) -> tensor<64x2xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>> {
+    %b_cvt = ttg.convert_layout %b : tensor<64x2xf16, #blocked> -> tensor<64x2xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>
+    tt.return %b_cvt : tensor<64x2xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked1}>>
   }
 }

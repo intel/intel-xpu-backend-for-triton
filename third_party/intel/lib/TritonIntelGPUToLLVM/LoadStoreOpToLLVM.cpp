@@ -1809,6 +1809,15 @@ struct PrefetchOpConversion
   LogicalResult
   matchAndRewrite(triton::gpu::intel::PrefetchOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const final {
+    // The loop pipeliner stages a narrow pitch dot operand load as it does a
+    // block IO load, for the schedule this gives the pointer: the pitch is
+    // too narrow for a 2D block prefetch, so there is nothing to emit.
+    if (op->hasAttr(
+            TritonIntelGPUDialect::getNarrowPitchDotOperandAttrName())) {
+      rewriter.eraseOp(op);
+      return success();
+    }
+
     LogicalResult res = rewriteRegularPointerPrefetch(op, adaptor, rewriter);
     if (succeeded(res))
       return success();

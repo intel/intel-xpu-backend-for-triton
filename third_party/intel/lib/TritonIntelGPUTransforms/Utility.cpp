@@ -450,6 +450,13 @@ static bool feedsDpasValue(tt::LoadOp loadOp) {
   return false;
 }
 
+bool canRunWith512GRFs(Operation *op) {
+  auto maxGRFMode = op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>(
+      TritonIntelGPUDialect::getMaxGRFModeAttrName());
+  return maxGRFMode && maxGRFMode.getValue() == "512" &&
+         ttg::lookupNumWarps(op) <= 32;
+}
+
 bool isExpensiveLoadOrStore(Operation *op) {
   assert(
       (isa<tt::LoadOp, tt::StoreOp, tt::DescriptorLoadOp, tt::DescriptorStoreOp,
@@ -478,6 +485,14 @@ bool isExpensiveLoadOrStore(Operation *op) {
       !op->getAttr(TritonIntelGPUDialect::getBlockIOStrideAttrName()) &&
       !op->hasAttr(TritonIntelGPUDialect::getBlockIOAnchorAttrName()) &&
       !isMaskedLoadWithoutDotConsumer(op))
+    return false;
+
+  // A dot operand gather whose pitch is too narrow for a 2D block load, where
+  // MaterializeBlockPointer measured the gather issued directly in the dot's
+  // encoding to beat one copy passed through shared memory: operand A, and
+  // operand B of a dot without DPAS in a kernel that can run with 512 GRFs.
+  // Only a load that feeds a dot is marked.
+  if (op->hasAttr(TritonIntelGPUDialect::getNarrowPitchDotOperandAttrName()))
     return false;
 
   // Loads or stores that use more threads than elements can be presumed to have

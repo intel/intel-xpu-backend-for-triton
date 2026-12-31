@@ -125,6 +125,19 @@ def TritonIntelGPU_Dialect : Dialect {
       return "ttig.block_io_anchor";
     }
 
+    /// Get the name of the attribute of a dot operand load whose rows are
+    /// contiguous but whose constant pitch is below what a 2D block load
+    /// takes, where MaterializeBlockPointer found the gather fastest issued in
+    /// the dot's layout (operand A; operand B of a dot without DPAS in a
+    /// kernel that can run with 512 GRFs): the load stays a gather, is no
+    /// layout anchor for RemoveLayoutConversions, and the loop pipeliner
+    /// stages it as it does a block IO load, so that its pointer advances
+    /// ahead of the gather; the `ttig.prefetch` this creates lowers to
+    /// nothing (#9184).
+    static constexpr llvm::StringRef getNarrowPitchDotOperandAttrName() {
+      return "ttig.narrow_pitch_dot_operand";
+    }
+
     /// Get the name of the attribute holding the dim whose runtime stride is
     /// the pitch of a `ttig.block_io` load that LowerTo2DBlockLoad need not
     /// check: MaterializeBlockPointer checked it before the loop nest the load
