@@ -280,8 +280,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 // -----
 
-// COM: The scales of a tt.dot_scaled are loaded in the K loop: both loads are relabeled into the
-// COM: scale layouts of the block scaled DPAS and no convert is left in the loop (#8931).
+// COM: The scales of a tt.dot_scaled are loaded in the K loop (#8931). In the scale layouts the A
+// COM: load would read each scale 8 times and the B load 4 times: both loads are relabeled (231680
+// COM: and 99584 against 621632 for 16 runs of the convert) and no convert is left in the loop.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [16, 1], order = [1, 0]}>
 #linear = #ttg.linear<{register = [[8, 0], [16, 0], [0, 1]], lane = [[1, 0], [2, 0], [4, 0], [0, 0]], warp = [[0, 0], [0, 0], [32, 0], [64, 0]], block = []}>
@@ -493,11 +494,9 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32
 // -----
 
 // COM: As @dot_scaled_scale_computed_from_load_before_loop, with the 128 times replicated scale
-// COM: layout of @dot_scaled_scale_replicated_128_times_keeps_convert. The replicated reads are
-// COM: charged to loads only: the `arith.addi` in the loop is priced by the per-thread work it adds
-// COM: (256 * 127 = 32512 against 98304 for the convert), so the convert still leaves the loop.
-// COM: Charging the `arith.addi` as a replicated load (8 * 1024 * 127 = 1040384, with the 32-bit floor)
-// COM: would keep it there.
+// COM: layout of @dot_scaled_scale_replicated_128_times_keeps_convert. The `arith.addi` in the
+// COM: loop is priced by the per-thread work it adds, 1024 * 127 per run at 32 bits per element
+// COM: (2080768 over 16 runs, against 621632 for the convert), so the convert stays in the loop.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 2], warpsPerCTA = [16, 1], order = [1, 0]}>
 #linear = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [0, 1]], lane = [[64, 0], [0, 0], [0, 0], [0, 0]], warp = [[0, 0], [0, 0], [0, 0], [0, 0]], block = []}>
@@ -508,12 +507,10 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32
   // CHECK-DAG: #[[$REPLICATED_LAYOUT:.+]] = #ttg.linear<{register = {{\[\[}}1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [0, 1]], lane = {{\[\[}}64, 0], [0, 0], [0, 0], [0, 0]], warp = {{\[\[}}0, 0], [0, 0], [0, 0], [0, 0]], block = []}>
   // CHECK-LABEL: @dot_scaled_scale_computed_from_load_before_loop_replicated_128_times
   // CHECK: %[[SCALE:.*]] = tt.load {{.*}} : tensor<128x2x!tt.ptr<i8>, #blocked>
-  // CHECK: %[[SCALE_CVT:.*]] = ttg.convert_layout %[[SCALE]] : tensor<128x2xi8, #blocked> -> tensor<128x2xi8, #[[$REPLICATED_LAYOUT]]>
   // CHECK: scf.for
-  // CHECK-NOT: ttg.convert_layout
-  // CHECK: %[[ADJUSTED:.*]] = arith.addi %[[SCALE_CVT]], %{{.*}} : tensor<128x2xi8, #[[$REPLICATED_LAYOUT]]>
-  // CHECK-NOT: ttg.convert_layout
-  // CHECK: tt.dot_scaled %{{.*}} scale %[[ADJUSTED]],
+  // CHECK: %[[ADJUSTED:.*]] = arith.addi %[[SCALE]], %{{.*}} : tensor<128x2xi8, #blocked>
+  // CHECK: %[[ADJUSTED_CVT:.*]] = ttg.convert_layout %[[ADJUSTED]] : tensor<128x2xi8, #blocked> -> tensor<128x2xi8, #[[$REPLICATED_LAYOUT]]>
+  // CHECK: tt.dot_scaled %{{.*}} scale %[[ADJUSTED_CVT]],
   // CHECK: scf.yield
   tt.func @dot_scaled_scale_computed_from_load_before_loop_replicated_128_times(%a: tensor<128x64xf8E4M3FN, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>, %b: tensor<64x128xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>, %A_scale: !tt.ptr<i8>, %b_scl: tensor<128x2xi8, #linear1>, %K: i32, %out: tensor<128x128x!tt.ptr<f32>, #mma>) {
     %c0 = arith.constant 0 : i32
@@ -540,9 +537,9 @@ module attributes {"ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 16 : i32
 // COM: warps its 128 rows outnumber the 64 threads, so the load is expensive and anchors the generic
 // COM: backward rematerialization (one with fewer rows than threads is cheap, and that path relabels it
 // COM: whatever the cost of its replicated reads). In the scale layout each thread holds 8 of the rows
-// COM: instead of 2, so relabeling the load adds 8 * 128 * 4 * 3 = 12288 of reads (32 bits per element
-// COM: at least) against 98304 for the convert: the load is relabeled into the slice of the scale layout
-// COM: and no convert is left in the loop.
+// COM: instead of 2, so relabeling the load adds 8 * 128 * 3 = 3072 of reads per run against 18298 for
+// COM: the convert: the load is relabeled into the slice of the scale layout and no convert is left in
+// COM: the loop.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #linear = #ttg.linear<{register = [[8, 0], [16, 0], [64, 0], [0, 1]], lane = [[1, 0], [2, 0], [4, 0], [0, 0]], warp = [[0, 0], [32, 0]], block = []}>
@@ -583,7 +580,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: As above, with a scale layout that replicates the scales 128 times: each thread would hold 64 of
-// COM: the rows instead of 2, which adds 8 * 128 * 4 * 31 = 126976 of reads against 98304 for the convert.
+// COM: the rows instead of 2, which adds 8 * 128 * 31 = 31744 of reads against 18298 for the convert.
 // COM: The load is charged as a direct scale load is (@dot_scaled_scale_replicated_128_times_keeps_convert)
 // COM: and keeps its layout: a convert stays in the loop, moved above the broadcast, where it converts
 // COM: half as many elements.
@@ -628,10 +625,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 // -----
 
 // COM: As above, with the load, `tt.expand_dims` and `tt.broadcast` before the loop and the scale
-// COM: adjusted in it. The relabeled load runs once but is charged against one iteration of the convert
-// COM: (126976 against 98304), so the rewrite is rejected. The convert still leaves the loop: it is
-// COM: hoisted above the broadcast and runs once before the loop, and the `arith.addi` runs in the scale
-// COM: layout.
+// COM: adjusted in it. Relabeling the load (539648) and hoisting the convert above the broadcast
+// COM: (520479) both run the `arith.addi` in the scale layout, which alone adds 1024 * 31 * 16 =
+// COM: 507904, more than the 292768 of 16 runs of the convert: the convert stays in the loop.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #linear = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [0, 1]], lane = [[64, 0], [0, 0], [0, 0], [0, 0]], warp = [[0, 0], [0, 0]], block = []}>
@@ -640,18 +636,16 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32}
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 16 : i32} {
   // CHECK-DAG: #[[$REPLICATED_LAYOUT:.+]] = #ttg.linear<{register = {{\[\[}}1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [0, 1]], lane = {{\[\[}}64, 0], [0, 0], [0, 0], [0, 0]], warp = {{\[\[}}0, 0], [0, 0]], block = []}>
-  // CHECK-LABEL: @dot_scaled_rank1_scale_before_loop_replicated_128_times_converts_once
+  // CHECK-LABEL: @dot_scaled_rank1_scale_before_loop_replicated_128_times_keeps_convert
   // CHECK: %[[SCALE:.*]] = tt.load {{.*}} : tensor<128x!tt.ptr<i8>, #ttg.slice<{dim = 1, parent = #blocked}>>
   // CHECK: %[[ROWS:.*]] = tt.expand_dims %[[SCALE]]
-  // CHECK: %[[ROWS_CVT:.*]] = ttg.convert_layout %[[ROWS]] : tensor<128x1xi8, #blocked> -> tensor<128x1xi8, #[[$REPLICATED_LAYOUT]]>
-  // CHECK: %[[SCALE_CVT:.*]] = tt.broadcast %[[ROWS_CVT]] : {{.*}} -> tensor<128x2xi8, #[[$REPLICATED_LAYOUT]]>
+  // CHECK: %[[SCALE_2D:.*]] = tt.broadcast %[[ROWS]] : {{.*}} -> tensor<128x2xi8, #blocked>
   // CHECK: scf.for
-  // CHECK-NOT: ttg.convert_layout
-  // CHECK: %[[ADJUSTED:.*]] = arith.addi %[[SCALE_CVT]], %{{.*}} : tensor<128x2xi8, #[[$REPLICATED_LAYOUT]]>
-  // CHECK-NOT: ttg.convert_layout
-  // CHECK: tt.dot_scaled %{{.*}} scale %[[ADJUSTED]],
+  // CHECK: %[[ADJUSTED:.*]] = arith.addi %[[SCALE_2D]], %{{.*}} : tensor<128x2xi8, #blocked>
+  // CHECK: %[[ADJUSTED_CVT:.*]] = ttg.convert_layout %[[ADJUSTED]] : tensor<128x2xi8, #blocked> -> tensor<128x2xi8, #[[$REPLICATED_LAYOUT]]>
+  // CHECK: tt.dot_scaled %{{.*}} scale %[[ADJUSTED_CVT]],
   // CHECK: scf.yield
-  tt.func @dot_scaled_rank1_scale_before_loop_replicated_128_times_converts_once(%a: tensor<128x64xf8E4M3FN, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>, %b: tensor<64x128xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>, %A_scale: !tt.ptr<i8>, %b_scl: tensor<128x2xi8, #linear1>, %K: i32, %out: tensor<128x128x!tt.ptr<f32>, #mma>) {
+  tt.func @dot_scaled_rank1_scale_before_loop_replicated_128_times_keeps_convert(%a: tensor<128x64xf8E4M3FN, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>, %b: tensor<64x128xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>, %A_scale: !tt.ptr<i8>, %b_scl: tensor<128x2xi8, #linear1>, %K: i32, %out: tensor<128x128x!tt.ptr<f32>, #mma>) {
     %c0 = arith.constant 0 : i32
     %c64 = arith.constant 64 : i32
     %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #mma>

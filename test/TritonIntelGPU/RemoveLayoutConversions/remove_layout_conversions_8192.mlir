@@ -236,7 +236,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   tt.func public @kernel_loop_remap_twice(%lb: index, %ub: index, %st: index, %p: !tt.ptr<f32>) {
     %r = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked1>
     %init = arith.sitofp %r : tensor<128xi32, #blocked1> to tensor<128xf32, #blocked1>
-    %res = scf.for %i = %lb to %ub step %st iter_args(%acc = %init) -> (tensor<128xf32, #blocked1>) {
+    // COM: A static trip count (2) keeps each slice's cost (1536, then 3072) under the convert's (12575).
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %res = scf.for %i = %c0 to %c2 step %c1 iter_args(%acc = %init) -> (tensor<128xf32, #blocked1>) {
       %n = arith.addf %acc, %acc : tensor<128xf32, #blocked1>
       scf.yield %n : tensor<128xf32, #blocked1>
     }

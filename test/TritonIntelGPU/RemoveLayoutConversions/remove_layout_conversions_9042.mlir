@@ -52,7 +52,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %i0 = tt.splat %s0 : f32 -> tensor<32xf32, #src>
     %i1 = tt.splat %s1 : f32 -> tensor<32xf32, #src>
     %i2 = tt.splat %s2 : f32 -> tensor<32xf32, #src>
-    %r:4 = scf.for %i = %lb to %ub step %st iter_args(%q = %p, %a0 = %i0, %a1 = %i1, %a2 = %i2) -> (!tt.ptr<f32>, tensor<32xf32, #src>, tensor<32xf32, #src>, tensor<32xf32, #src>) : i32 {
+    // COM: A static trip count (2) keeps the slice's cost under the convert's (7040 < 8282).
+    %t0 = arith.constant 0 : i32
+    %t1 = arith.constant 1 : i32
+    %t2 = arith.constant 2 : i32
+    %r:4 = scf.for %i = %t0 to %t2 step %t1 iter_args(%q = %p, %a0 = %i0, %a1 = %i1, %a2 = %i2) -> (!tt.ptr<f32>, tensor<32xf32, #src>, tensor<32xf32, #src>, tensor<32xf32, #src>) : i32 {
       %q1 = tt.addptr %q, %st : !tt.ptr<f32>, i32
       %y0 = arith.addf %a1, %cst : tensor<32xf32, #src>
       %y1 = arith.mulf %a1, %cst : tensor<32xf32, #src>
@@ -84,7 +88,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   tt.func public @for_reused_result(%s: f32, %p: !tt.ptr<f32>, %q: !tt.ptr<f32>, %lb: i32, %ub: i32, %st: i32) {
     %init = tt.splat %s : f32 -> tensor<4x4xf32, #src>
     %pp = tt.splat %p : !tt.ptr<f32> -> tensor<4x4x!tt.ptr<f32>, #src>
-    %r:2 = scf.for %i = %lb to %ub step %st iter_args(%a0 = %init, %a1 = %init) -> (tensor<4x4xf32, #src>, tensor<4x4xf32, #src>) : i32 {
+    // COM: A static trip count (2) keeps the slice's cost under the convert's (1280 < 8282).
+    %t0 = arith.constant 0 : i32
+    %t1 = arith.constant 1 : i32
+    %t2 = arith.constant 2 : i32
+    %r:2 = scf.for %i = %t0 to %t2 step %t1 iter_args(%a0 = %init, %a1 = %init) -> (tensor<4x4xf32, #src>, tensor<4x4xf32, #src>) : i32 {
       %ld = tt.load %pp : tensor<4x4x!tt.ptr<f32>, #src>
       %y0 = arith.addf %a0, %ld : tensor<4x4xf32, #src>
       %y1 = arith.mulf %a0, %a0 : tensor<4x4xf32, #src>
