@@ -1,6 +1,12 @@
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9392
+# test_03_matrix_multiplication, test_03a_matrix_multiplication_tensor_descriptor, test_06_fused_attention: do_bench hangs in
+# torch.xpu.synchronize (i915 reports a fence timeout) until the test timeout; the correctness checks of 03 and 03a pass
 python/test/tutorials/test_tutorials.py::test_03_matrix_multiplication
 python/test/tutorials/test_tutorials.py::test_03a_matrix_multiplication_tensor_descriptor
 python/test/tutorials/test_tutorials.py::test_06_fused_attention[default]
 python/test/tutorials/test_tutorials.py::test_06_fused_attention[fp8_only]
 python/test/tutorials/test_tutorials.py::test_06_fused_attention[skip_fp8]
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9326
+# test_08_grouped_gemm: hangs in benchmark_batches (N=K=8192) until the test timeout
 python/test/tutorials/test_tutorials.py::test_08_grouped_gemm

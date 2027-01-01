@@ -1,1 +1,29 @@
-python/triton_kernels/tests/test_matmul.py::test_op
+# test_op id fields: num_warps-is_persistent-do_gamma-do_gather-do_scatter-inner_expt_opt-block_m-m-n-k-mode-act-weight-
+# out-n_slices-split_k-...; "None-False-" means not persistent. The other test_op ids pass or xfail in the test body.
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9325
+# test_op: no DPAS at 32 threads per warp: the FMA path exceeds the PTSS limit (block_m=128)
+# (Same issue as test_dot in language test suite)
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-320-400-400-batched-float16-float16-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-128-320-400-400-ragged-float8_e5m2-float8_e5m2-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-128-300-400-400-ragged-float8_e4m3fn-float8_e4m3fn-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-pad_[ab]-128-1024-1000-2048-ragged-float32-float32-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-(64-128-96|1024-1024-1024)-batched-mxfloat4_e2m1-b?float16-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-(None|pad_a)-128-64-128-96-ragged-mxfloat4_e2m1-b?float16-bfloat16-10-1-False-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-720-576-768-plain-float8_e4m3fn-b?float16-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-720-576-768-plain-b?float16-float8_e4m3fn-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-128-(727-577-859|768-512-1024)-batched-(float16|float8_e5m2)-(float16|float8_e5m2)-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-128-(727-577-859|768-512-1024)-ragged-(float16|float8_e5m2)-(float16|float8_e5m2)-None-10-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-False-None-128-(727-577-859|768-512-1024)-ragged-(float16|float8_e5m2)-(float16|float8_e5m2)-None-10-5-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-None-128-(720-576-768|768-512-1024)-batched-bfloat16-bfloat16-None-10-[15]-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-128-(720-576-768|768-512-1024)-ragged-bfloat16-bfloat16-None-10-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-False-None-128-(720-576-768|768-512-1024)-ragged-bfloat16-bfloat16-None-10-5-"]@regexp
+
+# https://github.com/intel/intel-xpu-backend-for-triton/issues/9233
+# test_op: wrong results with block_m=16; the failing kernels use the SIMD32 sub-group bitcast shuffle (32-byte GRF)
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-16-300-400-400-ragged-float8_e4m3fn-float8_e4m3fn-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-16-320-400-400-ragged-float8_e5m2-float8_e5m2-.*-False-\w+-\w+-\w+-None$"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-None-16-768-512-1024-batched-float8_e5m2-float8_e5m2-None-10-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-.*-16-768-512-1024-ragged-float8_e5m2-float8_e5m2-None-10-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-None-16-(720-576-768|768-512-1024)-batched-bfloat16-bfloat16-None-10-1-"]@regexp
+python/triton_kernels/tests/test_matmul.py::test_op[r"None-False-False-.*-16-(720-576-768|768-512-1024)-ragged-bfloat16-bfloat16-None-10-1-"]@regexp
